@@ -1,0 +1,138 @@
+mod activity;
+mod brain;
+mod config;
+mod episode;
+mod observe;
+mod prompt;
+mod reflexes;
+mod skills;
+mod types;
+
+use std::sync::atomic::Ordering;
+
+use azalea::prelude::*;
+use lc_core::Model;
+use lc_provider::{FireworksModel, ProviderConfig};
+use tokio::sync::mpsc;
+
+use crate::config::Config;
+use crate::types::{GameEvent, Shared};
+
+#[derive(Default, Clone, Component)]
+pub struct State {
+    shared: Shared,
+}
+
+#[tokio::main]
+async fn main() -> AppExit {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,azalea=warn".into()),
+        )
+        .init();
+
+    let cfg = Config::from_env();
+    let account = match cfg.mc_auth.as_str() {
+        "microsoft" => Account::microsoft(&cfg.mc_username)
+            .await
+            .expect("microsoft auth failed"),
+        _ => Account::offline(&cfg.mc_username),
+    };
+    let address = format!("{}:{}", cfg.mc_host, cfg.mc_port);
+    tracing::info!("joining {address} as {} (brain: {})", cfg.mc_username, cfg.brain);
+
+    ClientBuilder::new()
+        .set_handler(handle)
+        .start(account, address.as_str())
+        .await
+}
+
+async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result<()> {
+    match event {
+        azalea::Event::Spawn => {
+            if !state.shared.brain_started.swap(true, Ordering::SeqCst) {
+                start_brain(bot.clone(), state.shared.clone());
+            }
+            state.shared.send(GameEvent::Spawned);
+        }
+        azalea::Event::Chat(m) => {
+            match m.split_sender_and_content() {
+                (Some(sender), content) => {
+                    state.shared.push_chat(format!("<{sender}> {content}"));
+                    // Don't wake the brain for our own messages.
+                    if sender != bot.username() {
+                        state.shared.send(GameEvent::Chat { sender, content });
+                    }
+                }
+                (None, content) => {
+                    // System line — e.g. death messages ("Prey was slain by Ory").
+                    state.shared.push_chat(content.clone());
+                    if let Some(victim) = parse_death(&content) {
+                        state.shared.note_death(victim);
+                    }
+                }
+            }
+        }
+        azalea::Event::Tick => {
+            // Handlers are spawned per event — skip a tick rather than let
+            // two tick bodies overlap.
+            let Some(_gate) = state.shared.tick_gate.try_lock() else {
+                return Ok(());
+            };
+            activity::tick(&bot, &state.shared);
+            reflexes::tick(&bot, &state.shared);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Extract the victim name from a vanilla death message. Death messages always
+/// name the victim first ("X was slain by Y", "X drowned", "X fell…"), so the
+/// first token is the victim when the line contains a known death phrase.
+fn parse_death(line: &str) -> Option<String> {
+    const PHRASES: [&str; 10] = [
+        " was slain by ", " was shot by ", " was killed by ", " drowned",
+        " blew up", " hit the ground", " fell from", " burned to death",
+        " tried to swim in lava", " was pricked to death",
+    ];
+    if PHRASES.iter().any(|p| line.contains(p)) {
+        return line.split_whitespace().next().map(str::to_string);
+    }
+    None
+}
+
+fn start_brain(bot: Client, shared: Shared) {
+    let cfg = Config::from_env();
+    let system = prompt::system_prompt(&cfg.mc_username);
+
+    let model: Option<Box<dyn Model>> = match cfg.brain.as_str() {
+        "scripted" => None,
+        _ => Some(Box::new(FireworksModel::new(ProviderConfig {
+            base_url: cfg.llm_base_url.clone(),
+            api_key: cfg.llm_api_key.clone(),
+            model: cfg.llm_model.clone(),
+            base_model: cfg.llm_model.clone(),
+            cwd: String::new(),
+            branch: String::new(),
+        }))),
+    };
+
+    let log = episode::EpisodeLog::create(&cfg.episode_dir, &cfg.mc_username, &cfg.llm_model, &system)
+        .expect("cannot create episode log");
+    tracing::info!("episode log: {}", log.path.display());
+
+    let skills = skills::Skills { bot: bot.clone(), shared: shared.clone() };
+    let (tx, rx) = mpsc::unbounded_channel();
+    *shared.tx.lock() = Some(tx);
+
+    let brain = brain::Brain::new(bot, shared, cfg, model, skills, log, system);
+    let handle = tokio::spawn(brain.run(rx));
+    tokio::spawn(async move {
+        match handle.await {
+            Ok(()) => tracing::warn!("brain task ended"),
+            Err(e) => tracing::error!("brain task died: {e}"),
+        }
+    });
+}

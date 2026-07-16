@@ -1,0 +1,27 @@
+services:
+  mc-training:
+    image: itzg/minecraft-server
+    container_name: mc-training
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches live server + mineflayer support
+      ONLINE_MODE: "FALSE"      # training world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: normal
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      # Superflat PvP arena: controlled, no cliffs/caves/fall-damage so tests
+      # exercise the hunt logic, not terrain survival. Mobs off (pure PvP).
+      LEVEL_TYPE: minecraft:flat
+      GENERATE_STRUCTURES: "false"
+      SPAWN_MONSTERS: "false"
+      SPAWN_ANIMALS: "false"
+    ports:
+      - "127.0.0.1:25566:25565" # localhost only, not forwarded
+    volumes:
+      - ./data:/data
+    stdin_open: true
+    tty: true
+    restart: unless-stopped

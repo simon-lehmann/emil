@@ -1,0 +1,10 @@
+/target
+target/
+node_modules/
+data/episodes/
+data/datasets/
+server/data/
+.env
+*.log
+__pycache__/
+*.o
