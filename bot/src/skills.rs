@@ -83,9 +83,9 @@ impl Skills {
                 );
                 self.run_activity(Activity::Goto {
                     pos: Vec3::new(x + 0.5, y, z + 0.5),
-                    radius: 1.5,
+                    radius: 2.0,
                     started_nav: false,
-                    timeout_s: 60,
+                    timeout_s: 120, // long treks across a real world need headroom
                 })
                 .await
             }

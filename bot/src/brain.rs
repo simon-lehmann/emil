@@ -198,8 +198,23 @@ impl Brain {
             };
         }
 
-        // Targets remain but none visible — wait for one to come into range
-        // (woken early by any event, e.g. a player joining or chatting).
+        // No target visible but the roster isn't cleared. On a big world the
+        // targets are likely far away — travel toward the seek waypoint to
+        // close distance until they enter view. `goto` returns on arrival or
+        // timeout, then we re-evaluate (and pick up the hunt once in range).
+        if let Some((x, z)) = self.cfg.hunt_seek {
+            let y = self.shared.snapshot.lock().pos.map(|p| p.y.round()).unwrap_or(64.0);
+            return Decision {
+                text: String::new(),
+                call: Some(Call {
+                    id: format!("auto-{}", now_ts()),
+                    name: "goto".into(),
+                    arguments: serde_json::json!({"x": x, "y": y, "z": z}),
+                }),
+            };
+        }
+
+        // No waypoint — wait for a target to wander into range.
         Decision {
             text: String::new(),
             call: Some(Call {

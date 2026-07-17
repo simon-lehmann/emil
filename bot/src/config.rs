@@ -21,6 +21,9 @@ pub struct Config {
     pub auto_hunt: bool,
     /// Explicit target usernames (csv). Empty = every player that isn't us.
     pub hunt_targets: Vec<String>,
+    /// Seek waypoint "x,z" — when no target is in view, travel here to close
+    /// distance on a large world until targets come into range.
+    pub hunt_seek: Option<(f64, f64)>,
 }
 
 impl Config {
@@ -37,6 +40,14 @@ impl Config {
             episode_dir: env_or("EPISODE_DIR", "../data/episodes"),
             smoke_say: std::env::var("SMOKE_SAY").ok(),
             auto_hunt: env_or("AUTO_HUNT", "0") == "1",
+            hunt_seek: {
+                let s = env_or("HUNT_SEEK", "");
+                let mut it = s.split(',').filter_map(|p| p.trim().parse::<f64>().ok());
+                match (it.next(), it.next()) {
+                    (Some(x), Some(z)) => Some((x, z)),
+                    _ => None,
+                }
+            },
             hunt_targets: env_or("HUNT_TARGETS", "")
                 .split(',')
                 .map(str::trim)
