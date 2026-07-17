@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Launch one LLM-driven NPC. Defaults target the training server (:25566) and
+# a locally served model (vLLM on :8000). Every knob is an env var:
+#
+#   MC_USERNAME=Ory MC_HOST=127.0.0.1 MC_PORT=25566 MC_AUTH=offline
+#   LLM_BASE_URL=http://127.0.0.1:8000/v1 LLM_MODEL=ornith-9b LLM_API_KEY=none
+#   LLM_CONTEXT_WINDOW=32768 EPISODE_DIR=../data/episodes SESSION_DIR=../data/sessions
+#
+# Real server: MC_PORT=25565 MC_USERNAME=<name> run/npc.sh
+set -euo pipefail
+cd "$(dirname "$0")/../bot"
+
+cargo build
+exec cargo run --quiet

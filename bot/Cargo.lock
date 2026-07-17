@@ -1072,8 +1072,10 @@ dependencies = [
  "azalea",
  "eyre",
  "futures",
+ "lc-agent",
  "lc-core",
  "lc-provider",
+ "lc-rag",
  "parking_lot",
  "serde",
  "serde_json",
@@ -2030,6 +2032,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
+name = "lc-agent"
+version = "0.2.13"
+dependencies = [
+ "async-trait",
+ "futures",
+ "lc-core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "lc-core"
 version = "0.2.13"
 dependencies = [
@@ -2053,6 +2067,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "lc-rag"
+version = "0.2.13"
+dependencies = [
+ "lc-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

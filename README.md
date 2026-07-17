@@ -5,9 +5,11 @@ Simon's server. Body written in Rust (azalea); brain is any OpenAI-compatible
 endpoint — baseline Ornith-1.0-9B served by vLLM on the DGX Spark, later the same
 model fine-tuned (LoRA) on logged gameplay.
 
-Current milestone: an **autonomous PvP hunter** that joins a server without
-disturbing it, finds a set of players, and kills them one by one. Proven on the
-superflat training arena (Hunter cleared a 3-player roster in ~16 s).
+The goal: an **interactable NPC that lives its own life** on the server —
+talks with players, pursues its own goals, survives. The model drives every
+decision through the reused **lc-agent** loop from lehmann-code; there is no
+scripted policy anymore. (The retired warm-up milestone — an autonomous
+scripted PvP hunter — proved the body on a live server; see `FINDINGS.md`.)
 
 ## Three-layer control stack (why an LLM can drive a real-time game)
 
@@ -17,12 +19,14 @@ responsible for fast things* — the split a nervous system uses.
 | Layer | Rate | Who | Job |
 |-------|------|-----|-----|
 | **Reflexes** (`reflexes.rs`) | 20 Hz | pure code | melee mobs in range, retreat at low health, damage→wake. Preempts skills. |
-| **Skills / activities** (`skills.rs`, `activity.rs`) | seconds | classical code | `hunt_player`, `goto`, `follow_player`, `chat`, `wait`. Pathfinding & combat timing are code. |
-| **Deliberation** (`brain.rs`) | ~1 s, event-driven | the model | reads a compact JSON observation, emits ONE action, sleeps. |
+| **Skills / activities** (`skills.rs`, `activity.rs`) | seconds | classical code | `chat`, `goto`, `follow_player`, `hunt_player`, `wait` as `lc_core::Tool`s. Pathfinding & combat timing are code. |
+| **Deliberation** (`brain.rs`) | ~1 s, event-driven | the model | each wake is one **lc-agent turn**: observation in, the model chains tool calls until it's done. |
 
-The brain wakes on events (chat, damage, action-done) — plus a 2 s self-wake in
-auto-hunt mode, since targets don't announce themselves. Objectives (who to hunt,
-what next) are the model's; twitch survival is the reflex layer's.
+The brain wakes on events (chat, damage, reflex fired) plus a 45 s idle
+self-wake — an NPC living its own life re-evaluates even when nothing happens
+to it. History, session persistence (`data/sessions/<npc>.jsonl`, reloaded on
+restart), context-window compaction, and the tool loop all come from
+`lc-agent`; the bot only supplies tools, the observation, and a compactor.
 
 ### Concurrency model (learned the hard way)
 azalea is Bevy-ECS. Querying the ECS from the brain/skill tasks while the client
@@ -34,49 +38,41 @@ oneshot; the brain and observation read the snapshot, never the ECS.
 ## Layout
 
 - `bot/` — the Rust agent (nightly; azalea pinned to a git rev for MC 26.2).
-  Reuses `lc-core` (trait vocabulary) + `lc-provider` (streaming OpenAI client)
-  from **lehmann-code** as path deps.
+  Reuses `lc-agent` (the agent loop), `lc-core` (trait vocabulary),
+  `lc-provider` (streaming OpenAI client), and `lc-rag` from **lehmann-code**
+  as path deps.
 - `server/` — superflat, offline-mode **training** arena (compose), `127.0.0.1:25566`.
 - `serve/` — vLLM serve script for Ornith on the Spark.
-- `run/` — `hunt-arena.sh` (demo on training server), `hunt-live.sh` (live server).
+- `run/` — `npc.sh` (launch one NPC; env-driven).
 - `train/` — LoRA SFT pipeline (next phase).
 - `data/episodes/` — JSONL gameplay logs (gitignored) — the training flywheel.
+- `data/sessions/` — per-NPC agent history (its memory across restarts).
 
-## Running the hunter
+## Running an NPC
 
-**Training arena (safe, no real players):**
 ```bash
-docker compose -f server/compose.yml up -d      # superflat, mobs off
-cargo build --manifest-path bot/Cargo.toml
-run/hunt-arena.sh                                # 3 victim bots + autonomous hunter
+./serve/ornith.sh                                # vLLM on :8000 (see dgx-spark runbook)
+docker compose -f server/compose.yml up -d       # training server on :25566
+run/npc.sh                                       # joins as Ory, model-driven
 ```
 
-**Live server** — connects a PvP bot to real players; you pull this trigger:
-```bash
-# one-time, needs YOUR input:
-#   - a bot Microsoft account (NOT the one you play on; server is online-mode)
-#   - docker exec minecraft rcon-cli whitelist add <BotName>
-BOT_ACCOUNT="bot@example.com" HUNT_TARGETS="Alice,Bob,Carol" run/hunt-live.sh
-```
-The live server config is never touched — the bot joins as an ordinary client.
-First run opens a device-code login in your browser.
-
-### Brain modes
-- `BRAIN=scripted AUTO_HUNT=1 HUNT_TARGETS=a,b,c` — no-LLM objective loop (what
-  the demo uses; deterministic, the baseline for eval).
-- `BRAIN=llm LLM_BASE_URL=http://127.0.0.1:8000/v1 LLM_MODEL=ornith-9b` — the
-  model decides each action from the observation and tool specs. `./serve/ornith.sh` first.
+Everything is an env var (`run/npc.sh` header lists them): `MC_USERNAME`,
+`MC_HOST`/`MC_PORT`, `MC_AUTH` (`offline` | `microsoft`), `LLM_BASE_URL`,
+`LLM_MODEL`, `LLM_CONTEXT_WINDOW`. Any OpenAI-compatible endpoint works as the
+brain. Joining the live server (`MC_PORT=25565`) needs the name whitelisted —
+an admin action that stays Simon's.
 
 ## Research roadmap
 
-1. **Harness + PvP capability** ✅ — bot, three-layer stack, autonomous multi-kill,
-   episode logging.
-2. **LLM brain online** — serve Ornith-9B, let the model drive the same skills;
-   log episodes in the served message/tool format.
-3. **SFT loop** — Claude-as-teacher filters/scores logged hunts + synthesizes
-   corrections → LoRA on the Spark (arm64/cu130) → serve adapter via vLLM
-   `--enable-lora`. Eval = kill success rate + time-to-kill vs the scripted baseline.
-4. **Harden** — the known gaps below become the eval suite and the training signal.
+1. **Harness + body** ✅ — three-layer stack, live-server deployment, episode
+   logging, multi-bot concurrency (scripted-hunter phase; see `FINDINGS.md`).
+2. **LLM brain online** (here now) — the lc-agent loop drives the skills; NPC
+   lives on the server, interacts, logs every turn.
+3. **Richer life** — survival skills (eat, mine, craft, build), long-term
+   memory (lc-rag), more of the world in the observation.
+4. **SFT loop** — Claude-as-teacher filters/scores logged episodes +
+   synthesizes corrections → LoRA on the Spark (arm64/cu130) → serve adapter
+   via vLLM `--enable-lora`. Eval = survival/goal metrics + human vibes.
 5. **Stretch** — multi-NPC society (the runtime is cheap).
 
 ## Known gaps (the next eval/training targets)

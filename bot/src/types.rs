@@ -55,6 +55,12 @@ pub struct Shared {
 pub struct Snapshot {
     pub pos: Option<Vec3>,
     pub health: f32,
+    /// Food bar, 0..=20.
+    pub hunger: u32,
+    /// Currently held (hotbar-selected) item, e.g. "IronSword x1".
+    pub held: Option<String>,
+    /// Aggregated inventory contents (armor + main + offhand): (item, count).
+    pub inventory: Vec<(String, i32)>,
     pub players: Vec<PlayerSnap>,
     pub monsters: Vec<MonsterSnap>,
 }

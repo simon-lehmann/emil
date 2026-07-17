@@ -8,9 +8,12 @@ license = "LicenseRef-Proprietary"
 # Pinned to main for Minecraft 26.2 support (crates.io 0.16 is still 26.1).
 azalea = { git = "https://github.com/azalea-rs/azalea", rev = "c35b57ebf82fa8b26ada77ab9eb795e3827d6c16" }
 
-# Reused agent plumbing from lehmann-code (traits + OpenAI-compatible streaming client).
+# Reused agent plumbing from lehmann-code: the agent loop itself, the trait
+# vocabulary, the OpenAI-compatible streaming client, and the no-op memory.
+lc-agent = { path = "../../lehmann-code/crates/lc-agent" }
 lc-core = { path = "../../lehmann-code/crates/lc-core" }
 lc-provider = { path = "../../lehmann-code/crates/lc-provider" }
+lc-rag = { path = "../../lehmann-code/crates/lc-rag" }
 
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

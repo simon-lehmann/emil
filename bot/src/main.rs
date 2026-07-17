@@ -8,10 +8,12 @@ mod reflexes;
 mod skills;
 mod types;
 
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use azalea::prelude::*;
-use lc_core::Model;
+use lc_agent::Agent;
+use lc_core::SamplingParams;
 use lc_provider::{FireworksModel, ProviderConfig};
 use tokio::sync::mpsc;
 
@@ -40,7 +42,7 @@ async fn main() -> AppExit {
         _ => Account::offline(&cfg.mc_username),
     };
     let address = format!("{}:{}", cfg.mc_host, cfg.mc_port);
-    tracing::info!("joining {address} as {} (brain: {})", cfg.mc_username, cfg.brain);
+    tracing::info!("joining {address} as {} (model: {})", cfg.mc_username, cfg.llm_model);
 
     ClientBuilder::new()
         .set_handler(handle)
@@ -107,27 +109,43 @@ fn start_brain(bot: Client, shared: Shared) {
     let cfg = Config::from_env();
     let system = prompt::system_prompt(&cfg.mc_username);
 
-    let model: Option<Box<dyn Model>> = match cfg.brain.as_str() {
-        "scripted" => None,
-        _ => Some(Box::new(FireworksModel::new(ProviderConfig {
-            base_url: cfg.llm_base_url.clone(),
-            api_key: cfg.llm_api_key.clone(),
-            model: cfg.llm_model.clone(),
-            base_model: cfg.llm_model.clone(),
-            cwd: String::new(),
-            branch: String::new(),
-        }))),
-    };
+    let model = Box::new(FireworksModel::new(ProviderConfig {
+        base_url: cfg.llm_base_url.clone(),
+        api_key: cfg.llm_api_key.clone(),
+        model: cfg.llm_model.clone(),
+        base_model: cfg.llm_model.clone(),
+        cwd: String::new(),
+        branch: String::new(),
+    }));
 
     let log = episode::EpisodeLog::create(&cfg.episode_dir, &cfg.mc_username, &cfg.llm_model, &system)
         .expect("cannot create episode log");
     tracing::info!("episode log: {}", log.path.display());
 
-    let skills = skills::Skills { bot: bot.clone(), shared: shared.clone() };
+    let cx = skills::SkillCx { bot: bot.clone(), shared: shared.clone() };
+    // The session file is the NPC's memory across restarts (and is already in
+    // the served message shape — the SFT source of truth).
+    let session_path = PathBuf::from(&cfg.session_dir).join(format!("{}.jsonl", cfg.mc_username));
+    tracing::info!("session: {}", session_path.display());
+
+    let mut agent = Agent::new(
+        model,
+        Box::new(brain::HorizonCompressor),
+        Box::new(lc_rag::NoopMemory),
+        skills::all(&cx),
+        Box::new(brain::AllowAll),
+        system,
+        Some(session_path),
+    );
+    agent.set_max_rounds(Some(10));
+    agent.set_params(SamplingParams { temperature: 0.7, max_tokens: 512, stop: None, seed: None });
+    agent.set_cache_key(Some(format!("craftnpc-{}", cfg.mc_username)));
+    agent.set_context_window(Some(cfg.llm_context_window));
+
     let (tx, rx) = mpsc::unbounded_channel();
     *shared.tx.lock() = Some(tx);
 
-    let brain = brain::Brain::new(bot, shared, cfg, model, skills, log, system);
+    let brain = brain::Brain { bot, shared, agent, log };
     let handle = tokio::spawn(brain.run(rx));
     tokio::spawn(async move {
         match handle.await {

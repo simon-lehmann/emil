@@ -1,41 +1,19 @@
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Append-only JSONL episode log — the training-data flywheel.
-/// One file per bot session; a `session` line first, then one `step` line per
-/// brain decision, in the same message shape the model is served with, so SFT
-/// conversion is a filter, not a reformat.
+/// One file per bot session: a `session` line first, then per agent turn a
+/// `turn` line (the observation), `action`/`result` lines for every tool call
+/// the model chained, and a `text` line for the turn's final text. The
+/// authoritative message-shaped history lives in the agent's session file;
+/// this log is the immutable record (the session file gets trimmed/compacted).
 pub struct EpisodeLog {
     file: Mutex<File>,
     pub path: PathBuf,
-}
-
-#[derive(Serialize)]
-struct SessionLine<'a> {
-    kind: &'static str,
-    ts: u64,
-    npc: &'a str,
-    model: &'a str,
-    system_prompt: &'a str,
-}
-
-#[derive(Serialize)]
-pub struct StepLine {
-    pub kind: &'static str, // "step"
-    pub ts: u64,
-    /// The observation/user message sent to the model this step.
-    pub obs: String,
-    /// Assistant text content (usually empty; chat goes through the chat tool).
-    pub text: String,
-    /// Tool call chosen by the model: name + arguments JSON.
-    pub action: Option<serde_json::Value>,
-    /// Result string fed back (tool result), with error flag.
-    pub result: Option<String>,
-    pub is_error: bool,
 }
 
 pub fn now_ts() -> u64 {
@@ -46,26 +24,49 @@ impl EpisodeLog {
     pub fn create(dir: &str, npc: &str, model: &str, system_prompt: &str) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = PathBuf::from(dir).join(format!("ep-{}-{}.jsonl", now_ts(), npc));
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let header = SessionLine { kind: "session", ts: now_ts(), npc, model, system_prompt };
-        writeln!(file, "{}", serde_json::to_string(&header)?)?;
-        Ok(Self { file: Mutex::new(file), path })
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let log = Self { file: Mutex::new(file), path };
+        log.line(json!({
+            "kind": "session", "ts": now_ts(),
+            "npc": npc, "model": model, "system_prompt": system_prompt,
+        }));
+        Ok(log)
     }
 
-    pub fn step(&self, line: &StepLine) {
-        if let Ok(json) = serde_json::to_string(line) {
+    fn line(&self, v: Value) {
+        if let Ok(json) = serde_json::to_string(&v) {
             let mut f = self.file.lock();
             let _ = writeln!(f, "{json}");
         }
     }
 
-    /// Free-form world event (reflex fired, damage, player joined…) — context
-    /// rows that let the teacher reconstruct what happened between decisions.
+    /// A new agent turn: the observation sent as the user message.
+    pub fn turn(&self, obs: &str) {
+        self.line(json!({"kind": "turn", "ts": now_ts(), "obs": obs}));
+    }
+
+    /// A tool call the model made within the current turn.
+    pub fn action(&self, name: &str, args: &Value) {
+        self.line(json!({"kind": "action", "ts": now_ts(), "name": name, "arguments": args}));
+    }
+
+    /// The result fed back for the most recent action.
+    pub fn result(&self, name: &str, content: &str, is_error: bool) {
+        self.line(json!({
+            "kind": "result", "ts": now_ts(),
+            "name": name, "content": content, "is_error": is_error,
+        }));
+    }
+
+    /// Final assistant text that ended the turn (also sent to game chat).
+    pub fn text(&self, text: &str) {
+        self.line(json!({"kind": "text", "ts": now_ts(), "text": text}));
+    }
+
+    /// Free-form world event (reflex fired, model error, agent notice…) —
+    /// context rows that let the teacher reconstruct what happened between
+    /// decisions.
     pub fn event(&self, event: &str, detail: &str) {
-        let json = serde_json::json!({
-            "kind": "event", "ts": now_ts(), "event": event, "detail": detail,
-        });
-        let mut f = self.file.lock();
-        let _ = writeln!(f, "{json}");
+        self.line(json!({"kind": "event", "ts": now_ts(), "event": event, "detail": detail}));
     }
 }

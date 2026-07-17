@@ -1,66 +1,41 @@
 # craftnpc — next steps
 
-Prioritized from where the session ended: the scripted hunter joins a live server,
-finds and engages players, but can't kill equipped players who fight back (landed
-31 hits on M1neBot and broke off at low health). See `FINDINGS.md` for full context.
-Ordered by "what unblocks a live kill" first, then the research arc.
+The scripted-hunter phase is closed (see `FINDINGS.md` §9). The brain is now the
+lc-agent loop from lehmann-code; the project goal is an **interactable NPC living
+its own life**. Ordered by what unblocks the next milestone: the model actually
+driving the bot on the server.
 
-## P0 — Win a real PvP fight (the direct blocker)
+## P0 — First life: the model drives
 
-1. **Don't retreat while winning.** The low-health retreat reflex fires mid-fight even
-   when the target is nearly dead. Make retreat context-aware: hold if the target's
-   health is low and ours is above a hard floor, or if we're clearly out-trading.
-   (`reflexes.rs` low-health branch + track target health in the hunt loop.)
-2. **Gear the hunter.** No armor = it loses every trade. On join, equip armor + a good
-   sword (creative-give via rcon for tests, or loot/craft later). Add an `equip` step
-   that auto-wears the best armor in inventory. This alone may flip the M1neBot fight.
-3. **Real combat tactics** in the `hunt` activity: sprint-hit (sprint→attack→reset for
-   knockback), keep the target in range without overshooting, optionally shield/block.
-   Fixed stand-and-swing is the current ceiling.
-4. **Commit vs. retreat judgment** — a small policy: if target HP < X and my HP > floor,
-   commit; else disengage and heal (eat golden apple / regen) then re-engage.
+1. **Serve Ornith-1.0-9B** on the Spark via vLLM (`serve/ornith.sh`; cu130-nightly,
+   `--gpu-memory-utilization ≤0.4` alongside the game server — dgx-spark runbook).
+2. **First live loop**: `run/npc.sh` against the training server. Watch a full
+   session: greet, follow, goto, idle self-wake behavior. Fix the prompt/observation
+   where the 9B stumbles (tool-call formatting, over-chatting, wait misuse).
+3. **Restart continuity**: verify `data/sessions/<npc>.jsonl` reload — the NPC
+   should remember players and unfinished plans across restarts.
 
-## P1 — Swarm (out-DPS a single player's healing)
+## P1 — Richer life (skills + senses)
 
-5. **Focus-fire coordination.** `run/hunt-swarm.sh` already runs N independent hunters;
-   make them *agree on one target* (shared "current kill" via a tiny coordinator or a
-   deterministic pick) so combined DPS beats a player's healing. This is the tactical
-   answer to equipped targets even without per-bot combat upgrades.
-6. **Scale efficiently.** N processes is fine for a handful; move to azalea's
-   `SwarmBuilder` (many bots in one process) for dozens. Watch CPU (pathfinding) on the
-   Spark; bots don't use GPU.
+4. **Survival skills**: `eat` (hunger is now observed), `mine_block`, pick up items,
+   `place_block`. Each is a tick-driven Activity like `goto` — the pattern is set.
+5. **More senses**: nearby block summary (what's under/around), time of day,
+   weather, light level. Keep the observation compact — prompt tokens are latency.
+6. **Long-term memory**: swap `lc_rag::NoopMemory` for a real store (the NPC's
+   diary) so "remember that cave we found" survives compaction.
 
-## P1 — Terrain robustness (reach the target)
+## P2 — The research arc (unchanged)
 
-7. **Path-obstruction recovery**: on repeated `path obstructed`, try pillar-up / dig-to
-   /jump-bridge toward an elevated target instead of giving up.
-8. **Fall-damage avoidance**: a big source of self-inflicted death off flat ground —
-   the hunter fell to y=52 and died before engaging in one live attempt. Add a reflex
-   that refuses drops above a safe height unless pathing down safely.
-9. **Dynamic target location**: the seek waypoint is static. Feed last-known positions
-   (from view + tab list) so the hunter tracks players who move across the map.
+7. **Log everything** (already wired): `data/episodes/*.jsonl` turn/action/result
+   lines + `data/sessions/` message-shaped history — SFT is a filter, not a reformat.
+8. **SFT loop**: Claude-as-teacher filters/scores episodes + synthesizes
+   corrections → LoRA on the Spark (arm64/cu130) → serve via vLLM `--enable-lora`.
+   Eval: survival time, goals completed, player-interaction quality.
+9. **Multi-NPC society** once one NPC is stable (SwarmBuilder for many bots in one
+   process; watch CPU on pathfinding).
 
-## P2 — Bring the model brain online (the actual research)
+## P2 — Security before more bots on the exposed server
 
-10. **Serve Ornith-1.0-9B** on the Spark via vLLM (`serve/ornith.sh`; cu130-nightly,
-    gpu-mem-util ≤0.4, per the dgx-spark runbook). Run a hunt with `BRAIN=llm` — first
-    time the model drives the skills instead of the scripted policy.
-11. **Log episodes** in the served message/tool format (already wired: `data/episodes/`).
-    Every decision is logged so SFT is a filter, not a reformat.
-12. **SFT loop**: Claude-as-teacher filters/scores logged hunts + synthesizes
-    corrections → LoRA on the Spark (arm64/cu130) → serve adapter via vLLM
-    `--enable-lora`. **Eval = kill-rate + time-to-kill vs the scripted baseline** — the
-    scripted hunter is the number to beat.
-
-## P2 — Security before scaling bots on an exposed server
-
-13. Decide **Velocity proxy** (online-auth humans + offline localhost bots; robust,
-    scalable, restores skins natively) vs. **FastLogin + SkinsRestorer** (lighter patch
-    on the single server). SkinsRestorer 15.12.4 is already verified/staged. Do this
-    before running many bots on the internet-exposed server (impersonation risk).
-
-## Housekeeping
-- Commit the working tree (bot, server tooling, run scripts, FINDINGS.md, this file) —
-  the earlier commit got classifier-blocked, so the repo is currently uncommitted.
-- `run/hunt-live-offline.sh` and `run/hunt-swarm.sh` are the live/swarm entry points;
-  live-server changes (whitelist, restart) remain Simon's to run.
+10. Decide **Velocity proxy** (online-auth humans + offline localhost bots) vs.
+    **FastLogin + SkinsRestorer** (lighter patch). SkinsRestorer 15.12.4 verified/
+    staged. Needed before scaling NPC count on the internet-exposed server.

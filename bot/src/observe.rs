@@ -12,6 +12,9 @@ pub fn observation(shared: &Shared, events: &[String]) -> Value {
         "you": {
             "pos": snap.pos.map(|p| [p.x.round(), p.y.round(), p.z.round()]),
             "health": snap.health,
+            "hunger": snap.hunger,
+            "holding": snap.held,
+            "inventory": snap.inventory.iter().map(|(item, n)| format!("{item} x{n}")).collect::<Vec<_>>(),
         },
         "players_nearby": snap.players.iter().map(|p| json!({
             "name": p.name,

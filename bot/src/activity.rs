@@ -127,11 +127,35 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
 fn build_snapshot(bot: &Client) -> Snapshot {
     let pos = bot.position().ok();
     let health = bot.health().unwrap_or(20.0);
+    let mut hunger = 20u32;
+    let mut held = None;
+    let mut inventory = vec![];
     let mut players = vec![];
     let mut monsters = vec![];
 
     if let Some(bot_pos) = pos {
         let mut ecs = bot.ecs.write();
+        if let Some(h) = ecs.get::<azalea::local_player::Hunger>(bot.entity) {
+            hunger = h.food;
+        }
+        if let Some(inv) = ecs.get::<azalea::entity::inventory::Inventory>(bot.entity) {
+            if let azalea::inventory::ItemStack::Present(d) = inv.held_item() {
+                held = Some(format!("{:?} x{}", d.kind, d.count));
+            }
+            let menu = inv.inventory_menu.as_player();
+            let mut counts = std::collections::BTreeMap::<String, i32>::new();
+            let slots = menu
+                .inventory
+                .iter()
+                .chain(menu.armor.iter())
+                .chain(std::iter::once(&menu.offhand));
+            for slot in slots {
+                if let azalea::inventory::ItemStack::Present(d) = slot {
+                    *counts.entry(format!("{:?}", d.kind)).or_insert(0) += d.count;
+                }
+            }
+            inventory = counts.into_iter().collect();
+        }
         {
             let mut q = ecs.query_filtered::<(
                 Entity,
@@ -169,7 +193,7 @@ fn build_snapshot(bot: &Client) -> Snapshot {
     players.sort_by(|a, b| a.dist.total_cmp(&b.dist));
     monsters.sort_by(|a, b| a.dist.total_cmp(&b.dist));
 
-    Snapshot { pos, health, players, monsters }
+    Snapshot { pos, health, hunger, held, inventory, players, monsters }
 }
 
 /// Install an activity (replacing any current one — its waiter gets an error).
