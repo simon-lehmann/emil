@@ -139,7 +139,7 @@ fn start_brain(bot: Client, shared: Shared) {
     );
     agent.set_max_rounds(Some(10));
     agent.set_params(SamplingParams { temperature: 0.7, max_tokens: 512, stop: None, seed: None });
-    agent.set_cache_key(Some(format!("craftnpc-{}", cfg.mc_username)));
+    agent.set_cache_key(Some(format!("emil-{}", cfg.mc_username)));
     agent.set_context_window(Some(cfg.llm_context_window));
 
     let (tx, rx) = mpsc::unbounded_channel();

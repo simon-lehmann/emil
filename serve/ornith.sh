@@ -22,5 +22,5 @@ echo "ready: http://127.0.0.1:8000/v1 (model: ornith-9b)"
 # Load a trained adapter at runtime:
 #   curl -X POST http://127.0.0.1:8000/v1/load_lora_adapter \
 #     -H 'Content-Type: application/json' \
-#     -d '{"lora_name":"npc-v1","lora_path":"/root/.cache/huggingface/craftnpc-lora-v1"}'
+#     -d '{"lora_name":"npc-v1","lora_path":"/root/.cache/huggingface/emil-lora-v1"}'
 # then use LLM_MODEL=npc-v1 in the bot.
