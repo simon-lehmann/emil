@@ -9,3 +9,4 @@ server/data/
 *.log
 __pycache__/
 *.o
+eval/results/

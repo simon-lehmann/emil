@@ -9,15 +9,22 @@ services:
       ONLINE_MODE: "FALSE"      # training world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
-      DIFFICULTY: normal
+      # World-shape knobs are env-overridable so the eval harness can spin up a
+      # normal survival world without editing this file. Every default below is
+      # the original superflat PvP-arena value, so a plain `docker compose up`
+      # behaves exactly as before. NOTE: LEVEL_TYPE/SEED only take effect when a
+      # NEW world is created (the harness moves the old world aside first);
+      # DIFFICULTY/SPAWN_* apply live on each start.
+      DIFFICULTY: "${DIFFICULTY:-normal}"
       SPAWN_PROTECTION: "0"
       VIEW_DISTANCE: "8"
       # Superflat PvP arena: controlled, no cliffs/caves/fall-damage so tests
       # exercise the hunt logic, not terrain survival. Mobs off (pure PvP).
-      LEVEL_TYPE: minecraft:flat
-      GENERATE_STRUCTURES: "false"
-      SPAWN_MONSTERS: "false"
-      SPAWN_ANIMALS: "false"
+      LEVEL_TYPE: "${LEVEL_TYPE:-minecraft:flat}"
+      SEED: "${SEED:-}"
+      GENERATE_STRUCTURES: "${GENERATE_STRUCTURES:-false}"
+      SPAWN_MONSTERS: "${SPAWN_MONSTERS:-false}"
+      SPAWN_ANIMALS: "${SPAWN_ANIMALS:-false}"
     ports:
       - "127.0.0.1:25566:25565" # localhost only, not forwarded
     volumes:
