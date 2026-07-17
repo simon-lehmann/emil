@@ -1,0 +1,507 @@
+# emil tool vocabulary (FROZEN CONTRACT)
+
+This is the single source of truth for the NPC's action vocabulary. It is consumed by
+(a) the Rust implementation batches (`bot/src/{skills.rs,activity.rs,types.rs,observe.rs,prompt.rs}`),
+(b) synthetic-trace generation for SFT — **traces must emit exactly these tool names, arg
+keys, and value formats**, and (c) `prompt.rs`.
+
+Grounded against azalea rev `c35b57ebf82fa8b26ada77ab9eb795e3827d6c16` (0.16.0+mc26.2),
+checkout `~/.cargo/git/checkouts/azalea-55f499961895c5bc/c35b57e`.
+
+Total tools: **10** (5 existing, 1 of them extended; 4 new; 1 new + folded-in modes). Nine
+input specs were merged; four specs contribute capability without adding a tool name (see
+§Decisions).
+
+---
+
+## 1. Conventions (apply to every tool)
+
+- **Names**: `snake_case`, matching `goto`/`follow_player`/`hunt_player`.
+- **Coordinates**: integer `x`/`y`/`z`, block coords, exactly like `goto`. The body adds the
+  `+0.5` centering.
+- **Item AND block kinds**: the **PascalCase `{:?}` Debug string the model already sees** in
+  `you.holding` / `you.inventory` / (new) `nearby_blocks` — e.g. `"OakLog"`, `"Stone"`,
+  `"IronOre"`, `"CraftingTable"`, `"CookedBeef"`, `"DiamondChestplate"`. One vocabulary; the
+  model copies what it read. The body folds PascalCase → snake_case internally before
+  `FromStr` (azalea's `ItemKind`/`BlockKind: FromStr` expect `oak_log`). Matching is
+  case-insensitive on the folded form; an unrecognized name is an error that echoes the name.
+- **Results**: terse, lowercase, present-tense fact — same register as `arrived` / `waited` /
+  `said it` / `killed X. Hunt over (N hits).`. State counts, not steps.
+- **Errors**: terse, lowercase, and **teaching** — say what failed *and* the concrete next
+  action that would work. Errors are returned via `ToolResult::err`; the model repeats failed
+  calls, so never emit a bare "failed".
+- **Two budgets:**
+  - **Movement budget** (`EMIL_TURN_MOVE_BUDGET_S`, 90s/turn, existing): charged for any tool
+    that pathfinds. Enforced once, in `SkillCx::run_activity` → `BUDGET_SPENT` fail-fast.
+    Tools: `goto`, `follow_player`, `hunt_player`, `mine_block`, `place_block`.
+  - **No separate action-time budget.** Non-walking body ops (`eat`, `craft`, `equip`) are
+    **not** gated by nor charged against the movement budget. They need a new install path
+    that skips the budget check — `run_action` / `install_action` with `is_movement:false` on
+    `ActivityRun` (see Batch 1). The global governor for expensive tools is the per-turn
+    tool-round cap (§6), not a time budget.
+- **ECS discipline (hard rule)**: the brain/tool task NEVER touches the ECS. Anything that
+  reads world/inventory/held state or sends interact packets installs an `Activity` that the
+  tick `step()` drives. Instant tools that only fire a fire-and-forget event (`chat`) may run
+  inline. Every new tool here except none installs an `Activity`, because all of them read
+  per-slot inventory or block state that only exists in the ECS.
+
+---
+
+## 2. The tools
+
+### Existing, unchanged
+- **`chat`** `{message:string}` — say something in game chat. → `said it`. Instant, no budget.
+- **`follow_player`** `{name:string}` — one-shot approach to a player. Movement budget.
+- **`wait`** `{seconds:int 1..60}` — idle, wake early on any event. Instant, no budget.
+- **`hunt_player`** `{name:string}` — chase+attack until dead/escaped/endangered.
+  Movement budget. **Unchanged**: drops from the kill are picked up next turn via `goto`
+  (see §Decisions, "collect").
+
+### `goto` — EXTENDED (existing tool, shape change)
+
+- **Purpose**: walk to block coordinates (pathfinds around obstacles, mines through
+  obstructions with whatever tool is in the hotbar, descends only fall-safe drops).
+- **Args**:
+  ```json
+  {"type":"object",
+   "properties":{"x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
+                 "allow_break":{"type":"boolean","description":"may break blocks in the way (default true)"}},
+   "required":["x","y","z"]}
+  ```
+  `allow_break` → `PathfinderOpts::allow_mining` (azalea default **true**, so the tool already
+  digs today). The arg exists so the model can opt **out** (`false` = don't tunnel through a
+  player's build/farm). No `allow_place` — azalea's move set has no placement/bridging move;
+  the arg would silently do nothing (see §Decisions).
+- **Success**: `arrived` (unchanged).
+- **Errors** (the real win — replace the two opaque strings with a classified set computed on
+  the tick thread from `ExecutingPath.is_path_partial` + final-pos delta + a few
+  `World::get_block_state` samples along the bot→target line):
+  - `"blocked by a cliff — {N}m drop, no safe way down; try a lower approach or different x/z"`
+  - `"blocked by water — breaking won't help, go around or bring a boat"`
+  - `"blocked by a wall {N}m short — allow_break is {on|off}; enable it or route around"`
+  - `"path ended before reaching the target"` (kept as the fallback so we never fabricate a
+    wrong reason)
+  - `"goto timed out"` (unchanged)
+  - `BUDGET_SPENT` (unchanged)
+- **Budget**: movement (unchanged). **Cost**: variable, ≤ `goto_cap_s`, distance-scaled.
+
+### `mine_block` — NEW (wood / stone / ore keystone)
+
+- **Purpose** (model-facing description): `"Mine a block by exact coordinates, or mine up to N
+  blocks of a kind within radius (e.g. 3 OakLog). Auto-picks the best tool in your hotbar and
+  collects the drops. Reports what you actually got."`
+- **Args** (two mutually-exclusive modes, validated in `run()`; loose schema like `goto`, no
+  `oneOf`):
+  ```json
+  {"type":"object","properties":{
+    "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
+    "kind":{"type":"string","description":"block kind, e.g. OakLog, Stone, IronOre"},
+    "count":{"type":"integer","minimum":1,"maximum":16},
+    "radius":{"type":"integer","minimum":1,"maximum":32,"description":"kind mode only, default 16"}
+  }}
+  ```
+  - Mode A (exact): `x,y,z` present, `kind/count` absent → mine that one block.
+  - Mode B (count): `kind`+`count` present, `x/y/z` absent → find up to `count` nearest blocks
+    of `kind` within `radius` (default 16, cap 32) and mine them in sequence, one call.
+  - Both, or neither → validation error.
+- **Success**:
+  - single: `mined OakLog at (12,64,-3), got 1`
+  - count full: `mined 3 OakLog (got 3)`
+  - count partial, exhausted: `mined 2 OakLog — none left within 16 blocks (got 2)`
+  - count partial, budget spent mid-run: `mined 2 of 3 OakLog — movement budget spent (got 2)`
+    → returned as **ok** (real work happened), mirroring the "partial = ok" rule below.
+- **Errors** (teach; each names the block+coord):
+  - `"can't reach {Kind} at (x,y,z) — pathfinding failed; try a closer/clearer approach"`
+  - `"no tool in your hotbar can break {Kind} at (x,y,z) — equip a pickaxe/axe first"`
+    (from `best_tool_in_hotbar_for_block` `percentage_per_tick == 0`; block-specific tier name
+    is not available from azalea — see §Decisions)
+  - `"no {Kind} found within {radius} blocks — widen radius or move closer"` (Mode B)
+  - `"give either x/y/z or kind+count, not both/neither"`
+  - `BUDGET_SPENT` (only when the very first block can't start — zero progress)
+- **Budget**: movement (walks to each block). Charged as one lump on completion via the
+  existing generic `charge_move_budget(run.started.elapsed())`. **Cost**: ~2–6s/block incl.
+  walk; count mode multiplies.
+- **Auto-collect**: no pickup packet exists; vanilla auto-collects within ~1 block. The tool
+  reaches each block via `ReachBlockPosGoal` (adjacent), which is inside pickup range, and
+  reports the drop by diffing `Snapshot.inventory` for the target kind before/after the run.
+
+### `place_block` — NEW (build / pillar-escape)
+
+- **Purpose**: `"Place a block from your hotbar at coordinates, or pillar straight up under
+  yourself (fall-escape / height). Hold the block in your hotbar first (see equip)."`
+- **Args** (two mutually-exclusive modes):
+  ```json
+  {"type":"object","properties":{
+    "item":{"type":"string"},
+    "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
+    "under_self":{"type":"boolean"},
+    "count":{"type":"integer","minimum":1,"maximum":4,"description":"pillar mode, default 1"}
+  },"required":["item"]}
+  ```
+  - Targeted: `item`+`x,y,z` → place against the nearest solid face adjacent to the target.
+  - Pillar: `item`+`under_self:true` (+`count` 1..4) → jump-and-place under the feet.
+  - `under_self` and `x/y/z` are mutually exclusive.
+- **Success**: targeted `placed Dirt at (100,64,-32)` · pillar `pillared up 3 with Dirt, now at
+  (100,70,-32)` (or partial `pillared up 1 of 3 — out of Dirt`).
+- **Errors**:
+  - `"don't have {Item} in your hotbar — equip it first"` (hotbar-only; equip is the mover)
+  - `"target already occupied by {Block} — pick empty space or mine it first"` (targeted)
+  - `"nothing solid next to the target to place against — stand beside an existing block face"`
+    (targeted; block placement is always click-a-face, new block lands at `face_pos.relative(dir)`)
+  - `"too far to place ({d}m, reach ~4.5m) — goto closer first"` (targeted, reach pre-check)
+  - `"no clear line of sight to that face — approach from another side"` (targeted, raycast miss)
+  - `"placement didn't register — check {Item} is a placeable block and the face is clear"`
+  - `BUDGET_SPENT`
+- **Budget**: movement (targeted mode reaches/looks; pillar jumps in place). **Cost**: targeted
+  ~1–2s; pillar ~1.5s/block.
+- **Impl note**: targeted mode uses `look_at` + wait-for-`HitResultComponent`-match + plain
+  `start_use_item()` (NOT `block_interact`/`force_block`, which fabricates `Direction::Up`
+  unless already looking at the block and "may trigger anticheats"). Pillar mode is the one
+  legitimate `block_interact`+`set_jumping(true)` case (never looking down → fabricated Up →
+  block lands at foot level), the standard pillar-jump; flagged for anti-cheat review.
+
+### `craft` — NEW (grid crafting **and** smelting, unified)
+
+- **Purpose**: `"Make N of an item. The body knows whether it's crafted on the grid or smelted
+  in a furnace and uses whatever station is in reach. Call again to collect finished smelts."`
+  This folds the `smelt` spec: from the model's view, "produce item X" is one intent; grid vs
+  furnace is body-level muscle memory (see §Decisions).
+- **Args**:
+  ```json
+  {"type":"object","properties":{
+    "item":{"type":"string","description":"output item, e.g. Stick, WoodenPickaxe, IronIngot"},
+    "count":{"type":"integer","minimum":1,"maximum":64}
+  },"required":["item"]}
+  ```
+  `count` = wanted output count; the body multiplies by the recipe yield and repeats until met
+  or inputs run out.
+- **Behavior**: look `item` up in a hand-authored recipe table baked into `skills.rs`:
+  `{method: shaped|shapeless|smelt, grid: 2x2|3x3|furnace, ingredients, yield}`.
+  - **2x2 grid** (planks, sticks, torches, table…): `open_inventory()` (no station), place
+    ingredients into the `craft` slots via `PickupClick`, shift-click (`QuickMoveClick`) the
+    result out. Instant.
+  - **3x3 grid** (tools, chest, furnace…): find `CraftingTable` within ~4.5m via
+    `find_block`; error (below) if none in reach. Same click sequence on `Menu::Crafting`.
+  - **smelt method** (IngotIron←RawIron, CookedBeef←Beef…): find `Furnace` within ~4.5m.
+    (1) collect any finished output from the result slot first (shift-click to inventory);
+    (2) if ingredients+`count` given, load ingredient + auto-picked fuel (priority: Coal >
+    Charcoal > any `*Planks`/`*Log` > LavaBucket) into the furnace; (3) **return immediately** —
+    the furnace cooks server-side (~10s/item). The model calls `craft {item: IronIngot}` again
+    later to collect. The new-obs field `furnace_ready` (§3) tells it when there's output.
+- **Success**:
+  - grid: `crafted 4x Stick from 2x OakPlanks` · partial `crafted 2x Stick from 1x OakPlanks
+    (out of OakPlanks, wanted 4)`
+  - smelt load: `loaded 12x RawIron + Coal into furnace, ~120s to finish`
+  - smelt collect: `collected 8x IronIngot from furnace`
+  - smelt both: `collected 8x IronIngot; loaded 12x RawIron + Coal, ~120s to finish`
+  - `nothing ready to collect yet, still cooking`
+- **Errors**:
+  - `"unknown item '{item}' — check spelling/case (e.g. OakPlanks)"`
+  - `"no recipe known for {Item}"` (curated table; see §Decisions on scope)
+  - `"{Item} needs a crafting table — none within reach; goto near one first"`
+  - `"{Item} must be smelted — no furnace within reach; goto near one first"`
+  - `"not enough {Ingredient} — have {n}, need {m}"`
+  - `"no fuel — need Coal, Charcoal, planks/logs, or a LavaBucket"` (smelt, empty fuel slot)
+  - `"furnace's ingredient slot has {Block} in it — collect/clear it first"` (smelt mismatch)
+  - `"the station closed mid-craft — made {k}x {Item} before it did"` (partial, honest)
+- **Budget**: **action** (never walks — errors instead of walking to a station). Ungated,
+  uncharged. **Cost**: grid ~0.5–1s; furnace load/collect ~1s; cooking is async server-side.
+- **Impl note**: drive containers on the **tick thread** via `ContainerHandleRef::click`
+  (`PickupClick`/`QuickMoveClick`) — do NOT await azalea's async `open_container_at`/
+  `ContainerHandle` from the brain task (awaits across ticks outside the tick handler → the
+  documented cross-task ECS deadlock). azalea retains no recipe data (`ClientboundUpdateRecipes`
+  is dropped unread), so the recipe table is hand-authored.
+
+### `equip` — NEW (loadout: hold item / wear armor / **the hotbar mover**)
+
+- **Purpose**: `"Equip an item: hold a tool/weapon/block, wear an armor piece, or hold a shield
+  — resolved to the right slot automatically. With no item, auto-equips the best armor you
+  have. Also how you move an item from your backpack into your hotbar."`
+- **Args**:
+  ```json
+  {"type":"object","properties":{"item":{"type":"string"}}}
+  ```
+  - `item` present → equip that item to its natural slot (mainhand for tools/blocks/food,
+    armor slot for armor, offhand for shield), resolved via the item's default `Equippable`
+    component — no hardcoded list. For mainhand items this **moves it into the hotbar and
+    selects it**, which is the project-wide fix for "food/block/tool is in my backpack, not my
+    hotbar" that `eat`/`place_block`/`mine_block` all point at.
+  - `item` absent → auto-equip best armor: for each of head/chest/legs/feet, rank candidates by
+    base `Attribute::Armor` (+`ArmorToughness` tiebreak) and swap in any that beats current.
+    (Folds the `auto_equip_best_armor` spec.)
+- **Success**: `equipped DiamondChestplate (chest)` · `equipped Shield (offhand)` ·
+  no-arg `equipped: IronHelmet, DiamondChestplate, DiamondLeggings, LeatherBoots (upgraded
+  chest, legs)` · no-arg noop `already wearing the best armor you have`.
+- **Errors**:
+  - `"no {Item} in your inventory"` (didn't match any held stack)
+  - `"{Item} can't be equipped — it has no armor/hand/offhand slot"` (no `Equippable`)
+  - `"can't equip — another container is open; finish that first"`
+- **Budget**: **action** (opens own inventory, 1–2 ticks, no walking). Ungated, uncharged.
+  **Cost**: ~0.5s.
+- **Impl note**: `SwapClick{source_slot, target_slot}` is the mechanism (one packet, any slot →
+  hotbar/offhand/armor). Shift-click into armor is a `// TODO` in this azalea rev, so use
+  `SwapClick`. After a mainhand SwapClick, `set_selected_hotbar_slot` to actually hold it. Base
+  (unenchanted) armor ranking only — see §Decisions.
+
+### `eat` — NEW (survival)
+
+- **Purpose**: `"Eat food to restore hunger. Auto-picks the best food in your hotbar, or eats a
+  specific one if you name it."`
+- **Args**:
+  ```json
+  {"type":"object","properties":{"item":{"type":"string","description":"optional; a specific food, else auto-picks"}}}
+  ```
+  `item` absent → hold and eat the highest-nutrition food in the hotbar/hand (body picks:
+  observation exposes no nutrition for the model to reason over). `item` present → eat that food
+  if it's in the hotbar/hand (lets the model save a GoldenApple for emergencies — a real
+  model-level choice, so allowed).
+- **Success**: `ate CookedBeef, hunger now 18/20` · full/no-op still ok: `ate Bread, hunger
+  unchanged at 20/20` (eating at full is a legitimate model call, not second-guessed by the body).
+- **Errors**:
+  - `"no food in your hotbar or hand — equip a food item first"` (returned instantly, no delay;
+    `equip` is the mover from backpack → hotbar)
+  - `"{Item} isn't in your hotbar — equip it first"` (named item not reachable)
+- **Budget**: **action** (no walking; a couple of ECS event-writes + a ~1.7s wait for the eat
+  animation). Ungated, uncharged. **Cost**: ~1.8s.
+- **Impl note**: `start_use_item()` holds the use action through the ~1.6s vanilla animation
+  automatically (no repeated calls). Completion inferred by elapsed time (no finished-eating
+  event in this rev), then re-read `Snapshot.hunger`. Hotbar-only in v1 (backpack food →
+  `equip` first).
+
+---
+
+## 3. Observation additions (hard budget ≤120 tokens)
+
+Added to `observe.rs::observation()`, sourced from new `Snapshot` fields built on the tick
+thread only. Concrete shape (measured ~85 tokens for a busy scene, under budget):
+
+```json
+"nearby_blocks": ["OakLog N4", "CoalOre down3", "Water W6", "CraftingTable SE5"],
+"items_on_ground": ["RottenFlesh x2 E5", "Bone x1 E4"],
+"armor": ["IronHelmet", "-", "IronLeggings", "-"],
+"furnace_ready": "IronIngot x5",
+"world": {"biome": "plains", "underground": false}
+```
+
+- **`nearby_blocks`**: notable blocks only (ores, logs, water/lava, functional:
+  crafting_table/furnace/chest/bed) — PascalCase kind + compass dir + rounded distance. Cap
+  **6**, nearest-first. This is what feeds `mine_block {kind}` and `craft` station-finding; it
+  replaces the standalone `look` tool.
+- **`items_on_ground`**: dropped-item entities, cap **3**, nearest-first, `Kind xN DIRd`; empty
+  array when none. This replaces the standalone `collect_items` tool: the model `goto`s a
+  drop's position and vanilla auto-collects it.
+- **`armor`**: `[head, chest, legs, feet]`, `"-"` for empty. Feeds `equip`.
+- **`furnace_ready`**: present only when a furnace within ~8 blocks has finished output; omitted
+  otherwise. Feeds the collect side of `craft`.
+- **`world`**: `biome` (from `get_biome` + `resolve_registry_key`) and `underground` (bot y vs
+  the column heightmap). **`time`, `weather`, `light` are deferred** — azalea drops
+  `ClientboundSetTime`/rain-thunder `GameEvent` unread and tracks no light at all, so those
+  need net-new `Event::Packet` plumbing + a faked light heuristic; not worth the tokens/plumbing
+  for v1 (see §Decisions).
+
+**Perf**: `nearby_blocks` must NOT run a wide cube scan on every 20 Hz tick. Recompute it on a
+throttle (e.g. only when an observation is about to be built, or ≤2 Hz) and cache between —
+`build_snapshot` currently only reads entity/inventory components, never a block sweep.
+
+---
+
+## 4. Decisions (resolving the nine specs' open_questions)
+
+Naming / cross-cutting:
+- **Item & block naming**: PascalCase `{:?}` Debug (what the model already reads), folded to
+  snake_case internally. One vocabulary, no re-teaching. Applies to every `item`/`kind` arg.
+- **The "food/block/tool is in my backpack, not my hotbar" gap** (flagged by eat, place_block,
+  mine_block independently): resolved by making **`equip` the single inventory→hotbar mover**
+  (`SwapClick`). Those tools stay hotbar-scoped and their errors point at `equip`. No separate
+  inventory-management tool.
+- **`collect_items` as a tool**: dropped. Folded into `items_on_ground` (obs) + `goto` (drops
+  auto-collect on proximity) and `mine_block`'s own walk-over auto-collect. *Known gap*:
+  drops knocked far by combat that the model never `goto`s. Acceptable v1; a dedicated sweep
+  tool is the clean 11th if evals show it's needed.
+- **`look` as a tool**: dropped. On-demand ambient detail is delivered by `nearby_blocks`
+  (bigger value, always-on, no extra round). *Deferred*: point-inspect-by-coordinate and
+  facing-raycast (the latter needs rotation/eye-height plumbing azalea doesn't expose cheaply).
+- **`descend_safely` as a tool**: dropped. azalea's pathfinder already skips any drop >3 blocks
+  on every descend edge (full and partial paths), so `goto` is fall-safe by construction. Real
+  fall deaths are almost certainly combat knockback / manual movement, which a new *pathfinding*
+  tool wouldn't fix — check eval death logs before building anything here.
+
+Per-tool:
+- **eat item choice**: optional `item` arg (auto-pick best in hotbar by default; name one to
+  save a GoldenApple). Auto because the obs exposes no nutrition; the optional arg covers the
+  one real model-level choice (rationing rare foods).
+- **eat at full hunger**: succeeds with `unchanged` rather than refusing — the model owns the
+  when-to-eat call; ~1.8s wasted is cheaper than a body override the model must reason around.
+- **mine_block defaults**: radius default 16, cap 32; count cap 16 — bounds worst-case walk vs
+  the 90s budget. `find_blocks` sorts by Manhattan distance, so `radius` is a coarse cutoff
+  (documented, acceptable).
+- **mine_block wrong-tool message**: generic "no tool in your hotbar can break X" — azalea
+  exposes `percentage_per_tick==0` (can't break), not a required-tier name; no tier table
+  shipped in v1.
+- **mine_block partial = ok**: budget-spent-mid-run returns **ok** with partial counts (work
+  happened), unlike `goto`'s zero-progress hard fail. Same for `craft` shortfalls.
+- **place_block pillar cap**: 4/call — bounds fall exposure and tick cost; retune from eval
+  footage.
+- **place_block anti-cheat**: targeted mode avoids `force_block` (real look+raycast); pillar
+  mode's `force_block`-Up is the accepted exception (flagged for review).
+- **craft ⊕ smelt merge**: **merged into `craft`** — "produce item X" is one model intent; grid
+  vs furnace is body-level. Keeps the vocab at 10 and is on-philosophy. *Product fork for the
+  human*: if implementation cleanliness (instant grid vs async furnace under one tool) matters
+  more than tool count, split `smelt` back out — it's a clean +1.
+- **craft recipe scope**: curated early/mid-game table (planks, sticks, table, torches, chest,
+  furnace, wood/stone/iron tools, cooked foods, iron/gold ingots) — full 450-recipe parity is
+  deferred; consuming the server's dropped `ClientboundUpdateRecipes` is a future upgrade.
+- **craft station auto-walk**: no — `craft` hard-errors and makes the model `goto` the table/
+  furnace itself (keeps `craft` a non-movement action tool; saves the "one tool silently spends
+  the movement budget" surprise).
+- **craft smelt partial-stack**: shift-click moves whole stacks; v1 loads the whole matching
+  stack it finds and treats `count` as intent/reporting. Precise partial-count loading is
+  deferred (needs multi-click quantity placement).
+- **craft/smelt scope**: `Furnace` only in v1 (BlastFurnace/Smoker are a one-line
+  generalization later — identical menu shape).
+- **equip vs auto-armor**: one tool, `item`-optional (present = specific, absent = best armor).
+  Clearest errors, minimal count.
+- **equip armor ranking**: base (unenchanted) `Armor`/`ArmorToughness` only in v1 — may swap an
+  enchanted piece for a higher-tier plain one; per-stack enchant-aware ranking deferred.
+- **goto allow_break**: azalea already digs by default (`allow_mining=true`), so `allow_break`
+  only lets the model opt **out**. The valuable half of that spec is the error rework, not a new
+  capability. `allow_place`/bridging is a separate future pathfinder spec (new custom move), not
+  a flag — deferred.
+- **all action tools + the budget gate**: `run_activity` unconditionally rejects on
+  `move_budget_exhausted()`, which would wrongly block `eat`/`craft`/`equip` after a walk-heavy
+  turn. Resolved by the `is_movement:false` install path (Batch 1) — non-movement activities
+  skip the gate and aren't charged.
+
+---
+
+## 5. Implementation batch plan
+
+Shared chokepoints: `skills.rs` (register the `Box::new(..)` in `all()`), `types.rs` (append an
+`Activity` variant + `Snapshot` fields), `activity.rs` (append a `step()` match arm + snapshot
+build). Keep conflicts low by **appending** (new enum variants, new match arms, new tool structs)
+rather than editing shared lines. Ordered by value for beating the game (food/wood/stone first).
+
+### Batch 1 — Gather core + budget infra + senses (unblocks wood/stone/food)
+- **Tools**: `mine_block`, `eat`.
+- **Shared infra (do first, others depend on it)**: add `is_movement: bool` to `ActivityRun`;
+  add `install_action`/`run_action` (skip budget gate, don't charge) alongside `install`/
+  `run_activity`; `tick()` only calls `charge_move_budget` when `is_movement`.
+- **Obs**: `nearby_blocks` (+ throttle) in `Snapshot`/`build_snapshot`/`observe.rs`.
+- **Files**: `types.rs` (`Activity::Mine`, `Activity::Eat`, `Snapshot.nearby_blocks`,
+  `ActivityRun.is_movement`), `activity.rs` (Mine step, Eat step, nearby_blocks scan),
+  `skills.rs` (`MineBlock`, `Eat`, `run_action`), `observe.rs`.
+- **azalea**: `start_mining`/`is_mining`, `best_tool_in_hotbar_for_block`,
+  `set_selected_hotbar_slot`, `World::find_block`/`find_blocks`, `BlockStates::from`,
+  `ReachBlockPosGoal`, `start_use_item`, `Hunger`, `Menu::hotbar_slots_range`,
+  `BlockState -> BlockKind`.
+- **What can go wrong**: driving `start_mining`/`is_mining` on the tick thread instead of
+  awaiting azalea's internal broadcaster (must reimplement the poll loop); the `nearby_blocks`
+  sweep tanking tick rate if not throttled; `ReachBlockPos` leaving the bot just outside pickup
+  range (do a short step onto the block if the drop diff comes back empty).
+
+### Batch 2 — Make things (unblocks tools/armor/iron/cooked food)
+- **Tools**: `craft` (grid+furnace), `equip` (+auto-armor).
+- **Obs**: `armor`, `furnace_ready` fields.
+- **Files**: `types.rs` (`Activity::Craft`, `Activity::Equip`, `Snapshot.armor`/`furnace_ready`),
+  `activity.rs` (Craft step, Equip step, armor/furnace snapshot), `skills.rs` (`Craft`,
+  `Equip`), `observe.rs`.
+- **azalea**: `open_inventory`/`open_container_at`, `ContainerHandleRef::click`, `PickupClick`,
+  `QuickMoveClick`, `SwapClick`, `Menu::{Player,Crafting,Furnace}` shapes, `find_block`
+  (CraftingTable/Furnace), `get_default_component::<Equippable>`, `Attribute::Armor`.
+- **What can go wrong**: the recipe-table authorship (tedious, error-prone — start with ~15
+  recipes and test each); container ops MUST run on the tick thread, never awaited from the
+  brain task (deadlock); furnace fuel/ingredient slot indexing; reach re-check after the
+  world-unbounded `find_block`.
+
+### Batch 3 — Build + traverse polish (survival/mobility)
+- **Tools**: `place_block` (targeted+pillar), `goto` extension (allow_break + classified errors).
+- **Files**: `types.rs` (`Activity::PlaceBlock`, `Goto` gains an `allow_break`/opts field),
+  `activity.rs` (PlaceBlock step, Goto error classification via `is_path_partial` + block
+  samples), `skills.rs` (`PlaceBlock`, `goto` arg).
+- **azalea**: `look_at`, `HitResultComponent`, `start_use_item`, `block_interact`,
+  `set_jumping`, `get_block_state`, `Direction::normal`, `PathfinderOpts::allow_mining`,
+  `ExecutingPath.is_path_partial`, block-interaction-range attribute (4.5).
+- **What can go wrong**: targeted-placement raycast timing (looking → hit-result settle across
+  ticks); pillar-mode `force_block`/anti-cheat and fall timing between layers; goto error
+  sampling adding block reads to a code path that currently only reads components.
+
+---
+
+## 6. Per-turn tool-round cap
+
+Inference is **~20s per tool round** on the 9B, so rounds are the dominant cost, not body time.
+Recommend a **cap of ~6 tool rounds per turn** (≈2 min of inference worst case) enforced in the
+brain loop: after N rounds, stop calling tools and force the turn to end (emit any pending chat,
+else `wait`). This bounds turn latency, complements (does not replace) the 90s movement budget,
+and pairs with the "counts, not single steps" tool design — each round should complete a full
+unit of work (mine 3 logs, craft 4 sticks), so 6 rounds is a lot of real progress. Make it a
+config knob (e.g. `EMIL_TURN_ROUND_CAP`, default 6) so it can be tuned against eval latency.
+
+---
+
+## 7. Post-freeze amendments
+
+### `hunt_mob` — NEW (amendment 2026-07-17, implement in batch 4)
+
+**Why amended**: the freeze left offensive mob combat with no tool — `hunt_player` is
+player-only and reflexes are defensive melee. Blazes (rods), endermen (pearls), and the Ender
+Dragon are all mobs; the beat-the-game arc is impossible without model-directed mob combat.
+Surfaced by the scenario-bank coverage check.
+
+- **Purpose** (model-facing): `"Fight the nearest mob of a kind: chase and attack until it
+  dies, escapes, or you're endangered. Picks up drops in reach and reports them."`
+- **Args**:
+  ```json
+  {"type":"object","properties":{
+    "kind":{"type":"string","description":"mob kind, e.g. Blaze, Enderman, Zombie"},
+    "radius":{"type":"integer","minimum":1,"maximum":32,"description":"search radius, default 16"}},
+   "required":["kind"]}
+  ```
+- **Success**: `killed Blaze (got 1 BlazeRod)` — drop reporting via inventory diff, like
+  `mine_block`; `killed Enderman (no drops in reach)` when nothing landed.
+- **Errors** (teach):
+  - `"no {Kind} within {radius} blocks — widen radius or move closer"`
+  - `"{Kind} escaped"`
+  - `"broke off — low health"` (retreat reflex preempted; same convention as `hunt_player`)
+  - `BUDGET_SPENT` (only on zero progress, per the partial=ok rule)
+- **Budget**: movement. **Cost**: variable chase+fight, bounded by the existing hunt timeout.
+- **Implementation note**: reuse the existing Hunt activity — target selection = nearest entity
+  of `kind` from `Snapshot.monsters` (tick thread, ECS rule intact). Melee only in v1: ranged
+  mobs must be closed on; tactics are the model's to learn, the body just swings.
+
+### `remember` — NEW (amendment 2026-07-17 #2, implement in batch 4)
+
+**Why amended**: the diary write-side now exists (lc-rag `DiaryStore` implements
+`MemoryWriter`); an NPC that writes its own memories is the north star. Retrieval is automatic
+(CombinedMemory recalls diary + knowledge into context each turn); this is the write half.
+
+- **Purpose** (model-facing): `"Write a lasting diary memory — people, places, promises,
+  deaths, discoveries. It will come back to you in future moments when relevant."`
+- **Args**:
+  ```json
+  {"type":"object","properties":{
+    "name":{"type":"string","description":"short title, e.g. 'Simon's tower location'"},
+    "body":{"type":"string","description":"the memory itself, 1-3 sentences"}},
+   "required":["name","body"]}
+  ```
+- **Success**: `remembered "{name}"`
+- **Errors**: `"give both name and body"` (empty/blank rejected)
+- **Budget**: none, instant (no activity — direct `MemoryWriter` call, same pattern as `chat`).
+
+### `hostile_mobs` render — CHANGED (amendment 2026-07-17 #3)
+
+**Why amended**: `hostile_mobs` rendered as `[{dist, pos}]` dicts with no mob kind, so the
+model had no way to name a target for the new `hunt_mob {kind}` tool. `MonsterSnap` now
+carries `kind: EntityKind` (added alongside `hunt_mob`), so the observation can surface it.
+
+- **Old shape**: `"hostile_mobs": [{"dist": 22, "pos": [120, 64, -30]}]`
+- **New shape**: compact compass strings, same style as `nearby_blocks`/`items_on_ground`:
+  ```json
+  "hostile_mobs": ["Blaze E22", "Zombie NW4"]
+  ```
+  `{Kind:?} {DIR}{dist}` — PascalCase kind via Debug, 8-way compass tag (reuses
+  `nearby_blocks`'s `compass()`, `up`/`down` handled the same way), dist rounded to the nearest
+  block. `pos` is dropped — direction+dist replaces it.
+- **Reason**: `hunt_mob` targeting needs the model to see kinds; the compact string also cuts
+  token budget and matches the compass-string convention the scenario bank and dataset renderer
+  already use for `nearby_blocks`.

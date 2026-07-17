@@ -1,30 +1,100 @@
 use std::time::{Duration, Instant};
 
+use azalea::block::{BlockState, BlockStates};
 use azalea::ecs::prelude::*;
 use azalea::entity::metadata::{AbstractMonster, Player};
-use azalea::entity::{Dead, LocalEntity, Position};
-use azalea::pathfinder::goals::RadiusGoal;
-use azalea::pathfinder::{PathfinderClientExt, PathfinderOpts};
+use azalea::entity::{Dead, EntityKindComponent, LocalEntity, Position};
+use azalea::entity::inventory::Inventory;
+use azalea::inventory::components::{AttributeModifiers, EquipmentSlot, Equippable, Food};
+use azalea::inventory::default_components::get_default_component;
+use azalea::inventory::operations::{ClickOperation, PickupClick, QuickMoveClick, SwapClick};
+use azalea::inventory::{ItemStack, Menu};
+use azalea::mining::StopMiningBlockEvent;
+use azalea::pathfinder::goals::{RadiusGoal, ReachBlockPosGoal};
+use azalea::pathfinder::{ExecutingPath, PathfinderClientExt, PathfinderOpts};
 use azalea::player::GameProfileComponent;
-use azalea::{Client, EntityRef};
+use azalea::registry::builtin::{Attribute, BlockKind, ItemKind};
+use azalea::{BlockPos, Client, EntityRef, Vec3};
+use std::ops::RangeInclusive;
+use std::str::FromStr;
 
-use crate::types::{Activity, ActivityRun, GameEvent, MonsterSnap, PlayerSnap, Shared, Snapshot};
+use crate::skills::{fold_name, recipe_for, Recipe, BUDGET_SPENT, FUEL_PRIORITY};
+use crate::types::{
+    Activity, ActivityRun, CraftPhase, EatPhase, EquipPhase, GameEvent, MinePhase, MonsterSnap,
+    PlacePhase, PlayerSnap, Shared, Snapshot, Station,
+};
+
+/// How close (blocks) to a target block counts as "in reach" once pathfinding
+/// settles — a touch over the 4.5 m interaction range for float slop.
+const REACH_DIST: f64 = 5.0;
+/// Per-target walk timeout inside a mine sweep.
+const MINE_REACH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-block dig timeout inside a mine sweep.
+const MINE_DIG_TIMEOUT: Duration = Duration::from_secs(20);
+/// Vanilla eat animation is ~1.6s; give it a little slack before re-reading hunger.
+const EAT_CHEW: Duration = Duration::from_millis(1800);
+/// How long to wait for a station container to open before giving up.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long to wait for the crafting result slot to populate after filling.
+const CRAFT_RESULT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Settle time after clicking, so the server's authoritative slot updates land
+/// before we read the final inventory counts / report.
+const CRAFT_SETTLE: Duration = Duration::from_millis(600);
+/// Settle time after an equip swap before re-reading and reporting.
+const EQUIP_SETTLE: Duration = Duration::from_millis(400);
+/// Rough vanilla smelt time per item (~10s) for the "~Ns to finish" estimate.
+const SMELT_SECS_PER_ITEM: u32 = 10;
+/// How often the notable-block sweep for `nearby_blocks` may run.
+const NEARBY_THROTTLE: Duration = Duration::from_millis(500);
+/// Only surface notable blocks within this many blocks of the bot.
+const NEARBY_RADIUS: f64 = 24.0;
+/// Block-placement interaction reach (~4.5 m, vanilla), for the too-far check.
+const PLACE_REACH: f64 = 4.5;
+/// How long to let the crosshair hit-result settle after turning to a face.
+const PLACE_LOOK_SETTLE: Duration = Duration::from_millis(250);
+/// Give up looking for a clear face after this (line-of-sight failure).
+const PLACE_LOOK_TIMEOUT: Duration = Duration::from_secs(1);
+/// Settle time after the place `use` before re-reading the target block.
+const PLACE_SETTLE: Duration = Duration::from_millis(300);
+/// How long to hold the pillar jump before placing under the feet (~apex).
+const PILLAR_APEX: Duration = Duration::from_millis(280);
+/// Grid-fill placements issued per tick (each is a 3-click pickup dance). Paces
+/// a large craft so filling can't stall a single tick.
+const FILL_CLICKS_PER_TICK: u32 = 3;
 
 const ENGAGE_DIST: f64 = 3.2;
 const LOSE_AFTER: Duration = Duration::from_secs(15);
 const MAX_HUNT: Duration = Duration::from_secs(120);
 const RETREAT_HEALTH: f32 = 6.0;
+/// A mob that vanishes from the snapshot while this close was killed (its Dead
+/// marker / despawn dropped it), not one that ran off — the kill/escape cutoff.
+const MOB_KILL_RANGE: f64 = 4.5;
+/// After a mob kill, wait this long before the drop diff so freshly dropped
+/// items have a tick or two to auto-collect into the inventory.
+const MOB_DROP_SETTLE: Duration = Duration::from_millis(800);
 
 /// Runs on every Event::Tick, on the tick task — the ONLY place that queries
 /// the ECS. Rebuilds the world snapshot, then steps the active activity.
 pub fn tick(bot: &Client, shared: &Shared) {
-    let snap = build_snapshot(bot);
+    let snap = build_snapshot(bot, shared);
     *shared.snapshot.lock() = snap.clone();
 
     // Step the current activity, if any. Take it out of the slot while
     // stepping so a finishing activity can't be observed half-done.
     let mut slot = shared.activity.lock();
     let Some(mut run) = slot.take() else { return };
+
+    // Stale-mining guard. azalea's Mining is a persistent, force=true action that
+    // keeps digging its original `mining.pos` every tick until progress hits 1.0
+    // or the block turns air — it does not follow the bot. It is only ever
+    // legitimate while a Mine activity is actively in its Dig phase. If a Mine was
+    // replaced by a different activity (install_with runs on the brain task and
+    // must not touch the ECS, so it can't cancel there), the abandoned dig would
+    // otherwise keep progressing server-side and block the next target's
+    // `if !bot.is_mining() { start_mining }` gate. Cancel it here, in tick context.
+    if bot.is_mining() && !matches!(&run.kind, Activity::Mine { phase: MinePhase::Dig, .. }) {
+        stop_mining(bot);
+    }
 
     let interrupted = shared.interrupt.load(std::sync::atomic::Ordering::Relaxed);
     let outcome = if interrupted {
@@ -36,8 +106,12 @@ pub fn tick(bot: &Client, shared: &Shared) {
 
     match outcome {
         Some((msg, is_error)) => {
-            // Charge the turn's movement budget with the time this activity ran.
-            shared.charge_move_budget(run.started.elapsed());
+            // Charge the turn's movement budget with the time this activity ran —
+            // but only for movement activities; pure body actions (eat/craft/equip)
+            // are ungated and uncharged.
+            if run.is_movement {
+                shared.charge_move_budget(run.started.elapsed());
+            }
             if let Some(done) = run.done.take() {
                 let _ = done.send((msg, is_error));
             }
@@ -96,15 +170,100 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             }
             None
         }
-        Activity::Goto { pos, radius, started_nav, timeout_s } => {
+        Activity::HuntMob {
+            target,
+            kind_display,
+            last_seen,
+            last_goto,
+            swings,
+            last_dist,
+            inv_before,
+            kill_at,
+        } => {
+            // Baseline the inventory once for the drop diff.
+            if inv_before.is_none() {
+                *inv_before = Some(snap.inventory.clone());
+            }
+            // Kill confirmed — wait a beat for drops to auto-collect, then diff.
+            if let Some(t) = *kill_at {
+                if t.elapsed() < MOB_DROP_SETTLE {
+                    return None;
+                }
+                let drops = inv_gain(inv_before.as_deref().unwrap_or(&[]), &snap.inventory);
+                let msg = if drops.is_empty() {
+                    format!("killed {kind_display} (no drops in reach)")
+                } else {
+                    format!("killed {kind_display} (got {})", drops.join(", "))
+                };
+                return Some((msg, false));
+            }
+            if run.started.elapsed() > MAX_HUNT {
+                bot.stop_pathfinding();
+                return Some((format!("{kind_display} escaped"), true));
+            }
+            if snap.health < RETREAT_HEALTH {
+                bot.stop_pathfinding();
+                return Some(("broke off — low health".to_string(), true));
+            }
+            match snap.monsters.iter().find(|m| m.entity == *target) {
+                Some(m) => {
+                    *last_seen = Instant::now();
+                    *last_dist = m.dist;
+                    if m.dist <= ENGAGE_DIST {
+                        bot.stop_pathfinding();
+                        let target_ref = EntityRef::new(bot.clone(), m.entity);
+                        let _ = target_ref.look_at();
+                        if !bot.has_attack_cooldown() {
+                            target_ref.attack();
+                            *swings += 1;
+                        }
+                    } else if last_goto.map(|t| t.elapsed() > Duration::from_millis(500)).unwrap_or(true) {
+                        bot.start_goto_with_opts(
+                            RadiusGoal::new(m.pos, 2.0f32),
+                            PathfinderOpts::new()
+                                .retry_on_no_path(false)
+                                .max_timeout(Duration::from_secs(1)),
+                        );
+                        *last_goto = Some(Instant::now());
+                    }
+                    None
+                }
+                None => {
+                    // Gone from the snapshot. In melee range last we saw it ⇒ we
+                    // killed it (Dead marker / despawn dropped it); otherwise it
+                    // out-ranged us and escaped.
+                    if *last_dist <= MOB_KILL_RANGE {
+                        bot.stop_pathfinding();
+                        *kill_at = Some(Instant::now());
+                        return None;
+                    }
+                    if last_seen.elapsed() > LOSE_AFTER {
+                        bot.stop_pathfinding();
+                        return Some((format!("{kind_display} escaped"), true));
+                    }
+                    None
+                }
+            }
+        }
+        Activity::Goto { pos, radius, started_nav, timeout_s, allow_break, saw_partial } => {
             if run.started.elapsed() > Duration::from_secs(*timeout_s) {
                 bot.stop_pathfinding();
                 return Some(("goto timed out".to_string(), true));
             }
             if !*started_nav {
-                bot.start_goto(RadiusGoal::new(*pos, *radius as f32));
+                // allow_break maps to azalea's allow_mining (default true, so the
+                // tool digs today); false lets the model route around a build.
+                bot.start_goto_with_opts(
+                    RadiusGoal::new(*pos, *radius as f32),
+                    PathfinderOpts::new().allow_mining(*allow_break),
+                );
                 *started_nav = true;
                 return None;
+            }
+            // Latch a partial-path report while it's in flight — the component is
+            // removed once the path ends, so we can't read it at classify time.
+            if bot.is_executing_path() && path_is_partial(bot) {
+                *saw_partial = true;
             }
             // give the pathfinder a few ticks to spin up before checking
             if run.started.elapsed() > Duration::from_millis(300)
@@ -115,18 +274,1267 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     .pos
                     .map(|bp| bp.distance_to(*pos) <= *radius + 1.5)
                     .unwrap_or(false);
-                return Some(if arrived {
-                    ("arrived".to_string(), false)
-                } else {
-                    ("path ended before reaching the target".to_string(), true)
-                });
+                if arrived {
+                    return Some(("arrived".to_string(), false));
+                }
+                // Replace the opaque "path ended" with a reason sampled from the
+                // world (cliff / water / wall), falling back to the honest
+                // generic string when nothing definitive is found.
+                return Some(classify_goto_failure(bot, snap, *pos, *allow_break, *saw_partial));
             }
             None
+        }
+        Activity::Mine {
+            kind_display,
+            exact,
+            targets,
+            wanted,
+            mined,
+            radius,
+            got_before,
+            phase,
+            started_nav,
+            phase_start,
+            budget_ms,
+        } => {
+            // Baseline the inventory once, so the "got N" diff reflects only what
+            // this run's drops added (vanilla auto-collects within ~1 block).
+            if got_before.is_none() {
+                *got_before = Some(inv_total(snap));
+            }
+            let got = || inv_total(snap) - got_before.unwrap_or(0);
+
+            // Mid-sweep movement-budget stop: charging happens once on completion,
+            // so compare elapsed against the budget snapshotted at install.
+            if run.started.elapsed().as_millis() as u64 >= *budget_ms {
+                bot.stop_pathfinding();
+                if *mined == 0 {
+                    return Some((BUDGET_SPENT.to_string(), true));
+                }
+                return Some((
+                    format!(
+                        "mined {mined} of {wanted} {kind_display} — movement budget spent (got {})",
+                        got()
+                    ),
+                    false,
+                ));
+            }
+
+            match *phase {
+                MinePhase::Plan => {
+                    // Kind mode: resolve up to `wanted` nearest blocks of the kind.
+                    if let Ok(kind) = BlockKind::from_str(&fold_name(kind_display)) {
+                        let states: BlockStates = kind.into();
+                        if let Ok(world) = bot.world() {
+                            let origin: BlockPos = snap.pos.map(BlockPos::from).unwrap_or_default();
+                            let mut found: Vec<BlockPos> = Vec::new();
+                            for bp in world.read().find_blocks(origin, &states) {
+                                let d = snap
+                                    .pos
+                                    .map(|p| p.distance_to(bp.center()))
+                                    .unwrap_or(f64::MAX);
+                                if d as i32 > *radius {
+                                    continue;
+                                }
+                                found.push(bp);
+                                if found.len() >= *wanted {
+                                    break;
+                                }
+                            }
+                            *targets = found;
+                        }
+                    }
+                    if targets.is_empty() {
+                        return Some((
+                            format!(
+                                "no {kind_display} found within {radius} blocks — widen radius or move closer"
+                            ),
+                            true,
+                        ));
+                    }
+                    *phase = MinePhase::Reach;
+                    *started_nav = false;
+                    *phase_start = Instant::now();
+                    None
+                }
+                MinePhase::Reach => {
+                    let Some(&target) = targets.first() else {
+                        // Sweep exhausted — report the count (kind mode).
+                        return Some(if *mined == *wanted {
+                            (format!("mined {mined} {kind_display} (got {})", got()), false)
+                        } else {
+                            (
+                                format!(
+                                    "mined {mined} {kind_display} — none left within {radius} blocks (got {})",
+                                    got()
+                                ),
+                                false,
+                            )
+                        });
+                    };
+                    let state = block_at(bot, target);
+                    // Exact mode learns the kind name from the block it was pointed at.
+                    if *exact && kind_display.is_empty() {
+                        *kind_display = format!("{:?}", state.as_block_kind());
+                    }
+                    // Already gone (mismatch/air): drop it and move on.
+                    if state.is_air() {
+                        targets.remove(0);
+                        *started_nav = false;
+                        *phase_start = Instant::now();
+                        if *exact {
+                            return Some((
+                                format!(
+                                    "nothing to mine at ({},{},{}) — it's already air",
+                                    target.x, target.y, target.z
+                                ),
+                                true,
+                            ));
+                        }
+                        return None;
+                    }
+                    // No hotbar tool can break it (percentage_per_tick == 0).
+                    let best = bot.best_tool_in_hotbar_for_block(state);
+                    let can_break = best.as_ref().map(|b| b.percentage_per_tick > 0.0).unwrap_or(false);
+                    if !can_break {
+                        if *mined == 0 {
+                            return Some((
+                                format!(
+                                    "no tool in your hotbar can break {kind_display} at ({},{},{}) — equip a pickaxe/axe first",
+                                    target.x, target.y, target.z
+                                ),
+                                true,
+                            ));
+                        }
+                        // Some work already done — stop honestly with what we got.
+                        return Some((format!("mined {mined} {kind_display} (got {})", got()), false));
+                    }
+                    if let Ok(best) = best {
+                        bot.set_selected_hotbar_slot(best.index as u8);
+                    }
+                    if !*started_nav {
+                        if let Ok(world) = bot.world() {
+                            let chunks = world.read().chunks.clone();
+                            bot.start_goto(ReachBlockPosGoal::new(target, chunks));
+                        }
+                        *started_nav = true;
+                        *phase_start = Instant::now();
+                        return None;
+                    }
+                    // Wait for the pathfinder to settle, then check if we're in reach.
+                    if phase_start.elapsed() > Duration::from_millis(300)
+                        && !bot.is_calculating_path()
+                        && !bot.is_executing_path()
+                    {
+                        let close = snap
+                            .pos
+                            .map(|p| p.distance_to(target.center()) <= REACH_DIST)
+                            .unwrap_or(false);
+                        if close {
+                            *phase = MinePhase::Dig;
+                            *phase_start = Instant::now();
+                            return None;
+                        }
+                        // Unreachable — skip it (or fail hard in exact mode).
+                        targets.remove(0);
+                        *started_nav = false;
+                        *phase_start = Instant::now();
+                        if *exact && *mined == 0 {
+                            return Some((
+                                format!(
+                                    "can't reach {kind_display} at ({},{},{}) — pathfinding failed; try a closer/clearer approach",
+                                    target.x, target.y, target.z
+                                ),
+                                true,
+                            ));
+                        }
+                        return None;
+                    }
+                    if phase_start.elapsed() > MINE_REACH_TIMEOUT {
+                        bot.stop_pathfinding();
+                        targets.remove(0);
+                        *started_nav = false;
+                        *phase_start = Instant::now();
+                        if *exact && *mined == 0 {
+                            return Some((
+                                format!(
+                                    "can't reach {kind_display} at ({},{},{}) — pathfinding failed; try a closer/clearer approach",
+                                    target.x, target.y, target.z
+                                ),
+                                true,
+                            ));
+                        }
+                    }
+                    None
+                }
+                MinePhase::Dig => {
+                    let Some(&target) = targets.first() else {
+                        *phase = MinePhase::Reach;
+                        return None;
+                    };
+                    // Broke through: count it and collect (vanilla auto-pickup).
+                    if block_at(bot, target).is_air() {
+                        *mined += 1;
+                        targets.remove(0);
+                        *started_nav = false;
+                        *phase_start = Instant::now();
+                        if *exact {
+                            return Some((
+                                format!(
+                                    "mined {kind_display} at ({},{},{}), got {}",
+                                    target.x, target.y, target.z, got()
+                                ),
+                                false,
+                            ));
+                        }
+                        *phase = MinePhase::Reach;
+                        return None;
+                    }
+                    if !bot.is_mining() {
+                        bot.look_at(target.center());
+                        bot.start_mining(target);
+                    }
+                    if phase_start.elapsed() > MINE_DIG_TIMEOUT {
+                        // Couldn't break it in time — skip to keep the sweep moving.
+                        // Cancel the in-flight dig first: Mining is a persistent
+                        // force=true action that would otherwise keep progressing
+                        // on this abandoned block and stall every remaining target.
+                        stop_mining(bot);
+                        targets.remove(0);
+                        *started_nav = false;
+                        *phase = MinePhase::Reach;
+                        *phase_start = Instant::now();
+                    }
+                    None
+                }
+            }
+        }
+        Activity::Eat { want, display, phase, hunger_before, use_at } => match *phase {
+            EatPhase::Select => {
+                let Some((slot, name)) = pick_food(bot, want.as_deref()) else {
+                    return Some((
+                        match want {
+                            Some(_) => format!(
+                                "{display} isn't in your hotbar — equip it first"
+                            ),
+                            None => "no food in your hotbar or hand — equip a food item first"
+                                .to_string(),
+                        },
+                        true,
+                    ));
+                };
+                *display = name;
+                *hunger_before = snap.hunger;
+                bot.set_selected_hotbar_slot(slot);
+                *phase = EatPhase::Use;
+                None
+            }
+            EatPhase::Use => {
+                // The slot selection from last tick has now taken effect; start
+                // holding the use action (it runs the full animation itself).
+                bot.start_use_item();
+                *use_at = Some(Instant::now());
+                *phase = EatPhase::Chew;
+                None
+            }
+            EatPhase::Chew => {
+                if use_at.map(|t| t.elapsed() < EAT_CHEW).unwrap_or(false) {
+                    return None;
+                }
+                let now = snap.hunger;
+                Some((
+                    if now > *hunger_before {
+                        format!("ate {display}, hunger now {now}/20")
+                    } else {
+                        format!("ate {display}, hunger unchanged at {now}/20")
+                    },
+                    false,
+                ))
+            }
+        },
+        Activity::Craft {
+            output,
+            output_display,
+            wanted,
+            station,
+            station_pos,
+            made_before,
+            collected_msg,
+            phase,
+            opened,
+            phase_start,
+            fill_i,
+            fill_b,
+        } => {
+            let Some(recipe) = recipe_for(*output) else {
+                return Some((format!("no recipe known for {output_display}"), true));
+            };
+            craft_step(
+                bot, shared, recipe, output_display, *wanted, *station, station_pos, made_before,
+                collected_msg, phase, opened, phase_start, fill_i, fill_b,
+            )
+        }
+        Activity::Equip { want, display, result, phase, phase_start } => match *phase {
+            EquipPhase::Act => {
+                let r = do_equip(bot, want.as_deref(), display);
+                let terminal_now = r.1; // report errors without the settle wait
+                *result = Some(r);
+                if terminal_now {
+                    return Some(result.take().unwrap());
+                }
+                *phase = EquipPhase::Settle;
+                *phase_start = Instant::now();
+                None
+            }
+            EquipPhase::Settle => {
+                if phase_start.elapsed() < EQUIP_SETTLE {
+                    return None;
+                }
+                Some(result.take().unwrap_or_else(|| ("equipped".to_string(), false)))
+            }
+        },
+        Activity::PlaceBlock {
+            item,
+            display,
+            pillar,
+            target,
+            against,
+            wanted,
+            placed,
+            base_foot,
+            phase,
+            phase_start,
+            acted,
+        } => {
+            if *pillar {
+                pillar_step(bot, snap, *item, display, *wanted, placed, base_foot, phase_start, acted)
+            } else {
+                place_targeted_step(
+                    bot, snap, *item, display, *target, against, phase, phase_start, acted,
+                )
+            }
         }
     }
 }
 
-fn build_snapshot(bot: &Client) -> Snapshot {
+/// One tick of a `craft` activity. Split out of `step` to keep the giant match
+/// readable. Drives grid (2×2 / 3×3) and furnace crafting entirely on the tick
+/// thread via synchronous container clicks (never awaited from the brain task).
+#[allow(clippy::too_many_arguments)]
+fn craft_step(
+    bot: &Client,
+    shared: &Shared,
+    recipe: &Recipe,
+    output_display: &str,
+    wanted: u32,
+    station: Station,
+    station_pos: &mut Option<BlockPos>,
+    made_before: &mut Option<u32>,
+    collected_msg: &mut Option<String>,
+    phase: &mut CraftPhase,
+    opened: &mut bool,
+    phase_start: &mut Instant,
+    fill_i: &mut usize,
+    fill_b: &mut u32,
+) -> Option<(String, bool)> {
+    let output = recipe.output;
+    match *phase {
+        CraftPhase::Plan => {
+            let Some(menu) = read_menu(bot) else { return None };
+            if made_before.is_none() {
+                *made_before = Some(count_kind(&menu, output, menu.player_slots_range()));
+            }
+            // Grid recipes: fail early if the ingredients aren't there.
+            if station != Station::Furnace {
+                if let Some((ing, have, need)) = missing_ingredient(&menu, recipe, wanted) {
+                    return Some((format!("not enough {ing:?} — have {have}, need {need}"), true));
+                }
+            }
+            match station {
+                Station::Inventory2x2 => {
+                    *phase = CraftPhase::Fill;
+                    *phase_start = Instant::now();
+                }
+                Station::Table3x3 | Station::Furnace => {
+                    let want_block = if station == Station::Furnace {
+                        BlockKind::Furnace
+                    } else {
+                        BlockKind::CraftingTable
+                    };
+                    let Some(pos) = find_station(bot, want_block) else {
+                        return Some((station_missing_msg(station, output_display), true));
+                    };
+                    *station_pos = Some(pos);
+                    *phase = CraftPhase::Open;
+                    *phase_start = Instant::now();
+                }
+            }
+            None
+        }
+        CraftPhase::Open => {
+            let Some(pos) = *station_pos else {
+                return Some((station_missing_msg(station, output_display), true));
+            };
+            if !*opened {
+                bot.look_at(pos.center());
+                bot.block_interact(pos);
+                *opened = true;
+                *phase_start = Instant::now();
+                return None;
+            }
+            if container_ready(bot, station) {
+                *phase = if station == Station::Furnace {
+                    CraftPhase::Smelt
+                } else {
+                    CraftPhase::Fill
+                };
+                *phase_start = Instant::now();
+                return None;
+            }
+            if phase_start.elapsed() > OPEN_TIMEOUT {
+                return Some((station_missing_msg(station, output_display), true));
+            }
+            None
+        }
+        CraftPhase::Fill => {
+            // Pace the grid clicks: a count=64 craft is many batches × cells ×
+            // three clicks each, which would stall a whole tick if issued at
+            // once. Advance the persistent (cell, batch) cursor a few placements
+            // per tick and stay in Fill until the pattern is laid.
+            let batches = wanted.div_ceil(recipe.yield_);
+            let mut done = 0u32;
+            while done < FILL_CLICKS_PER_TICK {
+                // Skip empty cells and cells already filled to `batches`.
+                while *fill_i < recipe.pattern.len()
+                    && (recipe.pattern[*fill_i].is_none() || *fill_b >= batches)
+                {
+                    *fill_i += 1;
+                    *fill_b = 0;
+                }
+                if *fill_i >= recipe.pattern.len() {
+                    *phase = CraftPhase::Await;
+                    *phase_start = Instant::now();
+                    return None;
+                }
+                let kind = recipe.pattern[*fill_i].expect("cell skipped above is Some");
+                if !place_one(bot, kind, 1 + *fill_i) {
+                    // Ran out of this ingredient mid-fill — craft what's placed.
+                    *phase = CraftPhase::Await;
+                    *phase_start = Instant::now();
+                    return None;
+                }
+                *fill_b += 1;
+                done += 1;
+            }
+            None
+        }
+        CraftPhase::Await => {
+            let Some(menu) = read_menu(bot) else { return None };
+            let result_slot = 0usize; // result is slot 0 in both Player and Crafting menus
+            let present = menu.slot(result_slot).map(|s| s.is_present()).unwrap_or(false);
+            if present {
+                // One shift-click of the result auto-crafts every batch the placed
+                // ingredients allow, moving them all to the inventory.
+                click(bot, QuickMoveClick::Left { slot: result_slot as u16 });
+                *phase = CraftPhase::Close;
+                *phase_start = Instant::now();
+            } else if phase_start.elapsed() > CRAFT_RESULT_TIMEOUT {
+                *phase = CraftPhase::Close;
+                *phase_start = Instant::now();
+            }
+            None
+        }
+        CraftPhase::Smelt => {
+            let msg = smelt_step(bot, shared, recipe, output_display, wanted);
+            match msg {
+                Ok(m) => {
+                    *collected_msg = Some(m);
+                    *phase = CraftPhase::Close;
+                    *phase_start = Instant::now();
+                    None
+                }
+                Err(e) => {
+                    close_container(bot);
+                    Some((e, true))
+                }
+            }
+        }
+        CraftPhase::Close => {
+            if station != Station::Inventory2x2 && *opened {
+                close_container(bot);
+                *opened = false;
+            }
+            if phase_start.elapsed() < CRAFT_SETTLE {
+                return None;
+            }
+            // Furnace path already assembled its full message.
+            if let Some(m) = collected_msg.take() {
+                return Some((m, false));
+            }
+            let Some(menu) = read_menu(bot) else { return None };
+            let now = count_kind(&menu, output, menu.player_slots_range());
+            let made = now.saturating_sub(made_before.unwrap_or(now));
+            if made == 0 {
+                return Some((
+                    format!(
+                        "the station closed before making any {output_display} — goto the station and try again"
+                    ),
+                    true,
+                ));
+            }
+            Some((craft_report(recipe, output_display, wanted, made), false))
+        }
+    }
+}
+
+/// Total item count across the aggregated inventory (main + hotbar + armor +
+/// offhand) — the basis for a mine run's "got N" drop diff.
+fn inv_total(snap: &Snapshot) -> i32 {
+    snap.inventory.iter().map(|(_, n)| *n).sum()
+}
+
+/// Items whose count rose between two inventory snapshots, as `"N Kind"` strings
+/// (nearest to the model's vocabulary) — the drop report for a `hunt_mob` kill.
+fn inv_gain(before: &[(String, i32)], after: &[(String, i32)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (item, n) in after {
+        let prev = before.iter().find(|(i, _)| i == item).map(|(_, c)| *c).unwrap_or(0);
+        if *n > prev {
+            out.push(format!("{} {item}", *n - prev));
+        }
+    }
+    out
+}
+
+/// Read a block's state on the tick thread (air if the world/chunk isn't loaded).
+fn block_at(bot: &Client, pos: BlockPos) -> BlockState {
+    bot.world()
+        .ok()
+        .and_then(|w| w.read().get_block_state(pos))
+        .unwrap_or(BlockState::AIR)
+}
+
+/// Find a food item in the hotbar: the named one if given, else the highest
+/// nutrition. Returns (hotbar-relative slot 0..=8, PascalCase item name).
+fn pick_food(bot: &Client, want: Option<&str>) -> Option<(u8, String)> {
+    let inv = bot.component::<azalea::entity::inventory::Inventory>().ok()?;
+    let menu = &inv.inventory_menu;
+    let slots = menu.slots();
+    let range = menu.hotbar_slots_range();
+    let start = *range.start();
+    let mut best: Option<(u8, String, i32)> = None;
+    for abs in range {
+        let azalea::inventory::ItemStack::Present(d) = &slots[abs] else { continue };
+        let Some(food) = get_default_component::<Food>(d.kind) else { continue };
+        let name = format!("{:?}", d.kind);
+        if let Some(w) = want {
+            if fold_name(&name) == fold_name(w) {
+                return Some(((abs - start) as u8, name));
+            }
+            continue;
+        }
+        if best.as_ref().map(|b| food.nutrition > b.2).unwrap_or(true) {
+            best = Some(((abs - start) as u8, name, food.nutrition));
+        }
+    }
+    best.map(|(slot, name, _)| (slot, name))
+}
+
+// ---------------------------------------------------------------------------
+// Craft / equip helpers. All of these run on the tick thread (called only from
+// `step`), which is the ONLY place allowed to touch the ECS. Container clicks
+// go through `ContainerHandleRef::click`, which fires a synchronous ECS trigger
+// that both sends the packet and optimistically updates the local menu — so we
+// re-read the live menu between clicks rather than tracking it ourselves. We
+// never await azalea's async `open_container_at`/`ContainerHandle` (that would
+// await across ticks from outside the tick handler → the cross-task deadlock).
+// ---------------------------------------------------------------------------
+
+/// Clone the currently active menu (open container, else the player inventory).
+fn read_menu(bot: &Client) -> Option<Menu> {
+    bot.component::<Inventory>().ok().map(|inv| inv.menu().clone())
+}
+
+/// Click the currently open container (or the player inventory, window 0).
+fn click(bot: &Client, op: impl Into<ClickOperation>) {
+    if let Ok(h) = bot.get_inventory() {
+        h.click(op);
+    }
+}
+
+/// Close the open station container (sends the close packet).
+fn close_container(bot: &Client) {
+    if let Ok(h) = bot.get_inventory() {
+        h.close();
+    }
+}
+
+/// The item kind in a menu slot, if the slot holds something.
+fn kind_at(menu: &Menu, slot: usize) -> Option<ItemKind> {
+    match menu.slot(slot)? {
+        ItemStack::Present(d) => Some(d.kind),
+        _ => None,
+    }
+}
+
+/// The (kind, count) in a menu slot, if present.
+fn present_at(menu: &Menu, slot: usize) -> Option<(ItemKind, i32)> {
+    match menu.slot(slot)? {
+        ItemStack::Present(d) => Some((d.kind, d.count)),
+        _ => None,
+    }
+}
+
+/// First slot in `range` holding `kind`.
+fn slot_of_kind(menu: &Menu, kind: ItemKind, range: RangeInclusive<usize>) -> Option<usize> {
+    range.into_iter().find(|&i| kind_at(menu, i) == Some(kind))
+}
+
+/// Total count of `kind` across `range`.
+fn count_kind(menu: &Menu, kind: ItemKind, range: RangeInclusive<usize>) -> u32 {
+    let slots = menu.slots();
+    range
+        .filter_map(|i| slots.get(i))
+        .filter_map(|s| match s {
+            ItemStack::Present(d) if d.kind == kind => Some(d.count.max(0) as u32),
+            _ => None,
+        })
+        .sum()
+}
+
+/// The nearest station block of `kind` within interaction reach, if any.
+fn find_station(bot: &Client, kind: BlockKind) -> Option<BlockPos> {
+    let pos = bot.position().ok()?;
+    let world = bot.world().ok()?;
+    let states = azalea::block::BlockStates::from(&[kind][..]);
+    let bp = world.read().find_block(pos, &states)?;
+    (pos.distance_to(bp.center()) <= REACH_DIST).then_some(bp)
+}
+
+/// The teaching error for a missing station.
+fn station_missing_msg(station: Station, item: &str) -> String {
+    match station {
+        Station::Furnace => {
+            format!("{item} must be smelted — no furnace within reach; goto near one first")
+        }
+        _ => format!("{item} needs a crafting table — none within reach; goto near one first"),
+    }
+}
+
+/// Whether the expected station container is open (id != 0 and the right menu).
+fn container_ready(bot: &Client, station: Station) -> bool {
+    let Ok(inv) = bot.component::<Inventory>() else { return false };
+    if inv.id == 0 {
+        return false;
+    }
+    matches!(
+        (&inv.container_menu, station),
+        (Some(Menu::Crafting { .. }), Station::Table3x3)
+            | (Some(Menu::Furnace { .. }), Station::Furnace)
+    )
+}
+
+/// The first ingredient the inventory is short of for `wanted` outputs, as
+/// `(kind, have, need)`. `None` if everything is covered.
+fn missing_ingredient(menu: &Menu, recipe: &Recipe, wanted: u32) -> Option<(ItemKind, u32, u32)> {
+    let batches = wanted.div_ceil(recipe.yield_);
+    let range = menu.player_slots_range();
+    for (k, per) in recipe.ingredients() {
+        let need = per * batches;
+        let have = count_kind(menu, k, range.clone());
+        if have < need {
+            return Some((k, have, need));
+        }
+    }
+    None
+}
+
+/// Place one of `kind` into grid slot `target` (pick up a source stack, drop one
+/// in, return the remainder). Returns false if no source stack was found.
+fn place_one(bot: &Client, kind: ItemKind, target: usize) -> bool {
+    let Some(menu) = read_menu(bot) else { return false };
+    let Some(src) = slot_of_kind(&menu, kind, menu.player_slots_range()) else { return false };
+    click(bot, PickupClick::Left { slot: Some(src as u16) });
+    click(bot, PickupClick::Right { slot: Some(target as u16) });
+    click(bot, PickupClick::Left { slot: Some(src as u16) });
+    true
+}
+
+/// Move a whole stack of `kind` from the inventory into container slot `target`.
+/// Returns the count moved.
+fn move_stack_into(bot: &Client, kind: ItemKind, target: usize, range: RangeInclusive<usize>) -> i32 {
+    let Some(menu) = read_menu(bot) else { return 0 };
+    let Some(src) = slot_of_kind(&menu, kind, range) else { return 0 };
+    let count = present_at(&menu, src).map(|(_, c)| c).unwrap_or(0);
+    click(bot, PickupClick::Left { slot: Some(src as u16) });
+    click(bot, PickupClick::Left { slot: Some(target as u16) });
+    count
+}
+
+/// Find fuel in the inventory by priority (Coal > Charcoal > planks/logs > lava).
+fn find_fuel(menu: &Menu, range: RangeInclusive<usize>) -> Option<ItemKind> {
+    FUEL_PRIORITY
+        .iter()
+        .copied()
+        .find(|&f| slot_of_kind(menu, f, range.clone()).is_some())
+}
+
+/// Assemble the grid-craft success line, e.g. `crafted 4x Stick from 2x OakPlanks`.
+fn craft_report(recipe: &Recipe, display: &str, wanted: u32, made: u32) -> String {
+    let batches_made = (made / recipe.yield_).max(1);
+    let from = recipe
+        .ingredients()
+        .iter()
+        .map(|(k, per)| format!("{}x {k:?}", per * batches_made))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    if made >= wanted {
+        format!("crafted {made}x {display} from {from}")
+    } else {
+        format!("crafted {made}x {display} from {from} (wanted {wanted})")
+    }
+}
+
+/// One tick of the furnace path: collect finished output and/or load a fresh
+/// batch. Returns the assembled report, or a teaching error.
+fn smelt_step(
+    bot: &Client,
+    shared: &Shared,
+    recipe: &Recipe,
+    _output_display: &str,
+    _wanted: u32,
+) -> Result<String, String> {
+    let Some(menu) = read_menu(bot) else {
+        return Err("the furnace closed before I could use it — try again".to_string());
+    };
+    let Some(input_kind) = recipe.pattern.first().copied().flatten() else {
+        return Err("no recipe known for that smelt".to_string());
+    };
+    // Furnace slot layout: 0 ingredient, 1 fuel, 2 result.
+    let (ing_slot, fuel_slot, res_slot) = (0usize, 1usize, 2usize);
+    let range = menu.player_slots_range();
+
+    // 1) collect any finished output.
+    let mut collected: Option<String> = None;
+    if let Some((rk, rc)) = present_at(&menu, res_slot) {
+        click(bot, QuickMoveClick::Left { slot: res_slot as u16 });
+        collected = Some(format!("collected {rc}x {rk:?} from furnace"));
+        *shared.furnace_ready.lock() = None;
+    }
+
+    // 2) load a fresh batch if we have the raw ingredient.
+    let mut loaded: Option<String> = None;
+    let have_input = count_kind(&menu, input_kind, range.clone());
+    if have_input > 0 {
+        if let Some((k, _)) = present_at(&menu, ing_slot) {
+            if k != input_kind {
+                return Err(format!(
+                    "furnace's ingredient slot has {k:?} in it — collect/clear it first"
+                ));
+            }
+        }
+        let fuel_present = present_at(&menu, fuel_slot).is_some();
+        let fuel_kind = find_fuel(&menu, range.clone());
+        if !fuel_present && fuel_kind.is_none() {
+            return Err("no fuel — need Coal, Charcoal, planks/logs, or a LavaBucket".to_string());
+        }
+        let loaded_count = move_stack_into(bot, input_kind, ing_slot, range.clone());
+        let fuel_str = if !fuel_present {
+            if let Some(fk) = fuel_kind {
+                move_stack_into(bot, fk, fuel_slot, range.clone());
+                format!(" + {fk:?}")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let secs = loaded_count.max(1) as u32 * SMELT_SECS_PER_ITEM;
+        loaded = Some(format!(
+            "loaded {loaded_count}x {input_kind:?}{fuel_str} into furnace, ~{secs}s to finish"
+        ));
+    }
+
+    Ok(match (collected, loaded) {
+        (Some(c), Some(l)) => format!("{c}; {l}"),
+        (Some(c), None) => c,
+        (None, Some(l)) => l,
+        (None, None) => "nothing ready to collect yet, still cooking".to_string(),
+    })
+}
+
+/// Base (unenchanted) armor score of an item: `(armor, toughness)`, summed from
+/// its default `AttributeModifiers`. Empty tuple for non-armor.
+fn armor_score(kind: ItemKind) -> (f64, f64) {
+    let Some(mods) = get_default_component::<AttributeModifiers>(kind) else {
+        return (0.0, 0.0);
+    };
+    let mut armor = 0.0;
+    let mut tough = 0.0;
+    for m in &mods.modifiers {
+        match m.kind {
+            Attribute::Armor => armor += m.modifier.amount,
+            Attribute::ArmorToughness => tough += m.modifier.amount,
+            _ => {}
+        }
+    }
+    (armor, tough)
+}
+
+/// Which armor slot index (0 head … 3 feet) an item is worn in, if any.
+fn equippable_armor_index(kind: ItemKind) -> Option<usize> {
+    match get_default_component::<Equippable>(kind)?.slot {
+        EquipmentSlot::Head => Some(0),
+        EquipmentSlot::Chest => Some(1),
+        EquipmentSlot::Legs => Some(2),
+        EquipmentSlot::Feet => Some(3),
+        _ => None,
+    }
+}
+
+/// Armor ranking: more armor wins, toughness breaks ties.
+fn better(a: (f64, f64), b: (f64, f64)) -> bool {
+    a.0 > b.0 || (a.0 == b.0 && a.1 > b.1)
+}
+
+/// Absolute armor slot in the Player menu for a head/chest/legs/feet index.
+const ARMOR_ABS: [usize; 4] = [5, 6, 7, 8];
+
+/// Swap an inventory stack into an armor slot with the vanilla pickup dance:
+/// pick up the candidate, drop it in the armor slot (picking up whatever was
+/// there), then return the displaced piece to the candidate's old slot.
+fn swap_into_armor(bot: &Client, src: usize, armor_abs: usize) {
+    click(bot, PickupClick::Left { slot: Some(src as u16) });
+    click(bot, PickupClick::Left { slot: Some(armor_abs as u16) });
+    click(bot, PickupClick::Left { slot: Some(src as u16) });
+}
+
+/// Move an inventory stack into the hotbar and select it (the backpack→hotbar
+/// mover). No-op swap when it's already a hotbar slot — just select it.
+fn hold_mainhand(bot: &Client, menu: &Menu, src: usize) {
+    let hot = menu.hotbar_slots_range();
+    let start = *hot.start();
+    if hot.contains(&src) {
+        bot.set_selected_hotbar_slot((src - start) as u8);
+        return;
+    }
+    let target_idx = (0u8..9)
+        .find(|&i| matches!(menu.slot(start + i as usize), Some(ItemStack::Empty)))
+        .unwrap_or_else(|| {
+            bot.component::<Inventory>()
+                .map(|inv| inv.selected_hotbar_slot)
+                .unwrap_or(0)
+        });
+    click(bot, SwapClick { source_slot: src as u16, target_slot: target_idx });
+    bot.set_selected_hotbar_slot(target_idx);
+}
+
+/// Resolve and perform an `equip`. Returns (message, is_error). Runs on the tick
+/// thread; the caller waits a couple of ticks before reporting so the swap lands.
+fn do_equip(bot: &Client, want: Option<&str>, display: &str) -> (String, bool) {
+    if let Ok(inv) = bot.component::<Inventory>() {
+        if inv.id != 0 {
+            return (
+                "can't equip — another container is open; finish that first".to_string(),
+                true,
+            );
+        }
+    }
+    let Some(menu) = read_menu(bot) else {
+        return ("can't read your inventory right now — try again".to_string(), true);
+    };
+    match want {
+        Some(folded) => equip_item(bot, &menu, folded, display),
+        None => auto_equip_armor(bot),
+    }
+}
+
+/// Equip a named item to its natural slot (hold / offhand / armor).
+fn equip_item(bot: &Client, menu: &Menu, folded: &str, display: &str) -> (String, bool) {
+    let Ok(kind) = ItemKind::from_str(folded) else {
+        return (format!("no {display} in your inventory"), true);
+    };
+    let Some(src) = slot_of_kind(menu, kind, menu.player_slots_range()) else {
+        return (format!("no {display} in your inventory"), true);
+    };
+    let slot = get_default_component::<Equippable>(kind).map(|e| e.slot);
+    match slot {
+        Some(EquipmentSlot::Head) => {
+            swap_into_armor(bot, src, ARMOR_ABS[0]);
+            (format!("equipped {display} (head)"), false)
+        }
+        Some(EquipmentSlot::Chest) => {
+            swap_into_armor(bot, src, ARMOR_ABS[1]);
+            (format!("equipped {display} (chest)"), false)
+        }
+        Some(EquipmentSlot::Legs) => {
+            swap_into_armor(bot, src, ARMOR_ABS[2]);
+            (format!("equipped {display} (legs)"), false)
+        }
+        Some(EquipmentSlot::Feet) => {
+            swap_into_armor(bot, src, ARMOR_ABS[3]);
+            (format!("equipped {display} (feet)"), false)
+        }
+        Some(EquipmentSlot::Offhand) => {
+            // SwapClick target 40 is the offhand (per the click protocol).
+            click(bot, SwapClick { source_slot: src as u16, target_slot: 40 });
+            (format!("equipped {display} (offhand)"), false)
+        }
+        Some(EquipmentSlot::Body) | Some(EquipmentSlot::Saddle) => (
+            format!("{display} can't be equipped — it has no armor/hand/offhand slot"),
+            true,
+        ),
+        Some(EquipmentSlot::Mainhand) | None => {
+            hold_mainhand(bot, menu, src);
+            (format!("equipped {display} (mainhand)"), false)
+        }
+    }
+}
+
+/// No-item mode: for each armor slot, swap in the best-scoring candidate that
+/// beats what's currently worn. Re-reads the menu per slot so a swap's displaced
+/// piece is seen by later slots.
+fn auto_equip_armor(bot: &Client) -> (String, bool) {
+    let names = ["head", "chest", "legs", "feet"];
+    let mut worn: Vec<String> = Vec::new();
+    let mut upgraded: Vec<&str> = Vec::new();
+    for (i, &abs) in ARMOR_ABS.iter().enumerate() {
+        let Some(menu) = read_menu(bot) else {
+            return ("can't read your inventory right now — try again".to_string(), true);
+        };
+        let cur = kind_at(&menu, abs);
+        let cur_score = cur.map(armor_score).unwrap_or((0.0, 0.0));
+        let mut best: Option<(usize, ItemKind, (f64, f64))> = None;
+        for s in menu.player_slots_range() {
+            let Some(k) = kind_at(&menu, s) else { continue };
+            if equippable_armor_index(k) != Some(i) {
+                continue;
+            }
+            let sc = armor_score(k);
+            if better(sc, cur_score) && best.as_ref().map(|b| better(sc, b.2)).unwrap_or(true) {
+                best = Some((s, k, sc));
+            }
+        }
+        if let Some((s, k, _)) = best {
+            swap_into_armor(bot, s, abs);
+            worn.push(format!("{k:?}"));
+            upgraded.push(names[i]);
+        } else {
+            worn.push(cur.map(|k| format!("{k:?}")).unwrap_or_else(|| "-".to_string()));
+        }
+    }
+    if upgraded.is_empty() {
+        ("already wearing the best armor you have".to_string(), false)
+    } else {
+        (
+            format!("equipped: {} (upgraded {})", worn.join(", "), upgraded.join(", ")),
+            false,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// goto failure classification + place_block. Tick-thread only (touch the ECS
+// via block reads / look / use, exactly like the mine + craft paths above).
+// ---------------------------------------------------------------------------
+
+/// Whether the pathfinder's live path is a partial one (it couldn't reach the
+/// goal). Read from the `ExecutingPath` component while a path is in flight.
+fn path_is_partial(bot: &Client) -> bool {
+    bot.component::<ExecutingPath>()
+        .map(|p| p.is_path_partial)
+        .unwrap_or(false)
+}
+
+/// Whether a block state is a particular kind.
+fn is_kind(state: BlockState, kind: BlockKind) -> bool {
+    state.as_block_kind() == kind
+}
+
+/// Manhattan-adjacent (share a face).
+fn is_adjacent(a: BlockPos, b: BlockPos) -> bool {
+    (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs() == 1
+}
+
+/// Classify why `goto` stopped short, from a few cheap world samples along the
+/// bot→target line. Only names a concrete cause when the pathfinder actually
+/// reported a partial path; otherwise returns the honest generic fallback so we
+/// never fabricate a wrong reason.
+fn classify_goto_failure(
+    bot: &Client,
+    snap: &Snapshot,
+    target: Vec3,
+    allow_break: bool,
+    saw_partial: bool,
+) -> (String, bool) {
+    let fallback = ("path ended before reaching the target".to_string(), true);
+    if !saw_partial {
+        return fallback;
+    }
+    let Some(bp) = snap.pos else { return fallback };
+    let feet = BlockPos::from(bp);
+    let (dx, dz) = (target.x - bp.x, target.z - bp.z);
+    let horiz = (dx * dx + dz * dz).sqrt();
+    let (sx, sz) = if horiz > 0.01 { (dx / horiz, dz / horiz) } else { (0.0, 0.0) };
+    // One block toward the target, at foot level, plus the head cell above it.
+    let ahead = BlockPos::new((bp.x + sx).floor() as i32, feet.y, (bp.z + sz).floor() as i32);
+    let ahead_foot = block_at(bot, ahead);
+    let ahead_head = block_at(bot, BlockPos::new(ahead.x, ahead.y + 1, ahead.z));
+
+    // Water in the way — breaking won't clear it.
+    if is_kind(ahead_foot, BlockKind::Water)
+        || is_kind(ahead_head, BlockKind::Water)
+        || is_kind(block_at(bot, feet), BlockKind::Water)
+    {
+        return (
+            "blocked by water — breaking won't help, go around or bring a boat".to_string(),
+            true,
+        );
+    }
+
+    // A solid block ahead at foot or head height is a wall.
+    if !ahead_foot.is_air() || !ahead_head.is_air() {
+        let short = horiz.round().max(1.0) as i32;
+        let onoff = if allow_break { "on" } else { "off" };
+        return (
+            format!(
+                "blocked by a wall {short}m short — allow_break is {onoff}; enable it or route around"
+            ),
+            true,
+        );
+    }
+
+    // Open space ahead with a long drop and no floor is a cliff.
+    let mut n = 0i32;
+    let mut y = ahead.y - 1;
+    while n < 32 && block_at(bot, BlockPos::new(ahead.x, y, ahead.z)).is_air() {
+        n += 1;
+        y -= 1;
+    }
+    if n > 3 {
+        return (
+            format!(
+                "blocked by a cliff — {n}m drop, no safe way down; try a lower approach or different x/z"
+            ),
+            true,
+        );
+    }
+
+    fallback
+}
+
+/// Relative hotbar slot (0..=8) holding `kind`, if any. place_block is
+/// hotbar-only (equip is the backpack→hotbar mover), so backpack stacks don't count.
+fn hotbar_slot_of(bot: &Client, kind: ItemKind) -> Option<u8> {
+    let inv = bot.component::<Inventory>().ok()?;
+    let menu = &inv.inventory_menu;
+    let slots = menu.slots();
+    let range = menu.hotbar_slots_range();
+    let start = *range.start();
+    for abs in range {
+        if let ItemStack::Present(d) = &slots[abs] {
+            if d.kind == kind {
+                return Some((abs - start) as u8);
+            }
+        }
+    }
+    None
+}
+
+/// First non-air neighbor of `target` — a face to place the new block against.
+fn solid_neighbor(bot: &Client, target: BlockPos) -> Option<BlockPos> {
+    const OFFSETS: [(i32, i32, i32); 6] =
+        [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)];
+    for (dx, dy, dz) in OFFSETS {
+        let nb = BlockPos::new(target.x + dx, target.y + dy, target.z + dz);
+        if !block_at(bot, nb).is_air() {
+            return Some(nb);
+        }
+    }
+    None
+}
+
+/// One tick of targeted block placement: hold the item, confirm the target cell
+/// is empty and has a face to place against and is in reach, look at it, place
+/// with a plain `use` (crosshair confirmed → no fabricated direction), verify.
+#[allow(clippy::too_many_arguments)]
+fn place_targeted_step(
+    bot: &Client,
+    snap: &Snapshot,
+    item: ItemKind,
+    display: &str,
+    target: BlockPos,
+    against: &mut Option<BlockPos>,
+    phase: &mut PlacePhase,
+    phase_start: &mut Instant,
+    acted: &mut bool,
+) -> Option<(String, bool)> {
+    match *phase {
+        PlacePhase::Plan => {
+            let Some(slot) = hotbar_slot_of(bot, item) else {
+                return Some((format!("don't have {display} in your hotbar — equip it first"), true));
+            };
+            bot.set_selected_hotbar_slot(slot);
+            let ts = block_at(bot, target);
+            if !ts.is_air() {
+                return Some((
+                    format!(
+                        "target already occupied by {:?} — pick empty space or mine it first",
+                        ts.as_block_kind()
+                    ),
+                    true,
+                ));
+            }
+            let Some(nb) = solid_neighbor(bot, target) else {
+                return Some((
+                    "nothing solid next to the target to place against — stand beside an existing block face".to_string(),
+                    true,
+                ));
+            };
+            *against = Some(nb);
+            if let Some(p) = snap.pos {
+                let d = p.distance_to(target.center());
+                if d > PLACE_REACH + 0.5 {
+                    return Some((
+                        format!("too far to place ({d:.0}m, reach ~4.5m) — goto closer first"),
+                        true,
+                    ));
+                }
+            }
+            *phase = PlacePhase::Look;
+            *phase_start = Instant::now();
+            *acted = false;
+            None
+        }
+        PlacePhase::Look => {
+            if !*acted {
+                bot.look_at(target.center());
+                *acted = true;
+                *phase_start = Instant::now();
+                return None;
+            }
+            if phase_start.elapsed() < PLACE_LOOK_SETTLE {
+                return None;
+            }
+            // Accept any face bordering the target cell: the ray enters the empty
+            // target and hits an adjacent block whose facing side sends the new
+            // block into `target`.
+            let hit = bot
+                .hit_result()
+                .ok()
+                .and_then(|h| h.as_block_hit_result_if_not_miss().map(|b| b.block_pos));
+            let on_face = hit
+                .map(|p| Some(p) == *against || is_adjacent(p, target))
+                .unwrap_or(false);
+            if on_face {
+                *phase = PlacePhase::Place;
+                *phase_start = Instant::now();
+                *acted = false;
+                return None;
+            }
+            if phase_start.elapsed() > PLACE_LOOK_TIMEOUT {
+                return Some((
+                    "no clear line of sight to that face — approach from another side".to_string(),
+                    true,
+                ));
+            }
+            None
+        }
+        PlacePhase::Place => {
+            if !*acted {
+                // Plain use (NOT block_interact) — the crosshair is confirmed on
+                // the face, so we don't fabricate a direction / trip anticheats.
+                bot.start_use_item();
+                *acted = true;
+                *phase_start = Instant::now();
+                return None;
+            }
+            if phase_start.elapsed() < PLACE_SETTLE {
+                return None;
+            }
+            *phase = PlacePhase::Verify;
+            None
+        }
+        PlacePhase::Verify => {
+            if !block_at(bot, target).is_air() {
+                Some((
+                    format!("placed {display} at ({},{},{})", target.x, target.y, target.z),
+                    false,
+                ))
+            } else {
+                Some((
+                    format!(
+                        "placement didn't register — check {display} is a placeable block and the face is clear"
+                    ),
+                    true,
+                ))
+            }
+        }
+        PlacePhase::Pillar => None,
+    }
+}
+
+/// One tick of pillar-up: hold the block, jump, and place under the feet at the
+/// apex, one layer at a time. The standard pillar-jump — never looking down, so
+/// `block_interact` fabricates `Direction::Up` and the block lands at foot level
+/// (the accepted anti-cheat exception, flagged in TOOLS.md).
+#[allow(clippy::too_many_arguments)]
+fn pillar_step(
+    bot: &Client,
+    snap: &Snapshot,
+    item: ItemKind,
+    display: &str,
+    wanted: u32,
+    placed: &mut u32,
+    base_foot: &mut Option<BlockPos>,
+    phase_start: &mut Instant,
+    acted: &mut bool,
+) -> Option<(String, bool)> {
+    if *placed >= wanted {
+        let now = snap.pos.map(BlockPos::from).unwrap_or_default();
+        return Some((
+            format!("pillared up {placed} with {display}, now at ({},{},{})", now.x, now.y, now.z),
+            false,
+        ));
+    }
+    // Out of the block? Zero placed ⇒ hard error; some placed ⇒ partial success.
+    let Some(slot) = hotbar_slot_of(bot, item) else {
+        if *placed == 0 {
+            return Some((format!("don't have {display} in your hotbar — equip it first"), true));
+        }
+        return Some((format!("pillared up {placed} of {wanted} — out of {display}"), false));
+    };
+    if !*acted {
+        bot.set_selected_hotbar_slot(slot);
+        if base_foot.is_none() {
+            if let Some(p) = snap.pos {
+                let f = BlockPos::from(p);
+                // The floor block we stand on: force_block-Up lands the new block
+                // one above it, at foot level.
+                *base_foot = Some(BlockPos::new(f.x, f.y - 1, f.z));
+            }
+        }
+        let _ = bot.set_jumping(true);
+        *acted = true;
+        *phase_start = Instant::now();
+        return None;
+    }
+    if phase_start.elapsed() < PILLAR_APEX {
+        return None;
+    }
+    let _ = bot.set_jumping(false);
+    if let Some(foot) = *base_foot {
+        bot.look_at(foot.center());
+        bot.block_interact(foot);
+        *placed += 1;
+        *base_foot = Some(BlockPos::new(foot.x, foot.y + 1, foot.z));
+    }
+    *acted = false;
+    *phase_start = Instant::now();
+    None
+}
+
+fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
     let pos = bot.position().ok();
     let health = bot.health().unwrap_or(20.0);
     let mut hunger = 20u32;
@@ -134,6 +1542,8 @@ fn build_snapshot(bot: &Client) -> Snapshot {
     let mut inventory = vec![];
     let mut players = vec![];
     let mut monsters = vec![];
+    // [head, chest, legs, feet]; "-" for empty. Rebuilt from the armor slots below.
+    let mut armor = vec!["-".to_string(); 4];
     // health ≤ 0 is how azalea's own `add_dead` system marks an entity dead.
     let mut dead = health <= 0.0;
 
@@ -148,6 +1558,12 @@ fn build_snapshot(bot: &Client) -> Snapshot {
                 held = Some(format!("{:?} x{}", d.kind, d.count));
             }
             let menu = inv.inventory_menu.as_player();
+            // Worn armor, in [head, chest, legs, feet] order (the menu's slot order).
+            for (i, slot) in menu.armor.iter().enumerate().take(4) {
+                if let azalea::inventory::ItemStack::Present(d) = slot {
+                    armor[i] = format!("{:?}", d.kind);
+                }
+            }
             let mut counts = std::collections::BTreeMap::<String, i32>::new();
             let slots = menu
                 .inventory
@@ -182,15 +1598,15 @@ fn build_snapshot(bot: &Client) -> Snapshot {
             }
         }
         {
-            let mut q = ecs.query_filtered::<(Entity, &Position), (
+            let mut q = ecs.query_filtered::<(Entity, &Position, &EntityKindComponent), (
                 With<AbstractMonster>,
                 Without<LocalEntity>,
                 Without<Dead>,
             )>();
-            for (entity, position) in q.iter(&ecs) {
+            for (entity, position, kind) in q.iter(&ecs) {
                 let dist = bot_pos.distance_to(**position);
                 if dist <= 24.0 {
-                    monsters.push(MonsterSnap { entity, pos: **position, dist });
+                    monsters.push(MonsterSnap { entity, kind: kind.0, pos: **position, dist });
                 }
             }
         }
@@ -198,32 +1614,235 @@ fn build_snapshot(bot: &Client) -> Snapshot {
     players.sort_by(|a, b| a.dist.total_cmp(&b.dist));
     monsters.sort_by(|a, b| a.dist.total_cmp(&b.dist));
 
-    Snapshot { pos, health, hunger, held, inventory, players, monsters, dead }
+    // Notable-block sweep is far heavier than the reads above, so throttle it and
+    // reuse the cached result between scans (this runs on every 20 Hz tick).
+    let nearby_blocks = nearby_blocks(bot, shared, pos);
+    // Interaction-updated hint (set by the craft furnace path); no passive scan
+    // is possible because azalea doesn't sync furnace contents until opened.
+    let furnace_ready = shared.furnace_ready.lock().clone();
+
+    Snapshot {
+        pos,
+        health,
+        hunger,
+        held,
+        inventory,
+        players,
+        monsters,
+        nearby_blocks,
+        armor,
+        furnace_ready,
+        dead,
+    }
 }
 
-/// Install an activity (replacing any current one — its waiter gets an error).
+/// Notable blocks (ores, logs, water/lava, functional stations) near the bot,
+/// nearest-first, cap 6 — "PascalCase dir+dist" like `"OakLog N4"`. Throttled:
+/// only re-sweeps every `NEARBY_THROTTLE`, otherwise returns the cached result.
+fn nearby_blocks(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Vec<String> {
+    {
+        let mut at = shared.nearby_scan_at.lock();
+        match *at {
+            Some(t) if t.elapsed() < NEARBY_THROTTLE => {
+                return shared.nearby_cache.lock().clone();
+            }
+            _ => *at = Some(Instant::now()),
+        }
+    }
+
+    let Some(bot_pos) = pos else { return shared.nearby_cache.lock().clone() };
+    let Ok(world) = bot.world() else { return shared.nearby_cache.lock().clone() };
+    let world = world.read();
+    let states = BlockStates::from(&NOTABLE_KINDS[..]);
+    let origin: BlockPos = bot_pos.into();
+
+    let mut found: Vec<(f64, String)> = Vec::new();
+    let mut examined = 0usize;
+    for bp in world.find_blocks(origin, &states) {
+        examined += 1;
+        // find_blocks searches out to 32 chunks; cap the work per sweep.
+        if examined > 96 {
+            break;
+        }
+        let d = bot_pos.distance_to(bp.center());
+        if d > NEARBY_RADIUS {
+            continue;
+        }
+        let Some(state) = world.get_block_state(bp) else { continue };
+        let name = format!("{:?}", state.as_block_kind());
+        let tag = compass(bp.x - origin.x, bp.y - origin.y, bp.z - origin.z);
+        found.push((d, format!("{name} {tag}{}", d.round() as i32)));
+    }
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.truncate(6);
+    let out: Vec<String> = found.into_iter().map(|(_, s)| s).collect();
+    *shared.nearby_cache.lock() = out.clone();
+    out
+}
+
+/// A compact compass tag for a block offset: `up`/`down` when clearly vertical,
+/// else an 8-way `N`/`S`/`E`/`W` combination. `pub(crate)`: also used by
+/// `observe::observation` to direction-tag `hostile_mobs`.
+pub(crate) fn compass(dx: i32, dy: i32, dz: i32) -> String {
+    if dy.abs() > dx.abs().max(dz.abs()) * 2 && dy.abs() > 1 {
+        return if dy > 0 { "up".into() } else { "down".into() };
+    }
+    let mut s = String::new();
+    if dz <= -1 {
+        s.push('N');
+    } else if dz >= 1 {
+        s.push('S');
+    }
+    if dx >= 1 {
+        s.push('E');
+    } else if dx <= -1 {
+        s.push('W');
+    }
+    if s.is_empty() {
+        s.push_str(if dy >= 0 { "up" } else { "down" });
+    }
+    s
+}
+
+/// Blocks worth surfacing to the model in `nearby_blocks` — ores, logs,
+/// water/lava, and the early/mid-game functional stations.
+const NOTABLE_KINDS: [BlockKind; 33] = [
+    BlockKind::CoalOre,
+    BlockKind::DeepslateCoalOre,
+    BlockKind::IronOre,
+    BlockKind::DeepslateIronOre,
+    BlockKind::CopperOre,
+    BlockKind::DeepslateCopperOre,
+    BlockKind::GoldOre,
+    BlockKind::DeepslateGoldOre,
+    BlockKind::RedstoneOre,
+    BlockKind::DeepslateRedstoneOre,
+    BlockKind::LapisOre,
+    BlockKind::DeepslateLapisOre,
+    BlockKind::DiamondOre,
+    BlockKind::DeepslateDiamondOre,
+    BlockKind::EmeraldOre,
+    BlockKind::DeepslateEmeraldOre,
+    BlockKind::OakLog,
+    BlockKind::BirchLog,
+    BlockKind::SpruceLog,
+    BlockKind::JungleLog,
+    BlockKind::AcaciaLog,
+    BlockKind::DarkOakLog,
+    BlockKind::MangroveLog,
+    BlockKind::CherryLog,
+    BlockKind::Water,
+    BlockKind::Lava,
+    BlockKind::CraftingTable,
+    BlockKind::Furnace,
+    BlockKind::BlastFurnace,
+    BlockKind::Smoker,
+    BlockKind::Chest,
+    BlockKind::WhiteBed,
+    BlockKind::RedBed,
+];
+
+/// Install a movement activity (replacing any current one — its waiter gets an
+/// error). Charged against and gated by the per-turn movement budget.
 pub fn install(shared: &Shared, kind: Activity) -> tokio::sync::oneshot::Receiver<(String, bool)> {
+    install_with(shared, kind, true)
+}
+
+/// Install a non-movement body action (eat/craft/equip): skips the movement
+/// budget gate and is never charged against it. The tool-round cap is its governor.
+pub fn install_action(
+    shared: &Shared,
+    kind: Activity,
+) -> tokio::sync::oneshot::Receiver<(String, bool)> {
+    install_with(shared, kind, false)
+}
+
+fn install_with(
+    shared: &Shared,
+    kind: Activity,
+    is_movement: bool,
+) -> tokio::sync::oneshot::Receiver<(String, bool)> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut slot = shared.activity.lock();
     if let Some(mut old) = slot.take() {
-        shared.charge_move_budget(old.started.elapsed());
+        if old.is_movement {
+            shared.charge_move_budget(old.started.elapsed());
+        }
         if let Some(done) = old.done.take() {
             let _ = done.send(("replaced by a new action".to_string(), true));
         }
     }
-    *slot = Some(ActivityRun { kind, started: Instant::now(), done: Some(tx) });
+    *slot = Some(ActivityRun { kind, started: Instant::now(), done: Some(tx), is_movement });
     rx
+}
+
+/// Cancel any in-flight block-mining action. Mirrors how `Client::start_mining`
+/// fires `StartMiningBlockEvent`, but sends `StopMiningBlockEvent` so azalea
+/// aborts the dig, removes the `Mining` component and resets progress. Guarded on
+/// `is_mining()`: the event handler expects `MineBlockPos` to be set, which only
+/// holds while the `Mining` component exists. Tick context only (touches the ECS).
+fn stop_mining(bot: &Client) {
+    if bot.is_mining() {
+        bot.ecs.write().write_message(StopMiningBlockEvent { entity: bot.entity });
+    }
 }
 
 /// Used by reflexes: abort the current activity with a reason.
 pub fn abort(shared: &Shared, bot: &Client, reason: &str) {
     let mut slot = shared.activity.lock();
     if let Some(mut old) = slot.take() {
-        shared.charge_move_budget(old.started.elapsed());
+        if old.is_movement {
+            shared.charge_move_budget(old.started.elapsed());
+        }
         bot.stop_pathfinding();
+        // If we're preempting a Mine mid-dig, cancel the in-flight mining too —
+        // otherwise the abandoned block keeps breaking server-side after this
+        // activity's result has already gone back to the model. No-op unless a
+        // dig is actually in flight (guarded inside `stop_mining`).
+        stop_mining(bot);
         if let Some(done) = old.done.take() {
             let _ = done.send((reason.to_string(), true));
         }
         shared.send(GameEvent::Reflex { name: "activity_aborted", detail: reason.to_string() });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{inv_gain, is_adjacent};
+    use azalea::BlockPos;
+
+    fn s(pairs: &[(&str, i32)]) -> Vec<(String, i32)> {
+        pairs.iter().map(|(k, n)| (k.to_string(), *n)).collect()
+    }
+
+    #[test]
+    fn inv_gain_reports_only_increases_as_count_kind() {
+        // A BlazeRod appeared and Cobblestone rose; RottenFlesh (unchanged) and a
+        // dropped/decreased stack are not reported.
+        let before = s(&[("Cobblestone", 3), ("RottenFlesh", 2), ("Bread", 5)]);
+        let after = s(&[("Cobblestone", 4), ("RottenFlesh", 2), ("Bread", 4), ("BlazeRod", 1)]);
+        let gains = inv_gain(&before, &after);
+        assert_eq!(gains, vec!["1 Cobblestone".to_string(), "1 BlazeRod".to_string()]);
+    }
+
+    #[test]
+    fn inv_gain_empty_when_nothing_collected() {
+        let before = s(&[("Bone", 1)]);
+        let after = s(&[("Bone", 1)]);
+        assert!(inv_gain(&before, &after).is_empty());
+    }
+
+    #[test]
+    fn adjacency_is_single_face_sharing() {
+        let t = BlockPos::new(10, 64, -3);
+        // The six face neighbors are adjacent…
+        for (dx, dy, dz) in [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)] {
+            assert!(is_adjacent(BlockPos::new(t.x + dx, t.y + dy, t.z + dz), t));
+        }
+        // …the block itself and diagonals are not.
+        assert!(!is_adjacent(t, t));
+        assert!(!is_adjacent(BlockPos::new(t.x + 1, t.y + 1, t.z), t));
+        assert!(!is_adjacent(BlockPos::new(t.x + 2, t.y, t.z), t));
     }
 }

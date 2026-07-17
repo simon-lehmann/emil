@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use azalea::Vec3;
 use azalea::ecs::entity::Entity;
+use azalea::registry::builtin::{EntityKind, ItemKind};
+use azalea::{BlockPos, Vec3};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 
@@ -60,6 +61,12 @@ pub struct Shared {
     /// Our own vanilla death message, stashed by the chat handler so the tick
     /// thread can attach it as the cause when it sees us die.
     pub death_cause: Arc<Mutex<Option<String>>>,
+    /// Set by the client event handler when azalea fires `Event::Death` — the
+    /// authoritative death signal. The old health≤0 snapshot edge loses the race
+    /// against azalea's AutoRespawnPlugin (which respawns before the 20 Hz tick
+    /// ever observes health≤0), so the tick thread consumes this flag instead of
+    /// edge-detecting `dead`. The handler only touches this atomic, never the ECS.
+    pub death_signal: Arc<AtomicBool>,
     /// Distance-scaled `goto` timeout ceiling, in seconds (EMIL_GOTO_TIMEOUT_CAP_S).
     /// Set once at startup; 0 until then.
     pub goto_cap_s: Arc<AtomicU64>,
@@ -69,6 +76,18 @@ pub struct Shared {
     /// walking so chat replies don't lag behind minutes of pathfinding.
     pub move_budget_total_ms: Arc<AtomicU64>,
     pub move_budget_remaining_ms: Arc<AtomicU64>,
+    /// Throttle for the `nearby_blocks` world sweep — a block scan is far more
+    /// expensive than the entity/inventory reads `build_snapshot` otherwise
+    /// does, so it runs at most a few times a second and the last result is
+    /// cached and reused between scans.
+    pub nearby_cache: Arc<Mutex<Vec<String>>>,
+    pub nearby_scan_at: Arc<Mutex<Option<Instant>>>,
+    /// Finished-smelt hint surfaced in the observation's `furnace_ready`. Set on
+    /// the tick thread by the `craft` furnace path whenever it reads a non-empty
+    /// furnace result slot, cleared once collected. azalea doesn't sync furnace
+    /// contents until the container is opened, so this only refreshes when the
+    /// bot actually opens a furnace during a craft (documented limitation).
+    pub furnace_ready: Arc<Mutex<Option<String>>>,
 }
 
 /// Cheap copy of everything the brain/skills need to know about the world.
@@ -84,6 +103,18 @@ pub struct Snapshot {
     pub inventory: Vec<(String, i32)>,
     pub players: Vec<PlayerSnap>,
     pub monsters: Vec<MonsterSnap>,
+    /// Notable blocks near the bot (ores, logs, water/lava, functional blocks):
+    /// PascalCase kind + compass dir + rounded distance, nearest-first, cap 6.
+    /// Recomputed on a throttle (see `Shared::nearby_scan_at`), not every tick.
+    pub nearby_blocks: Vec<String>,
+    /// Worn armor as `[head, chest, legs, feet]`, `"-"` for an empty slot.
+    /// Rebuilt every tick from the player menu's armor slots. Feeds `equip`.
+    pub armor: Vec<String>,
+    /// Finished furnace output the model can collect, e.g. `"IronIngot x5"`.
+    /// Present only when a `craft` furnace interaction last read a non-empty
+    /// furnace result slot; `None` otherwise (azalea doesn't sync furnace
+    /// contents passively, so this can't come from a plain block sweep).
+    pub furnace_ready: Option<String>,
     /// Whether we are currently dead (health ≤ 0 / azalea's `Dead` marker).
     pub dead: bool,
 }
@@ -100,6 +131,9 @@ pub struct PlayerSnap {
 #[derive(Debug, Clone)]
 pub struct MonsterSnap {
     pub entity: Entity,
+    /// Registry kind of the mob (e.g. `Blaze`, `Zombie`) — feeds `hunt_mob`'s
+    /// nearest-of-kind target selection and its result/error messages.
+    pub kind: EntityKind,
     pub pos: Vec3,
     pub dist: f64,
 }
@@ -111,6 +145,91 @@ pub struct ActivityRun {
     pub kind: Activity,
     pub started: Instant,
     pub done: Option<oneshot::Sender<(String, bool)>>,
+    /// True for activities that pathfind (charged against and gated by the
+    /// per-turn movement budget). False for pure body actions (eat/craft/equip)
+    /// installed via `install_action` — they skip the budget gate and aren't
+    /// charged, since their global governor is the per-turn tool-round cap.
+    pub is_movement: bool,
+}
+
+/// Sub-state for the `Mine` activity's per-block walk→dig loop.
+#[derive(Clone, Copy, PartialEq)]
+pub enum MinePhase {
+    /// Kind mode: resolve the target block positions (exact mode skips straight
+    /// to `Reach` with a single preset target).
+    Plan,
+    /// Pathfinding to reach the current target block.
+    Reach,
+    /// Standing in reach, breaking the current target block.
+    Dig,
+}
+
+/// Sub-state for the `Eat` activity (hold-slot → start-use → chew animation).
+#[derive(Clone, Copy, PartialEq)]
+pub enum EatPhase {
+    /// Resolve the food, select its hotbar slot.
+    Select,
+    /// Slot is now held; fire the use action.
+    Use,
+    /// Chewing through the ~1.8s vanilla eat animation.
+    Chew,
+}
+
+/// Where a recipe is made. `Inventory2x2` uses the always-open player crafting
+/// grid (no station, no packet); the others need a block within reach.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Station {
+    /// 2×2 grid in the player's own inventory (planks, sticks, table, torch).
+    Inventory2x2,
+    /// 3×3 grid — needs a `CraftingTable` in reach.
+    Table3x3,
+    /// Smelting — needs a `Furnace` in reach.
+    Furnace,
+}
+
+/// Sub-state for the `Craft` activity. Grid recipes flow
+/// Plan→(Open)→Fill→Await→Close; smelt recipes flow Plan→Open→Smelt→Close.
+#[derive(Clone, Copy, PartialEq)]
+pub enum CraftPhase {
+    /// Look the recipe up, validate ingredients + station reachability.
+    Plan,
+    /// Interacting with a table/furnace block, waiting for its menu to open.
+    Open,
+    /// Placing this batch's ingredients into the grid cells.
+    Fill,
+    /// Waiting for the server to populate the result slot, then taking it.
+    Await,
+    /// Furnace: collect finished output and/or load ingredient + fuel.
+    Smelt,
+    /// Close the station container (table/furnace only).
+    Close,
+}
+
+/// Sub-state for the `PlaceBlock` activity. Targeted placement flows
+/// Plan→Look→Place→Verify; pillar-up runs entirely in the `Pillar` phase,
+/// one jump-and-place per layer.
+#[derive(Clone, Copy, PartialEq)]
+pub enum PlacePhase {
+    /// Validate (item held, target empty, a face to place against, in reach).
+    Plan,
+    /// Look at the target and wait for the crosshair hit-result to settle on
+    /// the face we're clicking (raycast miss ⇒ no line of sight).
+    Look,
+    /// Fire the plain `start_use_item` place, then let it settle.
+    Place,
+    /// Re-read the target block: non-air ⇒ placed, still air ⇒ didn't register.
+    Verify,
+    /// Pillar-up: jump and place under the feet, repeated per layer.
+    Pillar,
+}
+
+/// Sub-state for the `Equip` activity.
+#[derive(Clone, Copy, PartialEq)]
+pub enum EquipPhase {
+    /// Resolve the item/slot and fire the swap click(s).
+    Act,
+    /// Let the swap settle a couple of ticks, then report.
+    Settle,
 }
 
 pub enum Activity {
@@ -120,12 +239,157 @@ pub enum Activity {
         last_goto: Option<Instant>,
         swings: u32,
     },
+    /// Fight the nearest mob of `kind`: chase and melee it until it dies,
+    /// escapes, or we're endangered. Mirrors `Hunt`'s chase/attack loop but
+    /// tracks a mob `Entity` (mobs have no death-message signal), detects the
+    /// kill when the target leaves the monster snapshot from melee range, and
+    /// reports drops by an inventory diff (like `mine_block`).
+    HuntMob {
+        /// The specific mob entity we locked onto (nearest of the kind at start).
+        target: Entity,
+        /// PascalCase kind name for the result/error messages.
+        kind_display: String,
+        /// Last time the target was seen in the snapshot (escape timeout).
+        last_seen: Instant,
+        /// Last time we (re-)pathed toward the moving target.
+        last_goto: Option<Instant>,
+        /// Melee swings that landed on cooldown (for parity with `Hunt`).
+        swings: u32,
+        /// Last observed distance to the target — a kill is inferred when the
+        /// target vanishes from the snapshot while it was in melee range.
+        last_dist: f64,
+        /// Inventory snapshot at the start, for the drop diff on a kill.
+        inv_before: Option<Vec<(String, i32)>>,
+        /// Set when the kill is detected; the report waits a beat so freshly
+        /// dropped items auto-collect before the diff is taken.
+        kill_at: Option<Instant>,
+    },
     Goto {
         pos: Vec3,
         radius: f64,
         /// Whether we've told the pathfinder yet (set on first step).
         started_nav: bool,
         timeout_s: u64,
+        /// May the pathfinder break blocks in the way (`allow_break` arg →
+        /// `PathfinderOpts::allow_mining`). azalea's default is `true`, so the
+        /// tool already digs; `false` lets the model opt out (don't tunnel
+        /// through a player's build). Absent in old traces ⇒ defaults to `true`.
+        allow_break: bool,
+        /// True once the pathfinder reported a *partial* path this run
+        /// (`ExecutingPath.is_path_partial`) — the signal that it gave up before
+        /// the goal. Sampled each tick while executing (the component is removed
+        /// once the path ends), then used to classify the failure reason.
+        saw_partial: bool,
+    },
+    /// Mine a single block by coord (`exact`) or up to `wanted` of a kind within
+    /// `radius`. Walks to each block, auto-picks the best hotbar tool, breaks it,
+    /// and reports the drops collected (inventory diff).
+    Mine {
+        /// PascalCase kind for messages — given up front (count mode) or filled
+        /// in from the block that was actually read (exact mode).
+        kind_display: String,
+        /// True = exact single-block mode; false = kind/count sweep mode.
+        exact: bool,
+        /// Remaining blocks to break (front = current target).
+        targets: Vec<BlockPos>,
+        /// How many blocks were requested (1 in exact mode).
+        wanted: usize,
+        /// How many blocks have actually been broken so far.
+        mined: usize,
+        /// Search radius (kind mode), for the "none left" message.
+        radius: i32,
+        /// Total inventory item count at the start, for the drop diff.
+        got_before: Option<i32>,
+        phase: MinePhase,
+        /// Whether the pathfinder has been told about the current target.
+        started_nav: bool,
+        /// When the current phase began (per-target reach/dig timeout).
+        phase_start: Instant,
+        /// Remaining movement budget (ms) snapshotted at install, so the run can
+        /// stop mid-sweep with a partial-ok when it has walked past the budget.
+        budget_ms: u64,
+    },
+    /// Eat a food item from the hotbar (named, or best-nutrition auto-pick),
+    /// holding through the vanilla eat animation, then report the new hunger.
+    Eat {
+        /// Folded (snake_case) requested food, or None to auto-pick the best.
+        want: Option<String>,
+        /// PascalCase name of the food actually eaten, for the message.
+        display: String,
+        phase: EatPhase,
+        hunger_before: u32,
+        /// When `start_use_item` was fired, for the chew-animation timer.
+        use_at: Option<Instant>,
+    },
+    /// Make `wanted` of an item on the grid (2×2 / 3×3) or in a furnace. The
+    /// recipe (pattern, yield, station) is re-looked-up from `output` each step
+    /// via `skills::recipe_for`, so the enum only carries runtime state.
+    Craft {
+        /// Recipe output item (the table key).
+        output: ItemKind,
+        /// PascalCase output name for messages.
+        output_display: String,
+        /// Requested output count.
+        wanted: u32,
+        /// Which station this recipe uses.
+        station: Station,
+        /// The station block (3×3 / furnace), located at Plan; None for 2×2.
+        station_pos: Option<BlockPos>,
+        /// Output item count in the inventory when the craft began (for the diff).
+        made_before: Option<u32>,
+        /// Furnace collect message half, carried into the final report.
+        collected_msg: Option<String>,
+        phase: CraftPhase,
+        /// Whether we've fired the block-interact to open the station yet.
+        opened: bool,
+        /// When the current phase began (open/await timeouts).
+        phase_start: Instant,
+        /// Fill cursor: the pattern cell currently being loaded. Grid fills are
+        /// paced a few clicks per tick (a count=64 craft is hundreds of clicks),
+        /// so the cursor persists across ticks instead of blocking one tick.
+        fill_i: usize,
+        /// Fill cursor: batches already placed into the current cell.
+        fill_b: u32,
+    },
+    /// Equip an item to its natural slot (hold / offhand / armor), or with no
+    /// item auto-equip the best armor. Drives inventory clicks on the tick thread.
+    Equip {
+        /// Folded (snake_case) requested item, or None to auto-equip best armor.
+        want: Option<String>,
+        /// PascalCase requested name, for error messages.
+        display: String,
+        /// Message computed at Act time, reported after the settle wait.
+        result: Option<(String, bool)>,
+        phase: EquipPhase,
+        phase_start: Instant,
+    },
+    /// Place a block from the hotbar at coordinates (targeted), or pillar
+    /// straight up under the feet. Both modes hold the item first (hotbar-only;
+    /// `equip` is the backpack→hotbar mover) and run on the tick thread.
+    PlaceBlock {
+        /// The hotbar item to place, resolved from the model-facing name.
+        item: ItemKind,
+        /// PascalCase display name for messages.
+        display: String,
+        /// True = pillar-up mode; false = targeted placement.
+        pillar: bool,
+        /// Targeted: the empty cell the new block should occupy. (Unused in
+        /// pillar mode, but kept concrete so the enum carries no Option noise.)
+        target: BlockPos,
+        /// Targeted: the solid neighbor whose face we click, resolved at Plan.
+        against: Option<BlockPos>,
+        /// Pillar: requested layers (1..=4); targeted leaves this 1.
+        wanted: u32,
+        /// How many layers have actually been placed (pillar) / 1 on a targeted
+        /// success — drives the partial "out of {item}" report.
+        placed: u32,
+        /// Pillar: the foot block we place under next; rises one block per layer.
+        base_foot: Option<BlockPos>,
+        phase: PlacePhase,
+        phase_start: Instant,
+        /// Whether the look/use/interact packet for the current sub-step has been
+        /// fired yet (each sub-step is fire-once then wait-and-check).
+        acted: bool,
     },
 }
 
@@ -173,6 +437,12 @@ impl Shared {
 
     pub fn move_budget_exhausted(&self) -> bool {
         self.move_budget_remaining_ms.load(Ordering::Relaxed) == 0
+    }
+
+    /// Remaining movement budget in milliseconds — snapshotted into a mine sweep
+    /// so it can stop mid-run once it has walked past the turn's allowance.
+    pub fn move_budget_remaining(&self) -> u64 {
+        self.move_budget_remaining_ms.load(Ordering::Relaxed)
     }
 
     /// Record a death and return whether `victim` is among the deaths we just

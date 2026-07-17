@@ -11,20 +11,25 @@ use crate::types::{GameEvent, Shared};
 pub fn tick(bot: &Client, shared: &Shared) {
     let snap = shared.snapshot.lock().clone();
 
-    // Death/respawn detection → wake the brain. Edge-detected off the snapshot
-    // on the tick thread (auto-respawn is azalea's AutoRespawnPlugin, so there
-    // is nothing to trigger here — just report the transitions).
+    // Death/respawn detection → wake the brain. Death is driven by azalea's
+    // actual `Event::Death` (raised as `death_signal` by the client handler):
+    // the old health≤0 snapshot edge lost the race against AutoRespawnPlugin,
+    // which respawns before the 20 Hz tick ever sees health≤0, so real deaths
+    // never reached the brain. Respawn is still edge-detected off the snapshot —
+    // once the death has been reported, health/position recovering is the
+    // reliable confirmation that AutoRespawnPlugin has put us back in the world.
     {
         use std::sync::atomic::Ordering;
+        let died = shared.death_signal.swap(false, Ordering::Relaxed);
         let was_dead = shared.was_dead.load(Ordering::Relaxed);
-        if snap.dead && !was_dead {
+        if died && !was_dead {
             shared.was_dead.store(true, Ordering::Relaxed);
             let cause = shared.death_cause.lock().take();
             shared.send(GameEvent::Died { cause, pos: snap.pos });
             // Resolve any in-flight goto/hunt now so the model reacts to the
             // death this turn instead of waiting out the activity's timeout.
             activity::abort(shared, bot, "you died");
-        } else if !snap.dead && was_dead {
+        } else if was_dead && !snap.dead {
             shared.was_dead.store(false, Ordering::Relaxed);
             shared.send(GameEvent::Respawned { pos: snap.pos });
         }

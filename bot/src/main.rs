@@ -9,11 +9,12 @@ mod skills;
 mod types;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use azalea::prelude::*;
 use lc_agent::Agent;
-use lc_core::SamplingParams;
+use lc_core::{Memory, MemoryWriter, SamplingParams};
 use lc_provider::{FireworksModel, ProviderConfig};
 use tokio::sync::mpsc;
 
@@ -83,6 +84,20 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
                 }
             }
         }
+        azalea::Event::Death(payload) => {
+            // Authoritative death signal. The tick thread's old health≤0 edge
+            // loses the race against AutoRespawnPlugin, so raise a flag the tick
+            // thread consumes instead. Handler must not touch the ECS — it only
+            // sets the atomic (and, as a fallback cause, stashes the combat-kill
+            // message when the chat handler hasn't parsed one already).
+            if let Some(pkt) = payload {
+                let mut cause = state.shared.death_cause.lock();
+                if cause.is_none() {
+                    *cause = Some(pkt.message.to_string());
+                }
+            }
+            state.shared.death_signal.store(true, Ordering::SeqCst);
+        }
         azalea::Event::Tick => {
             // Handlers are spawned per event — skip a tick rather than let
             // two tick bodies overlap.
@@ -136,16 +151,29 @@ fn start_brain(bot: Client, shared: Shared) {
     let session_path = PathBuf::from(&cfg.session_dir).join(format!("{}.jsonl", cfg.mc_username));
     tracing::info!("session: {}", session_path.display());
 
+    // Memory: a read-only combined recall over the curated knowledge corpus and
+    // the NPC's own diary, plus the diary's write side wired into the `remember`
+    // tool (one diary file per NPC username). Both stores are cheap Clone handles.
+    let knowledge = lc_rag::KnowledgeStore::open(&cfg.knowledge_dir, cfg.memory_top_k, cfg.memory_recall_budget);
+    let diary = lc_rag::DiaryStore::open(
+        PathBuf::from(&cfg.diary_dir).join(format!("{}.jsonl", cfg.mc_username)),
+        cfg.memory_top_k,
+        cfg.memory_recall_budget,
+    );
+    tracing::info!("knowledge: {} · diary: {}/{}.jsonl", cfg.knowledge_dir, cfg.diary_dir, cfg.mc_username);
+    let memory: Box<dyn Memory> = Box::new(lc_rag::CombinedMemory::new(knowledge, diary.clone()));
+    let writer: Arc<dyn MemoryWriter> = Arc::new(diary.clone());
+
     let mut agent = Agent::new(
         model,
         Box::new(brain::HorizonCompressor),
-        Box::new(lc_rag::NoopMemory),
-        skills::all(&cx),
+        memory,
+        skills::all(&cx, writer),
         Box::new(brain::AllowAll),
         system,
         Some(session_path),
     );
-    agent.set_max_rounds(Some(10));
+    agent.set_max_rounds(Some(cfg.turn_round_cap));
     agent.set_params(SamplingParams { temperature: 0.7, max_tokens: 512, stop: None, seed: None });
     agent.set_cache_key(Some(format!("emil-{}", cfg.mc_username)));
     agent.set_context_window(Some(cfg.llm_context_window));

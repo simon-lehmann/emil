@@ -4,6 +4,7 @@ node_modules/
 data/episodes/
 data/datasets/
 data/sessions/
+data/diary/
 server/data/
 .env
 *.log

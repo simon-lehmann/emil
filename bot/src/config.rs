@@ -13,7 +13,9 @@ pub struct Config {
     pub llm_model: String,
     pub llm_api_key: String,
     /// Model context window (tokens) — the agent's window backstop compacts
-    /// history to stay under it.
+    /// history to stay under it. Must be the serve's max_model_len MINUS
+    /// generation headroom: the compressor targets this figure for the
+    /// prompt alone, and the serve rejects prompt+output over max_model_len.
     pub llm_context_window: u32,
     /// Append-only training-data log, one file per session.
     pub episode_dir: String,
@@ -24,6 +26,18 @@ pub struct Config {
     /// Per-turn movement-time budget, in seconds — total wall-clock a single
     /// brain turn may spend pathfinding before movement tools fail fast.
     pub turn_move_budget_s: u64,
+    /// Per-turn tool-round cap — after this many model rounds the turn ends
+    /// gracefully (pending chat still goes out). Bounds turn latency, since a
+    /// tool round costs ~20s of inference on the 9B.
+    pub turn_round_cap: usize,
+    /// Curated knowledge corpus directory (how-to notes recalled into context).
+    pub knowledge_dir: String,
+    /// Diary directory — the NPC's self-authored memories (one file per NPC).
+    pub diary_dir: String,
+    /// Top-K snippets each memory store returns per recall.
+    pub memory_top_k: usize,
+    /// Token budget for a single memory recall (split across the stores).
+    pub memory_recall_budget: usize,
 }
 
 impl Config {
@@ -36,11 +50,19 @@ impl Config {
             llm_base_url: env_or("LLM_BASE_URL", "http://127.0.0.1:8000/v1"),
             llm_model: env_or("LLM_MODEL", "ornith-9b"),
             llm_api_key: env_or("LLM_API_KEY", "none"),
-            llm_context_window: env_or("LLM_CONTEXT_WINDOW", "32768").parse().unwrap_or(32768),
+            // serve max_model_len is 16384; leave room for 512 output tokens AND the
+            // compressor's ~15% char-based token-estimate error (proven live 2026-07-17:
+            // estimate 13.9k = real 15.9k). 12288 estimated ≈ 14.1k real ≤ 15.8k budget.
+            llm_context_window: env_or("LLM_CONTEXT_WINDOW", "12288").parse().unwrap_or(12288),
             episode_dir: env_or("EPISODE_DIR", "../data/episodes"),
             session_dir: env_or("SESSION_DIR", "../data/sessions"),
             goto_timeout_cap_s: env_or("EMIL_GOTO_TIMEOUT_CAP_S", "120").parse().unwrap_or(120),
             turn_move_budget_s: env_or("EMIL_TURN_MOVE_BUDGET_S", "90").parse().unwrap_or(90),
+            turn_round_cap: env_or("EMIL_TURN_ROUND_CAP", "6").parse().unwrap_or(6),
+            knowledge_dir: env_or("EMIL_KNOWLEDGE_DIR", "../data/datasets/knowledge"),
+            diary_dir: env_or("EMIL_DIARY_DIR", "../data/diary"),
+            memory_top_k: env_or("EMIL_MEMORY_TOP_K", "5").parse().unwrap_or(5),
+            memory_recall_budget: env_or("EMIL_MEMORY_RECALL_BUDGET", "2000").parse().unwrap_or(2000),
         }
     }
 }
