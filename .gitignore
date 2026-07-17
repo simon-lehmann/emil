@@ -3,6 +3,7 @@ target/
 node_modules/
 data/episodes/
 data/datasets/
+data/sessions/
 server/data/
 .env
 *.log
