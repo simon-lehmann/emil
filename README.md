@@ -1,4 +1,4 @@
-# craftnpc
+# emil
 
 AI research project: a **local model** playing Minecraft as a player-like NPC on
 Simon's server. Body written in Rust (azalea); brain is any OpenAI-compatible

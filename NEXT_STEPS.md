@@ -1,4 +1,4 @@
-# craftnpc — next steps
+# emil — next steps
 
 North star: a **fully autonomous AI agent living in the Minecraft world** —
 interacts with people, has its own goals and memories, lives its life on the
