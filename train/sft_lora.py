@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""
+sft_lora.py — PEFT LoRA SFT of Ornith-1.0-9B for the emil NPC, DGX-Spark-correct.
+
+This runs INSIDE the training container (see sft_lora.sh); it is never launched on the
+host directly. It does plain bf16 LoRA (NOT QLoRA/4-bit): bitsandbytes is not a reliable
+arm64/sm_121 target on this box, and a 9B in bf16 (~18 GB weights) fits the unified pool
+with room to spare, so 4-bit would only add fragility for no memory win.
+
+Chat rendering: examples are served-format {"messages":[...]} with tool_calls on the
+assistant turns and `tool`-role results. We render each to a training string via the
+tokenizer's chat template.
+  FORMAT-VERIFY: whether the Ornith (qwen3-derived) tokenizer chat template renders our
+  flat {"id","name","arguments":<dict>} tool_calls + `tool` role the way vLLM serves them
+  is the one thing only a live serve can confirm. If the template rejects the flat shape
+  or expects arguments as a JSON string nested under "function", convert in
+  `messages_to_text` (helper stub below) BEFORE training — otherwise the model learns a
+  tool-call surface that does not match serve/ornith.sh (qwen3_xml parser) and eval will
+  regress. Verify by diffing one rendered training string against a real
+  data/sessions/*.jsonl exchange re-tokenized through the same template.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", default="deepreinforce-ai/Ornith-1.0-9B",
+                    help="base model (matches serve/ornith.sh)")
+    ap.add_argument("--train-file", required=True)
+    ap.add_argument("--val-file", default=None)
+    ap.add_argument("--run-name", required=True,
+                    help="run id; checkpoints go to train/checkpoints/<run-name>/")
+    ap.add_argument("--output-dir", required=True,
+                    help="checkpoint dir (train/checkpoints/<run> inside the container)")
+    ap.add_argument("--adapter-export-dir", required=True,
+                    help="final adapter dir on the HF cache volume, named for vLLM "
+                         "--enable-lora hot-swap (see serve/ornith.sh)")
+    # LoRA — rank capped at 32 because serve/ornith.sh runs vLLM with --max-lora-rank 32.
+    # A rank above that would train fine but FAIL TO LOAD at serve time.
+    ap.add_argument("--lora-r", type=int, default=16)
+    ap.add_argument("--lora-alpha", type=int, default=32)
+    ap.add_argument("--lora-dropout", type=float, default=0.05)
+    # Conservative unified-memory settings (see WHY comments in main()).
+    ap.add_argument("--epochs", type=float, default=3.0)
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--max-seq-len", type=int, default=4096)
+    ap.add_argument("--batch-size", type=int, default=1)
+    ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--warmup-ratio", type=float, default=0.03)
+    ap.add_argument("--save-steps", type=int, default=50)
+    ap.add_argument("--seed", type=int, default=42)
+    return ap.parse_args()
+
+
+# LoRA target modules are DISCOVERED AT RUNTIME, not hardcoded — see resolve_lora_targets().
+#
+# WHY (critical): Ornith-1.0-9B is Qwen3_5ForConditionalGeneration (model_type qwen3_5) — a
+# HYBRID text backbone. Per its config.json text_config.layer_types, only 8 of 32 decoder
+# layers are `full_attention` (with q/k/v/o_proj); the other 24 are `linear_attention`
+# layers whose mixer is a gated-delta / linear-attention block with a DIFFERENT projection
+# set (e.g. in_proj_*/out_proj/conv — names vary by transformers version, hence discovery).
+# The old hardcoded ["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj"]
+# list SILENTLY skipped every linear-attention mixer: those 24 layers got LoRA on their MLP
+# only, never on their token-mixing projections. Discovery walks the real module tree on the
+# meta device and adapts to whatever this exact build names them.
+#
+# Manual override: set LORA_TARGET_REGEX to a Python regex; modules whose fully-qualified
+# name re.fullmatch()es it (restricted to the text backbone) become the targets instead.
+LORA_TARGET_REGEX_ENV = "LORA_TARGET_REGEX"
+
+# Minimum fraction of text-backbone decoder layers that must receive at least one LoRA
+# target before we allow training. A degenerate resolution (bad regex, arch surprise) that
+# covers fewer layers than this hard-aborts rather than silently under-adapting the model.
+MIN_LAYER_COVERAGE = 0.5
+
+
+def messages_to_text(tokenizer, messages: list) -> str:
+    """Render served-format messages to a single training string via the chat template.
+
+    Kept as a seam so the FORMAT-VERIFY reconciliation (flat vs nested tool_calls,
+    arguments dict vs JSON string) lives in exactly one place. Today we pass messages
+    through unchanged; if the template needs the nested OpenAI shape, transform here.
+    """
+    # If a live serve confirms the template wants nested function-call objects, uncomment
+    # and adapt:
+    #   messages = _to_openai_toolcalls(messages)
+    return tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=False,
+    )
+
+
+def _to_openai_toolcalls(messages: list) -> list:
+    """FORMAT-VERIFY seam: convert flat {id,name,arguments-dict} -> nested OpenAI shape
+    {id,type:function,function:{name,arguments:<json string>}}. Not applied by default."""
+    out = []
+    for m in messages:
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            m = dict(m)
+            m["tool_calls"] = [
+                {"id": tc["id"], "type": "function",
+                 "function": {"name": tc["name"],
+                              "arguments": json.dumps(tc["arguments"])}}
+                for tc in m["tool_calls"]
+            ]
+        out.append(m)
+    return out
+
+
+def resolve_model_class(config, transformers_mod):
+    """Resolve the concrete model class to load, from config.architectures.
+
+    WHY (critical): AutoModelForCausalLM is the WRONG Auto class for this arch. Ornith's
+    config.architectures is ["Qwen3_5ForConditionalGeneration"] — a *ForConditionalGeneration
+    multimodal (vision+text) class. AutoModelForCausalLM maps to a text-only causal head and
+    would either fail to build this arch or silently drop the multimodal wrapper. We instead
+    resolve the exact class the config names (getattr on transformers), falling back to the
+    image-text-to-text / base Auto classes if this transformers build doesn't expose it by
+    name. We still train TEXT-ONLY (vision tower frozen + excluded from LoRA); loading the
+    full class just keeps the module tree faithful so discovery + weights line up.
+
+    Returns (model_cls, resolved_name).
+    """
+    archs = list(getattr(config, "architectures", None) or [])
+    for name in archs:
+        cls = getattr(transformers_mod, name, None)
+        if cls is not None:
+            return cls, name
+    # Fallbacks, most-specific first, for a vision+text ("ForConditionalGeneration") arch.
+    for auto_name in ("AutoModelForImageTextToText", "AutoModelForVision2Seq", "AutoModel"):
+        auto = getattr(transformers_mod, auto_name, None)
+        if auto is not None:
+            print(f"WARN: config.architectures {archs} not found on transformers; "
+                  f"falling back to {auto_name}", file=sys.stderr)
+            return auto, auto_name
+    raise RuntimeError(
+        f"could not resolve a model class from architectures={archs!r} and no "
+        f"AutoModelForImageTextToText/Vision2Seq/AutoModel fallback is available")
+
+
+def _under_any(name: str, prefixes) -> bool:
+    """True if `name` is one of `prefixes` or nested beneath one (dotted path)."""
+    return any(name == p or name.startswith(p + ".") for p in prefixes)
+
+
+def resolve_lora_targets(args, config, transformers_mod, torch_mod):
+    """Discover LoRA target modules at runtime on the META device (no weights, no GPU).
+
+    Instantiates the model empty (init_empty_weights + from_config), walks named_modules(),
+    and selects nn.Linear LEAVES in the TEXT backbone — explicitly EXCLUDING the vision
+    tower (fix #2: text-only training) and the output head(s). Derives target-module
+    suffixes, logs the resolved list + per-layer coverage, and HARD-ABORTS if coverage is
+    degenerate (< MIN_LAYER_COVERAGE of decoder layers matched).
+
+    Returns a dict:
+        {"target_modules": <list[str]>,   # suffixes, or explicit full names if needed
+         "vision_prefixes": <list[str]>,  # module subtrees to freeze in main()
+         "resolved_class": <str>}
+    """
+    import re
+    import torch.nn as nn
+    try:
+        from accelerate import init_empty_weights
+    except ImportError as exc:  # accelerate is a trainer dep (installed by sft_lora.sh)
+        raise RuntimeError("accelerate is required for meta-device target discovery") from exc
+
+    model_cls, resolved_name = resolve_model_class(config, transformers_mod)
+    print(f"resolved model class: {resolved_name} (from config.architectures)")
+
+    with init_empty_weights():
+        try:
+            meta = model_cls.from_config(config, trust_remote_code=True)
+        except TypeError:
+            meta = model_cls.from_config(config)  # concrete classes take no trust_remote_code
+
+    # 1) Identify the vision-tower subtree(s) by module CLASS name — derived, not hardcoded
+    #    to "visual", so a rename in a future transformers build still gets caught.
+    vision_prefixes: list[str] = []
+    for name, mod in meta.named_modules():
+        cname = type(mod).__name__.lower()
+        if ("vision" in cname or "visual" in cname) and not _under_any(name, vision_prefixes):
+            vision_prefixes.append(name)
+
+    # 2) All nn.Linear leaves, partitioned into text-backbone vs vision vs head.
+    _HEAD_SUFFIXES = ("lm_head",)  # output projection(s): not a decoder-layer target
+    text_linears: list[str] = []
+    vision_linears: list[str] = []
+    for name, mod in meta.named_modules():
+        if not isinstance(mod, nn.Linear):
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        if _under_any(name, vision_prefixes):
+            vision_linears.append(name)
+        elif leaf in _HEAD_SUFFIXES:
+            continue  # skip output head(s)
+        else:
+            text_linears.append(name)
+
+    if not text_linears:
+        raise RuntimeError("target discovery found NO text-backbone nn.Linear modules — "
+                           "arch/mismatch; refusing to train")
+
+    # 3) Select targets: manual regex override, else every text-backbone Linear.
+    override = os.environ.get(LORA_TARGET_REGEX_ENV, "").strip()
+    if override:
+        pat = re.compile(override)
+        matched = [n for n in text_linears if pat.fullmatch(n)]
+        print(f"{LORA_TARGET_REGEX_ENV}={override!r} -> {len(matched)} text-backbone "
+              f"modules matched")
+        if not matched:
+            raise RuntimeError(f"{LORA_TARGET_REGEX_ENV} matched no text-backbone modules")
+    else:
+        matched = list(text_linears)
+
+    matched_suffixes = sorted({n.rsplit(".", 1)[-1] for n in matched})
+    vision_suffixes = {n.rsplit(".", 1)[-1] for n in vision_linears}
+
+    # If any target suffix ALSO appears in the vision tower, a bare suffix list would leak
+    # LoRA into the (frozen) vision tower via PEFT's suffix matching — so pass explicit
+    # full module names in that case. Otherwise the portable suffix list is safe.
+    suffix_collision = bool(set(matched_suffixes) & vision_suffixes)
+    if suffix_collision:
+        target_modules = sorted(matched)  # explicit full names -> exact PEFT match
+        print("NOTE: target/vision suffix collision -> using explicit full module names "
+              f"({sorted(set(matched_suffixes) & vision_suffixes)} shared) to keep the "
+              "vision tower LoRA-free")
+    else:
+        target_modules = matched_suffixes
+
+    # 4) Per-layer coverage over the text decoder stack.
+    layer_re = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+    all_layers, covered_layers = set(), set()
+    per_layer_suffix: dict[int, set] = {}
+    for n in text_linears:
+        m = layer_re.search(n)
+        if m:
+            all_layers.add(int(m.group(1)))
+    for n in matched:
+        m = layer_re.search(n)
+        if m:
+            li = int(m.group(1))
+            covered_layers.add(li)
+            per_layer_suffix.setdefault(li, set()).add(n.rsplit(".", 1)[-1])
+
+    total = len(all_layers)
+    coverage = (len(covered_layers) / total) if total else 0.0
+
+    # Suffix histogram: how many modules of each suffix matched (reveals the full-vs-linear
+    # attention split, e.g. q_proj x8 alongside in_proj_* x24).
+    hist: dict[str, int] = {}
+    for n in matched:
+        s = n.rsplit(".", 1)[-1]
+        hist[s] = hist.get(s, 0) + 1
+
+    print("=" * 70)
+    print("LoRA target discovery")
+    print("=" * 70)
+    print(f"  vision tower subtrees (frozen, LoRA-free): {vision_prefixes or '<none>'}")
+    print(f"  text-backbone Linear leaves: {len(text_linears)}  "
+          f"(matched {len(matched)})")
+    print(f"  target suffixes: {matched_suffixes}")
+    print(f"  suffix histogram: {dict(sorted(hist.items(), key=lambda kv: -kv[1]))}")
+    print(f"  decoder-layer coverage: {len(covered_layers)}/{total} "
+          f"= {coverage:.0%} (min {MIN_LAYER_COVERAGE:.0%})")
+    uncovered = sorted(all_layers - covered_layers)
+    if uncovered:
+        print(f"  UNCOVERED layers: {uncovered}")
+    print("=" * 70)
+
+    if total == 0 or coverage < MIN_LAYER_COVERAGE:
+        raise RuntimeError(
+            f"degenerate LoRA coverage: {len(covered_layers)}/{total} decoder layers "
+            f"({coverage:.0%}) < required {MIN_LAYER_COVERAGE:.0%}. Refusing to train — "
+            f"the resolved targets {target_modules} would leave most layers un-adapted. "
+            f"Check the arch / {LORA_TARGET_REGEX_ENV}.")
+
+    return {"target_modules": target_modules,
+            "vision_prefixes": vision_prefixes,
+            "resolved_class": resolved_name}
+
+
+def main() -> int:
+    args = parse_args()
+
+    # Imports deferred so `python3 -m py_compile` / --help work without the heavy stack.
+    import torch
+    import transformers
+    from datasets import load_dataset
+    from peft import LoraConfig, get_peft_model
+    from transformers import (AutoConfig, AutoTokenizer,
+                              DataCollatorForLanguageModeling, Trainer,
+                              TrainingArguments)
+
+    torch.manual_seed(args.seed)
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    # Resolve the arch from config (fix #2: AutoModelForCausalLM is wrong for this
+    # *ForConditionalGeneration multimodal class) and DISCOVER LoRA targets on the meta
+    # device (fix #1: the hardcoded q/k/v/o list skipped the 24 linear-attention layers)
+    # BEFORE we touch the GPU — a degenerate resolution hard-aborts here, cheaply.
+    config = AutoConfig.from_pretrained(args.model, trust_remote_code=True)
+    model_cls, resolved_name = resolve_model_class(config, transformers)
+    discovery = resolve_lora_targets(args, config, transformers, torch)
+    target_modules = discovery["target_modules"]
+    vision_prefixes = discovery["vision_prefixes"]
+
+    # bf16 on the unified pool. NO device_map="auto" sharding games — single GB10 GPU,
+    # load straight to cuda:0. bf16 is native on Blackwell; fp16 would need a grad scaler.
+    # Load the RESOLVED class (not AutoModelForCausalLM) so the vision+text module tree is
+    # faithful and the discovered target names line up with the real weights.
+    model = model_cls.from_pretrained(
+        args.model,
+        torch_dtype=torch.bfloat16,
+        trust_remote_code=True,
+    )
+    # Text-only training: freeze the vision tower explicitly. LoRA already freezes the base
+    # weights, and the vision subtree is excluded from target_modules, so it receives NO
+    # adapter and NO gradient — this makes the intent (and the frozen state) unambiguous and
+    # keeps the multimodal projector/vision params out of the optimizer entirely.
+    n_frozen = 0
+    for name, p in model.named_parameters():
+        if _under_any(name, vision_prefixes):
+            p.requires_grad_(False)
+            n_frozen += 1
+    print(f"vision tower frozen: {n_frozen} param tensors under {vision_prefixes or '<none>'}")
+
+    # WHY (dgx-spark runbook — unified memory): 128 GB is SHARED CPU+GPU with no separate
+    # VRAM, and the OOM-killer takes the whole box down on overshoot. Gradient
+    # checkpointing trades compute for a large activation-memory cut so we keep a wide
+    # headroom margin; use_cache must be off with checkpointing.
+    model.config.use_cache = False
+    model.gradient_checkpointing_enable()
+
+    lora_cfg = LoraConfig(
+        r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        lora_dropout=args.lora_dropout,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=target_modules,
+    )
+    model = get_peft_model(model, lora_cfg)
+    model.print_trainable_parameters()
+
+    data_files = {"train": args.train_file}
+    if args.val_file and os.path.exists(args.val_file):
+        data_files["validation"] = args.val_file
+    raw = load_dataset("json", data_files=data_files)
+
+    def tokenize_fn(batch: dict) -> dict:
+        texts = [messages_to_text(tokenizer, msgs) for msgs in batch["messages"]]
+        enc = tokenizer(texts, truncation=True, max_length=args.max_seq_len,
+                        padding=False)
+        return enc
+
+    tokenized = raw.map(tokenize_fn, batched=True,
+                        remove_columns=raw["train"].column_names)
+
+    # Full-sequence causal LM loss (labels == input_ids). Completion-only masking (train
+    # only on assistant/tool spans) is a quality TODO — needs template-offset bookkeeping;
+    # full-sequence loss is correct and safe for v1.
+    collator = DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False)
+
+    # WHY (dgx-spark runbook — bandwidth ceiling 273 GB/s): this is a single-user,
+    # small-batch box; throughput saturates fast. batch_size=1 + grad_accum keeps the
+    # activation/memory footprint low and effective batch reasonable; do not chase big
+    # per-device batches here.
+    targs = TrainingArguments(
+        output_dir=args.output_dir,
+        run_name=args.run_name,
+        num_train_epochs=args.epochs,
+        per_device_train_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.grad_accum,
+        learning_rate=args.lr,
+        warmup_ratio=args.warmup_ratio,
+        lr_scheduler_type="cosine",
+        bf16=True,
+        fp16=False,
+        gradient_checkpointing=True,
+        logging_steps=10,
+        save_steps=args.save_steps,
+        save_total_limit=3,
+        eval_strategy=("steps" if "validation" in tokenized else "no"),
+        eval_steps=args.save_steps,
+        report_to=[],
+        seed=args.seed,
+        optim="adamw_torch",
+    )
+
+    trainer = Trainer(
+        model=model,
+        args=targs,
+        train_dataset=tokenized["train"],
+        eval_dataset=tokenized.get("validation"),
+        data_collator=collator,
+    )
+    trainer.train()
+
+    # Save the LoRA adapter twice:
+    #  1) into the run checkpoint dir (audit / resume),
+    #  2) into the HF-cache export dir named for vLLM hot-swap. serve/ornith.sh mounts
+    #     ~/.cache/huggingface into the serving container and loads an adapter via
+    #     POST /v1/load_lora_adapter {"lora_name":"npc-v1","lora_path":"<export dir>"}.
+    trainer.save_model(args.output_dir)
+    os.makedirs(args.adapter_export_dir, exist_ok=True)
+    model.save_pretrained(args.adapter_export_dir)
+    tokenizer.save_pretrained(args.adapter_export_dir)
+    print(f"adapter exported for vLLM hot-swap -> {args.adapter_export_dir}")
+    print("load at serve time with:")
+    print("  curl -X POST http://127.0.0.1:8000/v1/load_lora_adapter "
+          "-H 'Content-Type: application/json' \\")
+    print(f"    -d '{{\"lora_name\":\"{args.run_name}\","
+          f"\"lora_path\":\"{args.adapter_export_dir}\"}}'")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

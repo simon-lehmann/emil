@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""
+build_dataset.py — assemble SFT training data for the emil NPC (Ornith-1.0-9B LoRA).
+
+Emits chat-format JSONL that matches the SERVED format exactly. The served format was
+derived from real logs, NOT invented:
+
+  * data/sessions/*.jsonl  — the raw OpenAI-compatible chat transcript the bot sends to
+    vLLM. Message shape observed there:
+        {"role":"system",   "content": "<system prompt>"}          (see note below)
+        {"role":"user",     "content": "<observation JSON string>"}
+        {"role":"assistant","content": "<reasoning/chat text>",
+                            "tool_calls":[{"id":..,"name":..,"arguments":{...}}]}
+        {"role":"tool",     "content":"<result string>", "tool_call_id": "<id>"}
+    NOTE: the session files start at the first `user` turn — they do NOT persist a
+    `system` message. The canonical system prompt lives in the episode `session` record
+    (`system_prompt`), which is what we splice back in here.
+
+  * data/episodes/ep-*.jsonl — the structured, SCORED per-turn log. Two layouts coexist:
+        (1) turn/action/result records:
+              {"kind":"session","system_prompt":..,"model":..,"npc":..}
+              {"kind":"turn","obs":"<json string>"}
+              {"kind":"action","name":..,"arguments":{...}}
+              {"kind":"result","name":..,"content":..,"is_error":bool}
+              {"kind":"event","event":"notice","detail":..}   (turn boundary noise)
+        (2) bundled `step` records (one obs+action+result each):
+              {"kind":"step","obs":..,"text":..,"action":{"name":..,"arguments":..},
+               "result":..,"is_error":bool}
+
+The tool_call wire shape is the one detail that can only be pinned against a live serve:
+the app LOGS a flat {"id","name","arguments":<dict>} object, but the OpenAI wire schema
+(and most trainer chat templates) NEST it as {"id","type":"function",
+"function":{"name","arguments":<JSON string>}}. We emit the flat logged shape because it
+round-trips the served logs; the trainer's `apply_chat_template` step is where this must
+be reconciled. Search this file for FORMAT-VERIFY for every such spot.
+
+SFT is a FILTER, not a reformat: from episodes we keep only turns whose actions actually
+succeeded and made progress. Three sources, one function each:
+  (a) build_from_episodes  — real episodes, filtered + scored
+  (b) build_from_scenarios — scenario bank -> system+obs user msg -> ideal tool calls
+  (c) build_from_replays   — corrected replays (STUB, see TODO)
+
+Refuses to emit anything if any assembled tool call fails validation against the frozen
+tool vocabulary in bot/TOOLS.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import sys
+from dataclasses import dataclass, field
+
+# --------------------------------------------------------------------------------------
+# Tool vocabulary — transcribed from bot/TOOLS.md (the FROZEN CONTRACT, "Total tools: 10").
+# We validate every emitted tool call against this: (1) name must be one of these 10,
+# (2) every argument key must be allowed for that tool, (3) all `required` keys present,
+# (4) cheap type/range checks that TOOLS.md states explicitly.
+# If bot/TOOLS.md changes, this table MUST be updated in lockstep — it is the gate that
+# stops a stale synthetic trace from poisoning the SFT set.
+# --------------------------------------------------------------------------------------
+TOOL_SCHEMAS: dict[str, dict] = {
+    # existing, unchanged
+    "chat":          {"required": ["message"], "optional": [],
+                      "types": {"message": str}},
+    "follow_player": {"required": ["name"], "optional": [],
+                      "types": {"name": str}},
+    "wait":          {"required": ["seconds"], "optional": [],
+                      "types": {"seconds": int}, "ranges": {"seconds": (1, 60)}},
+    "hunt_player":   {"required": ["name"], "optional": [],
+                      "types": {"name": str}},
+    # goto — extended: x/y/z required, allow_break optional
+    "goto":          {"required": ["x", "y", "z"], "optional": ["allow_break"],
+                      "types": {"x": int, "y": int, "z": int, "allow_break": bool}},
+    # mine_block — two mutually-exclusive modes (exact x/y/z OR kind+count)
+    "mine_block":    {"required": [], "optional": ["x", "y", "z", "kind", "count", "radius"],
+                      "types": {"x": int, "y": int, "z": int, "kind": str,
+                                "count": int, "radius": int},
+                      "ranges": {"count": (1, 16), "radius": (1, 32)}},
+    # place_block — item required; targeted (x/y/z) OR pillar (under_self,count)
+    "place_block":   {"required": ["item"],
+                      "optional": ["x", "y", "z", "under_self", "count"],
+                      "types": {"item": str, "x": int, "y": int, "z": int,
+                                "under_self": bool, "count": int},
+                      "ranges": {"count": (1, 4)}},
+    # craft — item required, count optional
+    "craft":         {"required": ["item"], "optional": ["count"],
+                      "types": {"item": str, "count": int},
+                      "ranges": {"count": (1, 64)}},
+    # equip — item optional (absent = auto best armor)
+    "equip":         {"required": [], "optional": ["item"],
+                      "types": {"item": str}},
+    # eat — item optional (absent = auto best food)
+    "eat":           {"required": [], "optional": ["item"],
+                      "types": {"item": str}},
+    # hunt_mob — TOOLS.md §7 amendment (implemented in batch 4)
+    "hunt_mob":      {"required": ["kind"], "optional": ["radius"],
+                      "types": {"kind": str, "radius": int},
+                      "ranges": {"radius": (1, 32)}},
+    # remember — TOOLS.md §7.2 amendment (implemented in batch 4)
+    "remember":      {"required": ["name", "body"], "optional": [],
+                      "types": {"name": str, "body": str}},
+}
+TOOL_NAMES = frozenset(TOOL_SCHEMAS)
+
+# Fallback system prompt: only used if no episode `session` record is found. The real
+# one is read from the episodes at runtime (get_system_prompt). Kept verbatim from a
+# real ep-*.jsonl `session` record so a fallback build is still served-faithful.
+FALLBACK_SYSTEM_PROMPT = (
+    "You are Emil, a player in a Minecraft survival world. You are not an assistant — "
+    "you live here. Survive, explore, gather, build, and be good company to the other "
+    "players."
+)
+
+
+class ValidationError(Exception):
+    """Raised when an assembled tool call violates the bot/TOOLS.md contract."""
+
+
+class ObsSchemaError(Exception):
+    """Raised when a scenario `situation` cannot be rendered into a served-faithful
+    observation — i.e. the rendered obs has a null/missing you.pos or you.health.
+
+    This is the observation-side sibling of the tool-name gate: a schema mismatch must
+    fail the build LOUDLY and refuse to emit, never silently ship an example whose
+    `you` block the model would never see in that shape at serve time."""
+
+
+# --------------------------------------------------------------------------------------
+# Validation
+# --------------------------------------------------------------------------------------
+def validate_tool_call(name: str, arguments: dict, where: str) -> None:
+    """Raise ValidationError if (name, arguments) is not a legal call per TOOL_SCHEMAS."""
+    if name not in TOOL_SCHEMAS:
+        raise ValidationError(f"{where}: unknown tool name {name!r} "
+                              f"(not in bot/TOOLS.md vocabulary)")
+    if not isinstance(arguments, dict):
+        raise ValidationError(f"{where}: tool {name!r} arguments must be an object, "
+                              f"got {type(arguments).__name__}")
+    schema = TOOL_SCHEMAS[name]
+    allowed = set(schema["required"]) | set(schema["optional"])
+    for key in arguments:
+        if key not in allowed:
+            raise ValidationError(f"{where}: tool {name!r} has unknown arg {key!r} "
+                                  f"(allowed: {sorted(allowed)})")
+    for key in schema["required"]:
+        if key not in arguments:
+            raise ValidationError(f"{where}: tool {name!r} missing required arg {key!r}")
+    for key, want in schema.get("types", {}).items():
+        if key in arguments and arguments[key] is not None:
+            val = arguments[key]
+            # bool is a subclass of int in Python; guard int fields against stray bools.
+            if want is int and isinstance(val, bool):
+                raise ValidationError(f"{where}: tool {name!r} arg {key!r} should be int, "
+                                      f"got bool")
+            if not isinstance(val, want):
+                raise ValidationError(f"{where}: tool {name!r} arg {key!r} should be "
+                                      f"{want.__name__}, got {type(val).__name__}")
+    for key, (lo, hi) in schema.get("ranges", {}).items():
+        if key in arguments and arguments[key] is not None:
+            v = arguments[key]
+            if isinstance(v, (int, float)) and not (lo <= v <= hi):
+                raise ValidationError(f"{where}: tool {name!r} arg {key!r}={v} out of "
+                                      f"range [{lo},{hi}]")
+
+
+# --------------------------------------------------------------------------------------
+# Example container
+# --------------------------------------------------------------------------------------
+@dataclass
+class Example:
+    ex_id: str            # split key: episode id or scenario id (all turns of one id
+                          # land in the same split, so val never leaks the train episode)
+    source: str           # "episodes" | "scenarios" | "replays"
+    messages: list        # served chat-format messages
+    score: float = 0.0    # progress score (episodes); 1.0 for curated sources
+
+
+def _normalize_args(name: str, arguments: dict) -> dict:
+    """Coerce whole-number floats to int for int-typed args. Real episodes log some
+    coordinates as floats (e.g. goto x=58.0); TOOLS.md types them as integer, so we
+    canonicalize to int rather than reject legitimate served data."""
+    if not isinstance(arguments, dict):
+        return arguments
+    types = TOOL_SCHEMAS.get(name, {}).get("types", {})
+    out = {}
+    for key, val in arguments.items():
+        if (types.get(key) is int and isinstance(val, float)
+                and not isinstance(val, bool) and val.is_integer()):
+            val = int(val)
+        out[key] = val
+    return out
+
+
+def _tool_call(name: str, arguments: dict, call_id: str) -> dict:
+    # FORMAT-VERIFY: flat {id,name,arguments-as-dict} — the shape the app LOGS. The
+    # OpenAI wire schema nests under "function" with arguments as a JSON *string*. Which
+    # one the trainer's chat template expects must be confirmed against a live serve /
+    # the Ornith tokenizer template; sft_lora.py is where the reconciliation happens.
+    return {"id": call_id, "name": name, "arguments": _normalize_args(name, arguments)}
+
+
+def _assistant_msg(text: str, tool_calls: list) -> dict:
+    msg = {"role": "assistant", "content": text or ""}
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+    return msg
+
+
+def _tool_msg(content: str, call_id: str) -> dict:
+    # FORMAT-VERIFY: tool result carried as {"role":"tool","content":..,"tool_call_id":..}
+    # exactly as seen in data/sessions/*.jsonl. Confirm the Ornith chat template renders
+    # the `tool` role + tool_call_id linkage the same way at serve time.
+    return {"role": "tool", "content": content, "tool_call_id": call_id}
+
+
+# --------------------------------------------------------------------------------------
+# System prompt sourcing
+# --------------------------------------------------------------------------------------
+def get_system_prompt(episodes_dir: str) -> str:
+    """Return the canonical system prompt from the first episode `session` record."""
+    for path in sorted(glob.glob(os.path.join(episodes_dir, "ep-*.jsonl"))):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    rec = json.loads(line)
+                    if rec.get("kind") == "session" and rec.get("system_prompt"):
+                        return rec["system_prompt"]
+        except (OSError, json.JSONDecodeError):
+            continue
+    print("WARN: no episode `session` record with system_prompt found; "
+          "using FALLBACK_SYSTEM_PROMPT", file=sys.stderr)
+    return FALLBACK_SYSTEM_PROMPT
+
+
+# --------------------------------------------------------------------------------------
+# Progress scoring (episodes)
+# --------------------------------------------------------------------------------------
+# SFT is a filter. A turn "made progress" if it contains at least one SUCCESSFUL action
+# that changed the world/inventory/social state. `wait` and a bare `chat` are legitimate
+# turn-enders but carry little to imitate, so they score low; movement/build/craft/combat
+# actions that returned ok score high. Errored actions score nothing (we never train the
+# model to repeat a call the game rejected).
+_HIGH_VALUE = {"goto", "mine_block", "place_block", "craft", "equip",
+               "hunt_player", "hunt_mob", "follow_player", "eat", "remember"}
+_LOW_VALUE = {"wait", "chat"}
+
+
+def _action_score(name: str, is_error: bool) -> float:
+    if is_error:
+        return 0.0
+    if name in _HIGH_VALUE:
+        return 1.0
+    if name in _LOW_VALUE:
+        return 0.25
+    return 0.5
+
+
+# --------------------------------------------------------------------------------------
+# Source (a): real episodes, filtered + scored
+# --------------------------------------------------------------------------------------
+def build_from_episodes(episodes_dir: str, system_prompt: str,
+                        min_score: float) -> list[Example]:
+    """Reconstruct served chat turns from scored episode logs, keeping only turns whose
+    actions succeeded and cleared the progress threshold. Errored (action,result) pairs
+    are dropped so the assistant/tool alternation only contains imitable successes."""
+    examples: list[Example] = []
+    for path in sorted(glob.glob(os.path.join(episodes_dir, "ep-*.jsonl"))):
+        ep_id = os.path.splitext(os.path.basename(path))[0]  # e.g. ep-1784283316-Emil
+        records = _read_jsonl(path)
+
+        # Split the flat record stream into turns. A `turn` or a `step` record opens a
+        # turn; `session`/`event`/`text` records are boundaries/noise.
+        turns: list[dict] = []  # {"obs":str, "text":str, "pairs":[(name,args,result,err)]}
+        cur: dict | None = None
+
+        def _flush():
+            nonlocal cur
+            if cur is not None:
+                turns.append(cur)
+                cur = None
+
+        for rec in records:
+            kind = rec.get("kind")
+            if kind == "session":
+                _flush()
+            elif kind == "turn":
+                _flush()
+                cur = {"obs": rec.get("obs", ""), "text": "", "pairs": []}
+            elif kind == "step":
+                # self-contained obs+action+result: emit as its own single-action turn
+                _flush()
+                act = rec.get("action") or {}
+                cur = {"obs": rec.get("obs", ""), "text": rec.get("text", ""),
+                       "pairs": [(act.get("name"), act.get("arguments") or {},
+                                  rec.get("result", ""), bool(rec.get("is_error")))]}
+                _flush()
+            elif kind == "action":
+                if cur is not None:
+                    cur.setdefault("_pending", []).append(rec)
+            elif kind == "result":
+                if cur is not None and cur.get("_pending"):
+                    act = cur["_pending"].pop(0)
+                    cur["pairs"].append((act.get("name"), act.get("arguments") or {},
+                                         rec.get("content", ""),
+                                         bool(rec.get("is_error"))))
+            elif kind == "text":
+                if cur is not None and not cur["text"]:
+                    cur["text"] = rec.get("text", "")
+            # kind == "event": ignore (turn-boundary notice noise)
+        _flush()
+
+        # Turn each accepted turn into a chat example.
+        for ti, turn in enumerate(turns):
+            good = [(n, a, r, e) for (n, a, r, e) in turn["pairs"] if not e and n]
+            if not good:
+                continue
+            score = sum(_action_score(n, False) for (n, a, r, e) in good)
+            if score < min_score:
+                continue
+            # turn["obs"] is the raw served JSON string logged at record time, passed
+            # through opaquely (never re-parsed here) — old episodes recorded before
+            # 2026-07-17 #3 with the legacy hostile_mobs {dist,pos} dicts still build fine.
+            msgs = [{"role": "system", "content": system_prompt},
+                    {"role": "user", "content": turn["obs"]}]
+            # Attach any reasoning text to the FIRST assistant message only.
+            first = True
+            for (name, args, result, _err) in good:
+                call_id = _synth_id(ep_id, ti, name, args)
+                text = turn["text"] if first else ""
+                msgs.append(_assistant_msg(text, [_tool_call(name, args, call_id)]))
+                msgs.append(_tool_msg(result, call_id))
+                first = False
+            examples.append(Example(ex_id=ep_id, source="episodes",
+                                    messages=msgs, score=score))
+    return examples
+
+
+# --------------------------------------------------------------------------------------
+# Source (b): scenario bank -> ideal tool calls
+# --------------------------------------------------------------------------------------
+def _render_item(kind: str, count) -> str:
+    """Inventory/holding item as the served string form, e.g. "Dirt x4".
+
+    CONFIRMED against bot/src/observe.rs::observation(): inventory items are rendered
+    `format!("{item} x{n}")` UNCONDITIONALLY, so count==1 serves as "Stone x1" (never a
+    bare "Stone"). This "Kind xN" form is therefore correct for every N, including 1."""
+    try:
+        n = int(count)
+    except (TypeError, ValueError):
+        n = 1
+    return f"{kind} x{n}"
+
+
+# Exactly the OPTIONAL top-level fields bot/src/observe.rs::observation() puts on the
+# wire, beyond the always-present base set (events/hostile_mobs/players_nearby/
+# recent_chat/you). observe.rs emits: you, players_nearby, hostile_mobs, nearby_blocks,
+# armor, furnace_ready, recent_chat, events — and NOTHING else. Anything a scenario adds
+# that is NOT in this list (items_on_ground, world, dimension, weather, time_of_day, ...)
+# is scenario-authoring meta the live bot never serves and is DROPPED here, so a scenario
+# can never train the model on a field it will not see at serve time.
+_LIVE_OBS_EXTRAS = ("nearby_blocks", "armor", "furnace_ready")
+
+
+def render_situation_to_obs(situation: dict) -> str:
+    """Render a scenario `situation` block into the SERVED observation JSON string.
+
+    The served observation shape (ground-truthed against bot/src/observe.rs) is:
+        {"events":[..],"hostile_mobs":["Blaze E22",..],
+         "players_nearby":[{"alive":..,"dist":..,"name":..,"pos":[..]}..],
+         "recent_chat":[..],
+         "you":{"health":float,"holding":str|null,"hunger":int,
+                "inventory":["Kind xN",..],"pos":[x,y,z]},
+         # plus, when present: "nearby_blocks":[..],"armor":[..],"furnace_ready":..}
+    serialized with sort_keys=True and compact (",",":") separators (matching the bot).
+
+    Two situation LAYOUTS are detected (fix: variant detection):
+      * FLAT   — self fields (health/hunger/holding/inventory/position) at the top level
+                 of `situation`. This is the schema the scenario bank uses today (a repair
+                 agent is normalizing fortress-blazes.jsonl to it).
+      * NESTED — those same self fields under a `you` sub-object, mirroring the served
+                 obs. Detected + supported anyway so a nested scenario can never silently
+                 render an empty `you`.
+
+    FIELD WHITELIST (fix: strip fields the live bot never emits): only the top-level
+    fields in bot/src/observe.rs are kept (see _LIVE_OBS_EXTRAS). items_on_ground and
+    other scenario meta are dropped rather than passed through.
+
+    HARD SANITY GATE (fix): refuses (raises ObsSchemaError) to render any situation whose
+    resulting obs has a null/missing you.pos or you.health — the load-bearing self fields.
+    A miss there means the situation matched neither layout, which must fail the build
+    loudly (like the tool-name gate), not ship a malformed example.
+    """
+    if not isinstance(situation, dict):
+        raise ObsSchemaError(
+            f"situation must be an object, got {type(situation).__name__}")
+
+    # --- variant detection: nested `you` sub-object vs flat top level -----------------
+    nested = situation.get("you")
+    you_src = nested if isinstance(nested, dict) else situation
+
+    # --- self fields (from whichever layout) ------------------------------------------
+    inv_in = you_src.get("inventory") or {}
+    if isinstance(inv_in, dict):
+        inventory = [_render_item(k, v) for k, v in inv_in.items()]
+    else:  # already a list of served strings
+        inventory = list(inv_in)
+
+    holding = you_src.get("holding")
+    if holding and isinstance(inv_in, dict) and holding in inv_in:
+        holding = _render_item(holding, inv_in[holding])
+
+    # position: dict {x,y,z} (scenario/flat) or list [x,y,z] (served/nested).
+    raw_pos = you_src.get("pos", you_src.get("position"))
+    if isinstance(raw_pos, dict):
+        pos_list = [raw_pos.get("x"), raw_pos.get("y"), raw_pos.get("z")]
+    elif isinstance(raw_pos, (list, tuple)) and len(raw_pos) == 3:
+        pos_list = list(raw_pos)
+    else:
+        pos_list = [None, None, None]
+
+    # --- world/other fields (top level in both layouts) -------------------------------
+    obs: dict = {
+        "events": situation.get("events", []),
+        # Pass through unchanged: the scenario bank already authors `nearby_mobs` as
+        # compact "{Kind} {DIR}{dist}" strings (e.g. "Blaze E22"), matching what
+        # observe.rs now serves for hostile_mobs (2026-07-17 #3) — no re-rendering here.
+        "hostile_mobs": situation.get("nearby_mobs", situation.get("hostile_mobs", [])),
+        "players_nearby": (situation.get("players_nearby")
+                           or situation.get("nearby_players")
+                           or situation.get("players") or []),
+        "recent_chat": situation.get("recent_chat", []),
+        "you": {
+            "health": you_src.get("health"),
+            "holding": holding,
+            "hunger": you_src.get("hunger"),
+            "inventory": inventory,
+            "pos": pos_list,
+        },
+    }
+    # Whitelist ONLY the extra fields observe.rs actually emits; drop everything else.
+    for extra in _LIVE_OBS_EXTRAS:
+        val = situation.get(extra)
+        if val is None and isinstance(nested, dict):
+            val = nested.get(extra)  # armor/etc. may live under a nested `you`
+        if val is not None:
+            obs[extra] = val
+
+    # --- hard sanity gate: you.pos / you.health must be present -----------------------
+    you = obs["you"]
+    if you["health"] is None:
+        raise ObsSchemaError(
+            "rendered obs has null/missing you.health "
+            "(situation matched neither the flat nor the nested `you` layout)")
+    if any(c is None for c in you["pos"]):
+        raise ObsSchemaError(
+            f"rendered obs has null/missing you.pos ({you['pos']!r}) "
+            "(situation matched neither the flat nor the nested `you` layout)")
+
+    # Match the bot's own serialization: sorted keys, compact separators.
+    return json.dumps(obs, sort_keys=True, separators=(",", ":"))
+
+
+def build_from_scenarios(scenarios_dir: str, system_prompt: str) -> list[Example]:
+    """Render curated scenarios into served chat examples.
+
+    Real scenario schema (data/datasets/scenarios/*.jsonl, one object per line):
+        {"id":"cave-mining-survival-1",
+         "situation":{...},                # -> rendered into the served observation
+         "context":"...", "teach":[...], "tags":[...],   # meta, not trained
+         "ideal_actions":[{"tool":"place_block","args":{...},"why":"..."}, ...]}
+
+    The `situation` is NOT already an observation — it is rendered by
+    render_situation_to_obs. Actions use keys `tool`/`args` (not name/arguments).
+    Assistant `content` is left empty: `why` is authored rationale in imperative voice,
+    not first-person model text, so it is deliberately not trained as reasoning.
+    Tool results are synthesized as "ok" (scenarios carry no result strings).
+    FORMAT-VERIFY: see render_situation_to_obs re: observation field set.
+    """
+    examples: list[Example] = []
+    if not os.path.isdir(scenarios_dir):
+        return examples
+    paths = sorted(glob.glob(os.path.join(scenarios_dir, "*.json")) +
+                   glob.glob(os.path.join(scenarios_dir, "*.jsonl")))
+    for path in paths:
+        for obj in _read_scenario_objects(path):
+            scn_id = obj.get("id") or os.path.splitext(os.path.basename(path))[0]
+            sys_prompt = obj.get("system_prompt") or system_prompt
+
+            situation = obj.get("situation")
+            obs = obj.get("observation", obj.get("obs"))
+            if situation is not None:
+                try:
+                    obs_str = render_situation_to_obs(situation)
+                except ObsSchemaError as exc:
+                    # Attach the scenario id and re-raise: the schema gate must abort the
+                    # whole build, exactly like a tool-name validation failure.
+                    raise ObsSchemaError(f"scenario {scn_id}: {exc}") from exc
+            elif obs is not None:
+                obs_str = obs if isinstance(obs, str) else json.dumps(
+                    obs, sort_keys=True, separators=(",", ":"))
+            else:
+                print(f"WARN: scenario {scn_id} has no situation/observation; skipping",
+                      file=sys.stderr)
+                continue
+
+            ideal = obj.get("ideal_actions") or []
+            if not ideal:
+                print(f"WARN: scenario {scn_id} has no ideal_actions; skipping",
+                      file=sys.stderr)
+                continue
+            results = obj.get("results") or []
+
+            msgs = [{"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": obs_str}]
+            for ai, act in enumerate(ideal):
+                # Real schema uses tool/args; tolerate name/arguments as a fallback.
+                name = act.get("tool", act.get("name"))
+                args = act.get("args", act.get("arguments")) or {}
+                call_id = _synth_id(scn_id, ai, name or "?", args)
+                msgs.append(_assistant_msg("", [_tool_call(name, args, call_id)]))
+                result = results[ai] if ai < len(results) else "ok"
+                msgs.append(_tool_msg(result, call_id))
+            examples.append(Example(ex_id=scn_id, source="scenarios",
+                                    messages=msgs, score=1.0))
+    return examples
+
+
+# --------------------------------------------------------------------------------------
+# Source (c): corrected replays  (STUB)
+# --------------------------------------------------------------------------------------
+def build_from_replays(replays_dir: str, system_prompt: str) -> list[Example]:
+    """Corrected replays: episodes a human/critic edited so a failed or suboptimal turn
+    is replaced by the action that SHOULD have been taken, then re-labeled as success.
+
+    TODO(replays): design + wire once the replay-correction tool exists. Intended input
+    is a per-turn diff record:
+        {"id":"ep-...-turnN", "obs":"<json string>",
+         "corrected_actions":[{"name":..,"arguments":..}],
+         "note":"was: goto into a wall; should have mined through"}
+    Rendering is identical to build_from_scenarios (obs -> corrected tool calls), so this
+    will likely collapse into a shared renderer. Returns [] until then so the pipeline
+    runs end-to-end on episodes + scenarios alone.
+    """
+    _ = (replays_dir, system_prompt)
+    return []
+
+
+# --------------------------------------------------------------------------------------
+# Deterministic split
+# --------------------------------------------------------------------------------------
+def split_examples(examples: list[Example], val_frac: float,
+                   seed: str) -> tuple[list[Example], list[Example]]:
+    """Deterministic split keyed by ex_id (episode/scenario id) so every turn from one
+    episode lands entirely in train OR entirely in val — no leakage. Uses a stable hash
+    (hashlib, NOT Python's salted hash()) so re-runs reproduce the exact same split."""
+    train, val = [], []
+    for ex in examples:
+        h = hashlib.sha256(f"{seed}:{ex.ex_id}".encode()).hexdigest()
+        bucket = int(h[:8], 16) / 0xFFFFFFFF  # in [0,1]
+        (val if bucket < val_frac else train).append(ex)
+    return train, val
+
+
+# --------------------------------------------------------------------------------------
+# IO helpers
+# --------------------------------------------------------------------------------------
+def _read_jsonl(path: str) -> list[dict]:
+    out = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                print(f"WARN: {path}: bad json line skipped ({exc})", file=sys.stderr)
+    return out
+
+
+def _read_scenario_objects(path: str):
+    if path.endswith(".jsonl"):
+        yield from _read_jsonl(path)
+        return
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"WARN: {path}: unreadable scenario file ({exc})", file=sys.stderr)
+        return
+    if isinstance(data, list):
+        yield from data
+    elif isinstance(data, dict):
+        yield data
+
+
+def _synth_id(*parts) -> str:
+    raw = json.dumps(parts, sort_keys=True, default=str)
+    return "call-" + hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+def _write_jsonl(path: str, examples: list[Example]) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        for ex in examples:
+            # Training line carries messages + light provenance meta. The trainer reads
+            # only example["messages"]; meta is for auditing/reproducibility.
+            rec = {"messages": ex.messages,
+                   "meta": {"id": ex.ex_id, "source": ex.source,
+                            "score": round(ex.score, 3)}}
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+# --------------------------------------------------------------------------------------
+# Validation gate over ALL assembled examples (refuse to emit on any failure)
+# --------------------------------------------------------------------------------------
+def validate_all(examples: list[Example]) -> list[str]:
+    errors: list[str] = []
+    for ex in examples:
+        for mi, msg in enumerate(ex.messages):
+            for tc in msg.get("tool_calls", []) or []:
+                try:
+                    validate_tool_call(tc.get("name"), tc.get("arguments"),
+                                       where=f"{ex.source}:{ex.ex_id}:msg{mi}")
+                except ValidationError as exc:
+                    errors.append(str(exc))
+    return errors
+
+
+# --------------------------------------------------------------------------------------
+# Stats
+# --------------------------------------------------------------------------------------
+def print_stats(train: list[Example], val: list[Example]) -> None:
+    def summarize(name: str, rows: list[Example]) -> None:
+        by_source: dict[str, int] = {}
+        tool_uses: dict[str, int] = {}
+        n_asst = 0
+        for ex in rows:
+            by_source[ex.source] = by_source.get(ex.source, 0) + 1
+            for msg in ex.messages:
+                for tc in msg.get("tool_calls", []) or []:
+                    tool_uses[tc["name"]] = tool_uses.get(tc["name"], 0) + 1
+                    n_asst += 1
+        print(f"  {name}: {len(rows)} examples, {n_asst} tool calls")
+        print(f"    by source: {dict(sorted(by_source.items()))}")
+        print(f"    tool mix : {dict(sorted(tool_uses.items(), key=lambda kv: -kv[1]))}")
+
+    print("=" * 70)
+    print("SFT dataset stats")
+    print("=" * 70)
+    summarize("train", train)
+    summarize("val  ", val)
+    print("=" * 70)
+
+
+# --------------------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------------------
+def main() -> int:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--episodes-dir", default=os.path.join(repo_root, "data", "episodes"))
+    ap.add_argument("--scenarios-dir",
+                    default=os.path.join(repo_root, "data", "datasets", "scenarios"))
+    ap.add_argument("--replays-dir",
+                    default=os.path.join(repo_root, "data", "datasets", "replays"))
+    ap.add_argument("--out-dir", default=os.path.join(repo_root, "train", "data"))
+    ap.add_argument("--min-score", type=float, default=1.0,
+                    help="minimum per-turn progress score to keep an episode turn "
+                         "(one successful high-value action = 1.0)")
+    ap.add_argument("--val-frac", type=float, default=0.1,
+                    help="fraction of ids routed to the validation split")
+    ap.add_argument("--split-seed", default="emil-sft-v1",
+                    help="stable seed string for the deterministic id-keyed split")
+    args = ap.parse_args()
+
+    system_prompt = get_system_prompt(args.episodes_dir)
+
+    try:
+        episodes = build_from_episodes(args.episodes_dir, system_prompt, args.min_score)
+        scenarios = build_from_scenarios(args.scenarios_dir, system_prompt)
+        replays = build_from_replays(args.replays_dir, system_prompt)
+    except ObsSchemaError as exc:
+        # Observation-schema gate — the obs-side sibling of the tool-name gate below.
+        print("ERROR: observation schema gate failed; refusing to emit.", file=sys.stderr)
+        print("  - " + str(exc), file=sys.stderr)
+        return 1
+    all_examples = episodes + scenarios + replays
+
+    print(f"assembled: episodes={len(episodes)} scenarios={len(scenarios)} "
+          f"replays={len(replays)} total={len(all_examples)}")
+    if not all_examples:
+        print("ERROR: no examples assembled — nothing to write.", file=sys.stderr)
+        return 2
+
+    # Refuse to emit if ANY tool call violates the bot/TOOLS.md contract.
+    errors = validate_all(all_examples)
+    if errors:
+        print(f"ERROR: {len(errors)} tool-call validation failure(s); refusing to emit.",
+              file=sys.stderr)
+        for e in errors[:50]:
+            print("  - " + e, file=sys.stderr)
+        if len(errors) > 50:
+            print(f"  ... and {len(errors) - 50} more", file=sys.stderr)
+        return 1
+
+    train, val = split_examples(all_examples, args.val_frac, args.split_seed)
+    print_stats(train, val)
+
+    train_path = os.path.join(args.out_dir, "train.jsonl")
+    val_path = os.path.join(args.out_dir, "val.jsonl")
+    _write_jsonl(train_path, train)
+    _write_jsonl(val_path, val)
+    print(f"wrote {len(train)} -> {train_path}")
+    print(f"wrote {len(val)} -> {val_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
