@@ -5,11 +5,28 @@ Simon's server. Body written in Rust (azalea); brain is any OpenAI-compatible
 endpoint — baseline Ornith-1.0-9B served by vLLM on the DGX Spark, later the same
 model fine-tuned (LoRA) on logged gameplay.
 
-The goal: an **interactable NPC that lives its own life** on the server —
-talks with players, pursues its own goals, survives. The model drives every
-decision through the reused **lc-agent** loop from lehmann-code; there is no
-scripted policy anymore. (The retired warm-up milestone — an autonomous
-scripted PvP hunter — proved the body on a live server; see `FINDINGS.md`.)
+## The goal
+
+A **fully autonomous AI agent living in a Minecraft world**: it interacts with
+people naturally, has its own goals, plans, and memories, and lives its own
+life on the server — a neighbor, not a chatbot with legs. Every decision is
+the model's, made through the reused **lc-agent** loop from lehmann-code.
+
+**Intermediate goal: beat the game.** Survive the first night → tools → iron →
+diamonds → the Nether → blaze rods → eyes of ender → the End → dragon down.
+It's the perfect forcing function: it demands the *complete* survival skill
+set (food, mining, crafting, smelting, building, combat, navigation), long-
+horizon planning across sessions, and it's objectively measurable (the
+advancement log is the eval). Progress toward it comes from **optimizing the
+model** — Minecraft knowledge, better decisions, memory — not from scripting
+behaviors.
+
+**The one rule: no scripts.** Skills stay thin body-level primitives (walk
+here, mine that, say this); reflexes stay a spinal cord. Everything above
+that — what to do, when, why — must come from the model. If the bot can't
+beat the game, we train the model until it can; we don't write the plan into
+Rust. (The retired warm-up milestone — a scripted PvP hunter — proved the
+body on a live server, then was deleted; see `FINDINGS.md`.)
 
 ## Three-layer control stack (why an LLM can drive a real-time game)
 
@@ -66,24 +83,52 @@ an admin action that stays Simon's.
 
 1. **Harness + body** ✅ — three-layer stack, live-server deployment, episode
    logging, multi-bot concurrency (scripted-hunter phase; see `FINDINGS.md`).
-2. **LLM brain online** (here now) — the lc-agent loop drives the skills; NPC
-   lives on the server, interacts, logs every turn.
-3. **Richer life** — survival skills (eat, mine, craft, build), long-term
-   memory (lc-rag), more of the world in the observation.
-4. **SFT loop** — Claude-as-teacher filters/scores logged episodes +
-   synthesizes corrections → LoRA on the Spark (arm64/cu130) → serve adapter
-   via vLLM `--enable-lora`. Eval = survival/goal metrics + human vibes.
-5. **Stretch** — multi-NPC society (the runtime is cheap).
+2. **LLM brain online** ✅ — the lc-agent loop drives the skills; the NPC
+   interacts, remembers across restarts, logs every turn (first live session
+   2026-07-17: it died to slimes, was asked later what killed it, and answered
+   "Slimes!" from reloaded memory).
+3. **The skill body for survival** — eat, mine, craft, smelt, place, loot,
+   equip: the primitive vocabulary beating the game requires. Primitives only;
+   the ordering and the goals stay in the model.
+4. **The model program** (the actual research — see below): Minecraft
+   knowledge, synthetic training data, RAG for knowledge + memories, SFT/LoRA
+   flywheel on the Spark.
+5. **Beat the game** — dragon down, measured by the advancement log; then the
+   NPC retires to its real job: living on the server with people.
+6. **Stretch** — multi-NPC society (the runtime is cheap).
+
+## The model program
+
+A 9B needs help to *know* Minecraft and to *remember* its life. Planned lanes:
+
+- **Version-current game knowledge.** Ornith's pretraining is stale relative
+  to the server (MC 26.2): recipes, mechanics, mob behavior, biomes have all
+  shifted. Continued training on current-version sources (wiki dumps,
+  changelogs) so the model's instincts match the world it lives in.
+- **Synthetic training data.** Claude-as-teacher synthesizes decision traces
+  in the exact served format: observation → good tool calls → outcome. Plus
+  filtered/scored real episodes from `data/episodes/` (SFT is a filter, not a
+  reformat) and corrected replays of the bot's own mistakes.
+- **RAG, two stores.** *Knowledge*: recipes, mob facts, progression guides
+  retrieved into context when relevant (how do I make a blast furnace?).
+  *Memories*: the NPC's own life — places, people, promises, deaths — beyond
+  what fits in the session window. `lc-rag` is already a dependency; today it
+  runs the no-op store.
+- **Train → serve → eval loop.** LoRA on the Spark (arm64/cu130), served via
+  vLLM `--enable-lora` (runtime adapter swap is already wired in
+  `serve/ornith.sh`). Eval = advancement progress, survival time, and
+  interaction quality vs. the previous checkpoint.
 
 ## Known gaps (the next eval/training targets)
 - **Pathfinding in obstructed terrain**: proven in the open; gets stuck in
   caves/ravines/walls (target 2 blocks away, no path). Terrain-survival (fall
-  damage) also kills the bot before it engages — hence the superflat arena for
-  capability tests. Real worlds need path-recovery + fall avoidance.
-- **Target selection is nearest-first** — no line-of-sight, threat, or gear
-  reasoning yet. This is exactly what a trained brain should improve over the
-  scripted baseline.
-- **Combat is fixed melee** — no strafing, blocking, gap-closing, or gear swap.
+  damage) kills the unwary. Real worlds need path-recovery + fall avoidance.
+- **Turn latency**: a turn can chain 10 blocking `goto`s (up to 120 s each), so
+  chat replies can lag minutes behind. Needs cheaper movement rounds or a cap.
+- **Death is invisible to the brain** — the bot respawns without being told it
+  died; the event should reach the observation.
+- **Goal persistence lives only in chat history** — no explicit goal state
+  survives compaction; RAG memories are the plan.
 
 ## Box constraints (DGX Spark)
 vLLM: `cu130-nightly` only, pin `--max-model-len` + `--gpu-memory-utilization`
