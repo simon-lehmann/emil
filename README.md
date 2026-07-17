@@ -17,7 +17,11 @@ diamonds → the Nether → blaze rods → eyes of ender → the End → dragon 
 It's the perfect forcing function: it demands the *complete* survival skill
 set (food, mining, crafting, smelting, building, combat, navigation), long-
 horizon planning across sessions, and it's objectively measurable (the
-advancement log is the eval). Progress toward it comes from **optimizing the
+advancement log is the eval). Other players beating the dragon first is not a
+failure state: advancements are per-player, so the NPC must still earn the
+whole ladder itself — and a dead dragon just adds the respawn ritual (four end
+crystals on the exit portal, each needing a ghast tear + eye of ender + glass),
+which is arguably the richer capability test. Progress toward it comes from **optimizing the
 model** — Minecraft knowledge, better decisions, memory — not from scripting
 behaviors.
 

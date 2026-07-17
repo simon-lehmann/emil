@@ -28,7 +28,9 @@ live and verified (spoke, acted, remembered across restarts — 2026-07-17).
 5. **More senses**: nearby blocks summary, time of day, light level, biome,
    weather — compact; prompt tokens are latency.
 6. Track progress with the **advancement log** — it's the built-in eval for the
-   beat-the-game arc.
+   beat-the-game arc. Advancements are per-player, so the goal survives other
+   players finishing first; if the dragon is already dead, the eval includes
+   the respawn ritual (4 end crystals → ghast tears, eyes of ender, glass).
 
 ## P2 — The model program (the actual research)
 
