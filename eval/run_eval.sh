@@ -124,6 +124,7 @@ SESSION_BASELINE_BYTES=0
 
 BOT_LOG="$RESULTS_DIR/bot.log"
 log "launching bot ($MC_USERNAME) -> $BOT_LOG"
+LAUNCH_EPOCH="$(date +%s)"
 env \
   MC_HOST="$MC_HOST" MC_PORT="$MC_PORT" MC_AUTH="$MC_AUTH" MC_USERNAME="$MC_USERNAME" \
   LLM_BASE_URL="$LLM_BASE_URL" \
@@ -147,11 +148,17 @@ for _ in $(seq 1 300); do
 done
 [ "$JOINED" = "1" ] || die "bot did not join within timeout — see $BOT_LOG"
 
-# Pin THIS run's episode file now. It is named at bot process start (before the
-# join we just confirmed), so the newest ep-*-<Name>.jsonl is this run's. We pass
-# it to the scorer explicitly because epoch-window auto-discovery silently fails
-# when a slow cargo build pushes the episode's name-epoch far below START_EPOCH.
-EPISODE_FILE="$(ls -t "$EPISODE_DIR"/ep-*-"$MC_USERNAME".jsonl 2>/dev/null | head -n1 || true)"
+# Pin THIS run's episode file. It is created when the BRAIN starts — a moment
+# AFTER the join we just confirmed — so newest-by-mtime can race and pin the
+# previous session's file (bit us live 2026-07-17). Deterministic rule instead:
+# largest filename epoch >= LAUNCH_EPOCH-5, retrying while the brain spins up.
+EPISODE_FILE=""
+for _ in $(seq 1 15); do
+  EPISODE_FILE="$(ls "$EPISODE_DIR"/ep-*-"$MC_USERNAME".jsonl 2>/dev/null \
+    | awk -F'[/-]' -v min="$((LAUNCH_EPOCH - 5))" '{ n = $(NF-1); if (n >= min && n > best) { best = n; f = $0 } } END { print f }' || true)"
+  [ -n "$EPISODE_FILE" ] && break
+  sleep 2
+done
 if [ -n "$EPISODE_FILE" ]; then
   log "episode file: $EPISODE_FILE"
 else
