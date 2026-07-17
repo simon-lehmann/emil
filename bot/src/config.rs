@@ -26,7 +26,7 @@ impl Config {
         Self {
             mc_host: env_or("MC_HOST", "127.0.0.1"),
             mc_port: env_or("MC_PORT", "25566").parse().unwrap_or(25566),
-            mc_username: env_or("MC_USERNAME", "Ory"),
+            mc_username: env_or("MC_USERNAME", "Emil"),
             mc_auth: env_or("MC_AUTH", "offline"),
             llm_base_url: env_or("LLM_BASE_URL", "http://127.0.0.1:8000/v1"),
             llm_model: env_or("LLM_MODEL", "ornith-9b"),

@@ -74,7 +74,7 @@ oneshot; the brain and observation read the snapshot, never the ECS.
 ```bash
 ./serve/ornith.sh                                # vLLM on :8000 (see dgx-spark runbook)
 docker compose -f server/compose.yml up -d       # training server on :25566
-run/npc.sh                                       # joins as Ory, model-driven
+run/npc.sh                                       # joins as Emil, model-driven
 ```
 
 Everything is an env var (`run/npc.sh` header lists them): `MC_USERNAME`,

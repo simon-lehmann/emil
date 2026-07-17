@@ -68,7 +68,7 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
                     }
                 }
                 (None, content) => {
-                    // System line — e.g. death messages ("Prey was slain by Ory").
+                    // System line — e.g. death messages ("Prey was slain by Emil").
                     state.shared.push_chat(content.clone());
                     if let Some(victim) = parse_death(&content) {
                         state.shared.note_death(victim);
