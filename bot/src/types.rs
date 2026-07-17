@@ -162,6 +162,10 @@ pub enum MinePhase {
     Reach,
     /// Standing in reach, breaking the current target block.
     Dig,
+    /// Block broke but its drop wasn't auto-collected: take one bounded step
+    /// onto the mined block's cell to pull a drop that landed just outside
+    /// vanilla's ~1-block pickup radius, then advance.
+    Collect,
 }
 
 /// Sub-state for the `Eat` activity (hold-slot → start-use → chew animation).
@@ -300,6 +304,10 @@ pub enum Activity {
         radius: i32,
         /// Total inventory item count at the start, for the drop diff.
         got_before: Option<i32>,
+        /// Total inventory item count snapshotted when the current target's dig
+        /// began, so a broken block whose drop didn't auto-collect can be
+        /// detected (no gain) and chased with a short step in `Collect`.
+        dig_base: Option<i32>,
         phase: MinePhase,
         /// Whether the pathfinder has been told about the current target.
         started_nav: bool,

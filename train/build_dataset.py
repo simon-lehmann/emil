@@ -358,11 +358,20 @@ def _obs_has_player_line(obs_str) -> bool:
 # --------------------------------------------------------------------------------------
 def build_from_episodes(episodes_dir: str, system_prompt: str,
                         min_score: float,
-                        min_epoch: int = DEFAULT_EPISODE_MIN_EPOCH
+                        min_epoch: int = DEFAULT_EPISODE_MIN_EPOCH,
+                        keep_error_context: bool = True
                         ) -> tuple[list[Example], dict[str, int]]:
     """Reconstruct served chat turns from scored episode logs, keeping only turns whose
-    actions succeeded and cleared the progress threshold. Errored (action,result) pairs
-    are dropped so the assistant/tool alternation only contains imitable successes.
+    actions succeeded and cleared the progress threshold.
+
+    ERROR CONTEXT (round-3, bootstrap-from-base): the filters below decide WHICH turns
+    qualify — unchanged — but what we RENDER for a qualifying turn is a separate choice.
+      * keep_error_context=True (default): emit the FULL round sequence for the turn,
+        INCLUDING its errored (action,result) pairs, so the example teaches
+        error -> corrected call -> success. The base model recovers from teaching errors
+        well and the adapters don't; retaining the errors is how we train that pattern.
+      * keep_error_context=False: legacy behavior — emit only the successful pairs, so the
+        assistant/tool alternation contains imitable successes alone.
 
     Three npc-v1-regression filters run here (all logged into the returned drop stats):
       * ERA CUTOFF     — whole episodes below `min_epoch` (the goto-only era) are skipped.
@@ -370,10 +379,18 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
       * DIVERSITY      — turns with no real skill-body action (and no player-responsive
                          chat) are dropped, so goto/wait spam can't re-teach "just walk".
 
+    One more gate when keep_error_context is on:
+      * ERROR-CONTEXT VALIDATION — a retained errored pair can carry a hallucinated tool
+        (e.g. a 'pickup' call the game rejected) that the frozen vocabulary must never let
+        into training data. Every call in the rendered sequence is validated; if ANY fails,
+        the whole turn is dropped, counted (error_context_invalid_turns), and logged — the
+        build is NOT aborted (validate_all still guards the final emitted set).
+
     Returns (examples, drop_stats)."""
     examples: list[Example] = []
     drops = {"pre_cutoff_episodes": 0, "no_success_turns": 0, "meta_chat_actions": 0,
-             "diversity_turns": 0, "low_score_turns": 0}
+             "diversity_turns": 0, "low_score_turns": 0,
+             "error_context_invalid_turns": 0}
     for path in sorted(glob.glob(os.path.join(episodes_dir, "ep-*.jsonl"))):
         ep_id = os.path.splitext(os.path.basename(path))[0]  # e.g. ep-1784283316-Emil
 
@@ -458,19 +475,57 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                 drops["diversity_turns"] += 1
                 continue
 
+            # Scoring is over the SUCCESSES (`good`) only — the presence of a qualifying
+            # success is what admits the turn; retained errors never earn score.
             score = sum(_action_score(n, False) for (n, a, r, e) in good)
             if score < min_score:
                 drops["low_score_turns"] += 1
                 continue
+
+            # RENDER SEQUENCE — what actually goes into the example (distinct from the
+            # qualification above). With error context on, replay the FULL turn in order,
+            # including errored pairs, so the model sees error -> corrected call -> success.
+            # Meta-notice chats are still excluded (the guard is register-level, not
+            # error-level) and nameless/malformed pairs are dropped. Without it, fall back
+            # to the successful `good` pairs (legacy behavior).
+            if keep_error_context:
+                render = [(n, a, r, e) for (n, a, r, e) in turn["pairs"]
+                          if n and not (n == "chat"
+                                        and _is_meta_notice((a or {}).get("message")))]
+            else:
+                render = good
+
+            # ERROR-CONTEXT VALIDATION GATE: the retained errored pairs may include a
+            # hallucinated tool the frozen vocabulary forbids. Validate every call in the
+            # sequence we are about to render; on any failure, drop THIS turn (count + log)
+            # rather than aborting the whole build. The success-only path defers to
+            # validate_all exactly as before.
+            if keep_error_context:
+                bad = None
+                for (name, args, _result, _err) in render:
+                    try:
+                        validate_tool_call(name, _normalize_args(name, args),
+                                           where=f"episodes:{ep_id}:turn{ti}")
+                    except ValidationError as exc:
+                        bad = exc
+                        break
+                if bad is not None:
+                    drops["error_context_invalid_turns"] += 1
+                    print(f"WARN: dropping turn {ep_id}:turn{ti} — invalid call in "
+                          f"retained error context: {bad}", file=sys.stderr)
+                    continue
+
             # turn["obs"] is the raw served JSON string logged at record time, passed
             # through opaquely (never re-parsed here) — old episodes recorded before
             # 2026-07-17 #3 with the legacy hostile_mobs {dist,pos} dicts still build fine.
             msgs = [{"role": "system", "content": system_prompt},
                     {"role": "user", "content": obs}]
-            # Attach any reasoning text to the FIRST assistant message only.
+            # Attach any reasoning text to the FIRST assistant message only. `ci` keeps the
+            # synthesized tool_call_id unique within a turn — with error context a retried
+            # identical call (same name+args) would otherwise collide.
             first = True
-            for (name, args, result, _err) in good:
-                call_id = _synth_id(ep_id, ti, name, args)
+            for ci, (name, args, result, _err) in enumerate(render):
+                call_id = _synth_id(ep_id, ti, ci, name, args)
                 text = turn["text"] if first else ""
                 msgs.append(_assistant_msg(text, [_tool_call(name, args, call_id)]))
                 msgs.append(_tool_msg(result, call_id))
@@ -835,17 +890,35 @@ def main() -> int:
                     help="drop episodes whose ep-<epoch>- filename stamp is below this "
                          "unix-second cutoff (default: first skill-body episode "
                          f"{DEFAULT_EPISODE_MIN_EPOCH}; 0 disables the cutoff)")
+    # round-3 (bootstrap-from-base): retain errored (action,result) pairs inside a
+    # QUALIFYING turn so the example teaches error -> corrected call -> success. On by
+    # default; env KEEP_ERROR_CONTEXT=0 (or --no-keep-error-context) reverts to the legacy
+    # success-only rendering. Note: argparse maps this to args.keep_error_context.
+    ap.add_argument("--keep-error-context", dest="keep_error_context",
+                    action="store_true", default=None,
+                    help="retain errored (action,result) pairs within qualifying episode "
+                         "turns so examples teach error->recovery (default: on)")
+    ap.add_argument("--no-keep-error-context", dest="keep_error_context",
+                    action="store_false",
+                    help="revert to success-only rendering (legacy behavior)")
     ap.add_argument("--val-frac", type=float, default=0.1,
                     help="fraction of ids routed to the validation split")
     ap.add_argument("--split-seed", default="emil-sft-v1",
                     help="stable seed string for the deterministic id-keyed split")
     args = ap.parse_args()
 
+    # Resolve keep_error_context: an explicit flag wins; otherwise env KEEP_ERROR_CONTEXT
+    # (default 1). "0"/"false"/"no"/"off" (any case) disable it.
+    if args.keep_error_context is None:
+        env = os.environ.get("KEEP_ERROR_CONTEXT", "1").strip().lower()
+        args.keep_error_context = env not in ("0", "false", "no", "off", "")
+
     system_prompt = get_system_prompt(args.episodes_dir)
 
     try:
         episodes, ep_drops = build_from_episodes(
-            args.episodes_dir, system_prompt, args.min_score, args.episode_min_epoch)
+            args.episodes_dir, system_prompt, args.min_score, args.episode_min_epoch,
+            keep_error_context=args.keep_error_context)
         scenarios, scn_drops = build_from_scenarios(args.scenarios_dir, system_prompt)
         replays = build_from_replays(args.replays_dir, system_prompt)
     except ObsSchemaError as exc:
@@ -858,12 +931,14 @@ def main() -> int:
     print(f"assembled: episodes={len(episodes)} scenarios={len(scenarios)} "
           f"replays={len(replays)} total={len(all_examples)}")
     print(f"episode era cutoff: EPISODE_MIN_EPOCH={args.episode_min_epoch}")
+    print(f"keep_error_context: {args.keep_error_context}")
     print("dropped (episodes): "
           f"pre_cutoff_episodes={ep_drops['pre_cutoff_episodes']} "
           f"no_success_turns={ep_drops['no_success_turns']} "
           f"meta_chat_actions={ep_drops['meta_chat_actions']} "
           f"diversity_turns={ep_drops['diversity_turns']} "
-          f"low_score_turns={ep_drops['low_score_turns']}")
+          f"low_score_turns={ep_drops['low_score_turns']} "
+          f"error_context_invalid_turns={ep_drops['error_context_invalid_turns']}")
     print("dropped (scenarios): "
           f"meta_chat_actions={scn_drops['meta_chat_actions']}")
     if not all_examples:

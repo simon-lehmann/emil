@@ -31,6 +31,9 @@ const REACH_DIST: f64 = 5.0;
 const MINE_REACH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Per-block dig timeout inside a mine sweep.
 const MINE_DIG_TIMEOUT: Duration = Duration::from_secs(20);
+/// Hard bound on the one bounded step onto a mined block's cell to grab a drop
+/// that landed outside vanilla's auto-pickup radius. One attempt, never a loop.
+const MINE_COLLECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Vanilla eat animation is ~1.6s; give it a little slack before re-reading hunger.
 const EAT_CHEW: Duration = Duration::from_millis(1800);
 /// How long to wait for a station container to open before giving up.
@@ -292,6 +295,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             mined,
             radius,
             got_before,
+            dig_base,
             phase,
             started_nav,
             phase_start,
@@ -359,7 +363,19 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 }
                 MinePhase::Reach => {
                     let Some(&target) = targets.first() else {
-                        // Sweep exhausted — report the count (kind mode).
+                        // Sweep exhausted. A fruitless sweep — nothing broken at
+                        // all, whether none were found at plan time or every
+                        // candidate turned out to be air/unreachable — is the §2
+                        // teaching error, not a zero-yield "ok". Only a sweep that
+                        // actually broke ≥1 block reports a partial/full success.
+                        if *mined == 0 {
+                            return Some((
+                                format!(
+                                    "no {kind_display} found within {radius} blocks — widen radius or move closer"
+                                ),
+                                true,
+                            ));
+                        }
                         return Some(if *mined == *wanted {
                             (format!("mined {mined} {kind_display} (got {})", got()), false)
                         } else {
@@ -433,6 +449,9 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         if close {
                             *phase = MinePhase::Dig;
                             *phase_start = Instant::now();
+                            // Baseline this target's inventory so a broken block
+                            // whose drop doesn't auto-collect can be detected.
+                            *dig_base = Some(inv_total(snap));
                             return None;
                         }
                         // Unreachable — skip it (or fail hard in exact mode).
@@ -472,9 +491,19 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         *phase = MinePhase::Reach;
                         return None;
                     };
-                    // Broke through: count it and collect (vanilla auto-pickup).
+                    // Broke through: count it. Vanilla auto-collects within ~1
+                    // block; `ReachBlockPosGoal` stops adjacent, which is
+                    // sometimes just too far, so if this target's drop didn't
+                    // land in the inventory, chase it with one bounded step in
+                    // the `Collect` phase before advancing.
                     if block_at(bot, target).is_air() {
                         *mined += 1;
+                        if inv_total(snap) <= dig_base.unwrap_or(i32::MAX) {
+                            *phase = MinePhase::Collect;
+                            *started_nav = false;
+                            *phase_start = Instant::now();
+                            return None;
+                        }
                         targets.remove(0);
                         *started_nav = false;
                         *phase_start = Instant::now();
@@ -504,6 +533,46 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         *started_nav = false;
                         *phase = MinePhase::Reach;
                         *phase_start = Instant::now();
+                    }
+                    None
+                }
+                MinePhase::Collect => {
+                    let Some(&target) = targets.first() else {
+                        *phase = MinePhase::Reach;
+                        return None;
+                    };
+                    // One bounded step onto the mined block's now-air cell to pull
+                    // a drop that landed just outside vanilla's ~1-block pickup
+                    // radius. Hard-bounded: a single goto attempt, capped at
+                    // MINE_COLLECT_TIMEOUT, then advance regardless — never a loop.
+                    if !*started_nav {
+                        bot.start_goto(RadiusGoal::new(target.center(), 0.5f32));
+                        *started_nav = true;
+                        *phase_start = Instant::now();
+                        return None;
+                    }
+                    let collected = inv_total(snap) > dig_base.unwrap_or(i32::MAX);
+                    let settled = phase_start.elapsed() > Duration::from_millis(300)
+                        && !bot.is_calculating_path()
+                        && !bot.is_executing_path();
+                    if collected || settled || phase_start.elapsed() > MINE_COLLECT_TIMEOUT {
+                        bot.stop_pathfinding();
+                        // `mined` was already counted when the block broke; this
+                        // phase only re-diffs the drop. Advance to the next target.
+                        targets.remove(0);
+                        *started_nav = false;
+                        *phase_start = Instant::now();
+                        if *exact {
+                            return Some((
+                                format!(
+                                    "mined {kind_display} at ({},{},{}), got {}",
+                                    target.x, target.y, target.z, got()
+                                ),
+                                false,
+                            ));
+                        }
+                        *phase = MinePhase::Reach;
+                        return None;
                     }
                     None
                 }
