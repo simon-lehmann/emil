@@ -11,10 +11,30 @@ use crate::types::{GameEvent, Shared};
 pub fn tick(bot: &Client, shared: &Shared) {
     let snap = shared.snapshot.lock().clone();
 
-    // Damage detection → wake the brain.
+    // Death/respawn detection → wake the brain. Edge-detected off the snapshot
+    // on the tick thread (auto-respawn is azalea's AutoRespawnPlugin, so there
+    // is nothing to trigger here — just report the transitions).
+    {
+        use std::sync::atomic::Ordering;
+        let was_dead = shared.was_dead.load(Ordering::Relaxed);
+        if snap.dead && !was_dead {
+            shared.was_dead.store(true, Ordering::Relaxed);
+            let cause = shared.death_cause.lock().take();
+            shared.send(GameEvent::Died { cause, pos: snap.pos });
+            // Resolve any in-flight goto/hunt now so the model reacts to the
+            // death this turn instead of waiting out the activity's timeout.
+            activity::abort(shared, bot, "you died");
+        } else if !snap.dead && was_dead {
+            shared.was_dead.store(false, Ordering::Relaxed);
+            shared.send(GameEvent::Respawned { pos: snap.pos });
+        }
+    }
+
+    // Damage detection → wake the brain. (Not on the death tick — a fatal blow
+    // is already reported as a death, not "took damage".)
     {
         let mut last = shared.last_health.lock();
-        if snap.health < *last - 0.01 {
+        if !snap.dead && snap.health < *last - 0.01 {
             shared.send(GameEvent::Damaged { health: snap.health });
         }
         *last = snap.health;

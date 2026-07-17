@@ -71,7 +71,14 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
                     // System line — e.g. death messages ("Prey was slain by Emil").
                     state.shared.push_chat(content.clone());
                     if let Some(victim) = parse_death(&content) {
-                        state.shared.note_death(victim);
+                        if victim == bot.username() {
+                            // Our own death: stash the message as the cause for
+                            // the tick thread's death event. Don't record it as
+                            // a hunt kill (it would pollute kill detection).
+                            state.shared.set_death_cause(content.clone());
+                        } else {
+                            state.shared.note_death(victim);
+                        }
                     }
                 }
             }
@@ -107,6 +114,7 @@ fn parse_death(line: &str) -> Option<String> {
 
 fn start_brain(bot: Client, shared: Shared) {
     let cfg = Config::from_env();
+    shared.set_move_config(cfg.goto_timeout_cap_s, cfg.turn_move_budget_s);
     let system = prompt::system_prompt(&cfg.mc_username);
 
     let model = Box::new(FireworksModel::new(ProviderConfig {

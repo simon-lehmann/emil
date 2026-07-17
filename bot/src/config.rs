@@ -19,6 +19,11 @@ pub struct Config {
     pub episode_dir: String,
     /// Agent session files (message-shaped history, reloaded on restart).
     pub session_dir: String,
+    /// Ceiling for the distance-scaled `goto` timeout, in seconds.
+    pub goto_timeout_cap_s: u64,
+    /// Per-turn movement-time budget, in seconds — total wall-clock a single
+    /// brain turn may spend pathfinding before movement tools fail fast.
+    pub turn_move_budget_s: u64,
 }
 
 impl Config {
@@ -34,6 +39,8 @@ impl Config {
             llm_context_window: env_or("LLM_CONTEXT_WINDOW", "32768").parse().unwrap_or(32768),
             episode_dir: env_or("EPISODE_DIR", "../data/episodes"),
             session_dir: env_or("SESSION_DIR", "../data/sessions"),
+            goto_timeout_cap_s: env_or("EMIL_GOTO_TIMEOUT_CAP_S", "120").parse().unwrap_or(120),
+            turn_move_budget_s: env_or("EMIL_TURN_MOVE_BUDGET_S", "90").parse().unwrap_or(90),
         }
     }
 }

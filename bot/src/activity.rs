@@ -36,6 +36,8 @@ pub fn tick(bot: &Client, shared: &Shared) {
 
     match outcome {
         Some((msg, is_error)) => {
+            // Charge the turn's movement budget with the time this activity ran.
+            shared.charge_move_budget(run.started.elapsed());
             if let Some(done) = run.done.take() {
                 let _ = done.send((msg, is_error));
             }
@@ -132,9 +134,12 @@ fn build_snapshot(bot: &Client) -> Snapshot {
     let mut inventory = vec![];
     let mut players = vec![];
     let mut monsters = vec![];
+    // health ≤ 0 is how azalea's own `add_dead` system marks an entity dead.
+    let mut dead = health <= 0.0;
 
     if let Some(bot_pos) = pos {
         let mut ecs = bot.ecs.write();
+        dead = dead || ecs.get::<Dead>(bot.entity).is_some();
         if let Some(h) = ecs.get::<azalea::local_player::Hunger>(bot.entity) {
             hunger = h.food;
         }
@@ -163,7 +168,7 @@ fn build_snapshot(bot: &Client) -> Snapshot {
                 &GameProfileComponent,
                 Option<&Dead>,
             ), (With<Player>, Without<LocalEntity>)>();
-            for (entity, position, profile, dead) in q.iter(&ecs) {
+            for (entity, position, profile, dead_marker) in q.iter(&ecs) {
                 let dist = bot_pos.distance_to(**position);
                 if dist <= 64.0 {
                     players.push(PlayerSnap {
@@ -171,7 +176,7 @@ fn build_snapshot(bot: &Client) -> Snapshot {
                         entity,
                         pos: **position,
                         dist,
-                        alive: dead.is_none(),
+                        alive: dead_marker.is_none(),
                     });
                 }
             }
@@ -193,17 +198,18 @@ fn build_snapshot(bot: &Client) -> Snapshot {
     players.sort_by(|a, b| a.dist.total_cmp(&b.dist));
     monsters.sort_by(|a, b| a.dist.total_cmp(&b.dist));
 
-    Snapshot { pos, health, hunger, held, inventory, players, monsters }
+    Snapshot { pos, health, hunger, held, inventory, players, monsters, dead }
 }
 
 /// Install an activity (replacing any current one — its waiter gets an error).
 pub fn install(shared: &Shared, kind: Activity) -> tokio::sync::oneshot::Receiver<(String, bool)> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut slot = shared.activity.lock();
-    if let Some(mut old) = slot.take()
-        && let Some(done) = old.done.take()
-    {
-        let _ = done.send(("replaced by a new action".to_string(), true));
+    if let Some(mut old) = slot.take() {
+        shared.charge_move_budget(old.started.elapsed());
+        if let Some(done) = old.done.take() {
+            let _ = done.send(("replaced by a new action".to_string(), true));
+        }
     }
     *slot = Some(ActivityRun { kind, started: Instant::now(), done: Some(tx) });
     rx
@@ -213,6 +219,7 @@ pub fn install(shared: &Shared, kind: Activity) -> tokio::sync::oneshot::Receive
 pub fn abort(shared: &Shared, bot: &Client, reason: &str) {
     let mut slot = shared.activity.lock();
     if let Some(mut old) = slot.take() {
+        shared.charge_move_budget(old.started.elapsed());
         bot.stop_pathfinding();
         if let Some(done) = old.done.take() {
             let _ = done.send((reason.to_string(), true));

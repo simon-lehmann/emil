@@ -19,14 +19,33 @@ pub struct SkillCx {
     pub shared: Shared,
 }
 
+/// Shown to the model when a movement tool is called after the turn's walking
+/// budget is spent. Actionable: it tells the model to wrap up rather than retry.
+const BUDGET_SPENT: &str = "movement budget for this turn is spent — wrap up this turn (answer chat, take stock); movement is available again next wake";
+
 impl SkillCx {
     async fn run_activity(&self, kind: Activity) -> ToolResult {
+        // Every movement activity flows through here, so the per-turn budget is
+        // enforced in one place: fail fast instead of starting another walk.
+        if self.shared.move_budget_exhausted() {
+            return ToolResult::err(BUDGET_SPENT);
+        }
         let rx = activity::install(&self.shared, kind);
         match rx.await {
             Ok((msg, false)) => ToolResult::ok(msg),
             Ok((msg, true)) => ToolResult::err(msg),
             Err(_) => ToolResult::err("activity was dropped"),
         }
+    }
+}
+
+/// Distance-scaled `goto` timeout: ~1.5 s/block plus 15 s slack, floored at
+/// 10 s and capped at `cap_s`. Unknown distance (no snapshot position yet)
+/// falls back to the cap so we never under-budget a blind walk.
+fn goto_timeout_s(dist: Option<f64>, cap_s: u64) -> u64 {
+    match dist {
+        Some(d) => (((d * 1.5 + 15.0).max(10.0)).ceil() as u64).min(cap_s),
+        None => cap_s,
     }
 }
 
@@ -113,12 +132,17 @@ impl Tool for Goto {
             input["y"].as_i64().unwrap_or(64) as f64,
             input["z"].as_i64().unwrap_or(0) as f64,
         );
+        let pos = Vec3::new(x + 0.5, y, z + 0.5);
+        // Scale the timeout to the straight-line distance so short hops fail
+        // fast and only long treks get the full headroom.
+        let dist = self.0.shared.snapshot.lock().pos.map(|p| p.distance_to(pos));
+        let timeout_s = goto_timeout_s(dist, self.0.shared.goto_cap_s());
         self.0
             .run_activity(Activity::Goto {
-                pos: Vec3::new(x + 0.5, y, z + 0.5),
+                pos,
                 radius: 2.0,
                 started_nav: false,
-                timeout_s: 120, // long treks across a real world need headroom
+                timeout_s,
             })
             .await
     }
@@ -180,5 +204,24 @@ impl Tool for Wait {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         ToolResult::ok("waited")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::goto_timeout_s;
+
+    #[test]
+    fn timeout_scales_with_distance_and_caps() {
+        // 15 s slack dominates a zero-distance hop (floored above 10 s).
+        assert_eq!(goto_timeout_s(Some(0.0), 120), 15);
+        // 10 blocks → 10*1.5 + 15 = 30 s.
+        assert_eq!(goto_timeout_s(Some(10.0), 120), 30);
+        // Long trek is clamped to the cap (100*1.5 + 15 = 165 → 120).
+        assert_eq!(goto_timeout_s(Some(100.0), 120), 120);
+        // A lower cap wins.
+        assert_eq!(goto_timeout_s(Some(100.0), 60), 60);
+        // Unknown distance falls back to the cap.
+        assert_eq!(goto_timeout_s(None, 120), 120);
     }
 }

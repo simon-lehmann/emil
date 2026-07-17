@@ -36,18 +36,21 @@ impl Brain {
         loop {
             let mut events = Vec::new();
             match tokio::time::timeout(IDLE_WAKE, rx.recv()).await {
-                Ok(Some(ev)) => events.push(describe(&ev)),
+                Ok(Some(ev)) => self.collect(&ev, &mut events),
                 Ok(None) => break, // channel closed
                 Err(_) => events.push(
                     "nothing has happened for a while (idle wake) — check on your goals".into(),
                 ),
             }
             while let Ok(ev) = rx.try_recv() {
-                events.push(describe(&ev));
+                self.collect(&ev, &mut events);
             }
             self.shared.event_pending.store(false, std::sync::atomic::Ordering::Relaxed);
-            // A new turn starts with a clean interrupt flag.
+            // A new turn starts with a clean interrupt flag and a full movement
+            // budget — walking time is metered per turn so chat replies don't
+            // wait behind minutes of pathfinding.
             self.shared.interrupt.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.shared.reset_move_budget();
 
             let obs = observation(&self.shared, &events).to_string();
             self.log.turn(&obs);
@@ -72,6 +75,26 @@ impl Brain {
         }
         tracing::info!("brain stopped (event channel closed)");
     }
+
+    /// Turn an event into its observation string and, for life-and-death events,
+    /// also drop a standalone row in the episode log (deaths are the most
+    /// important thing that happens to the NPC — worth an explicit record, not
+    /// just a line buried in the turn's observation).
+    fn collect(&self, ev: &GameEvent, events: &mut Vec<String>) {
+        match ev {
+            GameEvent::Died { .. } => self.log.event("died", &describe(ev)),
+            GameEvent::Respawned { .. } => self.log.event("respawned", &describe(ev)),
+            _ => {}
+        }
+        events.push(describe(ev));
+    }
+}
+
+fn fmt_pos(pos: &Option<azalea::Vec3>) -> String {
+    match pos {
+        Some(p) => format!(" at ({:.0}, {:.0}, {:.0})", p.x, p.y, p.z),
+        None => String::new(),
+    }
 }
 
 fn describe(ev: &GameEvent) -> String {
@@ -80,6 +103,11 @@ fn describe(ev: &GameEvent) -> String {
         GameEvent::Chat { sender, content } => format!("<{sender}> {content}"),
         GameEvent::Reflex { name, detail } => format!("reflex fired: {name} ({detail})"),
         GameEvent::Damaged { health } => format!("you took damage, health now {health:.1}"),
+        GameEvent::Died { cause, pos } => match cause {
+            Some(c) => format!("you died: {c}{}", fmt_pos(pos)),
+            None => format!("you died{}", fmt_pos(pos)),
+        },
+        GameEvent::Respawned { pos } => format!("you respawned{}", fmt_pos(pos)),
     }
 }
 
