@@ -176,10 +176,10 @@ def resolve_lora_targets(args, config, transformers_mod, torch_mod):
     print(f"resolved model class: {resolved_name} (from config.architectures)")
 
     with init_empty_weights():
-        try:
-            meta = model_cls.from_config(config, trust_remote_code=True)
-        except TypeError:
-            meta = model_cls.from_config(config)  # concrete classes take no trust_remote_code
+        if hasattr(model_cls, "from_config"):  # Auto* classes
+            meta = model_cls.from_config(config)
+        else:  # concrete classes (e.g. Qwen3_5ForConditionalGeneration) construct directly
+            meta = model_cls(config)
 
     # 1) Identify the vision-tower subtree(s) by module CLASS name — derived, not hardcoded
     #    to "visual", so a rename in a future transformers build still gets caught.

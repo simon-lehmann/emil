@@ -4,6 +4,9 @@
 set -euo pipefail
 
 NAME=ornith-npc
+# MODEL: bf16 HF id (default) or a local quantized path, e.g. the NVFP4 checkpoint:
+#   MODEL=/root/.cache/huggingface/ornith-9b-nvfp4 ./serve/ornith.sh
+MODEL="${MODEL:-deepreinforce-ai/Ornith-1.0-9B}"
 docker rm -f "$NAME" 2>/dev/null || true
 
 docker run -d --name "$NAME" --restart unless-stopped \
@@ -11,8 +14,9 @@ docker run -d --name "$NAME" --restart unless-stopped \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
   -e VLLM_ALLOW_RUNTIME_LORA_UPDATING=true \
   vllm/vllm-openai:cu130-nightly \
-  --model deepreinforce-ai/Ornith-1.0-9B --served-model-name ornith-9b \
+  --model "$MODEL" --served-model-name ornith-9b \
   --max-model-len 16384 --gpu-memory-utilization 0.4 \
+  --enable-prefix-caching \
   --enable-auto-tool-choice --tool-call-parser qwen3_xml --reasoning-parser qwen3 \
   --enable-lora --max-lora-rank 32
 
