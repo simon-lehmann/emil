@@ -2,6 +2,7 @@ mod activity;
 mod brain;
 mod config;
 mod episode;
+mod memory_log;
 mod observe;
 mod prompt;
 mod reflexes;
@@ -161,7 +162,13 @@ fn start_brain(bot: Client, shared: Shared) {
         cfg.memory_recall_budget,
     );
     tracing::info!("knowledge: {} · diary: {}/{}.jsonl", cfg.knowledge_dir, cfg.diary_dir, cfg.mc_username);
-    let memory: Box<dyn Memory> = Box::new(lc_rag::CombinedMemory::new(knowledge, diary.clone()));
+    // Wrap the combined store in a logging shim so each recall emits a stable
+    // `rag_recall:` line (query preview, hit count, sources, size) — proof in
+    // bot.log that the knowledge corpus and diary actually reach the model.
+    // Pure observability: the snippets handed to the agent are unchanged.
+    let memory: Box<dyn Memory> = Box::new(memory_log::LoggingMemory::new(
+        lc_rag::CombinedMemory::new(knowledge, diary.clone()),
+    ));
     let writer: Arc<dyn MemoryWriter> = Arc::new(diary.clone());
 
     let mut agent = Agent::new(
