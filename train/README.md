@@ -38,10 +38,18 @@ steps below by hand, one at a time, and you decide when to tear down the serving
 ```bash
 python3 train/build_dataset.py            # defaults read data/, write train/data/
 # knobs:
-#   --min-score 1.0     keep only episode turns with >=1 successful high-value action
-#   --val-frac 0.1      fraction of episode/scenario IDs held out for val
-#   --split-seed ...    stable seed for the deterministic, id-keyed split
+#   --min-score 1.0            keep only episode turns with >=1 successful high-value action
+#   --val-frac 0.1             fraction of episode/scenario IDs held out for val
+#   --split-seed ...           stable seed for the deterministic, id-keyed split
+#   --episode-min-epoch N      drop pre-skill-body (goto-only) episodes below epoch N
+#                              (env EPISODE_MIN_EPOCH; default 1784292620; 0 disables)
 ```
+
+> **npc-v1 regression fix:** episodes below `--episode-min-epoch` are the goto-only era and
+> are excluded by default; episode turns are further filtered for tool diversity (a real
+> non-goto/wait success, or a chat that answers a player), and any chat whose message reads
+> as an internal notice ("idle wake", "movement budget", "tool rounds", …) is dropped from
+> both episodes and scenarios. The build's `dropped (...)` line reports each reason's count.
 
 Three sources, each a function in `build_dataset.py`:
 - **episodes** (`data/episodes/ep-*.jsonl`) — real play, **filtered + scored**. SFT is a
@@ -77,7 +85,11 @@ docker rm -f ornith-npc
 ```bash
 ./train/sft_lora.sh
 # env knobs: RUN_NAME=my-run  MODEL=...  TRAIN_IMAGE=...  HF_HUB_OFFLINE=1
+#            EPOCHS=2  LEARNING_RATE=2e-4      (override training length / LR)
 ```
+
+> **Tiny sets (<200 examples): use `EPOCHS=2`.** The 3-epoch default overfits a small set
+> (the npc-v1 failure mode); drop to `EPOCHS=2` when the built dataset is under ~200 rows.
 
 Runs an arm64 **cu130** container (the runbook's proven `vllm/vllm-openai:cu130-nightly`,
 which already ships torch cu130 + transformers for sm_121), pip-adds the pure-python
@@ -122,6 +134,9 @@ signal. Keep the adapter if it wins; feed its new episodes back into step 1.
 | `TRAIN_DATA_DIR` | sft_lora.sh | dir holding `train.jsonl`/`val.jsonl`. |
 | `HF_CACHE` | sft_lora.sh | HF cache mount; adapter export lands here. |
 | `HF_HUB_OFFLINE` | sft_lora.sh | `1` once weights are cached (flaky-network safe). |
+| `EPOCHS` | sft_lora.sh / .py | training epochs. Default `3`; use `2` for tiny sets (<200 ex). |
+| `LEARNING_RATE` | sft_lora.sh / .py | LoRA LR. Default `2e-4`. |
+| `EPISODE_MIN_EPOCH` | build_dataset.py | drop goto-only episodes below this epoch. Default `1784292620`; `0` disables. |
 | `--min-score`,`--val-frac`,`--split-seed` | build_dataset.py | filter + split control. |
 | `LLM_MODEL` | eval/run_eval.sh | model/adapter name the bot requests. |
 

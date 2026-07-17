@@ -48,8 +48,13 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lora-alpha", type=int, default=32)
     ap.add_argument("--lora-dropout", type=float, default=0.05)
     # Conservative unified-memory settings (see WHY comments in main()).
-    ap.add_argument("--epochs", type=float, default=3.0)
-    ap.add_argument("--lr", type=float, default=2e-4)
+    # EPOCHS / LEARNING_RATE env overrides (defaults unchanged): tiny SFT sets (<200
+    # examples) want fewer epochs — see train/README.md — so a run is tunable without a
+    # code edit or extra launch flags. An explicit --epochs/--lr flag still wins.
+    ap.add_argument("--epochs", type=float,
+                    default=float(os.environ.get("EPOCHS", 3.0)))
+    ap.add_argument("--lr", type=float,
+                    default=float(os.environ.get("LEARNING_RATE", 2e-4)))
     ap.add_argument("--max-seq-len", type=int, default=4096)
     ap.add_argument("--batch-size", type=int, default=1)
     ap.add_argument("--grad-accum", type=int, default=8)

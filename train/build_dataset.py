@@ -51,6 +51,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 
@@ -263,16 +264,126 @@ def _action_score(name: str, is_error: bool) -> float:
 
 
 # --------------------------------------------------------------------------------------
+# Episode-era cutoff (npc-v1 regression fix)
+# --------------------------------------------------------------------------------------
+# npc-v1 REGRESSED because 51/136 training examples were episode replays from the
+# GOTO-ONLY era — a pre-skill-body bot that could only walk. The adapter learned to walk
+# and UNLEARNED crafting (eval: goto 83%, ZERO craft/mine/equip/eat). The first episode
+# recorded by the full 12-tool skill-body bot is ep-1784292620; everything below that
+# epoch is the goto-only era and must be excluded by default. The epoch is the unix-second
+# stamp in the `ep-<epoch>-<name>.jsonl` filename.
+DEFAULT_EPISODE_MIN_EPOCH = 1784292620
+
+
+def _episode_epoch(ep_id_or_path: str) -> int | None:
+    """Parse the unix-second epoch out of an `ep-<epoch>-<name>` filename/id.
+    Returns None if the name doesn't carry a parseable epoch (such an episode is treated
+    as un-datable and, to be safe, excluded when a cutoff is in force)."""
+    base = os.path.basename(str(ep_id_or_path))
+    m = re.match(r"ep-(\d+)-", base)
+    return int(m.group(1)) if m else None
+
+
+# --------------------------------------------------------------------------------------
+# Meta-language guard (npc-v1 chat-leak fix)
+# --------------------------------------------------------------------------------------
+# npc-v1 leaked internal SCHEDULER/AGENT notice phrasing straight into game chat, e.g. the
+# degenerate run ep-1784299807 emitted a `chat` call with message:
+#     "got woken early — no events since last turn, just a long wait"
+# That register is NOT authored chat — it is the internal wording that saturates the
+# TRAINED CONTEXT of every episode turn: it lives in the observation `events` array
+# ("nothing has happened for a while (idle wake) — check on your goals") and in tool
+# `result.content` agent notices ("movement budget for this turn is spent …", "stopped
+# after 10 tool rounds"). No CLEAN chat target in the data uses this phrasing — only the
+# degenerate adapter's own output does — so the most plausible leak path is that the model
+# absorbed the ubiquitous idle-wake / movement-budget / tool-rounds notice register from
+# obs+tool-result context and reproduced it as a chat message. This guard drops any
+# chat-action training example whose message reads as an internal notice, from BOTH the
+# episode and scenario sources, so that register can never be reinforced as game chat.
+_META_NOTICE_PATTERNS = (
+    "woken early",
+    "idle wake",
+    "movement budget",
+    "no events since",
+    "tool rounds",
+    "nothing has happened for a while",
+    "wrap up this turn",
+    "long wait",
+)
+
+
+def _is_meta_notice(text) -> bool:
+    if not isinstance(text, str):
+        return False
+    low = text.lower()
+    return any(p in low for p in _META_NOTICE_PATTERNS)
+
+
+# --------------------------------------------------------------------------------------
+# Tool-diversity filter (npc-v1 regression fix)
+# --------------------------------------------------------------------------------------
+# Even above the era cutoff, degenerate runs (e.g. ep-1784299807, the bad-adapter episode)
+# are almost all goto/wait spam plus the occasional notice-parroting chat. Training on
+# those re-teaches "just walk". So a turn is kept ONLY if it carries real skill-body
+# signal: at least one successful action that is neither goto NOR wait NOR chat (craft,
+# mine, place, equip, eat, hunt, remember, follow), OR a successful chat that actually
+# RESPONDS to a player line present in the observation. `chat` is excluded from the first
+# clause on purpose — otherwise every idle/notice chat would pass; the second clause is
+# what admits genuinely social chat, gated on a real player utterance being visible.
+_MOVEMENT_ONLY = {"goto", "wait"}
+# A player chat line renders as "<name> …" in obs events/recent_chat.
+_PLAYER_LINE_RE = re.compile(r"<[^>\s][^>]*>")
+
+
+def _obs_has_player_line(obs_str) -> bool:
+    """True if the observation shows a player utterance (a '<name> …' line) in its
+    recent_chat or events — the signal that a chat turn is a genuine social response."""
+    if not isinstance(obs_str, str) or not obs_str:
+        return False
+    try:
+        obs = json.loads(obs_str)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return bool(_PLAYER_LINE_RE.search(obs_str))
+    if not isinstance(obs, dict):
+        return False
+    for key in ("recent_chat", "events"):
+        for s in obs.get(key, []) or []:
+            if isinstance(s, str) and _PLAYER_LINE_RE.search(s):
+                return True
+    return False
+
+
+# --------------------------------------------------------------------------------------
 # Source (a): real episodes, filtered + scored
 # --------------------------------------------------------------------------------------
 def build_from_episodes(episodes_dir: str, system_prompt: str,
-                        min_score: float) -> list[Example]:
+                        min_score: float,
+                        min_epoch: int = DEFAULT_EPISODE_MIN_EPOCH
+                        ) -> tuple[list[Example], dict[str, int]]:
     """Reconstruct served chat turns from scored episode logs, keeping only turns whose
     actions succeeded and cleared the progress threshold. Errored (action,result) pairs
-    are dropped so the assistant/tool alternation only contains imitable successes."""
+    are dropped so the assistant/tool alternation only contains imitable successes.
+
+    Three npc-v1-regression filters run here (all logged into the returned drop stats):
+      * ERA CUTOFF     — whole episodes below `min_epoch` (the goto-only era) are skipped.
+      * META GUARD     — chat actions whose message reads as an internal notice are dropped.
+      * DIVERSITY      — turns with no real skill-body action (and no player-responsive
+                         chat) are dropped, so goto/wait spam can't re-teach "just walk".
+
+    Returns (examples, drop_stats)."""
     examples: list[Example] = []
+    drops = {"pre_cutoff_episodes": 0, "no_success_turns": 0, "meta_chat_actions": 0,
+             "diversity_turns": 0, "low_score_turns": 0}
     for path in sorted(glob.glob(os.path.join(episodes_dir, "ep-*.jsonl"))):
         ep_id = os.path.splitext(os.path.basename(path))[0]  # e.g. ep-1784283316-Emil
+
+        # ERA CUTOFF: exclude the goto-only era (< min_epoch). Un-datable names are also
+        # excluded while a cutoff is in force — we can't prove they're skill-body episodes.
+        epoch = _episode_epoch(ep_id)
+        if min_epoch > 0 and (epoch is None or epoch < min_epoch):
+            drops["pre_cutoff_episodes"] += 1
+            continue
+
         records = _read_jsonl(path)
 
         # Split the flat record stream into turns. A `turn` or a `step` record opens a
@@ -320,15 +431,42 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
         for ti, turn in enumerate(turns):
             good = [(n, a, r, e) for (n, a, r, e) in turn["pairs"] if not e and n]
             if not good:
+                drops["no_success_turns"] += 1
                 continue
+
+            # META GUARD: drop successful chat actions whose message is an internal notice
+            # (see _META_NOTICE_PATTERNS). Done before diversity/scoring so a notice-chat
+            # can never keep an otherwise-empty turn alive.
+            kept = []
+            for (n, a, r, e) in good:
+                if n == "chat" and _is_meta_notice((a or {}).get("message")):
+                    drops["meta_chat_actions"] += 1
+                    continue
+                kept.append((n, a, r, e))
+            good = kept
+            if not good:
+                drops["no_success_turns"] += 1
+                continue
+
+            # DIVERSITY: require a real skill-body action, or a player-responsive chat.
+            obs = turn["obs"]
+            has_substantive = any(n not in _MOVEMENT_ONLY and n != "chat"
+                                  for (n, a, r, e) in good)
+            has_responsive_chat = any(n == "chat" and _obs_has_player_line(obs)
+                                      for (n, a, r, e) in good)
+            if not (has_substantive or has_responsive_chat):
+                drops["diversity_turns"] += 1
+                continue
+
             score = sum(_action_score(n, False) for (n, a, r, e) in good)
             if score < min_score:
+                drops["low_score_turns"] += 1
                 continue
             # turn["obs"] is the raw served JSON string logged at record time, passed
             # through opaquely (never re-parsed here) — old episodes recorded before
             # 2026-07-17 #3 with the legacy hostile_mobs {dist,pos} dicts still build fine.
             msgs = [{"role": "system", "content": system_prompt},
-                    {"role": "user", "content": turn["obs"]}]
+                    {"role": "user", "content": obs}]
             # Attach any reasoning text to the FIRST assistant message only.
             first = True
             for (name, args, result, _err) in good:
@@ -339,7 +477,7 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                 first = False
             examples.append(Example(ex_id=ep_id, source="episodes",
                                     messages=msgs, score=score))
-    return examples
+    return examples, drops
 
 
 # --------------------------------------------------------------------------------------
@@ -467,7 +605,8 @@ def render_situation_to_obs(situation: dict) -> str:
     return json.dumps(obs, sort_keys=True, separators=(",", ":"))
 
 
-def build_from_scenarios(scenarios_dir: str, system_prompt: str) -> list[Example]:
+def build_from_scenarios(scenarios_dir: str,
+                         system_prompt: str) -> tuple[list[Example], dict[str, int]]:
     """Render curated scenarios into served chat examples.
 
     Real scenario schema (data/datasets/scenarios/*.jsonl, one object per line):
@@ -484,8 +623,9 @@ def build_from_scenarios(scenarios_dir: str, system_prompt: str) -> list[Example
     FORMAT-VERIFY: see render_situation_to_obs re: observation field set.
     """
     examples: list[Example] = []
+    drops = {"meta_chat_actions": 0}
     if not os.path.isdir(scenarios_dir):
-        return examples
+        return examples, drops
     paths = sorted(glob.glob(os.path.join(scenarios_dir, "*.json")) +
                    glob.glob(os.path.join(scenarios_dir, "*.jsonl")))
     for path in paths:
@@ -519,17 +659,28 @@ def build_from_scenarios(scenarios_dir: str, system_prompt: str) -> list[Example
 
             msgs = [{"role": "system", "content": sys_prompt},
                     {"role": "user", "content": obs_str}]
+            emitted = 0
             for ai, act in enumerate(ideal):
                 # Real schema uses tool/args; tolerate name/arguments as a fallback.
                 name = act.get("tool", act.get("name"))
                 args = act.get("args", act.get("arguments")) or {}
+                # META GUARD (same as episodes): a curated scenario should never author a
+                # chat that reads as an internal notice, but gate it here too so the guard
+                # is source-agnostic and a future bad scenario can't reintroduce the leak.
+                if name == "chat" and _is_meta_notice((args or {}).get("message")):
+                    drops["meta_chat_actions"] += 1
+                    continue
                 call_id = _synth_id(scn_id, ai, name or "?", args)
                 msgs.append(_assistant_msg("", [_tool_call(name, args, call_id)]))
                 result = results[ai] if ai < len(results) else "ok"
                 msgs.append(_tool_msg(result, call_id))
+                emitted += 1
+            if emitted == 0:
+                # every action was dropped (e.g. a lone meta chat) — nothing to train.
+                continue
             examples.append(Example(ex_id=scn_id, source="scenarios",
                                     messages=msgs, score=1.0))
-    return examples
+    return examples, drops
 
 
 # --------------------------------------------------------------------------------------
@@ -676,6 +827,14 @@ def main() -> int:
     ap.add_argument("--min-score", type=float, default=1.0,
                     help="minimum per-turn progress score to keep an episode turn "
                          "(one successful high-value action = 1.0)")
+    # npc-v1 regression fix: exclude the goto-only era by default. Env override:
+    # EPISODE_MIN_EPOCH. Set to 0 to disable the cutoff and include ALL episodes.
+    ap.add_argument("--episode-min-epoch", type=int,
+                    default=int(os.environ.get("EPISODE_MIN_EPOCH",
+                                               DEFAULT_EPISODE_MIN_EPOCH)),
+                    help="drop episodes whose ep-<epoch>- filename stamp is below this "
+                         "unix-second cutoff (default: first skill-body episode "
+                         f"{DEFAULT_EPISODE_MIN_EPOCH}; 0 disables the cutoff)")
     ap.add_argument("--val-frac", type=float, default=0.1,
                     help="fraction of ids routed to the validation split")
     ap.add_argument("--split-seed", default="emil-sft-v1",
@@ -685,8 +844,9 @@ def main() -> int:
     system_prompt = get_system_prompt(args.episodes_dir)
 
     try:
-        episodes = build_from_episodes(args.episodes_dir, system_prompt, args.min_score)
-        scenarios = build_from_scenarios(args.scenarios_dir, system_prompt)
+        episodes, ep_drops = build_from_episodes(
+            args.episodes_dir, system_prompt, args.min_score, args.episode_min_epoch)
+        scenarios, scn_drops = build_from_scenarios(args.scenarios_dir, system_prompt)
         replays = build_from_replays(args.replays_dir, system_prompt)
     except ObsSchemaError as exc:
         # Observation-schema gate — the obs-side sibling of the tool-name gate below.
@@ -697,6 +857,15 @@ def main() -> int:
 
     print(f"assembled: episodes={len(episodes)} scenarios={len(scenarios)} "
           f"replays={len(replays)} total={len(all_examples)}")
+    print(f"episode era cutoff: EPISODE_MIN_EPOCH={args.episode_min_epoch}")
+    print("dropped (episodes): "
+          f"pre_cutoff_episodes={ep_drops['pre_cutoff_episodes']} "
+          f"no_success_turns={ep_drops['no_success_turns']} "
+          f"meta_chat_actions={ep_drops['meta_chat_actions']} "
+          f"diversity_turns={ep_drops['diversity_turns']} "
+          f"low_score_turns={ep_drops['low_score_turns']}")
+    print("dropped (scenarios): "
+          f"meta_chat_actions={scn_drops['meta_chat_actions']}")
     if not all_examples:
         print("ERROR: no examples assembled — nothing to write.", file=sys.stderr)
         return 2

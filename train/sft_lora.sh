@@ -105,6 +105,8 @@ docker run --rm --name "emil-train-${RUN_NAME}" \
   -e HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}" \
   -e PYTHONUNBUFFERED=1 \
   -e TRANSFORMERS_NO_ADVISORY_WARNINGS=1 \
+  ${EPOCHS:+-e EPOCHS="${EPOCHS}"} \
+  ${LEARNING_RATE:+-e LEARNING_RATE="${LEARNING_RATE}"} \
   -v "${REPO_ROOT}:/workspace/emil" \
   -v "${HF_CACHE_HOST}:/root/.cache/huggingface" \
   --entrypoint bash \

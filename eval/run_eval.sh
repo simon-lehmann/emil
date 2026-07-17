@@ -39,6 +39,11 @@ WORLD_DIR="$SERVER_DATA/world"
 BACKUP_ROOT="$SERVER_DATA/world-backups"
 EPISODE_DIR="$REPO_DIR/data/episodes"
 SESSION_DIR="$REPO_DIR/data/sessions"
+# EVAL_FRESH_SESSION=1 (default): each eval starts from an empty per-run session dir —
+# reproducible conditions, and a reloaded oversized history can't 400 the opening turns
+# (lc-agent only compacts post-turn). The NPC's real session file is left untouched.
+# Set 0 to eval with the persistent shared session.
+EVAL_FRESH_SESSION="${EVAL_FRESH_SESSION:-1}"
 
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 RESULTS_DIR="$SCRIPT_DIR/results/$RUN_ID"
@@ -118,6 +123,11 @@ done
 log "server ready"
 
 # ---- (c) launch the bot ------------------------------------------------------
+if [ "$EVAL_FRESH_SESSION" = "1" ]; then
+  SESSION_DIR="$RESULTS_DIR/session"
+  mkdir -p "$SESSION_DIR"
+  log "fresh per-run session dir: $SESSION_DIR (shared session untouched)"
+fi
 SESSION_FILE="$SESSION_DIR/$MC_USERNAME.jsonl"
 SESSION_BASELINE_BYTES=0
 [ -f "$SESSION_FILE" ] && SESSION_BASELINE_BYTES="$(stat -c %s "$SESSION_FILE")"
