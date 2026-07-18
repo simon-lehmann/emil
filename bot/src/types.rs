@@ -82,6 +82,14 @@ pub struct Shared {
     /// cached and reused between scans.
     pub nearby_cache: Arc<Mutex<Vec<String>>>,
     pub nearby_scan_at: Arc<Mutex<Option<Instant>>>,
+    /// Throttle + cache for the slow-cadence entity sweep (passive animals,
+    /// dropped items, player intent). Dropped items are the most numerous,
+    /// uncapped entity class in Minecraft, so these newer/numerous classes never
+    /// touch the 20 Hz survival path — they run behind this gate (mirroring
+    /// `nearby_scan_at`/`nearby_cache`), hard-capped and throttled. Folded into
+    /// the Snapshot on the tick thread; never a parallel reader-visible cell.
+    pub entity_scan_at: Arc<Mutex<Option<Instant>>>,
+    pub entity_cache: Arc<Mutex<EntityScan>>,
     /// Finished-smelt hint surfaced in the observation's `furnace_ready`. Set on
     /// the tick thread by the `craft` furnace path whenever it reads a non-empty
     /// furnace result slot, cleared once collected. azalea doesn't sync furnace
@@ -117,6 +125,22 @@ pub struct Snapshot {
     pub furnace_ready: Option<String>,
     /// Whether we are currently dead (health ≤ 0 / azalea's `Dead` marker).
     pub dead: bool,
+    /// Passive animals near the bot, nearest-first, hard-capped (ANIMAL_CAP).
+    /// Slow-cadence capture (see `Shared::entity_scan_at`); Phase 1 has no
+    /// salience ranking (that is Phase 2).
+    pub animals: Vec<AnimalSnap>,
+    /// In-range animals dropped past the cap — the identity-preserving "+N far"
+    /// tail count.
+    pub animals_more: u32,
+    /// Dropped items on the ground near the bot, nearest-first, hard-capped
+    /// (ITEM_CAP). Slow-cadence capture (items are the most numerous class).
+    pub items: Vec<ItemSnap>,
+    /// In-range dropped items dropped past the cap (identity-preserving tail).
+    pub items_more: u32,
+    /// Self-hazard / homeostatic tags (e.g. `"poison"`, `"on_fire"`, `"low_air"`,
+    /// `"inventory_full"`). Empty = none. Read from the bot's own entity on the
+    /// fast path (self-state, no entity scan).
+    pub hazards: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +150,12 @@ pub struct PlayerSnap {
     pub pos: Vec3,
     pub dist: f64,
     pub alive: bool,
+    /// Slow-cadence intent: `Physics.velocity` (blocks/tick). `None` until the
+    /// throttled entity sweep has seen this player, so it rides the swap and
+    /// never forces a fast-path read.
+    pub vel: Option<Vec3>,
+    /// Slow-cadence intent: `LookDirection` yaw (degrees). `None` until seen.
+    pub yaw: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +166,63 @@ pub struct MonsterSnap {
     pub kind: EntityKind,
     pub pos: Vec3,
     pub dist: f64,
+    /// `Physics.velocity` (blocks/tick). Read on the fast path as a wider
+    /// projection on the existing distance-capped monster query (one extra Copy
+    /// component, no new scan). Feeds the Phase-4 looming term and the observe
+    /// "closing" marker.
+    pub vel: Vec3,
+}
+
+/// A passive animal near the bot (slow-cadence capture). Carries the entity id
+/// for the Phase-2 identity ledger.
+#[derive(Debug, Clone)]
+pub struct AnimalSnap {
+    /// Reserved for the Phase-2 identity ledger (stable per-entity salience);
+    /// unread in Phase 1's capture-only slice.
+    #[allow(dead_code)]
+    pub entity: Entity,
+    /// Registry kind (e.g. `Cow`, `Chicken`).
+    pub kind: EntityKind,
+    pub pos: Vec3,
+    pub dist: f64,
+}
+
+/// A dropped item stack on the ground (slow-cadence capture).
+#[derive(Debug, Clone)]
+pub struct ItemSnap {
+    /// Reserved for the Phase-2 identity ledger; unread in Phase 1.
+    #[allow(dead_code)]
+    pub entity: Entity,
+    /// Dropped stack item kind (e.g. `Coal`).
+    pub kind: ItemKind,
+    /// Stack size on the ground.
+    pub count: i32,
+    pub pos: Vec3,
+    pub dist: f64,
+}
+
+/// Slow-cadence intent for one player, cached by entity between entity sweeps.
+#[derive(Clone)]
+pub struct PlayerIntent {
+    /// `Physics.velocity` (blocks/tick).
+    pub vel: Vec3,
+    /// `LookDirection` yaw (degrees).
+    pub yaw: f32,
+}
+
+/// Cached result of the throttled slow-cadence entity sweep (animals, dropped
+/// items, player intent). Mirrors `nearby_cache`: rebuilt on the throttle,
+/// reused between scans, folded into the Snapshot on the tick thread (never a
+/// parallel reader-visible cell).
+#[derive(Default, Clone)]
+pub struct EntityScan {
+    pub animals: Vec<AnimalSnap>,
+    /// In-range animals dropped past ANIMAL_CAP (identity-preserving tail).
+    pub animals_more: u32,
+    pub items: Vec<ItemSnap>,
+    pub items_more: u32,
+    /// Per-player intent keyed by entity, attached to `PlayerSnap` each tick.
+    pub player_intent: Vec<(Entity, PlayerIntent)>,
 }
 
 /// A long-running skill executed by the tick layer. The brain-side skill

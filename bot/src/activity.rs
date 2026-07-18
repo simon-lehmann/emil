@@ -2,8 +2,10 @@ use std::time::{Duration, Instant};
 
 use azalea::block::{BlockState, BlockStates};
 use azalea::ecs::prelude::*;
-use azalea::entity::metadata::{AbstractMonster, Player};
-use azalea::entity::{Dead, EntityKindComponent, LocalEntity, Position};
+use azalea::entity::metadata::{AbstractAnimal, AbstractMonster, AirSupply, Item, ItemItem, OnFire, Player};
+use azalea::entity::{
+    ActiveEffects, Dead, EntityKindComponent, LocalEntity, LookDirection, Physics, Position,
+};
 use azalea::entity::inventory::Inventory;
 use azalea::inventory::components::{AttributeModifiers, EquipmentSlot, Equippable, Food};
 use azalea::inventory::default_components::get_default_component;
@@ -13,15 +15,16 @@ use azalea::mining::StopMiningBlockEvent;
 use azalea::pathfinder::goals::{RadiusGoal, ReachBlockPosGoal};
 use azalea::pathfinder::{ExecutingPath, PathfinderClientExt, PathfinderOpts};
 use azalea::player::GameProfileComponent;
-use azalea::registry::builtin::{Attribute, BlockKind, ItemKind};
+use azalea::registry::builtin::{Attribute, BlockKind, ItemKind, MobEffect};
 use azalea::{BlockPos, Client, EntityRef, Vec3};
 use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use crate::skills::{fold_name, recipe_for, Recipe, BUDGET_SPENT, FUEL_PRIORITY};
 use crate::types::{
-    Activity, ActivityRun, CraftPhase, EatPhase, EquipPhase, GameEvent, MinePhase, MonsterSnap,
-    PlacePhase, PlayerSnap, Shared, Snapshot, Station,
+    Activity, ActivityRun, AnimalSnap, CraftPhase, EatPhase, EntityScan, EquipPhase, GameEvent,
+    ItemSnap, MinePhase, MonsterSnap, PlacePhase, PlayerIntent, PlayerSnap, Shared, Snapshot,
+    Station,
 };
 
 /// How close (blocks) to a target block counts as "in reach" once pathfinding
@@ -51,6 +54,33 @@ const SMELT_SECS_PER_ITEM: u32 = 10;
 const NEARBY_THROTTLE: Duration = Duration::from_millis(500);
 /// Only surface notable blocks within this many blocks of the bot.
 const NEARBY_RADIUS: f64 = 24.0;
+/// How often the slow-cadence entity sweep (animals, dropped items, player
+/// intent) may run — ~3 Hz, within the design's 2–5 Hz slow band. These classes
+/// never touch the 20 Hz survival path (two-cadence invariant).
+const ENTITY_THROTTLE: Duration = Duration::from_millis(350);
+/// Only surface passive animals within this many blocks of the bot.
+const ANIMAL_RADIUS: f64 = 24.0;
+/// Hard nearest-K cap on captured animals (overflow becomes the "+N far" tail).
+const ANIMAL_CAP: usize = 8;
+/// Only surface dropped items within this many blocks of the bot.
+const ITEM_RADIUS: f64 = 24.0;
+/// Hard nearest-K cap on captured dropped items.
+const ITEM_CAP: usize = 8;
+/// Hard early-break bounding the pathological item-farm case (mirrors the block
+/// sweep's `examined > 96`). ECS iteration is not distance-ordered, so this is a
+/// cost bound, not a nearest-first guarantee; set high enough that normal scenes
+/// scan fully.
+const ENTITY_EXAMINE_CAP: usize = 512;
+/// Curated harmful status effects surfaced as self-hazard tags. Beneficial and
+/// neutral effects are intentionally omitted (not a hazard).
+const HAZARD_EFFECTS: [(MobEffect, &str); 6] = [
+    (MobEffect::Poison, "poison"),
+    (MobEffect::Wither, "wither"),
+    (MobEffect::Hunger, "hunger"),
+    (MobEffect::Weakness, "weakness"),
+    (MobEffect::Blindness, "blindness"),
+    (MobEffect::Nausea, "nausea"),
+];
 /// Block-placement interaction reach (~4.5 m, vanilla), for the too-far check.
 const PLACE_REACH: f64 = 4.5;
 /// How long to let the crosshair hit-result settle after turning to a face.
@@ -1615,10 +1645,34 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
     let mut armor = vec!["-".to_string(); 4];
     // health ≤ 0 is how azalea's own `add_dead` system marks an entity dead.
     let mut dead = health <= 0.0;
+    // Self-hazard / homeostatic tags, filled from the bot's own entity below
+    // (self-state, permitted on the fast path — no entity scan).
+    let mut hazards: Vec<String> = vec![];
+    // Slow-cadence entity sweep result (animals, dropped items, player intent);
+    // populated inside the ecs block by the throttled gate, then folded into the
+    // Snapshot on this tick thread. Empty on ticks with no bot position.
+    let mut escan = EntityScan::default();
 
     if let Some(bot_pos) = pos {
         let mut ecs = bot.ecs.write();
         dead = dead || ecs.get::<Dead>(bot.entity).is_some();
+        // Self-hazards: all reads are on the bot's OWN entity (self-state,
+        // explicitly permitted on the 20 Hz path; no entity scan).
+        if let Some(eff) = ecs.get::<ActiveEffects>(bot.entity) {
+            for (m, tag) in HAZARD_EFFECTS {
+                if eff.0.contains_key(&m) {
+                    hazards.push(tag.into());
+                }
+            }
+        }
+        if ecs.get::<OnFire>(bot.entity).map_or(false, |f| f.0) {
+            hazards.push("on_fire".into());
+        }
+        // AirSupply maxes at 300; absent metadata is treated as full (safe).
+        let air = ecs.get::<AirSupply>(bot.entity).map_or(300, |a| a.0);
+        if air < 150 {
+            hazards.push("low_air".into());
+        }
         if let Some(h) = ecs.get::<azalea::local_player::Hunger>(bot.entity) {
             hunger = h.food;
         }
@@ -1645,6 +1699,15 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
                 }
             }
             inventory = counts.into_iter().collect();
+            // Main-storage fullness: no free main slot ⇒ pickups spill.
+            let free = menu
+                .inventory
+                .iter()
+                .filter(|s| !matches!(s, ItemStack::Present(_)))
+                .count();
+            if free == 0 {
+                hazards.push("inventory_full".into());
+            }
         }
         {
             let mut q = ecs.query_filtered::<(
@@ -1662,26 +1725,135 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
                         pos: **position,
                         dist,
                         alive: dead_marker.is_none(),
+                        // Slow-cadence intent attached after the sort below.
+                        vel: None,
+                        yaw: None,
                     });
                 }
             }
         }
         {
-            let mut q = ecs.query_filtered::<(Entity, &Position, &EntityKindComponent), (
+            // Wider projection (one extra Copy component, `&Physics`) on the
+            // SAME distance-capped monster iteration — not a new scan. Monsters
+            // are already 20 Hz + survival-critical; vel feeds looming/closing.
+            let mut q = ecs.query_filtered::<(Entity, &Position, &EntityKindComponent, &Physics), (
                 With<AbstractMonster>,
                 Without<LocalEntity>,
                 Without<Dead>,
             )>();
-            for (entity, position, kind) in q.iter(&ecs) {
+            for (entity, position, kind, physics) in q.iter(&ecs) {
                 let dist = bot_pos.distance_to(**position);
                 if dist <= 24.0 {
-                    monsters.push(MonsterSnap { entity, kind: kind.0, pos: **position, dist });
+                    monsters.push(MonsterSnap {
+                        entity,
+                        kind: kind.0,
+                        pos: **position,
+                        dist,
+                        vel: physics.velocity,
+                    });
                 }
             }
+        }
+        // TWO-CADENCE INVARIANT: dropped items are the most numerous, uncapped
+        // entity class, so animals/items/player-intent NEVER ride the per-tick
+        // monster path above. They run only here, behind the `entity_scan_at`
+        // throttle (~3 Hz), hard-capped nearest-K, with an `examined` early-break.
+        {
+            let due = {
+                let mut at = shared.entity_scan_at.lock();
+                match *at {
+                    Some(t) if t.elapsed() < ENTITY_THROTTLE => false,
+                    _ => {
+                        *at = Some(Instant::now());
+                        true
+                    }
+                }
+            };
+            escan = if !due {
+                shared.entity_cache.lock().clone()
+            } else {
+                let mut scan = EntityScan::default();
+                // (a) passive animals
+                {
+                    let mut animals: Vec<AnimalSnap> = Vec::new();
+                    let mut examined = 0usize;
+                    let mut q = ecs.query_filtered::<(Entity, &Position, &EntityKindComponent), (
+                        With<AbstractAnimal>,
+                        Without<LocalEntity>,
+                        Without<Dead>,
+                    )>();
+                    for (entity, position, kind) in q.iter(&ecs) {
+                        examined += 1;
+                        if examined > ENTITY_EXAMINE_CAP {
+                            break;
+                        }
+                        let dist = bot_pos.distance_to(**position);
+                        if dist <= ANIMAL_RADIUS {
+                            animals.push(AnimalSnap { entity, kind: kind.0, pos: **position, dist });
+                        }
+                    }
+                    animals.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+                    scan.animals_more = (animals.len() as u32).saturating_sub(ANIMAL_CAP as u32);
+                    animals.truncate(ANIMAL_CAP);
+                    scan.animals = animals;
+                }
+                // (b) dropped items (the most numerous class — hard-capped)
+                {
+                    let mut items: Vec<ItemSnap> = Vec::new();
+                    let mut examined = 0usize;
+                    let mut q = ecs.query_filtered::<(Entity, &Position, &ItemItem), (
+                        With<Item>,
+                        Without<LocalEntity>,
+                    )>();
+                    for (entity, position, item) in q.iter(&ecs) {
+                        examined += 1;
+                        if examined > ENTITY_EXAMINE_CAP {
+                            break;
+                        }
+                        let dist = bot_pos.distance_to(**position);
+                        if dist <= ITEM_RADIUS {
+                            if let ItemStack::Present(d) = &item.0 {
+                                items.push(ItemSnap {
+                                    entity,
+                                    kind: d.kind,
+                                    count: d.count,
+                                    pos: **position,
+                                    dist,
+                                });
+                            }
+                        }
+                    }
+                    items.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+                    scan.items_more = (items.len() as u32).saturating_sub(ITEM_CAP as u32);
+                    items.truncate(ITEM_CAP);
+                    scan.items = items;
+                }
+                // (c) player intent (few players ⇒ direct component gets)
+                for p in &players {
+                    if let (Some(ph), Some(dir)) = (
+                        ecs.get::<Physics>(p.entity),
+                        ecs.get::<LookDirection>(p.entity),
+                    ) {
+                        scan.player_intent
+                            .push((p.entity, PlayerIntent { vel: ph.velocity, yaw: dir.y_rot() }));
+                    }
+                }
+                *shared.entity_cache.lock() = scan.clone();
+                scan
+            };
         }
     }
     players.sort_by(|a, b| a.dist.total_cmp(&b.dist));
     monsters.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+    // Fold the slow-cadence intent onto the fast-path players (few players ⇒ the
+    // linear lookup is trivial). Intent is ≤ ENTITY_THROTTLE stale and absent for
+    // players first seen since the last slow tick — both ride the one swap.
+    for p in players.iter_mut() {
+        if let Some((_, it)) = escan.player_intent.iter().find(|(e, _)| *e == p.entity) {
+            p.vel = Some(it.vel);
+            p.yaw = Some(it.yaw);
+        }
+    }
 
     // Notable-block sweep is far heavier than the reads above, so throttle it and
     // reuse the cached result between scans (this runs on every 20 Hz tick).
@@ -1702,6 +1874,11 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         armor,
         furnace_ready,
         dead,
+        animals: escan.animals,
+        animals_more: escan.animals_more,
+        items: escan.items,
+        items_more: escan.items_more,
+        hazards,
     }
 }
 
