@@ -20,6 +20,9 @@ const IDLE_WAKE: Duration = Duration::from_secs(45);
 const CHAT_LIMIT: usize = 256;
 /// Compaction horizon: how many recent messages survive a compact.
 const MAX_HISTORY_MESSAGES: usize = 48;
+/// Max event lines surfaced to the model per turn before the low-priority tail is
+/// collapsed into one overflow summary. Directed player speech is never truncated.
+const MAX_EVENTS: usize = 8;
 
 /// Layer 3: the deliberation loop. Event-driven and perpetual; each wake is
 /// one lc-agent turn in which the model may chain several tool calls.
@@ -34,16 +37,15 @@ impl Brain {
     pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<GameEvent>) {
         tracing::info!("brain started (lc-agent loop)");
         loop {
-            let mut events = Vec::new();
+            let mut raw: Vec<GameEvent> = Vec::new();
+            let mut idle = false;
             match tokio::time::timeout(IDLE_WAKE, rx.recv()).await {
-                Ok(Some(ev)) => self.collect(&ev, &mut events),
+                Ok(Some(ev)) => self.collect(&ev, &mut raw),
                 Ok(None) => break, // channel closed
-                Err(_) => events.push(
-                    "nothing has happened for a while (idle wake) — check on your goals".into(),
-                ),
+                Err(_) => idle = true,
             }
             while let Ok(ev) = rx.try_recv() {
-                self.collect(&ev, &mut events);
+                self.collect(&ev, &mut raw);
             }
             self.shared.event_pending.store(false, std::sync::atomic::Ordering::Relaxed);
             // A new turn starts with a clean interrupt flag and a full movement
@@ -52,6 +54,15 @@ impl Brain {
             self.shared.interrupt.store(false, std::sync::atomic::Ordering::Relaxed);
             self.shared.reset_move_budget();
 
+            // Coalesce/rank/cap the drained burst into a compact, importance-ordered
+            // event list — repeated damage/reflex lines are the dominant token cost,
+            // and directed player speech must survive to the top ("players first").
+            let mut events = summarize_events(&raw, &self.bot.username());
+            if idle && events.is_empty() {
+                events.push(
+                    "nothing has happened for a while (idle wake) — check on your goals".into(),
+                );
+            }
             let obs = observation(&self.shared, &events).to_string();
             self.log.turn(&obs);
             let mut sink = NpcSink { log: &self.log };
@@ -76,17 +87,18 @@ impl Brain {
         tracing::info!("brain stopped (event channel closed)");
     }
 
-    /// Turn an event into its observation string and, for life-and-death events,
-    /// also drop a standalone row in the episode log (deaths are the most
+    /// Accumulate a raw event into this turn's burst and, for life-and-death
+    /// events, also drop a standalone row in the episode log (deaths are the most
     /// important thing that happens to the NPC — worth an explicit record, not
-    /// just a line buried in the turn's observation).
-    fn collect(&self, ev: &GameEvent, events: &mut Vec<String>) {
+    /// just a line buried in the turn's observation). The burst is coalesced,
+    /// ranked, and capped by `summarize_events` at turn top.
+    fn collect(&self, ev: &GameEvent, raw: &mut Vec<GameEvent>) {
         match ev {
             GameEvent::Died { .. } => self.log.event("died", &describe(ev)),
             GameEvent::Respawned { .. } => self.log.event("respawned", &describe(ev)),
             _ => {}
         }
-        events.push(describe(ev));
+        raw.push(ev.clone());
     }
 }
 
@@ -109,6 +121,107 @@ fn describe(ev: &GameEvent) -> String {
         },
         GameEvent::Respawned { pos } => format!("you respawned{}", fmt_pos(pos)),
     }
+}
+
+/// Importance tiers for the per-turn event burst — higher sorts first. Derived
+/// `Ord` follows declaration order (Ambient lowest … Death highest). Directed
+/// player speech sits above generic world/ambient noise so "players come first"
+/// (prompt.rs) survives the flatten; the survival cluster (damage/reflex/death)
+/// tops the list.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Ambient,
+    World,
+    DirectedChat,
+    Damage,
+    Reflex,
+    Respawn,
+    Death,
+}
+
+/// Coarse Phase-0 heuristic for whether a chat line is aimed at us: it names us,
+/// or it's a question. Richer directedness (imperatives, speaker history) is
+/// Phase 2 of the attention design.
+fn chat_is_directed(content: &str, me: &str) -> bool {
+    content.to_lowercase().contains(&me.to_lowercase()) || content.trim_end().ends_with('?')
+}
+
+/// Collapse a drained event burst into a compact, importance-ranked, length-capped
+/// list of lines for the observation. Repeated damage is folded into one line, and
+/// same-name reflexes into a `(xN)` count — the two classes that otherwise dominate
+/// the token budget. The low-priority tail past `MAX_EVENTS` becomes one overflow
+/// summary, but anything at `DirectedChat` or above is never truncated.
+fn summarize_events(raw: &[GameEvent], me: &str) -> Vec<String> {
+    let mut rows: Vec<(Rank, String)> = Vec::new();
+    let mut damage_hits: usize = 0;
+    let mut damage_health: f32 = 0.0;
+    // Coalesce same-name reflexes: (name, count, latest detail).
+    let mut reflexes: Vec<(&'static str, usize, String)> = Vec::new();
+
+    for ev in raw {
+        match ev {
+            GameEvent::Damaged { health } => {
+                damage_hits += 1;
+                damage_health = *health;
+            }
+            GameEvent::Reflex { name, detail } => {
+                if let Some(r) = reflexes.iter_mut().find(|r| r.0 == *name) {
+                    r.1 += 1;
+                    r.2 = detail.clone();
+                } else {
+                    reflexes.push((name, 1, detail.clone()));
+                }
+            }
+            GameEvent::Died { .. } => rows.push((Rank::Death, describe(ev))),
+            GameEvent::Respawned { .. } => rows.push((Rank::Respawn, describe(ev))),
+            GameEvent::Spawned => rows.push((Rank::World, describe(ev))),
+            GameEvent::Chat { content, .. } => {
+                let rank = if chat_is_directed(content, me) {
+                    Rank::DirectedChat
+                } else {
+                    Rank::Ambient
+                };
+                rows.push((rank, describe(ev)));
+            }
+        }
+    }
+
+    match damage_hits {
+        0 => {}
+        1 => rows.push((Rank::Damage, format!("you took damage, health now {damage_health:.1}"))),
+        n => rows.push((Rank::Damage, format!("took {n} hits, health now {damage_health:.1}"))),
+    }
+    for (name, count, detail) in reflexes {
+        let line = if count == 1 {
+            format!("reflex fired: {name} ({detail})")
+        } else {
+            format!("reflex fired: {name} ({detail}) (x{count})")
+        };
+        rows.push((Rank::Reflex, line));
+    }
+
+    // Sort most-important-first; the sort is stable, so arrival order is kept
+    // within a tier.
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+
+    // Never truncate directed speech or the survival cluster.
+    let protected = rows.iter().filter(|(r, _)| *r >= Rank::DirectedChat).count();
+    let keep = MAX_EVENTS.max(protected);
+    if rows.len() > keep {
+        let overflow = rows.split_off(keep);
+        let ambient = overflow.iter().filter(|(r, _)| *r == Rank::Ambient).count();
+        let other = overflow.len() - ambient;
+        let mut parts = Vec::new();
+        if ambient > 0 {
+            parts.push(format!("{ambient} ambient chat"));
+        }
+        if other > 0 {
+            parts.push(format!("{other} other"));
+        }
+        rows.push((Rank::World, format!("(+{} more events: {})", overflow.len(), parts.join(", "))));
+    }
+
+    rows.into_iter().map(|(_, line)| line).collect()
 }
 
 /// Every skill is a plain in-world action — nothing to gate. Reflexes and the
@@ -179,5 +292,50 @@ impl EventSink for NpcSink<'_> {
 
     async fn ask_permission(&mut self, _action: &Action) -> PermissionChoice {
         PermissionChoice::AllowOnce
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directed_chat_detects_name_and_question() {
+        assert!(chat_is_directed("hey EMIL come here", "Emil"));
+        assert!(chat_is_directed("where are you?", "Emil"));
+        assert!(!chat_is_directed("nice weather today", "Emil"));
+    }
+
+    #[test]
+    fn damage_burst_coalesces_to_one_line() {
+        let raw = vec![
+            GameEvent::Damaged { health: 18.0 },
+            GameEvent::Damaged { health: 15.0 },
+            GameEvent::Damaged { health: 12.5 },
+        ];
+        let out = summarize_events(&raw, "Emil");
+        assert_eq!(out, vec!["took 3 hits, health now 12.5".to_string()]);
+    }
+
+    #[test]
+    fn directed_speech_survives_the_cap() {
+        // Flood ambient chat well past MAX_EVENTS, plus one directed line.
+        let mut raw: Vec<GameEvent> = (0..MAX_EVENTS + 5)
+            .map(|i| GameEvent::Chat { sender: "bob".into(), content: format!("line {i}") })
+            .collect();
+        raw.push(GameEvent::Chat { sender: "bob".into(), content: "Emil help".into() });
+        let out = summarize_events(&raw, "Emil");
+        assert!(out.iter().any(|l| l.contains("Emil help")), "directed line kept");
+        assert!(out.iter().any(|l| l.starts_with("(+")), "overflow summary emitted");
+    }
+
+    #[test]
+    fn death_tops_the_burst() {
+        let raw = vec![
+            GameEvent::Chat { sender: "bob".into(), content: "hi".into() },
+            GameEvent::Died { cause: Some("fell from a high place".into()), pos: None },
+        ];
+        let out = summarize_events(&raw, "Emil");
+        assert!(out[0].contains("died"), "death sorts first, got {:?}", out[0]);
     }
 }
