@@ -100,10 +100,18 @@ input specs were merged; four specs contribute capability without adding a tool 
     "radius":{"type":"integer","minimum":1,"maximum":32,"description":"kind mode only, default 16"}
   }}
   ```
-  - Mode A (exact): `x,y,z` present, `kind/count` absent → mine that one block.
-  - Mode B (count): `kind`+`count` present, `x/y/z` absent → find up to `count` nearest blocks
-    of `kind` within `radius` (default 16, cap 32) and mine them in sequence, one call.
-  - Both, or neither → validation error.
+  - Mode is **inferred, not exclusive** (a small model emits mixed/partial args; the parser
+    tolerates them instead of erroring — the schema stays a flat optional bag on purpose):
+    - Mode B (count) wins when `kind`+`count` are present — an explicit count is a request for a
+      *quantity* of a kind, so a stray `x/y/z` is treated as a hint and ignored. Finds up to
+      `count` nearest blocks of `kind` within `radius` (default 16, cap 32), mined in one call.
+    - Else Mode A (exact) when `x,y,z` are present → mine that one block (any stray `kind` is a
+      descriptive label, ignored).
+    - Else `kind` alone → Mode B with `count` defaulting to 1.
+    - Only a call with **neither** full coordinates nor a kind is a validation error.
+  - `kind` names are normalized before lookup (case/spacing, ±plural, a small alias table, and an
+    edit-distance *suggestion* — never a silent rewrite), so `OakLog`, `oak log`, `WheatCrop`
+    resolve; a near-miss returns `did you mean …?`. Same normalizer backs `craft`.
 - **Success**:
   - single: `mined OakLog at (12,64,-3), got 1`
   - count full: `mined 3 OakLog (got 3)`
@@ -116,7 +124,8 @@ input specs were merged; four specs contribute capability without adding a tool 
     (from `best_tool_in_hotbar_for_block` `percentage_per_tick == 0`; block-specific tier name
     is not available from azalea — see §Decisions)
   - `"no {Kind} found within {radius} blocks — widen radius or move closer"` (Mode B)
-  - `"give either x/y/z or kind+count, not both/neither"`
+  - `"don't recognize block kind '{k}' — did you mean {Nearest}?"` (near-miss name)
+  - `"say which block: give x,y,z coordinates, or a kind like OakLog ..."` (true-neither)
   - `BUDGET_SPENT` (only when the very first block can't start — zero progress)
 - **Budget**: movement (walks to each block). Charged as one lump on completion via the
   existing generic `charge_move_budget(run.started.elapsed())`. **Cost**: ~2–6s/block incl.

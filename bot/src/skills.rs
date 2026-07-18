@@ -1,10 +1,12 @@
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use std::str::FromStr;
 
 use async_trait::async_trait;
+use azalea::registry::Registry;
 use azalea::registry::builtin::{BlockKind, EntityKind, ItemKind};
 use azalea::{BlockPos, Client, Vec3};
 use lc_core::{MemoryWriter, NewMemory, Tool, ToolCx, ToolResult, ToolSpec};
@@ -44,6 +46,208 @@ pub(crate) fn fold_name(s: &str) -> String {
         }
     }
     out
+}
+
+/// Canonicalize a model-typed item/block name to azalea's snake_case identifier
+/// form, tolerating the spacing/hyphen drift a small model produces. Like
+/// `fold_name` it inserts word breaks at PascalCase boundaries and lowercases,
+/// but it also collapses any run of space/`-`/`_` to a single `_` and trims
+/// stray edge underscores, so `canon("Grass Block") == "grass_block"` (where
+/// `fold_name` yields the un-parseable `"grass _block"`). Idempotent on names
+/// already in snake_case. `fold_name` is left untouched — equip/place_block and
+/// activity.rs:330 depend on its exact behavior.
+pub(crate) fn canon(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c == ' ' || c == '-' || c == '_' {
+            if !out.ends_with('_') {
+                out.push('_');
+            }
+        } else if c.is_ascii_uppercase() {
+            if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// Enumerate every variant of an azalea registry enum as its bare snake_case id
+/// (the `minecraft:` prefix stripped). Registry ids are contiguous `0..=max`
+/// (the derive macro sets `protocol_id = index`), so `from_u32` returns `None`
+/// exactly past the last variant — break at the first gap. Every name yielded is
+/// one `from_str` round-trips, so this is a drift-free candidate set for fuzzy
+/// matching (no dependency on data/ingest/item_names.json, which can diverge
+/// from the pinned azalea rev).
+fn enumerate<R: Registry + std::fmt::Display>() -> Vec<String> {
+    let mut names = Vec::new();
+    let mut id = 0u32;
+    while let Some(v) = R::from_u32(id) {
+        let full = format!("{v}");
+        names.push(full.strip_prefix("minecraft:").unwrap_or(full.as_str()).to_string());
+        id += 1;
+    }
+    names
+}
+
+/// Cached snake_case candidate list for every `ItemKind`. Built once.
+fn item_names() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(enumerate::<ItemKind>)
+}
+
+/// Cached snake_case candidate list for every `BlockKind`. Built once.
+fn block_names() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(enumerate::<BlockKind>)
+}
+
+/// A registry enum the name-normalizer can repair against: exact parse plus the
+/// cached candidate list. One impl per registry lets `resolve_name` serve both
+/// `craft` (ItemKind) and `mine_block` (BlockKind) from one code path.
+pub(crate) trait Named: Copy + std::fmt::Debug {
+    /// Exact parse of an already-canonicalized snake_case id.
+    fn parse(snake: &str) -> Option<Self>;
+    /// The cached snake_case candidate list, for fuzzy matching.
+    fn names() -> &'static [String];
+}
+
+impl Named for ItemKind {
+    fn parse(snake: &str) -> Option<Self> {
+        ItemKind::from_str(snake).ok()
+    }
+    fn names() -> &'static [String] {
+        item_names()
+    }
+}
+
+impl Named for BlockKind {
+    fn parse(snake: &str) -> Option<Self> {
+        BlockKind::from_str(snake).ok()
+    }
+    fn names() -> &'static [String] {
+        block_names()
+    }
+}
+
+/// Outcome of resolving a model-typed name against a registry: a confident hit,
+/// an actionable suggestion, or an outright miss. Callers keep their own miss
+/// wording while sharing the repair logic.
+pub(crate) enum NameHit<K> {
+    Kind(K),
+    DidYouMean(String),
+    Miss,
+}
+
+/// Stale/wrong-word fixups fuzzy matching can't bridge — the model's MC
+/// knowledge predates some block renames. Keys are canonical snake_case; each
+/// value must itself parse. Consulted after morphology, before edit-distance.
+const ALIASES: &[(&str, &str)] = &[("wheat_crop", "wheat")];
+
+/// Repair a model-typed item/block name into a registry variant, layered
+/// cheapest-first so a canonical call never scans the enum:
+///   1. exact parse of `canon(input)` (rescues correct/case/spacing-drifted calls);
+///   2. singular⇄plural morphology, guarded by parse so it can only ever return
+///      a name that actually exists (`OakPlank` → `OakPlanks`);
+///   3. a hand-checked alias table for stale names (`WheatCrop` → `Wheat`);
+///   4. bounded edit-distance: a unique ≤1-edit typo auto-corrects, a near miss
+///      within a small cap becomes a suggestion, anything looser is a miss.
+/// Pure — no ECS, no shared locks beyond the one-shot name-cache init — so it can
+/// never hang the turn or the tick thread.
+pub(crate) fn resolve_name<K: Named>(input: &str) -> NameHit<K> {
+    let base = canon(input);
+    if let Some(k) = K::parse(&base) {
+        return NameHit::Kind(k);
+    }
+    // Morphology: add or strip a single trailing `s`, accepting only a form that
+    // parses — this can never invent a name.
+    if let Some(k) = K::parse(&format!("{base}s")) {
+        return NameHit::Kind(k);
+    }
+    if let Some(singular) = base.strip_suffix('s') {
+        if let Some(k) = K::parse(singular) {
+            return NameHit::Kind(k);
+        }
+    }
+    // Stale/wrong-word aliases fuzzy can't reach.
+    for &(from, to) in ALIASES {
+        if base == from {
+            if let Some(k) = K::parse(to) {
+                return NameHit::Kind(k);
+            }
+        }
+    }
+    // Bounded edit-distance fallback over the cached candidate set. A near miss is
+    // only ever a SUGGESTION, never a silent rewrite: auto-correcting a real MC
+    // concept that isn't in this registry (e.g. mine_block "Coal" → "Coral", one
+    // edit apart) would silently mine the wrong block. Suggest-and-retry keeps the
+    // model the decider; the safe fixups above (case/spacing, ±plural, aliases)
+    // stay silent because they can only ever resolve to the name the model meant.
+    let cap = base.len().div_ceil(4).max(2);
+    match nearest(&base, K::names(), cap) {
+        Some((name, _, _)) => match K::parse(name) {
+            Some(k) => NameHit::DidYouMean(format!("{k:?}")),
+            None => NameHit::Miss,
+        },
+        None => NameHit::Miss,
+    }
+}
+
+/// Nearest candidate to `target` within `cap` edits: returns the best candidate
+/// name, its distance, and whether it is *uniquely* closest (no other candidate
+/// ties). Only candidates within `cap` are considered; `None` means nothing is
+/// close. A length pre-filter and a tightening early-exit band keep the scan
+/// sub-millisecond over the ~1.5k short registry names, even on the miss path.
+fn nearest<'a>(target: &str, cands: &'a [String], cap: usize) -> Option<(&'a str, usize, bool)> {
+    let tlen = target.len();
+    let mut best: Option<&'a str> = None;
+    let mut best_d = cap + 1; // only distances ≤ cap are of interest
+    let mut ties = 0usize;
+    for c in cands {
+        let limit = best_d.min(cap);
+        // Edit distance ≥ |len difference|, so a length gap over `limit` can't win.
+        if c.len().abs_diff(tlen) > limit {
+            continue;
+        }
+        let d = levenshtein(target, c, limit);
+        if d < best_d {
+            best_d = d;
+            best = Some(c.as_str());
+            ties = 1;
+        } else if d == best_d {
+            ties += 1;
+        }
+    }
+    best.map(|name| (name, best_d, ties == 1))
+}
+
+/// Levenshtein edit distance between `a` and `b`, capped: if the true distance
+/// exceeds `limit` the result may be any value `> limit` (the row DP exits
+/// early), so callers must read a result `> limit` as "farther than limit".
+/// Two rolling rows over the ASCII bytes of the canonical (snake_case) names.
+fn levenshtein(a: &str, b: &str, limit: usize) -> usize {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let m = b.len();
+    let mut prev: Vec<usize> = (0..=m).collect();
+    let mut cur = vec![0usize; m + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        let mut row_min = cur[0];
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            row_min = row_min.min(cur[j]);
+        }
+        if row_min > limit {
+            return limit + 1;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[m]
 }
 
 /// One crafting/smelting recipe. Data-driven so extending the vocabulary is a
@@ -445,7 +649,7 @@ impl Tool for MineBlock {
     fn spec(&self) -> ToolSpec {
         spec(
             "mine_block",
-            "Mine a block by exact coordinates, or mine up to N blocks of a kind within radius (e.g. 3 OakLog). Auto-picks the best tool in your hotbar and collects the drops. Reports what you actually got.",
+            "Mine ONE block at exact x,y,z (best when you can see it in nearby_blocks), OR mine up to count blocks of a kind within radius (e.g. kind=OakLog, count=3). Give coordinates alone, or a kind with a count; count defaults to 1. Auto-picks the best tool in your hotbar and collects the drops. Reports what you actually got.",
             json!({"type":"object","properties":{
                 "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
                 "kind":{"type":"string","description":"block kind, e.g. OakLog, Stone, IronOre"},
@@ -457,13 +661,22 @@ impl Tool for MineBlock {
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
         let has_xyz = input.get("x").is_some() && input.get("y").is_some() && input.get("z").is_some();
-        let kind = input["kind"].as_str().filter(|s| !s.is_empty());
+        let has_kind = input["kind"].as_str().is_some_and(|s| !s.is_empty());
         let has_count = input.get("count").is_some();
-        let has_kind = kind.is_some();
 
-        // Exactly one mode: exact coords, or kind+count.
+        // Fetched once and threaded into whichever mode we install — exactly as
+        // before. Nothing below touches budget/activity/tick state; it is pure
+        // arg parsing that runs before any Activity is installed.
         let budget_ms = self.0.shared.move_budget_remaining();
-        let kind_activity = if has_xyz && !has_kind && !has_count {
+        // Mode inference — a strict superset of the old two-branch guard. An
+        // explicit `count` is a request for a QUANTITY of a kind, which only kind
+        // mode delivers, so kind+count wins even when a stray coordinate rides
+        // along (the model naming one visible OakLog's coords while asking for 8
+        // must still mine 8, not silently mine the single block at that voxel).
+        // Otherwise full coordinates are the most specific signal and mine the one
+        // named block; a kind alone mines by kind with count defaulting to 1. The
+        // old both/neither error only survives as the clearer true-neither message.
+        let kind_activity = if has_xyz && !(has_kind && has_count) {
             let (x, y, z) = (
                 input["x"].as_i64().unwrap_or(0) as i32,
                 input["y"].as_i64().unwrap_or(0) as i32,
@@ -483,17 +696,26 @@ impl Tool for MineBlock {
                 phase_start: Instant::now(),
                 budget_ms,
             }
-        } else if has_kind && has_count && !has_xyz {
-            let kind = kind.unwrap();
-            if BlockKind::from_str(&fold_name(kind)).is_err() {
-                return ToolResult::err(format!(
-                    "don't recognize block kind '{kind}' — copy an exact name like OakLog or Stone"
-                ));
-            }
+        } else if let Some(kind_str) = input["kind"].as_str().filter(|s| !s.is_empty()) {
+            let k = match resolve_name::<BlockKind>(kind_str) {
+                NameHit::Kind(k) => k,
+                NameHit::DidYouMean(n) => {
+                    return ToolResult::err(format!(
+                        "don't recognize block kind '{kind_str}' — did you mean {n}?"
+                    ));
+                }
+                NameHit::Miss => {
+                    return ToolResult::err(format!(
+                        "don't recognize block kind '{kind_str}' — copy an exact name like OakLog or Stone"
+                    ));
+                }
+            };
             let count = (input["count"].as_i64().unwrap_or(1).clamp(1, 16)) as usize;
             let radius = input["radius"].as_i64().unwrap_or(16).clamp(1, 32) as i32;
             Activity::Mine {
-                kind_display: kind.to_string(),
+                // Canonical PascalCase: activity.rs re-resolves this via
+                // `fold_name` + `from_str`, so it must round-trip to `k`.
+                kind_display: format!("{k:?}"),
                 exact: false,
                 targets: vec![],
                 wanted: count,
@@ -507,7 +729,9 @@ impl Tool for MineBlock {
                 budget_ms,
             }
         } else {
-            return ToolResult::err("give either x/y/z or kind+count, not both/neither");
+            return ToolResult::err(
+                "say which block: give x,y,z coordinates, or a kind like OakLog (I'll mine 1 by default; add count for more)",
+            );
         };
         self.0.run_activity(kind_activity).await
     }
@@ -560,20 +784,29 @@ impl Tool for Craft {
         if item.is_empty() {
             return ToolResult::err("unknown item '' — check spelling/case (e.g. OakPlanks)");
         }
-        // Resolve the model-facing PascalCase name to an ItemKind, then to a recipe.
-        let Ok(kind) = ItemKind::from_str(&fold_name(item)) else {
-            return ToolResult::err(format!(
-                "unknown item '{item}' — check spelling/case (e.g. OakPlanks)"
-            ));
+        // Resolve the model-facing name to an ItemKind through the shared
+        // normalizer (the same path mine_block uses), then to a recipe.
+        let kind = match resolve_name::<ItemKind>(item) {
+            NameHit::Kind(k) => k,
+            NameHit::DidYouMean(n) => {
+                return ToolResult::err(format!("unknown item '{item}' — did you mean {n}?"));
+            }
+            NameHit::Miss => {
+                return ToolResult::err(format!(
+                    "unknown item '{item}' — check spelling/case (e.g. OakPlanks)"
+                ));
+            }
         };
         let Some(recipe) = recipe_for(kind) else {
-            return ToolResult::err(format!("no recipe known for {item}"));
+            return ToolResult::err(format!("no recipe known for {kind:?}"));
         };
         let wanted = input["count"].as_i64().unwrap_or(1).clamp(1, 64) as u32;
         self.0
             .run_action(Activity::Craft {
                 output: kind,
-                output_display: item.to_string(),
+                // Canonical name so downstream display/logging stays consistent
+                // even when the model typed a singular/misspelled variant.
+                output_display: format!("{kind:?}"),
                 wanted,
                 station: recipe.station,
                 station_pos: None,
@@ -737,9 +970,10 @@ impl Tool for Remember {
 mod tests {
     use super::goto_timeout_s;
     use super::fold_name;
+    use super::{canon, resolve_name, NameHit};
     use super::{recipe_for, RECIPES};
     use crate::types::Station;
-    use azalea::registry::builtin::ItemKind;
+    use azalea::registry::builtin::{BlockKind, ItemKind};
     use std::str::FromStr;
 
     #[test]
@@ -765,6 +999,91 @@ mod tests {
         assert_eq!(fold_name("oak_log"), "oak_log");
         // A leading capital doesn't produce a leading underscore.
         assert_eq!(fold_name("Stone"), "stone");
+    }
+
+    #[test]
+    fn canon_collapses_spacing_and_case() {
+        // Spacing/hyphen drift that fold_name mangles is repaired here.
+        assert_eq!(canon("Grass Block"), "grass_block");
+        assert_eq!(canon("OakLog"), "oak_log");
+        assert_eq!(canon("Crafting-Table"), "crafting_table");
+        // Idempotent on snake_case; no leading/trailing underscore.
+        assert_eq!(canon("oak_log"), "oak_log");
+        assert_eq!(canon(" Stone "), "stone");
+    }
+
+    #[test]
+    fn resolve_fixes_singular_plural() {
+        // Morphology, and it can only ever return a name that parses.
+        assert!(matches!(
+            resolve_name::<ItemKind>("OakPlank"),
+            NameHit::Kind(ItemKind::OakPlanks)
+        ));
+        assert!(matches!(
+            resolve_name::<ItemKind>("SprucePlank"),
+            NameHit::Kind(ItemKind::SprucePlanks)
+        ));
+    }
+
+    #[test]
+    fn resolve_fixes_spacing_for_blocks() {
+        assert!(matches!(
+            resolve_name::<BlockKind>("Grass Block"),
+            NameHit::Kind(BlockKind::GrassBlock)
+        ));
+        assert!(matches!(
+            resolve_name::<BlockKind>("Oak Log"),
+            NameHit::Kind(BlockKind::OakLog)
+        ));
+    }
+
+    #[test]
+    fn resolve_alias_reaches_stale_name() {
+        // Fuzzy can't bridge WheatCrop → Wheat; the alias table does.
+        assert!(matches!(
+            resolve_name::<BlockKind>("WheatCrop"),
+            NameHit::Kind(BlockKind::Wheat)
+        ));
+    }
+
+    #[test]
+    fn resolve_gibberish_misses() {
+        assert!(matches!(resolve_name::<ItemKind>("zzzxqqwv"), NameHit::Miss));
+    }
+
+    #[test]
+    fn resolve_near_typo_is_a_suggestion_not_silent() {
+        // A single-char typo yields a "did you mean" suggestion — never a silent
+        // rewrite (which could mine the wrong block) and never a miss.
+        assert!(matches!(
+            resolve_name::<BlockKind>("Cobblstone"),
+            NameHit::DidYouMean(_)
+        ));
+    }
+
+    /// mine_block writes `format!("{k:?}")` into kind_display and craft into
+    /// output_display; activity.rs re-resolves via `fold_name` + `from_str`.
+    /// Guard that the Debug→fold_name→from_str round-trip holds for a sample.
+    #[test]
+    fn debug_folds_back_to_fromstr() {
+        for k in [
+            BlockKind::OakLog,
+            BlockKind::Stone,
+            BlockKind::IronOre,
+            BlockKind::GrassBlock,
+            BlockKind::Cobblestone,
+        ] {
+            assert_eq!(BlockKind::from_str(&fold_name(&format!("{k:?}"))).unwrap(), k);
+        }
+        for k in [
+            ItemKind::OakPlanks,
+            ItemKind::SprucePlanks,
+            ItemKind::WoodenPickaxe,
+            ItemKind::IronIngot,
+            ItemKind::CraftingTable,
+        ] {
+            assert_eq!(ItemKind::from_str(&fold_name(&format!("{k:?}"))).unwrap(), k);
+        }
     }
 
     /// The model passes PascalCase names; folding + `FromStr` must land on the
