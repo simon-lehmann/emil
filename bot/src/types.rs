@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use azalea::ecs::entity::Entity;
-use azalea::registry::builtin::{EntityKind, ItemKind};
+use azalea::registry::builtin::{BlockKind, EntityKind, ItemKind};
 use azalea::{BlockPos, Vec3};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
@@ -80,8 +81,14 @@ pub struct Shared {
     /// expensive than the entity/inventory reads `build_snapshot` otherwise
     /// does, so it runs at most a few times a second and the last result is
     /// cached and reused between scans.
-    pub nearby_cache: Arc<Mutex<Vec<String>>>,
+    pub nearby_cache: Arc<Mutex<Vec<BlockSnap>>>,
     pub nearby_scan_at: Arc<Mutex<Option<Instant>>>,
+    /// Cross-turn salience memory for the attention ranking (perception Phase 2).
+    /// BRAIN-THREAD-ONLY: written and read exclusively inside `observe::observation`
+    /// (once per decision). Deliberately NOT inside `Snapshot` — it is not a
+    /// per-snapshot score that must ride the whole-struct swap; only one thread
+    /// ever touches it, so there is no torn-read hazard against the tick swap.
+    pub salience_ledger: Arc<Mutex<SalienceLedger>>,
     /// Throttle + cache for the slow-cadence entity sweep (passive animals,
     /// dropped items, player intent). Dropped items are the most numerous,
     /// uncapped entity class in Minecraft, so these newer/numerous classes never
@@ -111,10 +118,13 @@ pub struct Snapshot {
     pub inventory: Vec<(String, i32)>,
     pub players: Vec<PlayerSnap>,
     pub monsters: Vec<MonsterSnap>,
-    /// Notable blocks near the bot (ores, logs, water/lava, functional blocks):
-    /// PascalCase kind + compass dir + rounded distance, nearest-first, cap 6.
+    /// Notable blocks near the bot (ores, logs, water/lava, functional blocks),
+    /// nearest-first, cap 6. Carries the absolute `BlockPos` (not a pre-rendered
+    /// string) so the salience ledger can key a block by position — a stationary
+    /// ore must not look "new" every turn just because the bot moved and its
+    /// rendered `DIR dist` shifted. Rendered to `"Kind DIR dist"` in `observe`.
     /// Recomputed on a throttle (see `Shared::nearby_scan_at`), not every tick.
-    pub nearby_blocks: Vec<String>,
+    pub nearby_blocks: Vec<BlockSnap>,
     /// Worn armor as `[head, chest, legs, feet]`, `"-"` for an empty slot.
     /// Rebuilt every tick from the player menu's armor slots. Feeds `equip`.
     pub armor: Vec<String>,
@@ -177,9 +187,7 @@ pub struct MonsterSnap {
 /// for the Phase-2 identity ledger.
 #[derive(Debug, Clone)]
 pub struct AnimalSnap {
-    /// Reserved for the Phase-2 identity ledger (stable per-entity salience);
-    /// unread in Phase 1's capture-only slice.
-    #[allow(dead_code)]
+    /// Stable identity for the salience ledger (per-entity habituation/novelty).
     pub entity: Entity,
     /// Registry kind (e.g. `Cow`, `Chicken`).
     pub kind: EntityKind,
@@ -190,8 +198,7 @@ pub struct AnimalSnap {
 /// A dropped item stack on the ground (slow-cadence capture).
 #[derive(Debug, Clone)]
 pub struct ItemSnap {
-    /// Reserved for the Phase-2 identity ledger; unread in Phase 1.
-    #[allow(dead_code)]
+    /// Stable identity for the salience ledger (per-entity habituation/novelty).
     pub entity: Entity,
     /// Dropped stack item kind (e.g. `Coal`).
     pub kind: ItemKind,
@@ -210,6 +217,16 @@ pub struct PlayerIntent {
     pub yaw: f32,
 }
 
+/// A notable block near the bot (slow-cadence sweep). Carries the absolute
+/// position so the salience ledger keys it by identity; the compass `DIR dist`
+/// string is rendered from `pos` in `observe`, not stored (it changes as the bot
+/// moves and would make a stationary block look new every turn).
+#[derive(Debug, Clone)]
+pub struct BlockSnap {
+    pub pos: BlockPos,
+    pub kind: BlockKind,
+}
+
 /// Cached result of the throttled slow-cadence entity sweep (animals, dropped
 /// items, player intent). Mirrors `nearby_cache`: rebuilt on the throttle,
 /// reused between scans, folded into the Snapshot on the tick thread (never a
@@ -223,6 +240,59 @@ pub struct EntityScan {
     pub items_more: u32,
     /// Per-player intent keyed by entity, attached to `PlayerSnap` each tick.
     pub player_intent: Vec<(Entity, PlayerIntent)>,
+}
+
+/// Stable identity of a percept for the salience ledger. Entities key on the
+/// azalea `Entity` (a generational index — a re-spawned mob or re-dropped item
+/// compares unequal and is correctly a NEW percept); blocks key on `BlockPos`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PerceptId {
+    Animal(Entity),
+    Item(Entity),
+    Block(BlockPos),
+}
+
+/// A coarse snapshot of a percept's salient state. A change between turns is what
+/// counts as "surprise" — the percept moved a distance band, or its category
+/// state changed (e.g. a dropped stack grew). Deliberately coarse so ordinary
+/// jitter (a cow taking one step) does not register as novelty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PerceptFingerprint {
+    /// Distance bucket (`dist / DIST_BAND`, saturated) — closing in registers.
+    pub dist_band: u8,
+    /// Category-specific state byte (e.g. dropped-stack count band). 0 when the
+    /// category has no extra state worth tracking.
+    pub state: u8,
+}
+
+/// Per-percept cross-turn memory. Feeds recency (turns since first seen) and
+/// inhibition-of-return / habituation (a percept surfaced turn after turn without
+/// being acted on is progressively suppressed).
+#[derive(Debug, Clone, Copy)]
+pub struct PerceptRecord {
+    pub first_seen_turn: u64,
+    pub last_seen_turn: u64,
+    /// Reserved: diverges from `last_seen_turn` only once membership trimming
+    /// lands (a percept can be *seen* but ranked out of the prompt). Equal to
+    /// `last_seen_turn` today, since every scored percept is also surfaced.
+    #[allow(dead_code)]
+    pub last_surfaced_turn: u64,
+    /// Consecutive turns surfaced without a fingerprint change or action — drives
+    /// habituation. Reset by novelty (fingerprint change) or an action on it.
+    pub surfaced_streak: u32,
+    /// Reserved: set once tool-result plumbing feeds "the model acted on this
+    /// percept" back into the ledger (a later phase). Resets habituation.
+    pub acted: bool,
+    pub fingerprint: PerceptFingerprint,
+}
+
+/// Cross-turn salience memory (perception Phase 2). BRAIN-THREAD-ONLY — see the
+/// `Shared::salience_ledger` doc. `turn` advances once per decision; stale
+/// records (not seen for a while) are pruned so the map can't grow unbounded.
+#[derive(Debug, Default)]
+pub struct SalienceLedger {
+    pub turn: u64,
+    pub records: HashMap<PerceptId, PerceptRecord>,
 }
 
 /// A long-running skill executed by the tick layer. The brain-side skill

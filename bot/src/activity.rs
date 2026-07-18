@@ -22,9 +22,9 @@ use std::str::FromStr;
 
 use crate::skills::{fold_name, recipe_for, Recipe, BUDGET_SPENT, FUEL_PRIORITY};
 use crate::types::{
-    Activity, ActivityRun, AnimalSnap, CraftPhase, EatPhase, EntityScan, EquipPhase, GameEvent,
-    ItemSnap, MinePhase, MonsterSnap, PlacePhase, PlayerIntent, PlayerSnap, Shared, Snapshot,
-    Station,
+    Activity, ActivityRun, AnimalSnap, BlockSnap, CraftPhase, EatPhase, EntityScan, EquipPhase,
+    GameEvent, ItemSnap, MinePhase, MonsterSnap, PlacePhase, PlayerIntent, PlayerSnap, Shared,
+    Snapshot, Station,
 };
 
 /// How close (blocks) to a target block counts as "in reach" once pathfinding
@@ -1885,7 +1885,7 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
 /// Notable blocks (ores, logs, water/lava, functional stations) near the bot,
 /// nearest-first, cap 6 — "PascalCase dir+dist" like `"OakLog N4"`. Throttled:
 /// only re-sweeps every `NEARBY_THROTTLE`, otherwise returns the cached result.
-fn nearby_blocks(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Vec<String> {
+fn nearby_blocks(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Vec<BlockSnap> {
     {
         let mut at = shared.nearby_scan_at.lock();
         match *at {
@@ -1902,7 +1902,9 @@ fn nearby_blocks(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Vec<String
     let states = BlockStates::from(&NOTABLE_KINDS[..]);
     let origin: BlockPos = bot_pos.into();
 
-    let mut found: Vec<(f64, String)> = Vec::new();
+    // Carry pos+kind (identity), not a rendered string — `observe` renders the
+    // compass `DIR dist` and the salience ledger keys the block by `pos`.
+    let mut found: Vec<(f64, BlockSnap)> = Vec::new();
     let mut examined = 0usize;
     for bp in world.find_blocks(origin, &states) {
         examined += 1;
@@ -1915,13 +1917,11 @@ fn nearby_blocks(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Vec<String
             continue;
         }
         let Some(state) = world.get_block_state(bp) else { continue };
-        let name = format!("{:?}", state.as_block_kind());
-        let tag = compass(bp.x - origin.x, bp.y - origin.y, bp.z - origin.z);
-        found.push((d, format!("{name} {tag}{}", d.round() as i32)));
+        found.push((d, BlockSnap { pos: bp, kind: state.as_block_kind() }));
     }
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
     found.truncate(6);
-    let out: Vec<String> = found.into_iter().map(|(_, s)| s).collect();
+    let out: Vec<BlockSnap> = found.into_iter().map(|(_, b)| b).collect();
     *shared.nearby_cache.lock() = out.clone();
     out
 }

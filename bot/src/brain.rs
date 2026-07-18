@@ -63,7 +63,7 @@ impl Brain {
                     "nothing has happened for a while (idle wake) — check on your goals".into(),
                 );
             }
-            let obs = observation(&self.shared, &events).to_string();
+            let obs = observation(&self.shared, &events, &self.log).to_string();
             self.log.turn(&obs);
             let mut sink = NpcSink { log: &self.log };
             match self.agent.turn(&obs, &mut sink).await {

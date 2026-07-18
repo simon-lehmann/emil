@@ -1,13 +1,125 @@
-use azalea::Vec3;
+use azalea::{BlockPos, Vec3};
 use serde_json::{Value, json};
 
 use crate::activity::compass;
-use crate::types::Shared;
+use crate::episode::EpisodeLog;
+use crate::types::{PerceptFingerprint, PerceptId, PerceptRecord, SalienceLedger, Shared};
+
+// --- Salience scoring tuning (perception Phase 2) -------------------------
+// priority = (W_DIST·dist_atten + W_SURP·surprise + W_REC·recency) · habituation.
+// Distance is a WEAK prior on purpose — novelty and recency dominate, so a new or
+// state-changed percept outranks a nearer stale one. Habituation is multiplicative
+// and floored: a percept surfaced turn after turn without changing sinks toward the
+// floor but never fully vanishes (inhibition of return, not deletion).
+const W_DIST: f32 = 0.30;
+const W_SURP: f32 = 0.45;
+const W_REC: f32 = 0.25;
+/// Blocks per distance-fingerprint bucket — closing in by this much registers as a
+/// state change (surprise); ordinary jitter within a band does not.
+const DIST_BAND: f64 = 4.0;
+/// Distance at which the (weak) distance prior fades to zero.
+const DIST_ATTEN_MAX: f64 = 32.0;
+/// Recency fade per turn since a percept first appeared.
+const REC_DECAY: f32 = 0.15;
+/// Habituation lost per consecutive stale surfacing.
+const HAB_RATE: f32 = 0.12;
+/// Habituation floor — the most a stale-but-still-present percept is suppressed.
+const HAB_FLOOR: f32 = 0.30;
+const SURPRISE_NEW: f32 = 1.0;
+const SURPRISE_CHANGED: f32 = 0.6;
+/// Drop ledger records not seen for this many decisions (keeps the map bounded).
+const LEDGER_PRUNE_AGE: u64 = 40;
+
+/// The applied weights for one percept — logged to the episode log as an audit
+/// trail (§5 of PERCEPTION_ATTENTION.md). LOG-ONLY: never enters the prompt JSON.
+#[derive(Debug, Clone, Copy)]
+pub struct Provenance {
+    pub dist: f32,
+    pub surprise: f32,
+    pub recency: f32,
+    pub habituation: f32,
+    pub priority: f32,
+}
+
+impl SalienceLedger {
+    /// Advance one decision: bump the turn counter and prune records that haven't
+    /// been seen for a while, so the map can't grow without bound. Call once per
+    /// observation, before scoring.
+    pub fn advance(&mut self) {
+        self.turn = self.turn.saturating_add(1);
+        let now = self.turn;
+        self.records
+            .retain(|_, r| now.saturating_sub(r.last_seen_turn) <= LEDGER_PRUNE_AGE);
+    }
+
+    /// Score one percept against its cross-turn history and fold this sighting
+    /// back into the ledger. Surprise = never seen (max) or fingerprint changed;
+    /// recency fades from first appearance; habituation suppresses a percept
+    /// surfaced repeatedly without changing or being acted on.
+    pub fn score(&mut self, id: PerceptId, dist: f64, fp: PerceptFingerprint) -> Provenance {
+        let turn = self.turn;
+        let prior = self.records.get(&id).copied();
+
+        let surprise = match prior {
+            None => SURPRISE_NEW,
+            Some(r) if r.fingerprint != fp => SURPRISE_CHANGED,
+            Some(_) => 0.0,
+        };
+        let first_seen = prior.map(|r| r.first_seen_turn).unwrap_or(turn);
+        let recency = (-REC_DECAY * turn.saturating_sub(first_seen) as f32).exp();
+        let dist_atten = (1.0 - (dist / DIST_ATTEN_MAX).clamp(0.0, 1.0)) as f32;
+        // Novelty (a changed fingerprint) or a prior action resets habituation on
+        // the SAME turn it is detected, so a percept that "pops back" isn't muted
+        // by its own stale streak; only an unchanged repeat carries the streak.
+        let reset = surprise > 0.0 || prior.map(|r| r.acted).unwrap_or(false);
+        let streak = prior.map(|r| r.surfaced_streak).unwrap_or(0);
+        let effective_streak = if reset { 0 } else { streak };
+        let habituation = (1.0 - HAB_RATE * effective_streak as f32).max(HAB_FLOOR);
+
+        let priority = (W_DIST * dist_atten + W_SURP * surprise + W_REC * recency) * habituation;
+
+        // Fold this sighting back in.
+        self.records.insert(
+            id,
+            PerceptRecord {
+                first_seen_turn: first_seen,
+                last_seen_turn: turn,
+                last_surfaced_turn: turn,
+                surfaced_streak: if reset { 0 } else { streak.saturating_add(1) },
+                acted: false,
+                fingerprint: fp,
+            },
+        );
+
+        Provenance { dist: dist_atten, surprise, recency, habituation, priority }
+    }
+}
+
+/// Coarse distance bucket for a fingerprint (closing in by a band registers).
+fn dist_band(dist: f64) -> u8 {
+    (dist / DIST_BAND).min(255.0) as u8
+}
+
+/// Which snapshot list a ranked percept came from, and its index there.
+#[derive(Clone, Copy)]
+enum Slot {
+    Animal(usize),
+    Item(usize),
+    Block(usize),
+}
 
 /// Compact JSON observation — the model's entire view of the world, built
 /// from the tick-thread snapshot (never queries the ECS directly).
 /// Kept small on purpose: prompt tokens are latency on a 273 GB/s box.
-pub fn observation(shared: &Shared, events: &[String]) -> Value {
+///
+/// Opportunity percepts (animals, dropped items, notable blocks) are ordered by
+/// the salience ledger (perception Phase 2): novelty + recency + a weak distance
+/// prior, damped by inhibition-of-return. Hostile mobs stay a force-surfaced
+/// *visibility floor* (never ranked away — safety is legibility, not a rank
+/// weight); players stay social-first. Membership is unchanged from Phase 1 —
+/// only the order within each list moves — so the ranking can be validated in
+/// eval before it is allowed to trim what the model sees.
+pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Value {
     let snap = shared.snapshot.lock().clone();
 
     let mut obs = json!({
@@ -41,6 +153,7 @@ pub fn observation(shared: &Shared, events: &[String]) -> Value {
         // as `nearby_blocks` (reuses its `compass` tag), so hunt_mob{kind} can
         // read a kind directly and the scenario bank / dataset renderer line up
         // with live observations. `pos` dropped: direction+dist replaces it.
+        // Visibility floor: not ledger-ranked — a threat is always shown.
         "hostile_mobs": snap.pos.map(|bot_pos| snap.monsters.iter().map(|m| {
             let dx = (m.pos.x - bot_pos.x).round() as i32;
             let dy = (m.pos.y - bot_pos.y).round() as i32;
@@ -52,7 +165,6 @@ pub fn observation(shared: &Shared, events: &[String]) -> Value {
             }
             s
         }).collect::<Vec<_>>()).unwrap_or_default(),
-        "nearby_blocks": snap.nearby_blocks,
         "armor": snap.armor,
         "recent_chat": &*shared.recent_chat.lock(),
         "events": events,
@@ -64,45 +176,101 @@ pub fn observation(shared: &Shared, events: &[String]) -> Value {
             map.insert("furnace_ready".to_string(), json!(ready));
         }
     }
-    // Animals / dropped items: nearest-K compass strings with an identity-
-    // preserving "+N far" tail, keyed only when non-empty. Same compass style as
-    // hostile_mobs / nearby_blocks. Phase 1 capture — no salience ranking (Phase 2).
-    if let (Some(bot_pos), Some(map)) = (snap.pos, obs.as_object_mut()) {
-        if !snap.animals.is_empty() {
-            let mut list: Vec<String> = snap
-                .animals
-                .iter()
-                .map(|a| {
+
+    // --- Salience-ranked opportunity percepts -----------------------------
+    // Score animals, dropped items, and notable blocks through the cross-turn
+    // ledger, then render each list in ranked order. One `advance()` per decision.
+    let mut ledger = shared.salience_ledger.lock();
+    ledger.advance();
+
+    if let Some(bot_pos) = snap.pos {
+        let origin: BlockPos = bot_pos.into();
+        // (Slot, priority, provenance, kind-label for the log).
+        let mut ranked: Vec<(Slot, Provenance, String)> = Vec::new();
+
+        for (i, a) in snap.animals.iter().enumerate() {
+            let fp = PerceptFingerprint { dist_band: dist_band(a.dist), state: 0 };
+            let prov = ledger.score(PerceptId::Animal(a.entity), a.dist, fp);
+            ranked.push((Slot::Animal(i), prov, format!("{:?}", a.kind)));
+        }
+        for (i, it) in snap.items.iter().enumerate() {
+            // Count band is fingerprint state — a growing dropped stack is novel.
+            let state = it.count.clamp(0, 255) as u8;
+            let fp = PerceptFingerprint { dist_band: dist_band(it.dist), state };
+            let prov = ledger.score(PerceptId::Item(it.entity), it.dist, fp);
+            ranked.push((Slot::Item(i), prov, format!("{:?}", it.kind)));
+        }
+        for (i, b) in snap.nearby_blocks.iter().enumerate() {
+            let dist = bot_pos.distance_to(b.pos.center());
+            let fp = PerceptFingerprint { dist_band: dist_band(dist), state: 0 };
+            let prov = ledger.score(PerceptId::Block(b.pos), dist, fp);
+            ranked.push((Slot::Block(i), prov, format!("{:?}", b.kind)));
+        }
+
+        // Stable sort by priority desc — ties keep insertion (nearest-ish) order.
+        ranked.sort_by(|a, b| b.1.priority.total_cmp(&a.1.priority));
+
+        // Render each list in the ranked order, preserving the identity of the
+        // "+N far" tails from Phase 1 (membership unchanged; only order moves).
+        let mut animals: Vec<String> = Vec::new();
+        let mut items: Vec<String> = Vec::new();
+        let mut blocks: Vec<String> = Vec::new();
+        for (slot, _, _) in &ranked {
+            match *slot {
+                Slot::Animal(i) => {
+                    let a = &snap.animals[i];
                     let dx = (a.pos.x - bot_pos.x).round() as i32;
                     let dy = (a.pos.y - bot_pos.y).round() as i32;
                     let dz = (a.pos.z - bot_pos.z).round() as i32;
-                    format!("{:?} {}{}", a.kind, compass(dx, dy, dz), a.dist.round() as i32)
-                })
-                .collect();
-            if snap.animals_more > 0 {
-                list.push(format!("+{} far", snap.animals_more));
-            }
-            map.insert("animals".to_string(), json!(list));
-        }
-        if !snap.items.is_empty() {
-            let mut list: Vec<String> = snap
-                .items
-                .iter()
-                .map(|it| {
+                    animals.push(format!("{:?} {}{}", a.kind, compass(dx, dy, dz), a.dist.round() as i32));
+                }
+                Slot::Item(i) => {
+                    let it = &snap.items[i];
                     let dx = (it.pos.x - bot_pos.x).round() as i32;
                     let dy = (it.pos.y - bot_pos.y).round() as i32;
                     let dz = (it.pos.z - bot_pos.z).round() as i32;
-                    let base =
-                        format!("{:?} {}{}", it.kind, compass(dx, dy, dz), it.dist.round() as i32);
-                    if it.count > 1 { format!("{base} x{}", it.count) } else { base }
-                })
-                .collect();
-            if snap.items_more > 0 {
-                list.push(format!("+{} far", snap.items_more));
+                    let base = format!("{:?} {}{}", it.kind, compass(dx, dy, dz), it.dist.round() as i32);
+                    items.push(if it.count > 1 { format!("{base} x{}", it.count) } else { base });
+                }
+                Slot::Block(i) => {
+                    let b = &snap.nearby_blocks[i];
+                    let dx = b.pos.x - origin.x;
+                    let dy = b.pos.y - origin.y;
+                    let dz = b.pos.z - origin.z;
+                    let dist = bot_pos.distance_to(b.pos.center());
+                    blocks.push(format!("{:?} {}{}", b.kind, compass(dx, dy, dz), dist.round() as i32));
+                }
             }
-            map.insert("items".to_string(), json!(list));
+        }
+        if snap.animals_more > 0 {
+            animals.push(format!("+{} far", snap.animals_more));
+        }
+        if snap.items_more > 0 {
+            items.push(format!("+{} far", snap.items_more));
+        }
+
+        if let Some(map) = obs.as_object_mut() {
+            map.insert("nearby_blocks".to_string(), json!(blocks));
+            if !animals.is_empty() {
+                map.insert("animals".to_string(), json!(animals));
+            }
+            if !items.is_empty() {
+                map.insert("items".to_string(), json!(items));
+            }
+        }
+
+        log_provenance(log, &ranked);
+    } else {
+        // No position (spawning / dead): can't compass-tag or rank. Fall back to
+        // kind-only blocks; entity lists stay gated (as in Phase 1).
+        let blocks: Vec<String> =
+            snap.nearby_blocks.iter().map(|b| format!("{:?}", b.kind)).collect();
+        if let Some(map) = obs.as_object_mut() {
+            map.insert("nearby_blocks".to_string(), json!(blocks));
         }
     }
+    drop(ledger);
+
     // Self-hazards live inside `you` (self-state), only when non-empty.
     if !snap.hazards.is_empty() {
         if let Some(you) = obs.get_mut("you").and_then(|v| v.as_object_mut()) {
@@ -110,6 +278,29 @@ pub fn observation(shared: &Shared, events: &[String]) -> Value {
         }
     }
     obs
+}
+
+/// One compact per-decision provenance row (the top few percepts by priority).
+/// LOG-ONLY: never enters the prompt. Lets the teacher/audit reconstruct *why* a
+/// percept ranked where it did (distance | surprise | recency | habituation).
+fn log_provenance(log: &EpisodeLog, ranked: &[(Slot, Provenance, String)]) {
+    if ranked.is_empty() {
+        return;
+    }
+    let top: Vec<String> = ranked
+        .iter()
+        .take(4)
+        .map(|(_, p, label)| {
+            format!(
+                "{label} d{:.2}/s{:.2}/r{:.2}/h{:.2}={:.2}",
+                p.dist, p.surprise, p.recency, p.habituation, p.priority
+            )
+        })
+        .collect();
+    log.event(
+        "salience",
+        &format!("ranked {} percepts; top: {}", ranked.len(), top.join(" | ")),
+    );
 }
 
 /// Map a Minecraft yaw (degrees; 0 = +Z/South, increasing clockwise) to an
@@ -148,6 +339,16 @@ mod tests {
         Vec3 { x, y, z }
     }
 
+    fn fp(band: u8) -> PerceptFingerprint {
+        PerceptFingerprint { dist_band: band, state: 0 }
+    }
+
+    // A stand-in PerceptId::Block using an arbitrary position — the ledger is
+    // generic over id, so blocks are the simplest to construct in a test.
+    fn block(n: i32) -> PerceptId {
+        PerceptId::Block(BlockPos::new(n, 0, 0))
+    }
+
     #[test]
     fn facing8_cardinals_and_wrap() {
         assert_eq!(facing8(0.0), "S");
@@ -166,17 +367,86 @@ mod tests {
     fn approach_radial_bands() {
         let from = v(0.0, 0.0, 0.0);
         let to = v(10.0, 0.0, 0.0);
-        // Moving -x = toward `from` ⇒ closing.
         assert_eq!(approach(from, to, v(-1.0, 0.0, 0.0)), "closing");
-        // Moving +x = away ⇒ leaving.
         assert_eq!(approach(from, to, v(1.0, 0.0, 0.0)), "leaving");
-        // Perpendicular ⇒ no radial component ⇒ static.
         assert_eq!(approach(from, to, v(0.0, 0.0, 1.0)), "static");
-        // Zero velocity ⇒ static.
         assert_eq!(approach(from, to, v(0.0, 0.0, 0.0)), "static");
-        // Coincident points ⇒ static (guards the divide-by-zero).
         assert_eq!(approach(from, from, v(1.0, 0.0, 0.0)), "static");
-        // Below the 0.05 band ⇒ static (heuristic dead-zone).
         assert_eq!(approach(from, to, v(-0.02, 0.0, 0.0)), "static");
+    }
+
+    #[test]
+    fn new_percept_outranks_a_nearer_stale_one() {
+        let mut led = SalienceLedger::default();
+        // Turn 1: a distant block appears and is surfaced.
+        led.advance();
+        let far = block(1);
+        led.score(far, 20.0, fp(5));
+        // Turns 2..N: the same block keeps appearing unchanged (habituates).
+        for _ in 0..6 {
+            led.advance();
+            led.score(far, 20.0, fp(5));
+        }
+        // A brand-new, NEARER block shows up on the current turn.
+        led.advance();
+        let fresh = block(2);
+        let p_fresh = led.score(fresh, 6.0, fp(1));
+        let p_stale = led.score(far, 20.0, fp(5));
+        assert!(
+            p_fresh.priority > p_stale.priority,
+            "fresh {:.3} should outrank habituated-but-nearer stale {:.3}",
+            p_fresh.priority,
+            p_stale.priority
+        );
+        assert_eq!(p_fresh.surprise, SURPRISE_NEW);
+        assert_eq!(p_stale.surprise, 0.0);
+    }
+
+    #[test]
+    fn habituation_decays_then_floors() {
+        let mut led = SalienceLedger::default();
+        let id = block(9);
+        led.advance();
+        let first = led.score(id, 10.0, fp(2)).habituation;
+        assert_eq!(first, 1.0, "first sighting is not yet habituated");
+        // Many unchanged repeats drive habituation to the floor, never below.
+        let mut last = first;
+        for _ in 0..30 {
+            led.advance();
+            last = led.score(id, 10.0, fp(2)).habituation;
+        }
+        assert_eq!(last, HAB_FLOOR);
+    }
+
+    #[test]
+    fn fingerprint_change_resets_habituation() {
+        let mut led = SalienceLedger::default();
+        let id = block(3);
+        // Habituate on an unchanging fingerprint.
+        for _ in 0..8 {
+            led.advance();
+            led.score(id, 12.0, fp(3));
+        }
+        led.advance();
+        let habituated = led.score(id, 12.0, fp(3));
+        assert!(habituated.habituation < 1.0);
+        // A band change (it moved closer) is surprise → habituation snaps back.
+        led.advance();
+        let moved = led.score(id, 4.0, fp(1));
+        assert_eq!(moved.surprise, SURPRISE_CHANGED);
+        assert_eq!(moved.habituation, 1.0);
+    }
+
+    #[test]
+    fn stale_records_are_pruned() {
+        let mut led = SalienceLedger::default();
+        led.advance();
+        led.score(block(1), 5.0, fp(1));
+        assert_eq!(led.records.len(), 1);
+        // Advance well past the prune age without re-seeing it.
+        for _ in 0..(LEDGER_PRUNE_AGE + 2) {
+            led.advance();
+        }
+        assert!(led.records.is_empty(), "unseen record should be pruned");
     }
 }
