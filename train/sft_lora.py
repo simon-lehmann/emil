@@ -409,9 +409,8 @@ def main() -> int:
         bf16=True,
         fp16=False,
         gradient_checkpointing=bool(args.grad_checkpoint),
-        # Batch same-length rows together — with batch_size > 1 this stops short QA
-        # rows from being padded up to the longest episode turn in the batch.
-        group_by_length=True,
+        # (group_by_length was removed in the container's transformers v5 — batches of 2
+        # just pad to the longer of the pair.)
         logging_steps=10,
         save_steps=args.save_steps,
         save_total_limit=3,
