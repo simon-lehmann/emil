@@ -60,6 +60,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--warmup-ratio", type=float, default=0.03)
     ap.add_argument("--save-steps", type=int, default=50)
+    # Early stop after N evals without eval_loss improvement; 0 disables. Only active
+    # when a val set exists (eval runs every --save-steps).
+    ap.add_argument("--early-stop-patience", type=int,
+                    default=int(os.environ.get("EARLY_STOP_PATIENCE", 3)))
     ap.add_argument("--seed", type=int, default=42)
     return ap.parse_args()
 
@@ -398,10 +402,22 @@ def main() -> int:
         save_total_limit=3,
         eval_strategy=("steps" if "validation" in tokenized else "no"),
         eval_steps=args.save_steps,
+        # Export the checkpoint with the best eval_loss, not the last one — with a val
+        # set present, save_model()/save_pretrained() below then write the best-val
+        # adapter. save_total_limit=3 never evicts the best checkpoint while
+        # load_best_model_at_end is set.
+        load_best_model_at_end=("validation" in tokenized),
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
         report_to=[],
         seed=args.seed,
         optim="adamw_torch",
     )
+
+    callbacks = []
+    if "validation" in tokenized and args.early_stop_patience > 0:
+        from transformers import EarlyStoppingCallback
+        callbacks.append(EarlyStoppingCallback(early_stopping_patience=args.early_stop_patience))
 
     trainer = Trainer(
         model=model,
@@ -409,6 +425,7 @@ def main() -> int:
         train_dataset=tokenized["train"],
         eval_dataset=tokenized.get("validation"),
         data_collator=collator,
+        callbacks=callbacks,
     )
     trainer.train()
 
