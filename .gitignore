@@ -11,3 +11,6 @@ server/data/
 __pycache__/
 *.o
 eval/results/
+data/ingest/raw/
+data/ingest/staged/
+train/checkpoints/
