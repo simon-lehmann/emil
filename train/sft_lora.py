@@ -56,18 +56,20 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lr", type=float,
                     default=float(os.environ.get("LEARNING_RATE", 2e-4)))
     ap.add_argument("--max-seq-len", type=int, default=4096)
-    # Throughput defaults (npc-v6): batch 2 x accum 4 keeps the effective batch at 8
-    # (unchanged training dynamics vs the old 1x8) while halving optimizer-step count
-    # per sample pass; gradient checkpointing is OFF by default — a 9B bf16 + LoRA
-    # leaves ~85 GB of the unified pool free, so recomputing activations was pure
-    # compute tax. Re-enable with GRAD_CHECKPOINT=1 / shrink batch if a bigger base
-    # model or longer --max-seq-len ever tightens memory (mind the box OOM rules).
+    # batch 2 x accum 4 keeps the effective batch at 8 (unchanged training dynamics vs
+    # the old 1x8) while halving optimizer-step count per sample pass.
+    # Gradient checkpointing is ON by default: GRAD_CHECKPOINT=0 earlyoom'd a 9B run at
+    # step 149 (2026-07-19) — without checkpointing, a batch pairing two long ~4k-token
+    # sequences spikes activations far past the average step, and headroom alongside the
+    # live Minecraft containers dropped below earlyoom's 10% floor. The "~85 GB free"
+    # estimate that justified turning it off measured steady state, not the spikes.
+    # GRAD_CHECKPOINT=0 remains available for a box with nothing else running.
     ap.add_argument("--batch-size", type=int,
                     default=int(os.environ.get("BATCH_SIZE", 2)))
     ap.add_argument("--grad-accum", type=int,
                     default=int(os.environ.get("GRAD_ACCUM", 4)))
     ap.add_argument("--grad-checkpoint", type=int,
-                    default=int(os.environ.get("GRAD_CHECKPOINT", 0)))
+                    default=int(os.environ.get("GRAD_CHECKPOINT", 1)))
     ap.add_argument("--warmup-ratio", type=float, default=0.03)
     ap.add_argument("--save-steps", type=int, default=50)
     # Early stop after N evals without eval_loss improvement; 0 disables. Only active
@@ -355,9 +357,9 @@ def main() -> int:
     print(f"vision tower frozen: {n_frozen} param tensors under {vision_prefixes or '<none>'}")
 
     # WHY (dgx-spark runbook — unified memory): 128 GB is SHARED CPU+GPU with no separate
-    # VRAM, and the OOM-killer takes the whole box down on overshoot. A 9B bf16 + LoRA
-    # run leaves ~85 GB headroom, so checkpointing (recompute activations = compute tax)
-    # is opt-in via GRAD_CHECKPOINT=1 for tighter configs (bigger base, longer seq).
+    # VRAM, and the OOM-killer takes the whole box down on overshoot. Checkpointing is on
+    # by default (see parse_args WHY: activation spikes on long-sequence batches earlyoom'd
+    # a run); GRAD_CHECKPOINT=0 trades that safety for speed on an otherwise-idle box.
     # use_cache stays off for training either way.
     model.config.use_cache = False
     if args.grad_checkpoint:

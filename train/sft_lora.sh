@@ -107,6 +107,9 @@ docker run --rm --name "emil-train-${RUN_NAME}" \
   -e TRANSFORMERS_NO_ADVISORY_WARNINGS=1 \
   ${EPOCHS:+-e EPOCHS="${EPOCHS}"} \
   ${LEARNING_RATE:+-e LEARNING_RATE="${LEARNING_RATE}"} \
+  ${GRAD_CHECKPOINT:+-e GRAD_CHECKPOINT="${GRAD_CHECKPOINT}"} \
+  ${BATCH_SIZE:+-e BATCH_SIZE="${BATCH_SIZE}"} \
+  ${GRAD_ACCUM:+-e GRAD_ACCUM="${GRAD_ACCUM}"} \
   -v "${REPO_ROOT}:/workspace/emil" \
   -v "${HF_CACHE_HOST}:/root/.cache/huggingface" \
   --entrypoint bash \
