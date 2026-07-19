@@ -402,6 +402,11 @@ def main() -> int:
         run_name=args.run_name,
         num_train_epochs=args.epochs,
         per_device_train_batch_size=args.batch_size,
+        # Eval must stay lean: the transformers default of eval-batch 8 spiked ~18 GiB
+        # at the first val pass and got the run earlyoom-SIGTERM'd (2026-07-19).
+        # Loss-only prediction also keeps logits off the accumulation path.
+        per_device_eval_batch_size=1,
+        prediction_loss_only=True,
         gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.lr,
         warmup_ratio=args.warmup_ratio,
