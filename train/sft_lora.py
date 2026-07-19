@@ -56,8 +56,18 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lr", type=float,
                     default=float(os.environ.get("LEARNING_RATE", 2e-4)))
     ap.add_argument("--max-seq-len", type=int, default=4096)
-    ap.add_argument("--batch-size", type=int, default=1)
-    ap.add_argument("--grad-accum", type=int, default=8)
+    # Throughput defaults (npc-v6): batch 2 x accum 4 keeps the effective batch at 8
+    # (unchanged training dynamics vs the old 1x8) while halving optimizer-step count
+    # per sample pass; gradient checkpointing is OFF by default — a 9B bf16 + LoRA
+    # leaves ~85 GB of the unified pool free, so recomputing activations was pure
+    # compute tax. Re-enable with GRAD_CHECKPOINT=1 / shrink batch if a bigger base
+    # model or longer --max-seq-len ever tightens memory (mind the box OOM rules).
+    ap.add_argument("--batch-size", type=int,
+                    default=int(os.environ.get("BATCH_SIZE", 2)))
+    ap.add_argument("--grad-accum", type=int,
+                    default=int(os.environ.get("GRAD_ACCUM", 4)))
+    ap.add_argument("--grad-checkpoint", type=int,
+                    default=int(os.environ.get("GRAD_CHECKPOINT", 0)))
     ap.add_argument("--warmup-ratio", type=float, default=0.03)
     ap.add_argument("--save-steps", type=int, default=50)
     # Early stop after N evals without eval_loss improvement; 0 disables. Only active
@@ -345,11 +355,13 @@ def main() -> int:
     print(f"vision tower frozen: {n_frozen} param tensors under {vision_prefixes or '<none>'}")
 
     # WHY (dgx-spark runbook — unified memory): 128 GB is SHARED CPU+GPU with no separate
-    # VRAM, and the OOM-killer takes the whole box down on overshoot. Gradient
-    # checkpointing trades compute for a large activation-memory cut so we keep a wide
-    # headroom margin; use_cache must be off with checkpointing.
+    # VRAM, and the OOM-killer takes the whole box down on overshoot. A 9B bf16 + LoRA
+    # run leaves ~85 GB headroom, so checkpointing (recompute activations = compute tax)
+    # is opt-in via GRAD_CHECKPOINT=1 for tighter configs (bigger base, longer seq).
+    # use_cache stays off for training either way.
     model.config.use_cache = False
-    model.gradient_checkpointing_enable()
+    if args.grad_checkpoint:
+        model.gradient_checkpointing_enable()
 
     lora_cfg = LoraConfig(
         r=args.lora_r,
@@ -396,7 +408,10 @@ def main() -> int:
         lr_scheduler_type="cosine",
         bf16=True,
         fp16=False,
-        gradient_checkpointing=True,
+        gradient_checkpointing=bool(args.grad_checkpoint),
+        # Batch same-length rows together — with batch_size > 1 this stops short QA
+        # rows from being padded up to the longest episode turn in the batch.
+        group_by_length=True,
         logging_steps=10,
         save_steps=args.save_steps,
         save_total_limit=3,
