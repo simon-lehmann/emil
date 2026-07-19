@@ -35,10 +35,12 @@ round-trips the served logs; the trainer's `apply_chat_template` step is where t
 be reconciled. Search this file for FORMAT-VERIFY for every such spot.
 
 SFT is a FILTER, not a reformat: from episodes we keep only turns whose actions actually
-succeeded and made progress. Three sources, one function each:
-  (a) build_from_episodes  — real episodes, filtered + scored
-  (b) build_from_scenarios — scenario bank -> system+obs user msg -> ideal tool calls
-  (c) build_from_replays   — corrected replays (STUB, see TODO)
+succeeded and made progress. Five sources, one function each:
+  (a) build_from_episodes     — real episodes, filtered + scored
+  (b) build_from_scenarios    — scenario bank -> system+obs user msg -> ideal tool calls
+  (c) build_from_replays      — corrected replays (STUB, see TODO)
+  (d) build_from_knowledge_qa — Q/A knowledge pairs -> tool-call-free in-persona chat
+  (e) build_from_converted    — external corpora already converted to the served format
 
 Refuses to emit anything if any assembled tool call fails validation against the frozen
 tool vocabulary in bot/TOOLS.md.
@@ -47,6 +49,7 @@ tool vocabulary in bot/TOOLS.md.
 from __future__ import annotations
 
 import argparse
+import copy
 import glob
 import hashlib
 import json
@@ -175,9 +178,12 @@ def validate_tool_call(name: str, arguments: dict, where: str) -> None:
 class Example:
     ex_id: str            # split key: episode id or scenario id (all turns of one id
                           # land in the same split, so val never leaks the train episode)
-    source: str           # "episodes" | "scenarios" | "replays"
+    source: str           # "episodes" | "scenarios" | "replays" | "knowledge_qa" |
+                          # a converted corpus's own meta.source ("converted" fallback)
     messages: list        # served chat-format messages
     score: float = 0.0    # progress score (episodes); 1.0 for curated sources
+    meta: dict = field(default_factory=dict)  # extra provenance merged into the written
+                                              # meta (e.g. {"repeat": k} on floor copies)
 
 
 def _normalize_args(name: str, arguments: dict) -> dict:
@@ -681,6 +687,18 @@ def build_from_scenarios(scenarios_dir: str,
     drops = {"meta_chat_actions": 0}
     if not os.path.isdir(scenarios_dir):
         return examples, drops
+    # STAGED VISIBILITY GUARD: this build reads only scenarios_dir/*.json{,l} and
+    # deliberately does NOT descend into the staged/ drop-zone. Warn (loudly, to stderr)
+    # about any *.json{,l} sitting there so staged files are never silently invisible —
+    # they must be promoted into scenarios_dir proper to enter the build.
+    staged = sorted(glob.glob(os.path.join(scenarios_dir, "staged", "*.json")) +
+                    glob.glob(os.path.join(scenarios_dir, "staged", "*.jsonl")))
+    if staged:
+        print(f"WARN: {len(staged)} staged scenario file(s) in "
+              f"{os.path.join(scenarios_dir, 'staged')} are NOT included in this build:",
+              file=sys.stderr)
+        for p in staged:
+            print(f"  - {os.path.basename(p)}", file=sys.stderr)
     paths = sorted(glob.glob(os.path.join(scenarios_dir, "*.json")) +
                    glob.glob(os.path.join(scenarios_dir, "*.jsonl")))
     for path in paths:
@@ -759,6 +777,239 @@ def build_from_replays(replays_dir: str, system_prompt: str) -> list[Example]:
 
 
 # --------------------------------------------------------------------------------------
+# Source (d): knowledge Q/A pairs -> tool-call-free in-persona chat
+# --------------------------------------------------------------------------------------
+def build_from_knowledge_qa(qa_dir: str, system_prompt: str,
+                            max_n: int) -> tuple[list[Example], dict[str, int]]:
+    """Render knowledge Q/A pairs (data/datasets/qa/*.jsonl) into TOOL-CALL-FREE chat
+    examples so game knowledge is learned in-persona, under the SAME served system
+    prompt as every other source.
+
+    Line schema (one object per line):
+        {"question": str, "answer": str, "source": "<url>", "bucket": "<topic>"?}
+
+    The example is system + user(question) + assistant(answer) — content only, never a
+    tool_calls key, so the model learns to ANSWER from knowledge, not to act on it.
+    Lines with an empty/whitespace question or answer are skipped (counted).
+
+    CAP + STRATIFICATION: at most `max_n` examples are taken, round-robin across the
+    `bucket` values (missing bucket -> ""), so no single topic swamps the mix. Order is
+    deterministic: buckets sorted by name, lines in sorted-file/line order within each.
+
+    Like replays, an absent qa_dir is quietly zero examples. Returns (examples, drops)."""
+    examples: list[Example] = []
+    drops = {"empty_qa_lines": 0}
+    if not os.path.isdir(qa_dir):
+        return examples, drops
+
+    buckets: dict[str, list[dict]] = {}
+    for path in sorted(glob.glob(os.path.join(qa_dir, "*.jsonl"))):
+        for rec in _read_jsonl(path):
+            q = rec.get("question")
+            a = rec.get("answer")
+            if (not isinstance(q, str) or not q.strip()
+                    or not isinstance(a, str) or not a.strip()):
+                drops["empty_qa_lines"] += 1
+                continue
+            bucket = rec.get("bucket")
+            key = bucket if isinstance(bucket, str) else ""
+            buckets.setdefault(key, []).append(rec)
+
+    # Stratified round-robin take: one line per bucket per pass, buckets in sorted-name
+    # order, until the cap is hit or every bucket is exhausted. Fully deterministic.
+    picked: list[dict] = []
+    queues = [buckets[k] for k in sorted(buckets)]
+    idxs = [0] * len(queues)
+    while len(picked) < max_n:
+        progressed = False
+        for qi, queue in enumerate(queues):
+            if len(picked) >= max_n:
+                break
+            if idxs[qi] < len(queue):
+                picked.append(queue[idxs[qi]])
+                idxs[qi] += 1
+                progressed = True
+        if not progressed:
+            break
+
+    for rec in picked:
+        question = rec["question"].strip()
+        answer = rec["answer"].strip()
+        # Stable content-keyed id: the SAME question always lands in the SAME split.
+        ex_id = "qa-" + hashlib.sha1(question.encode("utf-8")).hexdigest()[:16]
+        msgs = [{"role": "system", "content": system_prompt},
+                {"role": "user", "content": question},
+                _assistant_msg(answer, [])]  # content only — no tool_calls key
+        meta = {}
+        if isinstance(rec.get("source"), str) and rec["source"]:
+            meta["url"] = rec["source"]  # provenance; "source" key is the pipeline's
+        if isinstance(rec.get("bucket"), str) and rec["bucket"]:
+            meta["bucket"] = rec["bucket"]
+        examples.append(Example(ex_id=ex_id, source="knowledge_qa",
+                                messages=msgs, score=1.0, meta=meta))
+    return examples, drops
+
+
+# --------------------------------------------------------------------------------------
+# Source (e): converted external corpora (already in the served format)
+# --------------------------------------------------------------------------------------
+def build_from_converted(conv_dir: str,
+                         max_n: int) -> tuple[list[Example], dict[str, int]]:
+    """Ingest converted corpora (data/datasets/converted/**/*.jsonl) where every line is
+    ALREADY a full served-format example: {"messages":[...], "meta":{...}} exactly as
+    this script writes them.
+
+    PER-LINE VALIDATION (deliberately NOT the whole-build abort): each line runs through
+    the same validate_all tool-vocabulary gate as every other source, but a failure only
+    skips THAT line (counted + logged). Converted corpora are external — one bad line
+    must not kill the build. Lines that survive here also pass the final validate_all.
+
+    Provenance: the line's meta.source is preserved when set ("converted" otherwise);
+    meta.id keys the split (content-hash fallback), meta.score carries through (1.0
+    fallback), and any other meta keys ride along via Example.meta.
+
+    CAP: at most `max_n` lines, deterministic (sorted-path/line order). Like replays,
+    an absent conv_dir is quietly zero examples. Returns (examples, drops)."""
+    examples: list[Example] = []
+    drops = {"invalid_tool_calls": 0, "malformed_lines": 0}
+    if not os.path.isdir(conv_dir):
+        return examples, drops
+
+    paths = sorted(glob.glob(os.path.join(conv_dir, "**", "*.jsonl"), recursive=True))
+    for path in paths:
+        if len(examples) >= max_n:
+            break
+        for li, rec in enumerate(_read_jsonl(path)):
+            if len(examples) >= max_n:
+                break
+            msgs = rec.get("messages")
+            if not isinstance(msgs, list) or not msgs:
+                drops["malformed_lines"] += 1
+                print(f"WARN: converted {path}:line{li}: missing/empty `messages`; "
+                      f"skipping line", file=sys.stderr)
+                continue
+            meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+            source = meta.get("source") or "converted"
+            ex_id = meta.get("id") or ("conv-" + hashlib.sha1(
+                json.dumps(rec, sort_keys=True, ensure_ascii=False)
+                .encode("utf-8")).hexdigest()[:16])
+            score = meta.get("score")
+            if not isinstance(score, (int, float)) or isinstance(score, bool):
+                score = 1.0
+            extra = {k: v for k, v in meta.items()
+                     if k not in ("id", "source", "score")}
+            ex = Example(ex_id=str(ex_id), source=str(source), messages=msgs,
+                         score=float(score), meta=extra)
+            # Same gate as everyone else — but skip-with-counter, not build-abort.
+            errors = validate_all([ex])
+            if errors:
+                drops["invalid_tool_calls"] += 1
+                print(f"WARN: converted {path}:line{li}: tool-call validation failed; "
+                      f"skipping line: {errors[0]}", file=sys.stderr)
+                continue
+            examples.append(ex)
+    return examples, drops
+
+
+# --------------------------------------------------------------------------------------
+# Dedup gate (exact-duplicate collapse)
+# --------------------------------------------------------------------------------------
+def _dedup_key(messages: list) -> str:
+    """Canonical content key for an example's messages (meta is excluded by design).
+
+    Tool-call ids are synthesized (_synth_id hashes the episode/scenario id into them),
+    so two examples with IDENTICAL content but different provenance would never collide
+    on a naive hash. Normalize first: deep-copy the messages, renumber each assistant
+    tool_calls[i].id to its 0-based sequence index within the example (as a string), and
+    rewrite every tool message's tool_call_id through the same old->new mapping. Two
+    passes so a tool message that references a call declared LATER (an ordering a future
+    source like replays could emit) still normalizes; unknown ids are left as-is. The key
+    is the sha256 of the normalized JSON."""
+    norm = copy.deepcopy(messages)
+    # Pass 1: collect every assistant tool_call id in encounter order.
+    id_map: dict = {}
+    seq = 0
+    for msg in norm:
+        for tc in msg.get("tool_calls", []) or []:
+            if tc.get("id") is not None and tc["id"] not in id_map:
+                id_map[tc["id"]] = str(seq)
+            seq += 1
+    # Pass 2: rewrite tool_calls[].id and tool message tool_call_id through the map.
+    seq = 0
+    for msg in norm:
+        for tc in msg.get("tool_calls", []) or []:
+            tc["id"] = str(seq)
+            seq += 1
+        if msg.get("role") == "tool" and "tool_call_id" in msg:
+            msg["tool_call_id"] = id_map.get(msg["tool_call_id"], msg["tool_call_id"])
+    raw = json.dumps(norm, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def dedup_examples(examples: list[Example]) -> tuple[list[Example], dict[str, int]]:
+    """Drop exact-duplicate examples (same canonical message content per _dedup_key),
+    keeping the FIRST occurrence in stable input order. Two copies of the same scenario
+    file, or the same episode turn reaching the list twice, collapse to one example.
+    Returns (kept, drops_by_source)."""
+    seen: set[str] = set()
+    kept: list[Example] = []
+    drops: dict[str, int] = {}
+    for ex in examples:
+        key = _dedup_key(ex.messages)
+        if key in seen:
+            drops[ex.source] = drops.get(ex.source, 0) + 1
+            continue
+        seen.add(key)
+        kept.append(ex)
+    return kept, drops
+
+
+# --------------------------------------------------------------------------------------
+# Real-data floor (train-side episode repetition)
+# --------------------------------------------------------------------------------------
+# Curated scenarios now outnumber real episode turns; without a floor the adapter can
+# drift toward scenario-only style. The floor repeats REAL (episode-sourced) train
+# examples until they make up at least --real-floor of the train split. Each example may
+# appear at most 10x total (the original + REAL_FLOOR_MAX_REPEATS copies).
+REAL_FLOOR_MAX_REPEATS = 9
+
+
+def apply_real_floor(train: list[Example], real_floor: float) -> list[Example]:
+    """Enforce a minimum fraction of episode-sourced examples in the TRAIN split by
+    appending repeated copies round-robin. Runs AFTER the split, on train only — val is
+    never touched — and a real_floor of 0 disables it entirely (the split itself is
+    unchanged either way). Copies carry meta {"repeat": k} for auditing."""
+    if real_floor <= 0 or not train:
+        return train
+    real = [ex for ex in train if ex.source == "episodes"]
+    n_real, n_train = len(real), len(train)
+    if not real:
+        print(f"real-data floor: 0 episode examples in train — floor {real_floor} "
+              f"unreachable, 0 repeats added")
+        return train
+
+    def frac(r: int) -> float:
+        return (n_real + r) / (n_train + r)
+
+    repeats: list[Example] = []
+    cap = REAL_FLOOR_MAX_REPEATS * len(real)
+    while frac(len(repeats)) < real_floor and len(repeats) < cap:
+        i = len(repeats)
+        src = real[i % len(real)]          # round-robin over the real examples
+        k = i // len(real) + 1             # k-th repeat of this example
+        repeats.append(Example(ex_id=src.ex_id, source=src.source,
+                               messages=src.messages, score=src.score,
+                               meta={"repeat": k}))
+    capped = " [10x repetition cap hit]" if (repeats and len(repeats) == cap
+                                             and frac(cap) < real_floor) else ""
+    print(f"real-data floor: floor={real_floor} real={n_real}/{n_train} "
+          f"(frac {frac(0):.3f}) -> repeats_added={len(repeats)}, final "
+          f"{n_real + len(repeats)}/{n_train + len(repeats)} "
+          f"(frac {frac(len(repeats)):.3f}){capped}")
+    return train + repeats
+
+
+# --------------------------------------------------------------------------------------
 # Deterministic split
 # --------------------------------------------------------------------------------------
 def split_examples(examples: list[Example], val_frac: float,
@@ -817,10 +1068,11 @@ def _write_jsonl(path: str, examples: list[Example]) -> None:
     with open(path, "w", encoding="utf-8") as fh:
         for ex in examples:
             # Training line carries messages + light provenance meta. The trainer reads
-            # only example["messages"]; meta is for auditing/reproducibility.
+            # only example["messages"]; meta is for auditing/reproducibility. ex.meta
+            # merges extra provenance (e.g. {"repeat": k} on real-floor copies).
             rec = {"messages": ex.messages,
                    "meta": {"id": ex.ex_id, "source": ex.source,
-                            "score": round(ex.score, 3)}}
+                            "score": round(ex.score, 3), **ex.meta}}
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
@@ -878,6 +1130,14 @@ def main() -> int:
                     default=os.path.join(repo_root, "data", "datasets", "scenarios"))
     ap.add_argument("--replays-dir",
                     default=os.path.join(repo_root, "data", "datasets", "replays"))
+    ap.add_argument("--qa-dir",
+                    default=os.path.join(repo_root, "data", "datasets", "qa"),
+                    help="knowledge Q/A pairs dir (*.jsonl of {question,answer,source,"
+                         "bucket}); absent dir is quietly zero examples")
+    ap.add_argument("--conv-dir",
+                    default=os.path.join(repo_root, "data", "datasets", "converted"),
+                    help="converted-corpora dir (**/*.jsonl already in the served "
+                         "{messages,meta} format); absent dir is quietly zero examples")
     ap.add_argument("--out-dir", default=os.path.join(repo_root, "train", "data"))
     ap.add_argument("--min-score", type=float, default=1.0,
                     help="minimum per-turn progress score to keep an episode turn "
@@ -903,6 +1163,17 @@ def main() -> int:
                     help="revert to success-only rendering (legacy behavior)")
     ap.add_argument("--val-frac", type=float, default=0.1,
                     help="fraction of ids routed to the validation split")
+    ap.add_argument("--max-knowledge-qa", type=int, default=2000,
+                    help="cap on knowledge-Q/A examples, taken stratified round-robin "
+                         "across `bucket` values so no topic swamps the mix")
+    ap.add_argument("--max-converted", type=int, default=4000,
+                    help="cap on converted-corpus examples (deterministic take in "
+                         "sorted-path/line order)")
+    ap.add_argument("--real-floor", type=float, default=0.15,
+                    help="minimum fraction of real (episode-sourced) examples in the "
+                         "TRAIN split, enforced after the split by repeating episode "
+                         "examples round-robin (10x cap per example; 0 disables; val is "
+                         "never touched)")
     ap.add_argument("--split-seed", default="emil-sft-v1",
                     help="stable seed string for the deterministic id-keyed split")
     args = ap.parse_args()
@@ -926,10 +1197,21 @@ def main() -> int:
         print("ERROR: observation schema gate failed; refusing to emit.", file=sys.stderr)
         print("  - " + str(exc), file=sys.stderr)
         return 1
-    all_examples = episodes + scenarios + replays
+    knowledge, qa_drops = build_from_knowledge_qa(args.qa_dir, system_prompt,
+                                                  args.max_knowledge_qa)
+    converted, conv_drops = build_from_converted(args.conv_dir, args.max_converted)
+    all_examples = episodes + scenarios + replays + knowledge + converted
+
+    # DEDUP GATE: collapse exact duplicates (same canonical message content, tool-call
+    # ids normalized away) before the split, keeping the first occurrence in input order.
+    all_examples, dup_drops = dedup_examples(all_examples)
+    print(f"dedup: dropped {sum(dup_drops.values())} exact duplicate(s) "
+          f"(by source: {dict(sorted(dup_drops.items()))}); "
+          f"kept {len(all_examples)}", file=sys.stderr)
 
     print(f"assembled: episodes={len(episodes)} scenarios={len(scenarios)} "
-          f"replays={len(replays)} total={len(all_examples)}")
+          f"replays={len(replays)} knowledge_qa={len(knowledge)} "
+          f"converted={len(converted)} total={len(all_examples)}")
     print(f"episode era cutoff: EPISODE_MIN_EPOCH={args.episode_min_epoch}")
     print(f"keep_error_context: {args.keep_error_context}")
     print("dropped (episodes): "
@@ -941,6 +1223,11 @@ def main() -> int:
           f"error_context_invalid_turns={ep_drops['error_context_invalid_turns']}")
     print("dropped (scenarios): "
           f"meta_chat_actions={scn_drops['meta_chat_actions']}")
+    print("dropped (knowledge_qa): "
+          f"empty_qa_lines={qa_drops['empty_qa_lines']}")
+    print("dropped (converted): "
+          f"invalid_tool_calls={conv_drops['invalid_tool_calls']} "
+          f"malformed_lines={conv_drops['malformed_lines']}")
     if not all_examples:
         print("ERROR: no examples assembled — nothing to write.", file=sys.stderr)
         return 2
@@ -957,6 +1244,9 @@ def main() -> int:
         return 1
 
     train, val = split_examples(all_examples, args.val_frac, args.split_seed)
+    # REAL-DATA FLOOR: train-side only, after the deterministic split (which is
+    # untouched); val never sees a repeated copy.
+    train = apply_real_floor(train, args.real_floor)
     print_stats(train, val)
 
     train_path = os.path.join(args.out_dir, "train.jsonl")
