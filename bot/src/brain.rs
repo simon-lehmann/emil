@@ -30,23 +30,46 @@ pub struct Brain {
     pub bot: Client,
     pub shared: Shared,
     pub agent: Agent,
-    pub log: EpisodeLog,
+    pub log: std::sync::Arc<EpisodeLog>,
 }
 
 impl Brain {
-    pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<GameEvent>) {
+    pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<()>) {
         tracing::info!("brain started (lc-agent loop)");
+        // Mid-turn injection: between tool rounds the agent asks for anything
+        // that happened while the tools ran. Same drain, same renderer as the
+        // turn-start path, so an event is seen exactly once — either injected
+        // mid-turn or in the next observation, never both.
+        {
+            let shared = self.shared.clone();
+            let me = self.bot.username();
+            let log = self.log.clone();
+            self.agent.set_midturn_injector(Box::new(move || {
+                let raw = shared.drain_events();
+                if raw.is_empty() {
+                    return None;
+                }
+                log_life_events(&log, &raw);
+                let lines = summarize_events(&raw, &me);
+                let mut s = String::new();
+                for l in &lines {
+                    s.push_str("\n[meanwhile] ");
+                    s.push_str(l);
+                }
+                Some(s)
+            }));
+        }
         loop {
-            let mut raw: Vec<GameEvent> = Vec::new();
             let mut idle = false;
             match tokio::time::timeout(IDLE_WAKE, rx.recv()).await {
-                Ok(Some(ev)) => self.collect(&ev, &mut raw),
+                Ok(Some(())) => {}
                 Ok(None) => break, // channel closed
                 Err(_) => idle = true,
             }
-            while let Ok(ev) = rx.try_recv() {
-                self.collect(&ev, &mut raw);
-            }
+            // Collapse queued wakes; the buffer holds the actual events.
+            while rx.try_recv().is_ok() {}
+            let raw = self.shared.drain_events();
+            log_life_events(&self.log, &raw);
             self.shared.event_pending.store(false, std::sync::atomic::Ordering::Relaxed);
             // A new turn starts with a clean interrupt flag and a full movement
             // budget — walking time is metered per turn so chat replies don't
@@ -87,18 +110,19 @@ impl Brain {
         tracing::info!("brain stopped (event channel closed)");
     }
 
-    /// Accumulate a raw event into this turn's burst and, for life-and-death
-    /// events, also drop a standalone row in the episode log (deaths are the most
-    /// important thing that happens to the NPC — worth an explicit record, not
-    /// just a line buried in the turn's observation). The burst is coalesced,
-    /// ranked, and capped by `summarize_events` at turn top.
-    fn collect(&self, ev: &GameEvent, raw: &mut Vec<GameEvent>) {
+}
+
+/// Life-and-death events get a standalone row in the episode log (deaths are
+/// the most important thing that happens to the NPC — worth an explicit
+/// record, not just a line buried in an observation or tool result). Runs on
+/// both drain paths: turn start and mid-turn injection.
+fn log_life_events(log: &EpisodeLog, raw: &[GameEvent]) {
+    for ev in raw {
         match ev {
-            GameEvent::Died { .. } => self.log.event("died", &describe(ev)),
-            GameEvent::Respawned { .. } => self.log.event("respawned", &describe(ev)),
+            GameEvent::Died { .. } => log.event("died", &describe(ev)),
+            GameEvent::Respawned { .. } => log.event("respawned", &describe(ev)),
             _ => {}
         }
-        raw.push(ev.clone());
     }
 }
 
@@ -120,6 +144,9 @@ fn describe(ev: &GameEvent) -> String {
             None => format!("you died{}", fmt_pos(pos)),
         },
         GameEvent::Respawned { pos } => format!("you respawned{}", fmt_pos(pos)),
+        GameEvent::LostSight { what, dir, dist } => {
+            format!("lost sight of {what} — slipped behind cover {dir}{dist}")
+        }
     }
 }
 
@@ -175,6 +202,9 @@ fn summarize_events(raw: &[GameEvent], me: &str) -> Vec<String> {
             GameEvent::Died { .. } => rows.push((Rank::Death, describe(ev))),
             GameEvent::Respawned { .. } => rows.push((Rank::Respawn, describe(ev))),
             GameEvent::Spawned => rows.push((Rank::World, describe(ev))),
+            // The orienting cue: worth surfacing above ambient chatter, but it
+            // never outranks a player talking to us or the survival cluster.
+            GameEvent::LostSight { .. } => rows.push((Rank::World, describe(ev))),
             GameEvent::Chat { content, .. } => {
                 let rank = if chat_is_directed(content, me) {
                     Rank::DirectedChat
@@ -271,6 +301,11 @@ impl EventSink for NpcSink<'_> {
         tracing::debug!("model text: {delta}");
     }
 
+    fn reasoning(&mut self, text: &str) {
+        tracing::debug!("model reasoning: {text}");
+        self.log.reasoning(text);
+    }
+
     fn tool_started(&mut self, name: &str, input: &Value) {
         tracing::info!("action: {name} {input}");
         self.log.action(name, input);
@@ -304,6 +339,25 @@ mod tests {
         assert!(chat_is_directed("hey EMIL come here", "Emil"));
         assert!(chat_is_directed("where are you?", "Emil"));
         assert!(!chat_is_directed("nice weather today", "Emil"));
+    }
+
+    #[test]
+    fn lost_sight_outranks_ambient_but_not_directed_or_damage() {
+        let raw = vec![
+            GameEvent::Chat { sender: "bob".into(), content: "nice weather".into() },
+            GameEvent::LostSight { what: "Creeper".into(), dir: "NE".into(), dist: 7 },
+            GameEvent::Chat { sender: "bob".into(), content: "Emil help".into() },
+            GameEvent::Damaged { health: 12.0 },
+        ];
+        let out = summarize_events(&raw, "Emil");
+        let idx = |needle: &str| out.iter().position(|l| l.contains(needle)).unwrap();
+        assert_eq!(
+            out[idx("lost sight of Creeper")],
+            "lost sight of Creeper — slipped behind cover NE7"
+        );
+        assert!(idx("took damage") < idx("lost sight"));
+        assert!(idx("Emil help") < idx("lost sight"));
+        assert!(idx("lost sight") < idx("nice weather"));
     }
 
     #[test]

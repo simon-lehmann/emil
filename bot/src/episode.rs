@@ -58,6 +58,13 @@ impl EpisodeLog {
         }));
     }
 
+    /// The model's reasoning text for one completion round (vLLM's separated
+    /// thinking channel). Recorded for curation/audit; build_dataset decides
+    /// per-cycle whether reasoning becomes training signal.
+    pub fn reasoning(&self, text: &str) {
+        self.line(json!({"kind": "reasoning", "ts": now_ts(), "text": text}));
+    }
+
     /// Final assistant text that ended the turn (also sent to game chat).
     pub fn text(&self, text: &str) {
         self.line(json!({"kind": "text", "ts": now_ts(), "text": text}));

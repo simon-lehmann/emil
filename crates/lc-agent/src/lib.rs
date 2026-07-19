@@ -1,0 +1,1152 @@
+pub mod assemble;
+pub mod instructions;
+pub mod policy;
+pub mod session;
+
+use futures::StreamExt;
+use lc_core::{
+    Call, Compressor, Decision, Error, Event, EventSink, Limits, Memory, Message, Model,
+    PermissionChoice, Policy, Request, Role, SamplingParams, Snippet, StatsSnapshot, Tool,
+    ToolCx, ToolResult, TokenBudget, TruncateHint, Usage, truncate,
+};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+const MAX_ROUNDS: usize = 50;
+/// Consecutive completely-empty model responses tolerated (dropped + re-requested)
+/// before the turn ends with the empty answer. Some providers occasionally emit an
+/// empty message; accepting the first one silently ends the turn with no output.
+const MAX_EMPTY_RESPONSES: usize = 2;
+pub const DENY_MSG: &str = "permission denied — this action is blocked and will not be allowed if retried. Do not request it again; either continue without it or stop and tell the user what you need and why.";
+const RECALL_BUDGET: usize = 2000;
+const EVICTED_PREFIX: &str = "[evicted:";
+
+fn estimate(system: &str, snippets: &[Snippet], history: &[Message], specs: &[lc_core::ToolSpec]) -> usize {
+    assemble::assemble(system, snippets, history, specs).token_estimate()
+}
+
+pub struct Outcome {
+    pub text: String,
+    pub usage: Usage,
+    /// Model rounds consumed by the turn (1 = answered without tools).
+    pub rounds: usize,
+}
+
+pub struct Agent {
+    model: Box<dyn Model>,
+    compressor: Box<dyn Compressor>,
+    memory: Box<dyn Memory>,
+    tools: BTreeMap<String, Box<dyn Tool>>,
+    policy: Box<dyn Policy>,
+    system: String,
+    history: Vec<Message>,
+    session_path: Option<PathBuf>,
+    cwd: PathBuf,
+    params: SamplingParams,
+    context_window: Option<u32>,
+    limits: Limits,
+    turn_read_bytes: usize,
+    session: StatsSnapshot,
+    cache_key: Option<String>,
+    max_rounds: usize,
+    /// Called once per tool round, after every tool result of the round is in
+    /// history: fresh context that arrived while the tools ran (events, world
+    /// changes). A `Some` return is appended to the round's last tool-result
+    /// message — inside the tool_result so call/result pairing stays valid —
+    /// and the model sees it on the very next round instead of next turn.
+    midturn_injector: Option<Box<dyn Fn() -> Option<String> + Send + Sync>>,
+}
+
+impl Agent {
+    pub fn new(
+        model: Box<dyn Model>,
+        compressor: Box<dyn Compressor>,
+        memory: Box<dyn Memory>,
+        tools: Vec<Box<dyn Tool>>,
+        policy: Box<dyn Policy>,
+        system: String,
+        session_path: Option<PathBuf>,
+    ) -> Self {
+        let history = session_path.as_deref().map(session::load).unwrap_or_default();
+        let tools = tools.into_iter().map(|t| (t.spec().name, t)).collect();
+        Self {
+            model,
+            compressor,
+            memory,
+            tools,
+            policy,
+            system,
+            history,
+            session_path,
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            params: SamplingParams::default(),
+            context_window: None,
+            limits: Limits::default(),
+            turn_read_bytes: 0,
+            session: StatsSnapshot::default(),
+            cache_key: None,
+            max_rounds: MAX_ROUNDS,
+            midturn_injector: None,
+        }
+    }
+
+    /// Install the mid-turn context injector (see the field doc). Embedders
+    /// use this to stream fresh events into a running turn at tool-round
+    /// granularity — the only injection point a chat-shaped API allows.
+    pub fn set_midturn_injector(
+        &mut self,
+        f: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    ) {
+        self.midturn_injector = Some(f);
+    }
+
+    pub async fn turn(&mut self, input: &str, sink: &mut dyn EventSink) -> Result<Outcome, Error> {
+        self.history.push(Message::user(input));
+        self.turn_read_bytes = 0;
+        let mut total = Usage::default();
+        let mut final_text = String::new();
+
+        let mut completed = false;
+        let mut rejected_stop = false;
+        let mut rounds = 0usize;
+        let mut empty_streak = 0usize;
+        // Consecutive permission-denied tool calls. Reset on any allowed call; when
+        // it reaches the configured cap, stop the turn so a denied action can't loop
+        // up to max_rounds and silently burn budget.
+        let mut consecutive_rejections = 0usize;
+        for _ in 0..self.max_rounds {
+            // Recall BEFORE the window guard: assemble() will inject these
+            // snippets into the request, so the guard must count them —
+            // an uncounted recall block can push an otherwise-fitting
+            // context over the model window (a guaranteed 400).
+            let snippets = self.memory.recall(input, TokenBudget(RECALL_BUDGET));
+            if !self.enforce_window(&snippets, sink) { break; }
+            rounds += 1;
+            let specs: Vec<_> = self.tools.values().map(|t| t.spec()).collect();
+            let ctx = assemble::assemble(&self.system, &snippets, &self.history, &specs);
+            let before = ctx.token_estimate();
+            let ctx = self.compressor.compress(ctx);
+            self.session.compress_before_est += before as u64;
+            self.session.compress_after_est += ctx.token_estimate() as u64;
+
+            let mut stream = self
+                .model
+                .complete(Request { context: ctx, params: self.params.clone(), cache_key: self.cache_key.clone() })
+                .await?;
+
+            let mut text = String::new();
+            let mut reasoning = String::new();
+            let mut calls: Vec<Call> = vec![];
+            let mut bad_calls: Vec<(String, String, String)> = vec![]; // (id, name, reason)
+
+            while let Some(ev) = stream.next().await {
+                match ev? {
+                    Event::TextDelta(d) => {
+                        sink.text(&d);
+                        text.push_str(&d);
+                    }
+                    Event::ReasoningDelta(d) => reasoning.push_str(&d),
+                    Event::ToolCall(c) => calls.push(c),
+                    Event::ToolCallError { id, name, raw_args: _, reason } => {
+                        bad_calls.push((id, name, reason));
+                    }
+                    Event::Done { usage } => {
+                        total.prompt_tokens += usage.prompt_tokens;
+                        total.completion_tokens += usage.completion_tokens;
+                        total.cached_tokens += usage.cached_tokens;
+                    }
+                }
+            }
+
+            // Reasoning goes to the sink only (log/display) — never into history:
+            // resending thinking as context would diverge from how the model was
+            // served and trained. Delivered whole, once per completion round.
+            if !reasoning.is_empty() {
+                sink.reasoning(&reasoning);
+            }
+
+            // Record every emitted call (good + truncated) so each tool_call id pairs
+            // with a tool result and the conversation stays valid.
+            let mut assistant = Message::assistant(&text);
+            assistant.tool_calls = calls.clone();
+            for (id, name, _) in &bad_calls {
+                // Empty-object args (not Value::Null): on the retry round this assistant
+                // message is re-serialized, and the provider expects a JSON-encoded
+                // *object* string ("{}"), matching how no-arg calls are represented.
+                assistant.tool_calls.push(Call {
+                    id: id.clone(), name: name.clone(), arguments: serde_json::json!({}),
+                });
+            }
+            self.history.push(assistant);
+
+            if calls.is_empty() && bad_calls.is_empty() {
+                // Empty message, no calls: a provider flake, not an answer. Drop it
+                // from history (it has no tool_calls to pair) and re-request, bounded
+                // so a persistently silent model still ends the turn — loudly.
+                if text.trim().is_empty() {
+                    if empty_streak < MAX_EMPTY_RESPONSES {
+                        empty_streak += 1;
+                        self.history.pop();
+                        let kind = if reasoning.is_empty() { "empty" } else { "reasoning-only" };
+                        sink.notice(&format!(
+                            "{kind} model response; retrying ({empty_streak}/{MAX_EMPTY_RESPONSES})"
+                        ));
+                        continue;
+                    }
+                    sink.notice("model kept returning empty responses; ending turn");
+                }
+                final_text = text;
+                completed = true;
+                break;
+            }
+            empty_streak = 0;
+
+            // Truncated calls: feed back an error, never execute — the model retries.
+            for (id, name, reason) in &bad_calls {
+                let msg = format!(
+                    "error: tool-call arguments for '{name}' were truncated or invalid ({reason}); resend the call with complete JSON arguments"
+                );
+                sink.tool_finished(name, &ToolResult::err(msg.clone()));
+                self.history.push(Message::tool_result(id, msg));
+            }
+
+            for call in calls {
+                match self.dispatch(&call, sink).await {
+                    Dispatch::Denied(result) => {
+                        // Surface the denial and pair the tool_call id, but don't grow
+                        // read-budget bookkeeping — nothing was read.
+                        consecutive_rejections += 1;
+                        sink.tool_finished(&call.name, &result);
+                        self.history.push(Message::tool_result(&call.id, result.content));
+                    }
+                    Dispatch::Ran(result) => {
+                        consecutive_rejections = 0;
+                        sink.tool_finished(&call.name, &result);
+                        let (capped, _) = truncate(&result.content, self.limits.read_cap_bytes, TruncateHint::HeadTail);
+                        self.turn_read_bytes += capped.len();
+                        let budget = self.limits.turn_read_budget_bytes;
+                        let stored = if budget > 0 && self.turn_read_bytes > budget {
+                            format!("[note: ~{} KB read this turn; prefer grep/targeted reads]\n{capped}",
+                                self.turn_read_bytes / 1024)
+                        } else { capped };
+                        self.history.push(Message::tool_result(&call.id, stored));
+                    }
+                }
+            }
+            // Mid-turn injection: everything that happened while the tools ran,
+            // appended to the round's last tool result so the model reacts one
+            // round later instead of one turn later.
+            if let Some(inj) = &self.midturn_injector {
+                if let Some(extra) = inj() {
+                    if let Some(last) = self
+                        .history
+                        .iter_mut()
+                        .rev()
+                        .find(|m| m.role == lc_core::Role::Tool)
+                    {
+                        last.content.push_str(&extra);
+                    }
+                }
+            }
+            // Trip the breaker only between rounds, so every tool_call in the round
+            // above already has a paired tool_result (history stays valid to resend).
+            let cap = self.limits.max_consecutive_rejections;
+            if cap > 0 && consecutive_rejections >= cap {
+                rejected_stop = true;
+                sink.notice(&format!(
+                    "stopped: {consecutive_rejections} tool call(s) rejected in a row — halting so a denied action can't loop and burn budget (raise [limits].max_consecutive_rejections to allow more)"
+                ));
+                break;
+            }
+        }
+        if !completed && !rejected_stop {
+            sink.notice(&format!("stopped after {} tool rounds", self.max_rounds));
+        }
+
+        self.session.turns += 1;
+        self.session.prompt_tokens += total.prompt_tokens as u64;
+        self.session.completion_tokens += total.completion_tokens as u64;
+        self.session.cached_tokens += total.cached_tokens as u64;
+
+        if let Some(p) = &self.session_path {
+            let _ = session::save(p, &self.history);
+        }
+        Ok(Outcome { text: final_text, usage: total, rounds })
+    }
+
+    pub fn set_context_window(&mut self, w: Option<u32>) { self.context_window = w; }
+
+    /// Override the working directory tools resolve relative paths against
+    /// (defaults to the process cwd). Lets embedders like lc-eval run agents
+    /// against isolated workspaces without touching the process-global cwd.
+    pub fn set_cwd(&mut self, cwd: PathBuf) { self.cwd = cwd; }
+
+    pub fn set_limits(&mut self, l: Limits) { self.limits = l; }
+
+    /// Per-turn tool-round cap. `None` restores the default (50).
+    pub fn set_max_rounds(&mut self, n: Option<usize>) {
+        self.max_rounds = n.unwrap_or(MAX_ROUNDS).max(1);
+    }
+
+    pub fn set_cache_key(&mut self, key: Option<String>) { self.cache_key = key; }
+
+    pub fn debug_cache_key(&self) -> Option<&str> { self.cache_key.as_deref() }
+
+    pub fn set_params(&mut self, params: SamplingParams) { self.params = params; }
+
+    /// Returns the current sampling params. Exposed for testing; not part of the stable API.
+    pub fn debug_params(&self) -> &SamplingParams { &self.params }
+
+    /// Cumulative savings telemetry for this process (session scope).
+    pub fn session_stats(&self) -> StatsSnapshot { self.session.clone() }
+
+    /// Tier-2: re-assemble the history as a Context, compact it, write it back.
+    pub fn compact_now(&mut self, sink: &mut dyn EventSink) {
+        let specs: Vec<_> = self.tools.values().map(|t| t.spec()).collect();
+        let ctx = assemble::assemble(&self.system, &[], &self.history, &specs);
+        let before = ctx.token_estimate();
+        let compacted = self.compressor.compact(ctx);
+        let after = compacted.token_estimate();
+        self.session.compress_before_est += before as u64;
+        self.session.compress_after_est += after as u64;
+        self.system = compacted.system;
+        self.history = compacted.messages;
+        sink.notice(&format!("compacted context ~{before}→~{after} tokens"));
+        if let Some(p) = &self.session_path { let _ = session::save(p, &self.history); }
+    }
+
+    #[cfg(test)]
+    pub fn debug_system_after_compact(&self) -> &str { &self.system }
+
+    #[cfg(test)]
+    pub fn debug_history(&self) -> &[Message] { &self.history }
+
+    #[cfg(test)]
+    pub fn seed_history_for_test(&mut self, msgs: Vec<Message>) { self.history = msgs; }
+
+    #[cfg(test)]
+    pub fn debug_tool_spec_names(&self) -> Vec<String> {
+        self.tools.values().map(|t| t.spec().name).collect()
+    }
+
+    /// Window backstop: keep the assembled context under `window_guard_pct`% of the
+    /// model window. Evict oldest tool outputs first, then compact, then give up.
+    /// Returns false if the context cannot be made to fit (caller must stop the turn).
+    fn enforce_window(&mut self, snippets: &[Snippet], sink: &mut dyn EventSink) -> bool {
+        let Some(window) = self.context_window else { return true };
+        let limit = (self.limits.window_guard_pct as f32 / 100.0) * window as f32;
+        let specs: Vec<_> = self.tools.values().map(|t| t.spec()).collect();
+
+        // 1. mechanical eviction of oldest non-stub tool outputs
+        let mut evicted = 0usize;
+        loop {
+            let cur = estimate(&self.system, snippets, &self.history, &specs);
+            if cur as f32 <= limit { break; }
+            let next = self.history.iter_mut().find(|m| {
+                m.role == Role::Tool && !m.content.starts_with(EVICTED_PREFIX)
+            });
+            match next {
+                Some(m) => {
+                    let kb = m.content.len() / 1024;
+                    m.content = format!("{EVICTED_PREFIX} {kb} KB tool output dropped to fit context]");
+                    evicted += 1;
+                }
+                None => break, // nothing left to evict
+            }
+        }
+        let cur = estimate(&self.system, snippets, &self.history, &specs);
+        if (cur as f32) <= limit {
+            if evicted > 0 {
+                sink.notice(&format!("evicted {evicted} tool output(s) to fit context window"));
+            }
+            return true;
+        }
+
+        // 2. heavier compaction (kompress summarization when enabled; no-op otherwise)
+        self.compact_now(sink);
+        let cur = estimate(&self.system, snippets, &self.history, &specs);
+        if (cur as f32) <= limit { return true; }
+
+        // 3. thrashing guard — never send a request that would 400
+        sink.notice("context exceeds window even after eviction + compaction; stopping turn");
+        false
+    }
+
+    /// Current limits. Exposed for testing; not part of the stable API.
+    pub fn debug_limits(&self) -> &Limits { &self.limits }
+
+    /// Returns the current system prompt. Exposed for testing; not part of the stable API.
+    pub fn debug_system(&self) -> &str { &self.system }
+
+    /// Returns sorted tool names. Exposed for testing; not part of the stable API.
+    pub fn tool_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.tools.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    async fn dispatch(&self, call: &Call, sink: &mut dyn EventSink) -> Dispatch {
+        let Some(tool) = self.tools.get(&call.name) else {
+            return Dispatch::Ran(ToolResult::err(format!("unknown tool '{}'", call.name)));
+        };
+        sink.tool_started(&call.name, &call.arguments);
+        let action = tool.action(&call.arguments);
+        match self.policy.check(&action) {
+            Decision::Allow => {}
+            Decision::Deny => return Dispatch::Denied(ToolResult::err(DENY_MSG)),
+            Decision::Ask => match sink.ask_permission(&action).await {
+                PermissionChoice::Deny => return Dispatch::Denied(ToolResult::err(DENY_MSG)),
+                PermissionChoice::AllowOnce => {}
+                PermissionChoice::AllowAndRemember { allow_bash_entry } => {
+                    self.policy.add_allow_bash(&allow_bash_entry);
+                    sink.notice(&format!("added to allow_bash: {allow_bash_entry}"));
+                }
+            },
+        }
+        let cx = ToolCx { cwd: self.cwd.clone() };
+        Dispatch::Ran(tool.run(call.arguments.clone(), &cx).await)
+    }
+}
+
+/// Outcome of dispatching one tool call. `Denied` means a permission check (policy
+/// or the user) blocked it; the turn loop counts these to break a rejection loop
+/// early instead of retrying up to MAX_ROUNDS. Both variants carry a `ToolResult`
+/// that still flows to the sink and into history so every tool_call id stays paired.
+enum Dispatch {
+    Ran(ToolResult),
+    Denied(ToolResult),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use lc_core::*;
+    use serde_json::{json, Value};
+    use std::sync::Mutex;
+
+    // Fake model: yields a scripted sequence of events per call.
+    struct ScriptModel {
+        scripts: Mutex<std::collections::VecDeque<Vec<Event>>>,
+    }
+    #[async_trait]
+    impl Model for ScriptModel {
+        async fn complete(&self, _req: Request) -> Result<EventStream, Error> {
+            let evs = self
+                .scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| vec![Event::Done { usage: Usage::default() }]);
+            Ok(Box::pin(futures::stream::iter(evs.into_iter().map(Ok))))
+        }
+    }
+
+    struct EchoTool;
+    #[async_trait]
+    impl Tool for EchoTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "echo".into(),
+                description: "echo".into(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+        async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+            ToolResult::ok(input["msg"].as_str().unwrap_or("").to_string())
+        }
+    }
+
+    struct AllowAll;
+    impl Policy for AllowAll {
+        fn check(&self, _a: &Action) -> Decision {
+            Decision::Allow
+        }
+    }
+
+    struct DenyAll;
+    impl Policy for DenyAll {
+        fn check(&self, _a: &Action) -> Decision {
+            Decision::Deny
+        }
+    }
+
+    struct AskAll;
+    impl Policy for AskAll {
+        fn check(&self, _a: &Action) -> Decision {
+            Decision::Ask
+        }
+    }
+
+    #[derive(Default)]
+    struct CollectSink {
+        text: String,
+        tools: Vec<String>,
+        asked: usize,
+        finished: Vec<(String, bool, String)>,
+        notices: Vec<String>,
+    }
+    #[async_trait]
+    impl EventSink for CollectSink {
+        fn text(&mut self, d: &str) { self.text.push_str(d); }
+        fn tool_started(&mut self, name: &str, _i: &Value) { self.tools.push(name.into()); }
+        fn tool_finished(&mut self, n: &str, r: &ToolResult) {
+            self.finished.push((n.into(), r.is_error, r.content.clone()));
+        }
+        fn notice(&mut self, m: &str) { self.notices.push(m.to_string()); }
+        async fn ask_permission(&mut self, _a: &Action) -> PermissionChoice {
+            self.asked += 1;
+            PermissionChoice::AllowOnce
+        }
+    }
+
+    // A model that always returns a tool call — never stops on its own.
+    struct LoopModel;
+    #[async_trait]
+    impl Model for LoopModel {
+        async fn complete(&self, _req: Request) -> Result<EventStream, Error> {
+            let call = Call { id: "loop-id".into(), name: "echo".into(), arguments: json!({"msg": "x"}) };
+            let evs = vec![Event::ToolCall(call), Event::Done { usage: Usage::default() }];
+            Ok(Box::pin(futures::stream::iter(evs.into_iter().map(Ok))))
+        }
+    }
+
+    #[derive(Default)]
+    struct DenySink {
+        text: String,
+        tools: Vec<String>,
+        finished: Vec<(String, bool, String)>,
+    }
+    #[async_trait]
+    impl EventSink for DenySink {
+        fn text(&mut self, d: &str) {
+            self.text.push_str(d);
+        }
+        fn tool_started(&mut self, name: &str, _i: &Value) {
+            self.tools.push(name.into());
+        }
+        fn tool_finished(&mut self, n: &str, r: &ToolResult) {
+            self.finished.push((n.into(), r.is_error, r.content.clone()));
+        }
+        fn notice(&mut self, _m: &str) {}
+        async fn ask_permission(&mut self, _a: &Action) -> PermissionChoice {
+            PermissionChoice::Deny
+        }
+    }
+
+    use lc_rag::NoopMemory;
+
+    // Identity compressor (was lc_kompress::NoopCompressor before vendoring).
+    struct NoopCompressor;
+    impl lc_core::Compressor for NoopCompressor {
+        fn compress(&self, c: lc_core::Context) -> lc_core::Context { c }
+        fn compact(&self, c: lc_core::Context) -> lc_core::Context { c }
+    }
+
+    struct NamedTool(&'static str);
+    #[async_trait]
+    impl Tool for NamedTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: self.0.into(), description: "x".into(), parameters: json!({"type":"object"}) }
+        }
+        async fn run(&self, _i: Value, _cx: &ToolCx) -> ToolResult { ToolResult::ok("") }
+    }
+
+    struct FloodTool;
+    #[async_trait]
+    impl Tool for FloodTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "flood".into(), description: "flood".into(), parameters: json!({"type":"object"}) }
+        }
+        async fn run(&self, _i: Value, _cx: &ToolCx) -> ToolResult {
+            ToolResult::ok("X".repeat(50_000))
+        }
+    }
+
+    #[test]
+    fn tool_specs_are_name_ordered_regardless_of_insertion() {
+        let a = Agent::new(
+            Box::new(ScriptModel { scripts: Mutex::new(std::collections::VecDeque::new()) }),
+            Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(NamedTool("zebra")), Box::new(NamedTool("alpha")), Box::new(NamedTool("mango"))],
+            Box::new(AllowAll), "sys".into(), None,
+        );
+        assert_eq!(a.debug_tool_spec_names(), vec!["alpha", "mango", "zebra"]);
+    }
+
+    #[tokio::test]
+    async fn turn_budget_prepends_nudge_after_threshold() {
+        let call = Call { id: "f".into(), name: "flood".into(), arguments: json!({}) };
+        let model = ScriptModel { scripts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::ToolCall(call.clone()), Event::Done { usage: Usage::default() }],
+            vec![Event::ToolCall(call), Event::Done { usage: Usage::default() }],
+            vec![Event::TextDelta("done".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(FloodTool)], Box::new(AllowAll), "sys".into(), None);
+        a.set_limits(lc_core::Limits { read_cap_bytes: 50_000, turn_read_budget_bytes: 10_000, ..Default::default() });
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let tool_msgs: Vec<_> = a.debug_history().iter().filter(|m| m.role == lc_core::Role::Tool).collect();
+        assert!(tool_msgs.last().unwrap().content.contains("read this turn"),
+            "second read should carry the nudge");
+    }
+
+    #[tokio::test]
+    async fn tool_result_is_capped_before_entering_history() {
+        let call = Call { id: "f1".into(), name: "flood".into(), arguments: json!({}) };
+        let model = ScriptModel { scripts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::ToolCall(call), Event::Done { usage: Usage::default() }],
+            vec![Event::TextDelta("done".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(FloodTool)], Box::new(AllowAll), "sys".into(), None);
+        a.set_limits(lc_core::Limits { read_cap_bytes: 1000, ..Default::default() });
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        // the tool message stored in history must be capped (1000 + marker), not 50k
+        let tool_msg = a.debug_history().iter().find(|m| m.role == lc_core::Role::Tool).unwrap();
+        assert!(tool_msg.content.len() < 1500, "len={}", tool_msg.content.len());
+        assert!(tool_msg.content.contains("truncated"));
+    }
+
+    #[tokio::test]
+    async fn midturn_injector_appends_to_last_tool_result() {
+        let call = Call { id: "f1".into(), name: "flood".into(), arguments: json!({}) };
+        let model = ScriptModel { scripts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::ToolCall(call), Event::Done { usage: Usage::default() }],
+            vec![Event::TextDelta("done".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(FloodTool)], Box::new(AllowAll), "sys".into(), None);
+        a.set_midturn_injector(Box::new(|| Some("\n[meanwhile] creeper NE7".into())));
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let tool_msg = a.debug_history().iter().find(|m| m.role == lc_core::Role::Tool).unwrap();
+        assert!(tool_msg.content.ends_with("\n[meanwhile] creeper NE7"),
+            "tool result should carry the injected context, got: ...{}",
+            &tool_msg.content[tool_msg.content.len().saturating_sub(60)..]);
+    }
+
+    // A compressor that tags system to prove compact ran.
+    struct MarkCompactor;
+    impl lc_core::Compressor for MarkCompactor {
+        fn compress(&self, c: lc_core::Context) -> lc_core::Context { c }
+        fn compact(&self, mut c: lc_core::Context) -> lc_core::Context { c.system.push_str("[compacted]"); c }
+    }
+
+    #[tokio::test]
+    async fn compact_now_runs_compact_on_history() {
+        let model = ScriptModel { scripts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(MarkCompactor), Box::new(lc_rag::NoopMemory),
+            vec![], Box::new(AllowAll), "sys".into(), None);
+        let mut sink = CollectSink::default();
+        a.turn("hi", &mut sink).await.unwrap();        // seed some history
+        a.compact_now(&mut sink);
+        assert!(a.debug_system_after_compact().contains("[compacted]"));
+    }
+
+    #[tokio::test]
+    async fn over_window_triggers_compaction_notice() {
+        let model = ScriptModel { scripts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(MarkCompactor),
+            Box::new(lc_rag::NoopMemory), vec![], Box::new(AllowAll), "sys".into(), None);
+        a.set_context_window(Some(50));
+        a.seed_history_for_test(vec![Message::tool_result("c", &"Z".repeat(800))]);
+        let mut sink = CollectSink::default();
+        a.turn("hi", &mut sink).await.unwrap();
+        assert!(sink.notices.iter().any(|n| n.contains("evicted") || n.contains("compact") || n.contains("context")),
+            "expected a backstop notice, got {:?}", sink.notices);
+    }
+
+    #[tokio::test]
+    async fn backstop_evicts_oldest_tool_output_when_over_window() {
+        // No model rounds needed beyond one text reply; we pre-load oversized history.
+        let model = ScriptModel { scripts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![], Box::new(AllowAll), "sys".into(), None);
+        a.set_context_window(Some(100));         // tiny window
+        a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
+        a.seed_history_for_test(vec![
+            Message::tool_result("c1", &"A".repeat(2000)),   // ~500 tok — way over 90 of 100
+            Message::user("now answer"),
+        ]);
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let tool_msg = a.debug_history().iter().find(|m| m.role == lc_core::Role::Tool).unwrap();
+        assert!(tool_msg.content.contains("evicted"), "oldest tool output stubbed: {}", tool_msg.content);
+    }
+
+    #[tokio::test]
+    async fn window_guard_counts_recall_snippets() {
+        // Regression (emil live, 2026-07-19): system+history fit the window, but
+        // assemble() then injected the memory-recall block, pushing the real
+        // request over the model window — a guaranteed 400 the guard never saw.
+        // The guard must count the snippets it is about to send.
+        struct FatMem;
+        impl lc_core::Memory for FatMem {
+            fn recall(&self, _q: &str, _b: lc_core::TokenBudget) -> Vec<lc_core::Snippet> {
+                vec![lc_core::Snippet { source: "mem/fat.md".into(), text: "Z".repeat(2000) }]
+            }
+        }
+        let model = ScriptModel { scripts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta("never reached".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(FatMem),
+            vec![], Box::new(AllowAll), "sys".into(), None);
+        a.set_context_window(Some(200)); // sys + small history fit; +~500 tok snippet does not
+        a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
+        a.seed_history_for_test(vec![Message::tool_result("c1", &"A".repeat(200))]);
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        // The snippet itself is not evictable, so after evicting the tool output
+        // the guard must refuse the round rather than send an over-window request.
+        assert!(sink.notices.iter().any(|n| n.contains("context exceeds window")),
+            "guard must count recall snippets and stop: {:?}", sink.notices);
+    }
+
+    #[tokio::test]
+    async fn backstop_thrashing_guard_stops_turn_with_notice() {
+        let model = ScriptModel { scripts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta("never reached".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![], Box::new(AllowAll), "S".repeat(4000), None);  // system prompt alone blows tiny window
+        a.set_context_window(Some(10));
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert!(sink.notices.iter().any(|n| n.contains("context")), "thrashing notice: {:?}", sink.notices);
+    }
+
+    fn agent_with(model: ScriptModel) -> Agent {
+        Agent::new(
+            Box::new(model),
+            Box::new(NoopCompressor),
+            Box::new(NoopMemory),
+            vec![Box::new(EchoTool)],
+            Box::new(AllowAll),
+            "sys".into(),
+            None,
+        )
+    }
+
+    fn agent_with_policy(model: ScriptModel, policy: Box<dyn Policy>) -> Agent {
+        Agent::new(
+            Box::new(model),
+            Box::new(NoopCompressor),
+            Box::new(NoopMemory),
+            vec![Box::new(EchoTool)],
+            policy,
+            "sys".into(),
+            None,
+        )
+    }
+
+    fn two_round_model() -> ScriptModel {
+        let call = Call { id: "c2".into(), name: "echo".into(), arguments: json!({"msg": "hi"}) };
+        ScriptModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                vec![Event::ToolCall(call), Event::Done { usage: Usage::default() }],
+                vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+            ])),
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_response_is_retried_then_real_answer_lands() {
+        let model = ScriptModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                vec![Event::Done { usage: Usage::default() }], // flake: no text, no calls
+                vec![Event::TextDelta("real answer".into()), Event::Done { usage: Usage::default() }],
+            ])),
+        };
+        let mut a = agent_with(model);
+        let mut sink = CollectSink::default();
+        let out = a.turn("hi", &mut sink).await.unwrap();
+        assert_eq!(out.text, "real answer");
+        assert!(sink.notices.iter().any(|n| n.contains("empty model response")),
+            "retry must be visible: {:?}", sink.notices);
+        // the flake round was dropped: exactly user + one assistant message remain
+        assert!(!a.debug_history().iter().any(
+            |m| m.role == Role::Assistant && m.content.is_empty() && m.tool_calls.is_empty()
+        ), "empty assistant message must not persist in history");
+    }
+
+    #[tokio::test]
+    async fn persistently_empty_responses_end_turn_loudly() {
+        let scripts: Vec<Vec<Event>> =
+            (0..MAX_EMPTY_RESPONSES + 1).map(|_| vec![Event::Done { usage: Usage::default() }]).collect();
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(scripts)) };
+        let mut a = agent_with(model);
+        let mut sink = CollectSink::default();
+        let out = a.turn("hi", &mut sink).await.unwrap();
+        assert_eq!(out.text, "");
+        assert_eq!(out.rounds, MAX_EMPTY_RESPONSES + 1, "retries consume rounds");
+        assert!(sink.notices.iter().any(|n| n.contains("kept returning empty")),
+            "giving up must be loud: {:?}", sink.notices);
+    }
+
+    #[tokio::test]
+    async fn text_only_turn_streams_and_returns() {
+        let model = ScriptModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![vec![
+                Event::TextDelta("hel".into()),
+                Event::TextDelta("lo".into()),
+                Event::Done { usage: Usage { prompt_tokens: 3, completion_tokens: 2, cached_tokens: 0 } },
+            ]])),
+        };
+        let mut a = agent_with(model);
+        let mut sink = CollectSink::default();
+        let out = a.turn("hi", &mut sink).await.unwrap();
+        assert_eq!(out.text, "hello");
+        assert_eq!(sink.text, "hello");
+        assert_eq!(out.usage.completion_tokens, 2);
+    }
+
+    #[tokio::test]
+    async fn tool_call_round_then_final_text() {
+        let call = Call { id: "c1".into(), name: "echo".into(), arguments: json!({"msg":"pong"}) };
+        let model = ScriptModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                vec![Event::ToolCall(call), Event::Done { usage: Usage::default() }], // round 1: ask for tool
+                vec![Event::TextDelta("done".into()), Event::Done { usage: Usage::default() }], // round 2: final
+            ])),
+        };
+        let mut a = agent_with(model);
+        let mut sink = CollectSink::default();
+        let out = a.turn("use the tool", &mut sink).await.unwrap();
+        assert_eq!(sink.tools, vec!["echo"]);
+        assert_eq!(out.text, "done");
+    }
+
+    #[tokio::test]
+    async fn denied_tool_is_not_run_and_error_fed_back() {
+        let mut a = agent_with_policy(two_round_model(), Box::new(DenyAll));
+        let mut sink = CollectSink::default();
+        let out = a.turn("use echo", &mut sink).await.unwrap();
+        // Tool was started (policy check happens after tool_started)
+        assert_eq!(sink.tools, vec!["echo"]);
+        // The finished record must show is_error=true and "permission denied"
+        assert_eq!(sink.finished.len(), 1);
+        let (name, is_error, content) = &sink.finished[0];
+        assert_eq!(name, "echo");
+        assert!(is_error, "expected is_error=true but got false");
+        assert!(
+            content.contains("will not be allowed if retried"),
+            "expected the terminal denial message, got: {content}"
+        );
+        // The turn now STOPS on the denial (default cap=1) rather than letting the
+        // model retry into round two — so no final text, and a stop notice fires.
+        assert_eq!(out.text, "");
+        assert!(
+            sink.notices.iter().any(|n| n.contains("rejected")),
+            "expected a rejection-stop notice, got: {:?}", sink.notices,
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_denied_by_user_blocks_tool() {
+        let mut a = agent_with_policy(two_round_model(), Box::new(AskAll));
+        let mut sink = DenySink::default();
+        let out = a.turn("use echo", &mut sink).await.unwrap();
+        // Tool was started
+        assert_eq!(sink.tools, vec!["echo"]);
+        // The finished record must show is_error=true (user denied the ask)
+        assert_eq!(sink.finished.len(), 1);
+        let (name, is_error, content) = &sink.finished[0];
+        assert_eq!(name, "echo");
+        assert!(is_error, "expected is_error=true but got false");
+        assert!(
+            content.contains("will not be allowed if retried"),
+            "expected the terminal DENY_MSG in content, got: {content}"
+        );
+        // A user "deny" now halts the turn (default cap=1) instead of the model
+        // retrying into round two — so there is no final text.
+        assert_eq!(out.text, "");
+    }
+
+    #[derive(Default)]
+    struct RememberSink { added: Vec<String> }
+    #[async_trait]
+    impl EventSink for RememberSink {
+        fn text(&mut self, _d: &str) {}
+        fn tool_started(&mut self, _n: &str, _i: &Value) {}
+        fn tool_finished(&mut self, _n: &str, _r: &ToolResult) {}
+        fn notice(&mut self, m: &str) { self.added.push(m.to_string()); }
+        async fn ask_permission(&mut self, _a: &Action) -> PermissionChoice {
+            PermissionChoice::AllowAndRemember { allow_bash_entry: "echo ".into() }
+        }
+    }
+
+    // A policy that always Asks and records the prefixes dispatch grants, so the
+    // AllowAndRemember path can be verified end-to-end.
+    struct RecordAsk { added: std::sync::Arc<Mutex<Vec<String>>> }
+    impl Policy for RecordAsk {
+        fn check(&self, _a: &Action) -> Decision { Decision::Ask }
+        fn add_allow_bash(&self, e: &str) { self.added.lock().unwrap().push(e.to_string()); }
+    }
+
+    #[tokio::test]
+    async fn allow_and_remember_grants_then_runs_tool() {
+        // EchoTool.action() is ReadOnly; RecordAsk forces the Ask path and records
+        // the grant so we can verify dispatch called add_allow_bash, then ran the tool.
+        let added = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let policy = RecordAsk { added: added.clone() };
+        let mut a = Agent::new(
+            Box::new(two_round_model()),
+            Box::new(NoopCompressor),
+            Box::new(NoopMemory),
+            vec![Box::new(EchoTool)],
+            Box::new(policy),
+            "sys".into(),
+            None,
+        );
+        let mut sink = RememberSink::default();
+        let out = a.turn("use echo", &mut sink).await.unwrap();
+        assert_eq!(out.text, "ok");                                    // tool ran (round 2 → "ok")
+        assert_eq!(*added.lock().unwrap(), vec!["echo ".to_string()]); // dispatch granted the prefix
+        assert!(sink.added.iter().any(|n| n.contains("echo ")), "notice: {:?}", sink.added);
+    }
+
+    // A compressor that shrinks the context so before > after (savings are observable).
+    struct Shrinker;
+    impl Compressor for Shrinker {
+        fn compress(&self, mut c: Context) -> Context {
+            c.system = String::new();
+            for m in &mut c.messages { m.content = String::new(); }
+            c
+        }
+    }
+
+    #[tokio::test]
+    async fn session_stats_records_compression_savings() {
+        let model = ScriptModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![vec![
+                Event::TextDelta("ok".into()),
+                Event::Done { usage: Usage::default() },
+            ]])),
+        };
+        // Long system → before estimate is clearly > 0; Shrinker empties it → after 0.
+        let mut a = Agent::new(Box::new(model), Box::new(Shrinker), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(AllowAll),
+            "a system prompt long enough to estimate to several tokens".into(), None);
+        let mut sink = CollectSink::default();
+        a.turn("hello", &mut sink).await.unwrap();
+        let s = a.session_stats();
+        assert_eq!(s.turns, 1);
+        assert!(s.compress_before_est > 0, "before should be non-zero");
+        assert!(s.compress_after_est < s.compress_before_est, "compression should shrink");
+        assert!(s.compress_saved_est() > 0);
+    }
+
+    #[tokio::test]
+    async fn session_stats_accumulates_usage_and_cached_tokens() {
+        let model = ScriptModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![vec![
+                Event::TextDelta("ok".into()),
+                Event::Done { usage: Usage { prompt_tokens: 100, completion_tokens: 12, cached_tokens: 70 } },
+            ]])),
+        };
+        let mut a = agent_with(model);
+        let mut sink = CollectSink::default();
+        a.turn("hi", &mut sink).await.unwrap();
+        let s = a.session_stats();
+        assert_eq!(s.turns, 1);
+        assert_eq!(s.prompt_tokens, 100);
+        assert_eq!(s.completion_tokens, 12);
+        assert_eq!(s.cached_tokens, 70);
+    }
+
+    #[tokio::test]
+    async fn tool_call_error_is_surfaced_not_executed_and_turn_continues() {
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![
+                Event::ToolCallError {
+                    id: "bad1".into(), name: "echo".into(),
+                    raw_args: "{\"msg\":\"tru".into(),
+                    reason: "response truncated at max_tokens (finish_reason=length)".into(),
+                },
+                Event::Done { usage: Usage::default() },
+            ],
+            vec![Event::TextDelta("recovered".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = agent_with(model);
+        let mut sink = CollectSink::default();
+        let out = a.turn("go", &mut sink).await.unwrap();
+
+        // the tool was never executed (never tool_started)
+        assert!(sink.tools.is_empty(), "tool must not start, got {:?}", sink.tools);
+        // an error result was fed back into history for the truncated call
+        let tool_msg = a.debug_history().iter().find(|m| m.role == lc_core::Role::Tool).unwrap();
+        assert_eq!(tool_msg.tool_call_id.as_deref(), Some("bad1"));
+        assert!(tool_msg.content.contains("truncated") || tool_msg.content.contains("invalid"));
+        // the truncated call is recorded as a stub on the assistant turn so its id
+        // pairs with the tool_result (an unpaired tool_result is a provider 400), and
+        // its args are an empty object so re-serialization yields "{}" not "null".
+        let stub_owner = a.debug_history().iter()
+            .find(|m| m.tool_calls.iter().any(|c| c.id == "bad1"))
+            .expect("an assistant message must record the truncated call's id for pairing");
+        let stub = stub_owner.tool_calls.iter().find(|c| c.id == "bad1").unwrap();
+        assert_eq!(stub.arguments, json!({}), "stub args must be an empty object, not null");
+        // the turn recovered on the next round
+        assert_eq!(out.text, "recovered");
+    }
+
+    struct CaptureModel { seen: std::sync::Arc<Mutex<Option<Option<String>>>> }
+    #[async_trait]
+    impl Model for CaptureModel {
+        async fn complete(&self, req: Request) -> Result<EventStream, Error> {
+            *self.seen.lock().unwrap() = Some(req.cache_key.clone());
+            Ok(Box::pin(futures::stream::iter(
+                vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }]
+                    .into_iter().map(Ok))))
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_attaches_configured_cache_key_to_requests() {
+        let seen = std::sync::Arc::new(Mutex::new(None));
+        let mut a = Agent::new(
+            Box::new(CaptureModel { seen: seen.clone() }),
+            Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(AllowAll), "sys".into(), None,
+        );
+        a.set_cache_key(Some("sess-xyz".into()));
+        let mut sink = CollectSink::default();
+        a.turn("hi", &mut sink).await.unwrap();
+        assert_eq!(seen.lock().unwrap().clone(), Some(Some("sess-xyz".to_string())));
+    }
+
+    #[tokio::test]
+    async fn max_rounds_exhaustion_emits_notice() {
+        let mut a = Agent::new(
+            Box::new(LoopModel),
+            Box::new(NoopCompressor),
+            Box::new(NoopMemory),
+            vec![Box::new(EchoTool)],
+            Box::new(AllowAll),
+            "sys".into(),
+            None,
+        );
+        let mut sink = CollectSink::default();
+        let out = a.turn("loop forever", &mut sink).await.unwrap();
+        // Loop never terminated normally — notice must have been emitted.
+        assert!(
+            sink.notices.iter().any(|n| n.contains("tool rounds")),
+            "expected a notice containing 'tool rounds', got: {:?}",
+            sink.notices
+        );
+        // No final text because the model never produced a text-only response.
+        assert_eq!(out.text, "");
+    }
+
+    // A model that loops forever (LoopModel) under a policy that denies every call
+    // must NOT grind through all MAX_ROUNDS — the rejection breaker stops it after
+    // the first denied round by default.
+    #[tokio::test]
+    async fn consecutive_rejections_stop_turn_early() {
+        let mut a = Agent::new(
+            Box::new(LoopModel), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(DenyAll), "sys".into(), None,
+        );
+        // default Limits => max_consecutive_rejections == 1
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert_eq!(sink.finished.len(), 1, "should stop after the first rejection, not loop 50×");
+        assert!(sink.finished[0].1, "the surfaced tool result is an error (denied)");
+        assert!(
+            sink.notices.iter().any(|n| n.contains("rejected")),
+            "expected a rejection-stop notice, got: {:?}", sink.notices,
+        );
+        assert!(
+            !sink.notices.iter().any(|n| n.contains("tool rounds")),
+            "must not claim round exhaustion when it stopped on rejection",
+        );
+    }
+
+    // The cap is configurable: raising it tolerates that many denied rounds first.
+    #[tokio::test]
+    async fn rejection_cap_is_configurable() {
+        let mut a = Agent::new(
+            Box::new(LoopModel), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(DenyAll), "sys".into(), None,
+        );
+        a.set_limits(lc_core::Limits { max_consecutive_rejections: 3, ..Default::default() });
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert_eq!(sink.finished.len(), 3, "should tolerate exactly 3 denied rounds then stop");
+        assert!(sink.notices.iter().any(|n| n.contains("rejected")));
+    }
+
+    // A cap of 0 disables the early stop — falls back to the MAX_ROUNDS backstop.
+    #[tokio::test]
+    async fn rejection_cap_zero_falls_back_to_max_rounds() {
+        let mut a = Agent::new(
+            Box::new(LoopModel), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(DenyAll), "sys".into(), None,
+        );
+        a.set_limits(lc_core::Limits { max_consecutive_rejections: 0, ..Default::default() });
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert_eq!(sink.finished.len(), MAX_ROUNDS, "cap 0 should not stop early");
+        assert!(sink.notices.iter().any(|n| n.contains("tool rounds")));
+    }
+
+    #[tokio::test]
+    async fn max_rounds_override_caps_the_loop() {
+        use futures::stream;
+        use lc_core::*;
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        // Model that ALWAYS asks for a tool call — would loop to 50 without the cap.
+        struct LoopModel { calls: Arc<StdMutex<u32>> }
+        #[async_trait::async_trait]
+        impl Model for LoopModel {
+            async fn complete(&self, _req: Request) -> Result<EventStream, Error> {
+                *self.calls.lock().unwrap() += 1;
+                let evs = vec![
+                    Ok(Event::ToolCall(Call { id: "c".into(), name: "echo".into(), arguments: serde_json::json!({}) })),
+                    Ok(Event::Done { usage: Usage::default() }),
+                ];
+                Ok(Box::pin(stream::iter(evs)))
+            }
+        }
+        struct Echo;
+        #[async_trait::async_trait]
+        impl Tool for Echo {
+            fn spec(&self) -> ToolSpec { ToolSpec { name: "echo".into(), description: "e".into(), parameters: serde_json::json!({"type":"object"}) } }
+            async fn run(&self, _i: serde_json::Value, _cx: &ToolCx) -> ToolResult { ToolResult::ok("ok") }
+        }
+        struct NoComp;
+        impl Compressor for NoComp { fn compress(&self, c: Context) -> Context { c } }
+        struct NoMem;
+        impl Memory for NoMem { fn recall(&self, _q: &str, _b: TokenBudget) -> Vec<Snippet> { vec![] } }
+        struct Sink0;
+        #[async_trait::async_trait]
+        impl EventSink for Sink0 {
+            fn text(&mut self, _d: &str) {}
+            fn tool_started(&mut self, _n: &str, _i: &serde_json::Value) {}
+            fn tool_finished(&mut self, _n: &str, _r: &ToolResult) {}
+            fn notice(&mut self, _m: &str) {}
+            async fn ask_permission(&mut self, _a: &Action) -> PermissionChoice { PermissionChoice::AllowOnce }
+        }
+
+        let calls = Arc::new(StdMutex::new(0u32));
+        let mut agent = Agent::new(
+            Box::new(LoopModel { calls: calls.clone() }),
+            Box::new(NoComp), Box::new(NoMem),
+            vec![Box::new(Echo)],
+            Box::new(crate::policy::AllowlistPolicy::default()),
+            "sys".into(), None,
+        );
+        agent.set_max_rounds(Some(3));
+        let _ = agent.turn("go", &mut Sink0).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), 3, "loop must stop after 3 rounds");
+    }
+}
