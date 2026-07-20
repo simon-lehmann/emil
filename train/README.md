@@ -78,6 +78,25 @@ Sanitization gates (all counted in the build's `dropped (...)` line — verify i
 - Suspect episodes: quarantine to `data/episodes/quarantine/` (+ MANIFEST.md entry);
   `eval/audit_episodes.py` flags stated-but-never-observed facts.
 
+Rendering shape (both knobs verified against the base's chat template 2026-07-20):
+- **Multi-call rounds** (default on; `--no-multicall` builds the A/B control):
+  honest consecutive calls merge into ONE assistant message with several
+  `tool_calls` — teaches chained rounds that stream-dispatch can overlap
+  (NEXT_STEPS P0 #5a). "Honest" = never across an errored/informative result,
+  `wait` is a barrier, chat only opens a run (see `_merge_runs` WHY).
+  Stats: `multicall_runs` / `multicall_calls_merged`.
+- **Short thinks**: `train/distill_thinks.py` compresses each turn's own logged
+  reasoning to 1–2 sentences via the local server (idempotent sidecar
+  `train/data/thinks.jsonl`); the builder attaches them as `reasoning_content`
+  on the turn's first assistant message (`short_thinks_attached` stat) so
+  npc-v6 learns think-briefly-then-act instead of 500-token deliberations.
+  Run the distiller whenever new episodes accumulate, before building.
+- Tool-call args stay **flat dicts** — the template crashes on OpenAI's
+  nested-JSON-string form (see FORMAT-VERIFY in `sft_lora.py`).
+- Each episode example uses its OWN episode's system prompt; synthetic sources
+  use the newest episode's (the alphabetically-first pick had been serving
+  Hunter's persona to everything).
+
 The script **refuses to write anything** if any assembled tool call fails validation
 against the frozen vocabulary in `bot/TOOLS.md`. Output: `train/data/{train,val}.jsonl`
 — served-format `{"messages":[...]}` lines the tokenizer's chat template renders at

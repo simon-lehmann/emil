@@ -22,10 +22,12 @@ LoRA → merge → NVFP4 → serve flywheel is verified end-to-end on it, spike 
    MODEL=<merged-nvfp4>`. All steps proven on the spike; this is the first
    run at scale.
 2. **Turn cadence.** The base thinks long (~500 tokens/round) and prefills
-   slowly (hybrid Mamba + Marlin dequant); eval turns run ~2.7 min. Two
-   levers, in order: (a) npc-v6 SFT itself — our data renders with empty
-   `<think>`, which trains deliberation down; (b) a server-side thinking
-   budget if SFT alone doesn't get turns under ~30 s.
+   slowly (hybrid Mamba + Marlin dequant); eval turns run ~2.7 min. Lever (a)
+   shipped 2026-07-20: **short-think distillation** — `train/distill_thinks.py`
+   compresses each turn's own logged reasoning to 1–2 sentences and the
+   builder attaches them as `reasoning_content` targets, so v6 learns
+   think-briefly-then-act rather than not-thinking-at-all. Lever (b), a
+   server-side thinking budget, stays in reserve if v6 turns aren't <~30 s.
 3. **Eval A/B**: npc-v6 vs. untuned base, same seed
    (`EVAL_MINUTES=30 LLM_MODEL=nemotron-nano ./eval/run_eval.sh`). Watch tool
    calls/turn, tool-error rate, deaths, advancements — and the malformed
@@ -44,15 +46,14 @@ LoRA → merge → NVFP4 → serve flywheel is verified end-to-end on it, spike 
    n=3 vs n=2) was **inconclusive** — and the reason is the roadmap item:
    Nemotron emits *reasoning → one call → stop*, so there is usually no
    generation left to overlap. Levers, in order of leverage:
-   * **(a) Multi-call rounds via the dataset renderer.** `build_dataset.py`
-     currently renders each action as its own assistant message with a single
-     tool_call — SFT as-built teaches "one call per round." Change the
-     renderer to merge a turn's consecutive calls into ONE assistant message
-     with multiple `tool_calls` (wire format + queue already support it);
-     every chained round then gets the full overlap win. Fold into the next
-     npc-v6 dataset build, re-run the A/B (same tellraw scenario,
-     `EMIL_STREAM_DISPATCH=0` vs `1`, metric: first `action.ts_ms` −
-     `turn.ts_ms`) — expect a real gap only after this lands.
+   * **(a) Multi-call rounds via the dataset renderer.** ✅ Shipped 2026-07-20:
+     `_merge_runs` in `build_dataset.py` merges honest consecutive calls
+     (never across errored/informative results; `wait` is a barrier; chat
+     only opens a run) into one assistant message with multiple `tool_calls`;
+     `--no-multicall` builds the A/B control dataset. Template-verified.
+     Re-run the stream-dispatch A/B after npc-v6 trains on it (same tellraw
+     scenario, `EMIL_STREAM_DISPATCH=0` vs `1`, metric: first `action.ts_ms`
+     − `turn.ts_ms`).
    * **(b) Thinking budget** (item 2 above) attacks the 20–100 s pre-call
      reasoning that dominates turn latency — stream-dispatch cannot touch it.
    * **(c) Acting-from-reasoning SFT (the big one, later).** `speculation`

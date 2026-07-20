@@ -228,8 +228,17 @@ def _tool_msg(content: str, call_id: str) -> dict:
 # System prompt sourcing
 # --------------------------------------------------------------------------------------
 def get_system_prompt(episodes_dir: str) -> str:
-    """Return the canonical system prompt from the first episode `session` record."""
-    for path in sorted(glob.glob(os.path.join(episodes_dir, "ep-*.jsonl"))):
+    """Return the canonical system prompt from the NEWEST episode `session` record.
+
+    Newest-first matters: alphabetically-first was a pre-cutoff Hunter episode, so
+    every synthetic example (scenarios/QA/converted) trained "You are Hunter" until
+    2026-07-20. The newest episode carries the current era's persona and prompt.
+    (Episode-sourced examples use their own episode's prompt — see PERSONA FIX.)"""
+    def _epoch(p):
+        e = _episode_epoch(os.path.splitext(os.path.basename(p))[0])
+        return e if e is not None else 0
+    for path in sorted(glob.glob(os.path.join(episodes_dir, "ep-*.jsonl")),
+                       key=_epoch, reverse=True):
         try:
             with open(path, encoding="utf-8") as fh:
                 for line in fh:
@@ -398,10 +407,71 @@ def _apply_repairs(name, args: dict, repairs: list[dict], drops: dict) -> dict:
     return args
 
 
+def _merge_runs(pairs: list, obs_str: str, cap: int = 4) -> list[list]:
+    """Group consecutive (name, args, result, is_error) pairs into multi-call rounds
+    it is HONEST to claim the model could have committed together.
+
+    WHY: rendering one call per assistant message taught the model "one call per
+    round" (nemotron emits reasoning -> one call -> stop), which starves
+    stream-dispatch of overlap (NEXT_STEPS P0 #5a). But merging blindly would lie:
+    in the source episode the model SAW call i's result before emitting call i+1 —
+    if that result informed the next call, a merged example teaches blind chaining
+    where feedback mattered. A pair extends the current run only when:
+
+      * the run is under `cap` calls (no mega-commitments),
+      * the previous result was NOT an error (the model reacted to it),
+      * neither side is `wait` (a deliberate pause is a semantic barrier),
+      * it is not a `chat` (chat often reports the preceding result; chat merges
+        only at run START, where nothing precedes it),
+      * none of its argument values trace to the previous result: a string
+        (len>=3, case-insensitive) or non-trivial int that appears in the prior
+        result but NOT in the observation or earlier args of this run is
+        result-derived -> hard break. (Same stated-but-not-observed logic as
+        eval/audit_episodes.py, applied at the call boundary.)
+    """
+    def leaf_values(args):
+        out = []
+        stack = [args]
+        while stack:
+            v = stack.pop()
+            if isinstance(v, dict):
+                stack.extend(v.values())
+            elif isinstance(v, list):
+                stack.extend(v)
+            elif isinstance(v, str) and len(v) >= 3:
+                out.append(v.lower())
+            elif isinstance(v, (int, float)) and abs(int(v)) > 64:
+                out.append(str(int(v)))
+        return out
+
+    obs_l = (obs_str or "").lower()
+    runs: list[list] = []
+    for pair in pairs:
+        name, args, _result, _err = pair
+        if runs:
+            run = runs[-1]
+            prev_name, _pa, prev_result, prev_err = run[-1]
+            prior_args_text = " ".join(
+                json.dumps(p[1] or {}).lower() for p in run)
+            prev_result_l = (prev_result or "").lower()
+            dependent = any(
+                v in prev_result_l and v not in obs_l and v not in prior_args_text
+                for v in leaf_values(args or {}))
+            if (len(run) < cap and not prev_err
+                    and prev_name != "wait" and name != "wait"
+                    and name != "chat" and not dependent):
+                run.append(pair)
+                continue
+        runs.append([pair])
+    return runs
+
+
 def build_from_episodes(episodes_dir: str, system_prompt: str,
                         min_score: float,
                         min_epoch: int = DEFAULT_EPISODE_MIN_EPOCH,
-                        keep_error_context: bool = True
+                        keep_error_context: bool = True,
+                        multicall: bool = True,
+                        thinks: dict | None = None
                         ) -> tuple[list[Example], dict[str, int]]:
     """Reconstruct served chat turns from scored episode logs, keeping only turns whose
     actions succeeded and cleared the progress threshold.
@@ -433,7 +503,9 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
     drops = {"pre_cutoff_episodes": 0, "no_success_turns": 0, "meta_chat_actions": 0,
              "diversity_turns": 0, "low_score_turns": 0,
              "error_context_invalid_turns": 0, "diary_recall_turns": 0,
-             "sandboxed_episodes": 0, "repair_rewrites": 0, "repair_unmatched": 0}
+             "sandboxed_episodes": 0, "repair_rewrites": 0, "repair_unmatched": 0,
+             "multicall_runs": 0, "multicall_calls_merged": 0,
+             "short_thinks_attached": 0}
     # Speculation telemetry (reasoning-mention rows) — summarized, never rendered.
     spec = {"mentions": 0, "resolve_ok": 0, "matched": 0, "headstarts_ms": []}
     for path in sorted(glob.glob(os.path.join(episodes_dir, "ep-*.jsonl"))):
@@ -456,6 +528,14 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             drops["sandboxed_episodes"] += 1
             continue
 
+        # PERSONA FIX: use THIS episode's own session system_prompt. The passed-in
+        # global prompt comes from the alphabetically-first episode file — which was
+        # a pre-cutoff Hunter episode, so every rebuilt example trained "You are
+        # Hunter" onto Emil's turns until 2026-07-20. Fallback: the global prompt.
+        ep_system = next((r["system_prompt"] for r in records
+                          if r.get("kind") == "session" and r.get("system_prompt")),
+                         system_prompt)
+
         # Split the flat record stream into turns. A `turn` or a `step` record opens a
         # turn; `session`/`event`/`text` records are boundaries/noise.
         turns: list[dict] = []  # {"obs":str, "text":str, "pairs":[(name,args,result,err)]}
@@ -474,6 +554,11 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             elif kind == "turn":
                 _flush()
                 cur = {"obs": rec.get("obs", ""), "text": "", "pairs": []}
+            elif kind == "reasoning":
+                # First reasoning block of the turn only — the distilled-thinks
+                # sidecar keys on it (later rounds' reasoning stays out of SFT).
+                if cur is not None and "reasoning" not in cur:
+                    cur["reasoning"] = rec.get("text", "")
             elif kind == "step":
                 # self-contained obs+action+result: emit as its own single-action turn
                 _flush()
@@ -605,18 +690,39 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             # turn["obs"] is the raw served JSON string logged at record time, passed
             # through opaquely (never re-parsed here) — old episodes recorded before
             # 2026-07-17 #3 with the legacy hostile_mobs {dist,pos} dicts still build fine.
-            msgs = [{"role": "system", "content": system_prompt},
+            msgs = [{"role": "system", "content": ep_system},
                     {"role": "user", "content": obs}]
             # Attach any reasoning text to the FIRST assistant message only. `ci` keeps the
             # synthesized tool_call_id unique within a turn — with error context a retried
             # identical call (same name+args) would otherwise collide.
+            # MULTI-CALL: honest consecutive runs render as ONE assistant message with
+            # several tool_calls followed by their results in call order (see _merge_runs
+            # WHY) — this is what teaches chained rounds that stream-dispatch can overlap.
+            runs = _merge_runs(render, obs) if multicall else [[p] for p in render]
+            # SHORT-THINK TARGET (NEXT_STEPS P0 #2): the distilled 1–2-sentence
+            # compression of THIS turn's own logged reasoning goes on the first
+            # assistant message as `reasoning_content` (template-verified: renders
+            # inside <think> mid-conversation). Later rounds train empty thinks.
+            think = (thinks or {}).get((ep_id, ti), "")
             first = True
-            for ci, (name, args, result, _err) in enumerate(render):
-                call_id = _synth_id(ep_id, ti, ci, name, args)
-                text = turn["text"] if first else ""
-                msgs.append(_assistant_msg(text, [_tool_call(name, args, call_id)]))
-                msgs.append(_tool_msg(result, call_id))
+            ci = 0
+            for run in runs:
+                calls, results_msgs = [], []
+                for (name, args, result, _err) in run:
+                    call_id = _synth_id(ep_id, ti, ci, name, args)
+                    ci += 1
+                    calls.append(_tool_call(name, args, call_id))
+                    results_msgs.append(_tool_msg(result, call_id))
+                amsg = _assistant_msg(turn["text"] if first else "", calls)
+                if first and think:
+                    amsg["reasoning_content"] = think
+                    drops["short_thinks_attached"] += 1
+                msgs.append(amsg)
+                msgs.extend(results_msgs)
                 first = False
+                if len(run) > 1:
+                    drops["multicall_runs"] += 1
+                    drops["multicall_calls_merged"] += len(run) - 1
             examples.append(Example(ex_id=ep_id, source="episodes",
                                     messages=msgs, score=score))
     if spec["mentions"]:
@@ -755,7 +861,8 @@ def render_situation_to_obs(situation: dict) -> str:
 
 
 def build_from_scenarios(scenarios_dir: str,
-                         system_prompt: str) -> tuple[list[Example], dict[str, int]]:
+                         system_prompt: str,
+                         multicall: bool = True) -> tuple[list[Example], dict[str, int]]:
     """Render curated scenarios into served chat examples.
 
     Real scenario schema (data/datasets/scenarios/*.jsonl, one object per line):
@@ -820,7 +927,7 @@ def build_from_scenarios(scenarios_dir: str,
 
             msgs = [{"role": "system", "content": sys_prompt},
                     {"role": "user", "content": obs_str}]
-            emitted = 0
+            pairs = []
             for ai, act in enumerate(ideal):
                 # Real schema uses tool/args; tolerate name/arguments as a fallback.
                 name = act.get("tool", act.get("name"))
@@ -831,14 +938,26 @@ def build_from_scenarios(scenarios_dir: str,
                 if name == "chat" and _is_meta_notice((args or {}).get("message")):
                     drops["meta_chat_actions"] += 1
                     continue
-                call_id = _synth_id(scn_id, ai, name or "?", args)
-                msgs.append(_assistant_msg("", [_tool_call(name, args, call_id)]))
+                # results align to the ORIGINAL ideal index (a dropped action must not
+                # shift later results)
                 result = results[ai] if ai < len(results) else "ok"
-                msgs.append(_tool_msg(result, call_id))
-                emitted += 1
-            if emitted == 0:
+                pairs.append((name, args, result, False))
+            if not pairs:
                 # every action was dropped (e.g. a lone meta chat) — nothing to train.
                 continue
+            # MULTI-CALL: ideal_actions are an upfront plan, so merging is honest by
+            # construction; the shared heuristic still guards result-derived args.
+            runs = _merge_runs(pairs, obs_str) if multicall else [[p] for p in pairs]
+            ci = 0
+            for run in runs:
+                calls, results_msgs = [], []
+                for (name, args, result, _err) in run:
+                    call_id = _synth_id(scn_id, ci, name or "?", args)
+                    ci += 1
+                    calls.append(_tool_call(name, args, call_id))
+                    results_msgs.append(_tool_msg(result, call_id))
+                msgs.append(_assistant_msg("", calls))
+                msgs.extend(results_msgs)
             examples.append(Example(ex_id=scn_id, source="scenarios",
                                     messages=msgs, score=1.0))
     return examples, drops
@@ -1249,6 +1368,19 @@ def main() -> int:
     ap.add_argument("--no-keep-error-context", dest="keep_error_context",
                     action="store_false",
                     help="revert to success-only rendering (legacy behavior)")
+    # MULTI-CALL rendering (NEXT_STEPS P0 #5a): honest consecutive calls merge into
+    # one assistant message with several tool_calls, teaching chained rounds that
+    # stream-dispatch can overlap. --no-multicall builds the one-call-per-round
+    # legacy shape (the A/B control dataset). Env MULTICALL=0 also disables.
+    ap.add_argument("--multicall", dest="multicall", action="store_true", default=None,
+                    help="merge honest consecutive calls into multi-call rounds "
+                         "(default: on)")
+    ap.add_argument("--no-multicall", dest="multicall", action="store_false",
+                    help="legacy one-call-per-round rendering")
+    ap.add_argument("--thinks", default=None,
+                    help="distilled-thinks sidecar (train/distill_thinks.py output); "
+                         "default: train/data/thinks.jsonl when it exists. Attaches "
+                         "short reasoning_content to episode assistant messages")
     ap.add_argument("--val-frac", type=float, default=0.1,
                     help="fraction of ids routed to the validation split")
     ap.add_argument("--max-knowledge-qa", type=int, default=2000,
@@ -1271,14 +1403,31 @@ def main() -> int:
     if args.keep_error_context is None:
         env = os.environ.get("KEEP_ERROR_CONTEXT", "1").strip().lower()
         args.keep_error_context = env not in ("0", "false", "no", "off", "")
+    if args.multicall is None:
+        env = os.environ.get("MULTICALL", "1").strip().lower()
+        args.multicall = env not in ("0", "false", "no", "off", "")
 
     system_prompt = get_system_prompt(args.episodes_dir)
+
+    thinks: dict = {}
+    thinks_path = args.thinks or os.path.join(repo_root, "train", "data", "thinks.jsonl")
+    if os.path.exists(thinks_path):
+        with open(thinks_path) as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                    thinks[(row["ep_id"], row["turn"])] = row["think"]
+                except (json.JSONDecodeError, KeyError):
+                    continue
+        print(f"thinks sidecar: {len(thinks)} distilled thinks from {thinks_path}")
 
     try:
         episodes, ep_drops = build_from_episodes(
             args.episodes_dir, system_prompt, args.min_score, args.episode_min_epoch,
-            keep_error_context=args.keep_error_context)
-        scenarios, scn_drops = build_from_scenarios(args.scenarios_dir, system_prompt)
+            keep_error_context=args.keep_error_context, multicall=args.multicall,
+            thinks=thinks)
+        scenarios, scn_drops = build_from_scenarios(args.scenarios_dir, system_prompt,
+                                                    multicall=args.multicall)
         replays = build_from_replays(args.replays_dir, system_prompt)
     except ObsSchemaError as exc:
         # Observation-schema gate — the obs-side sibling of the tool-name gate below.

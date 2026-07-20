@@ -104,12 +104,16 @@ def messages_to_text(tokenizer, messages: list) -> str:
     """Render served-format messages to a single training string via the chat template.
 
     Kept as a seam so the FORMAT-VERIFY reconciliation (flat vs nested tool_calls,
-    arguments dict vs JSON string) lives in exactly one place. Today we pass messages
-    through unchanged; if the template needs the nested OpenAI shape, transform here.
+    arguments dict vs JSON string) lives in exactly one place.
+
+    VERIFIED 2026-07-20 against the Nemotron template: the flat logged shape
+    {id,name,arguments:<dict>} renders correctly (including MULTI-call assistant
+    messages + consecutive tool responses), nested-with-dict-args also works, but
+    nested-with-JSON-STRING args (classic OpenAI wire, what _to_openai_toolcalls
+    emits) CRASHES the template ("Can only get item pairs from a mapping") — its
+    jinja iterates arguments|items. Do NOT enable _to_openai_toolcalls for this
+    template family; arguments must stay dicts.
     """
-    # If a live serve confirms the template wants nested function-call objects, uncomment
-    # and adapt:
-    #   messages = _to_openai_toolcalls(messages)
     return tokenizer.apply_chat_template(
         messages,
         tokenize=False,
