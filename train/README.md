@@ -78,7 +78,19 @@ Sanitization gates (all counted in the build's `dropped (...)` line — verify i
 - Suspect episodes: quarantine to `data/episodes/quarantine/` (+ MANIFEST.md entry);
   `eval/audit_episodes.py` flags stated-but-never-observed facts.
 
-Rendering shape (both knobs verified against the base's chat template 2026-07-20):
+**Era cutoff**: `DEFAULT_EPISODE_MIN_EPOCH = 1784568188` — the first Phase-6
+(async-movement) episode. Everything earlier teaches the retired await-movement
+contract and never mixes into npc-v6+. Raise the floor again at the next
+contract change.
+
+Rendering shape (all knobs verified against the base's chat template 2026-07-20):
+- **Async movement contract** (Phase 6, TOOLS.md amendment 2026-07-20): episode
+  acks pass through as ordinary results; SCENARIOS are re-rendered to the
+  contract — authored movement outcomes become the exact serve-time ack
+  strings, plans segment into turns, and a synthetic follow-up observation
+  carries the `{tool} done: {result}` wake events (multi-turn
+  queue → yield → wake → continue examples; `scenario_ack_rewrites` /
+  `scenario_followup_turns` stats).
 - **Multi-call rounds** (default on; `--no-multicall` builds the A/B control):
   honest consecutive calls merge into ONE assistant message with several
   `tool_calls` — teaches chained rounds that stream-dispatch can overlap
@@ -91,6 +103,9 @@ Rendering shape (both knobs verified against the base's chat template 2026-07-20
   on the turn's first assistant message (`short_thinks_attached` stat) so
   npc-v6 learns think-briefly-then-act instead of 500-token deliberations.
   Run the distiller whenever new episodes accumulate, before building.
+  NOTE: thinks attach to EPISODE examples only — a build with `episodes=0`
+  (like v6.0's, all post-era episodes filtered) trains empty-think targets;
+  check `short_thinks_attached` in the build output.
 - Tool-call args stay **flat dicts** — the template crashes on OpenAI's
   nested-JSON-string form (see FORMAT-VERIFY in `sft_lora.py`).
 - Each episode example uses its OWN episode's system prompt; synthetic sources

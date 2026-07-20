@@ -15,23 +15,32 @@ LoRA → merge → NVFP4 → serve flywheel is verified end-to-end on it, spike 
 
 ## P0 — npc-v6: first real checkpoint on the new base
 
-1. **Full training run** on the complete sanitized dataset
-   (`train/data/train.jsonl`, 3121 examples): `TRAIN_IMAGE=emil-train
-   LOAD_BEST=0 ./train/sft_lora.sh`, then `merge_lora.py` →
-   `quantize_nvfp4.py` (QUANT_SCHEME=NVFP4A16) → `serve/nemotron.sh
-   MODEL=<merged-nvfp4>`. All steps proven on the spike; this is the first
-   run at scale.
-2. **Turn cadence.** The base thinks long (~500 tokens/round) and prefills
-   slowly (hybrid Mamba + Marlin dequant); eval turns run ~2.7 min. Lever (a)
-   shipped 2026-07-20: **short-think distillation** — `train/distill_thinks.py`
-   compresses each turn's own logged reasoning to 1–2 sentences and the
-   builder attaches them as `reasoning_content` targets, so v6 learns
-   think-briefly-then-act rather than not-thinking-at-all. Lever (b), a
-   server-side thinking budget, stays in reserve if v6 turns aren't <~30 s.
-3. **Eval A/B**: npc-v6 vs. untuned base, same seed
-   (`EVAL_MINUTES=30 LLM_MODEL=nemotron-nano ./eval/run_eval.sh`). Watch tool
-   calls/turn, tool-error rate, deaths, advancements — and the malformed
-   tool-call rate (1/9 seen once on the untuned base; must not grow).
+1. 🌙 **v6.0 IN FLIGHT (overnight chain, launched 2026-07-20 ~21:00).**
+   Detached (`setsid`, survives SSH loss); log:
+   `<scratchpad>/npc-v6-chain.log`, final line `CHAIN-RESULT: SUCCESS` or
+   `FALLBACK`. Steps: train 2 epochs on 3111 purely-synthetic async-contract
+   examples → `merge_lora.py` (expert-verified) → NVFP4A16 quantize (size
+   gate) → serve as `nemotron-nano` → bench gate (≥5/6 tool calls, else
+   fallback to the untuned base) → `run/live.sh` collects all night either way.
+   Era cutoff is `1784568188` (first Phase-6 episode); the await-semantics
+   eras never mix into v6+.
+2. **Morning checklist**: chain log tail → live episode health → **eval A/B**
+   npc-v6 vs untuned base, same seed (`EVAL_MINUTES=30 LLM_MODEL=nemotron-nano
+   ./eval/run_eval.sh`; baseline runs exist for seed emil-baseline-1). Watch
+   tool calls/turn, tool-error rate (untuned base is 33% post-Phase-6, all
+   grounding-class), deaths, advancements, malformed tool-call rate, and turn
+   cadence. Then the **stream-dispatch A/B** (`EMIL_STREAM_DISPATCH=0` vs `1`)
+   — v6's multi-call training is what should finally make it pay.
+3. **v6.1 — the think lever.** v6.0 ships with EMPTY-think targets (episodes=0
+   in its build: the sole post-era episode was diary-filtered, so
+   `short_thinks_attached=0`). Once tonight's collection yields real
+   async-contract episodes: re-run `train/distill_thinks.py` (compresses each
+   turn's own logged reasoning to 1–2 sentences → `reasoning_content`
+   targets), rebuild, retrain — v6.1 learns think-briefly-then-act rather
+   than not-thinking-at-all. Server-side thinking budget stays in reserve if
+   cadence still isn't <~30 s/turn. Also consider scenario-think synthesis
+   (LLM-authored 1–2-sentence thinks for the scenario bank) if episode volume
+   stays thin.
 4. ✅ **Movement yields the turn — the body action queue** (shipped 2026-07-20,
    TOOLS.md Phase 6 amendment). Movement tools enqueue and return acks; the
    tick pump executes the plan and posts `BodyDone` wake events; a failure

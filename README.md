@@ -41,10 +41,11 @@ responsible for fast things* — the split a nervous system uses.
 | Layer | Rate | Who | Job |
 |-------|------|-----|-----|
 | **Reflexes** (`reflexes.rs`) | 20 Hz | pure code | melee mobs in range, retreat at low health, damage→wake. Preempts skills. |
-| **Skills / activities** (`skills.rs`, `activity.rs`) | seconds | classical code | the 15-tool vocabulary (`bot/TOOLS.md`) as `lc_core::Tool`s — movement, combat, mining, crafting, containers, chat, memory. Pathfinding & combat timing are code. |
-| **Deliberation** (`brain.rs`) | ~1 s, event-driven | the model | each wake is one **lc-agent turn**: observation in, the model chains tool calls until it's done. |
+| **Skills / activities** (`skills.rs`, `activity.rs`) | seconds | classical code | the 15-tool vocabulary (`bot/TOOLS.md`) as `lc_core::Tool`s — movement, combat, mining, crafting, containers, chat, memory. Pathfinding & combat timing are code. Movement ENQUEUES (Phase 6): the tool returns an ack, the body works the plan on the tick thread, completion arrives as a wake event — cognition and locomotion run concurrently. |
+| **Deliberation** (`brain.rs`) | ~1 s, event-driven | the model | each wake is one **lc-agent turn**: observation in, the model chains tool calls (quick ones resolve in-turn, movement queues), then yields. |
 
-The brain wakes on events (chat, damage, reflex fired, lost sight of a tracked
+The brain wakes on events (chat, damage, reflex fired, a queued body action
+finishing, lost sight of a tracked
 mob/player) plus a 45 s idle self-wake — an NPC living its own life
 re-evaluates even when nothing happens to it. History, session persistence
 (`data/sessions/<npc>.jsonl`, reloaded on restart), context-window compaction,
@@ -185,11 +186,11 @@ The lanes and where they stand:
 - **Pathfinding in obstructed terrain**: proven in the open; gets stuck in
   caves/ravines/walls (target 2 blocks away, no path). Terrain-survival (fall
   damage) kills the unwary. Real worlds need path-recovery + fall avoidance.
-- **Movement blocks the turn**: capped today (goto timeout cap, per-turn move
-  budget, round cap), but a budget the model can't see or yield to reads as
-  random tool failure — the root cause of the high eval tool-error rate. The
-  real fix is interruptible turns / movement-yields-the-turn
-  (`PERCEPTION_ATTENTION.md` Phase 6); the caps are a stopgap.
+- ~~Movement blocks the turn~~ **fixed 2026-07-20 (Phase 6, the body action
+  queue)**: movement tools enqueue and return acks; the body executes the plan
+  on the tick thread and completion arrives as a wake event; the movement
+  budget is deleted. Eval confirms its error class is extinct (33% vs 78%
+  tool-error rate on the untuned base). See TOOLS.md amendment 2026-07-20.
 - **Goal persistence**: the diary (`remember` tool) survives compaction, but
   there is no explicit goal state — long-horizon plans still live in chat
   history.
