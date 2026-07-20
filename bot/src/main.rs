@@ -7,6 +7,7 @@ mod observe;
 mod prompt;
 mod reflexes;
 mod skills;
+mod speculate;
 mod types;
 mod visibility;
 
@@ -156,7 +157,7 @@ fn start_brain(bot: Client, shared: Shared) {
     );
     tracing::info!("episode log: {}", log.path.display());
 
-    let cx = skills::SkillCx { bot: bot.clone(), shared: shared.clone() };
+    let cx = skills::SkillCx { bot: bot.clone(), shared: shared.clone(), log: log.clone() };
     // The session file is the NPC's memory across restarts (and is already in
     // the served message shape — the SFT source of truth).
     let session_path = PathBuf::from(&cfg.session_dir).join(format!("{}.jsonl", cfg.mc_username));
@@ -192,6 +193,7 @@ fn start_brain(bot: Client, shared: Shared) {
         Some(session_path),
     );
     agent.set_max_rounds(Some(cfg.turn_round_cap));
+    agent.set_stream_dispatch(cfg.stream_dispatch);
     agent.set_params(SamplingParams {
         temperature: 0.7,
         max_tokens: cfg.llm_max_tokens,
@@ -204,7 +206,7 @@ fn start_brain(bot: Client, shared: Shared) {
     let (tx, rx) = mpsc::unbounded_channel::<()>();
     *shared.tx.lock() = Some(tx);
 
-    let brain = brain::Brain { bot, shared, agent, log };
+    let brain = brain::Brain { bot, shared, agent, log, speculate: cfg.speculate };
     let handle = tokio::spawn(brain.run(rx));
     tokio::spawn(async move {
         match handle.await {

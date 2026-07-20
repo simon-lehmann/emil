@@ -42,6 +42,13 @@ pub struct Config {
     /// True only on the live server (MC_PORT 25565). Non-live episodes are
     /// stamped sandboxed in their header so build_dataset.py can drop them.
     pub live: bool,
+    /// Dispatch tool calls while the model response is still streaming (default
+    /// on). A/B knob — turning it off restores drain-then-dispatch; serve
+    /// config is untouched either way.
+    pub stream_dispatch: bool,
+    /// Recognize + statically validate tool mentions in the reasoning stream
+    /// (telemetry-only `speculation` episode rows; default on).
+    pub speculate: bool,
 }
 
 impl Config {
@@ -87,6 +94,8 @@ impl Config {
             memory_top_k: env_or("EMIL_MEMORY_TOP_K", "5").parse().unwrap_or(5),
             memory_recall_budget: env_or("EMIL_MEMORY_RECALL_BUDGET", "2000").parse().unwrap_or(2000),
             live,
+            stream_dispatch: env_or("EMIL_STREAM_DISPATCH", "1") != "0",
+            speculate: env_or("EMIL_SPECULATE", "1") != "0",
         }
     }
 }

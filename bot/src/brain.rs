@@ -31,6 +31,8 @@ pub struct Brain {
     pub shared: Shared,
     pub agent: Agent,
     pub log: std::sync::Arc<EpisodeLog>,
+    /// Reasoning-mention speculation telemetry (EMIL_SPECULATE).
+    pub speculate: bool,
 }
 
 impl Brain {
@@ -88,8 +90,15 @@ impl Brain {
             }
             let obs = observation(&self.shared, &events, &self.log).to_string();
             self.log.turn(&obs);
-            let mut sink = NpcSink { log: &self.log };
-            match self.agent.turn(&obs, &mut sink).await {
+            let mut sink = NpcSink {
+                log: &self.log,
+                recog: crate::speculate::Recognizer::new(),
+                pending_specs: Vec::new(),
+                speculate: self.speculate,
+            };
+            let turn_result = self.agent.turn(&obs, &mut sink).await;
+            sink.flush_speculations();
+            match turn_result {
                 Ok(outcome) => {
                     let text = outcome.text.trim();
                     if !text.is_empty() {
@@ -293,6 +302,50 @@ impl Compressor for HorizonCompressor {
 /// are unreachable (AllowAll) but answered permissively for safety.
 struct NpcSink<'a> {
     log: &'a EpisodeLog,
+    /// Live recognizer over the reasoning stream (speculation telemetry).
+    recog: crate::speculate::Recognizer,
+    /// Mentions from completed reasoning rounds, awaiting a matching tool call.
+    pending_specs: Vec<crate::speculate::Mention>,
+    speculate: bool,
+}
+
+impl NpcSink<'_> {
+    /// Match a starting tool call against pending reasoning mentions: same tool
+    /// and, when the mention resolved, the same canonical name as the call's
+    /// item/block argument. The headstart is mention→dispatch-start latency.
+    fn match_speculation(&mut self, name: &str, input: &Value) {
+        // With stream-dispatch a call can start while its round's reasoning is
+        // still only in the recognizer — pull current mentions in first.
+        self.pending_specs.extend(self.recog.drain_mentions());
+        let arg = input["kind"].as_str().or_else(|| input["item"].as_str());
+        let hit = self.pending_specs.iter().position(|m| {
+            m.tool == name
+                && match (&m.resolved, arg) {
+                    (Some(res), Some(arg)) => {
+                        crate::skills::canon(res) == crate::skills::canon(arg)
+                    }
+                    _ => true, // unresolved mention or nameless call: tool match suffices
+                }
+        });
+        if let Some(i) = hit {
+            let m = self.pending_specs.remove(i);
+            self.log.speculation(
+                m.tool,
+                &m.raw,
+                m.resolved.as_deref(),
+                true,
+                Some(m.at.elapsed().as_millis() as u64),
+            );
+        }
+    }
+
+    /// End of turn: leftover mentions never matched a real call.
+    fn flush_speculations(&mut self) {
+        self.pending_specs.extend(self.recog.take_round());
+        for m in self.pending_specs.drain(..) {
+            self.log.speculation(m.tool, &m.raw, m.resolved.as_deref(), false, None);
+        }
+    }
 }
 
 #[async_trait]
@@ -301,13 +354,24 @@ impl EventSink for NpcSink<'_> {
         tracing::debug!("model text: {delta}");
     }
 
+    fn reasoning_delta(&mut self, delta: &str) {
+        if self.speculate {
+            self.recog.push_delta(delta);
+        }
+    }
+
     fn reasoning(&mut self, text: &str) {
         tracing::debug!("model reasoning: {text}");
         self.log.reasoning(text);
+        // Round complete: mentions become matchable against this round's calls.
+        self.pending_specs.extend(self.recog.take_round());
     }
 
     fn tool_started(&mut self, name: &str, input: &Value) {
         tracing::info!("action: {name} {input}");
+        if self.speculate {
+            self.match_speculation(name, input);
+        }
         self.log.action(name, input);
     }
 

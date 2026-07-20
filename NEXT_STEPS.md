@@ -35,33 +35,66 @@ LoRA → merge → NVFP4 → serve flywheel is verified end-to-end on it, spike 
    tool failure — the root cause of the high eval tool-error rate. Real fix:
    interruptible turns (`PERCEPTION_ATTENTION.md` Phase 6). Mid-turn event
    injection (`[meanwhile]` lines) already ships as partial relief.
+5. **Queued tool calls: make stream-dispatch actually pay.** Shipped
+   2026-07-20 (research basis: AsyncLM 2412.07017, Speculative Interaction
+   Agents 2605.13360, PASTE 2603.18897): the decoder emits each tool call the
+   moment its args JSON completes and the agent loop executes it while the
+   response still streams (`EMIL_STREAM_DISPATCH`, default on; history shape
+   proven byte-identical, live smoke clean). The first A/B (2×~10 min arms,
+   n=3 vs n=2) was **inconclusive** — and the reason is the roadmap item:
+   Nemotron emits *reasoning → one call → stop*, so there is usually no
+   generation left to overlap. Levers, in order of leverage:
+   * **(a) Multi-call rounds via the dataset renderer.** `build_dataset.py`
+     currently renders each action as its own assistant message with a single
+     tool_call — SFT as-built teaches "one call per round." Change the
+     renderer to merge a turn's consecutive calls into ONE assistant message
+     with multiple `tool_calls` (wire format + queue already support it);
+     every chained round then gets the full overlap win. Fold into the next
+     npc-v6 dataset build, re-run the A/B (same tellraw scenario,
+     `EMIL_STREAM_DISPATCH=0` vs `1`, metric: first `action.ts_ms` −
+     `turn.ts_ms`) — expect a real gap only after this lands.
+   * **(b) Thinking budget** (item 2 above) attacks the 20–100 s pre-call
+     reasoning that dominates turn latency — stream-dispatch cannot touch it.
+   * **(c) Acting-from-reasoning SFT (the big one, later).** `speculation`
+     episode rows (recognizer in `bot/src/speculate.rs`, `EMIL_SPECULATE`)
+     measure the gap between intent-visible-in-reasoning and call-committed —
+     one live match showed a **74.6 s** headstart. Once enough rows accumulate
+     from live, synthesize SFT targets that move calls to the earliest
+     justifiable point (SIA's method). Needs its own accuracy eval: both
+     AsyncLM and SIA saw accuracy dips from earlier calls.
+   Related shipped machinery to keep in mind for cycle hygiene: name repairs
+   auto-apply (unique edit-distance-1) and are logged as `repair` rows;
+   `build_dataset.py` rewrites applied repairs to canonical names in SFT
+   targets (`repair_rewrites` stat) so the crutch trains away — check that
+   stat each cycle, and demote Edit1 back to suggest-only if `edit1` repairs
+   correlate with errored follow-ups.
 
 ## P1 — The survival skill body
 
-5. **More senses**: salience ledger shipped (perception Phase 2 —
+6. **More senses**: salience ledger shipped (perception Phase 2 —
    novelty/recency/IOR ranking in `observe.rs`); remaining phases of
    `PERCEPTION_ATTENTION.md` (wide capture: items/animals/environment, wake
    triggers, interruptible turns) are the path.
-6. Track progress with the **advancement log** — the built-in eval for the
+7. Track progress with the **advancement log** — the built-in eval for the
    beat-the-game arc. Advancements are per-player, so the goal survives other
    players finishing first; if the dragon is already dead, the eval includes
    the respawn ritual (4 end crystals → ghast tears, eyes of ender, glass).
 
 ## P2 — The model program (the actual research)
 
-7. **Version-current Minecraft knowledge.** RAG-first corpus built
+8. **Version-current Minecraft knowledge.** RAG-first corpus built
    (`data/datasets/knowledge/`, via `data/ingest/`); continued-training /
    knowledge-SFT sources staged (`data/ingest/STAGED.md`: qa-700k, voyager,
    craftassist, arqade, andy4) for a later cycle.
-8. **Synthetic training data.** Scenario factory (`data/ingest/factory/`,
+9. **Synthetic training data.** Scenario factory (`data/ingest/factory/`,
    generate → gates → judge → refute → promote) + curated QA + converted sets
    feed `build_dataset.py`; real episodes filtered+scored. Remaining:
    corrected replays of the bot's own mistakes (`build_from_replays` stub).
-9. **Flywheel cadence**: continuous live run (`run/live.sh`) collects data;
+10. **Flywheel cadence**: continuous live run (`run/live.sh`) collects data;
    each cycle re-runs sanitization gates (`sandboxed_episodes` drop,
    `diary_recall_turns` drop, `eval/audit_episodes.py` on anything odd)
    before `build_dataset.py`. Checkpoint metrics stay eval-only.
-10. **Vision (exploratory)**: the evaluated alternate base (Gemma 4 26B-A4B,
+11. **Vision (exploratory)**: the evaluated alternate base (Gemma 4 26B-A4B,
     `serve/gemma.sh`) is multimodal; if perception work ever wants
     screenshots, that path exists — its fine-tune pipeline is documented but
     it decodes no faster than the old 9B on this box, so text-only Nemotron
@@ -69,8 +102,8 @@ LoRA → merge → NVFP4 → serve flywheel is verified end-to-end on it, spike 
 
 ## P3 — Server & society
 
-11. **Security before more bots on the exposed server**: Velocity proxy
+12. **Security before more bots on the exposed server**: Velocity proxy
     (online-auth humans + offline localhost bots) vs. FastLogin+SkinsRestorer
     (15.12.4 verified/staged).
-12. **Multi-NPC society** once one NPC is stable (azalea `SwarmBuilder`; watch
+13. **Multi-NPC society** once one NPC is stable (azalea `SwarmBuilder`; watch
     pathfinding CPU).

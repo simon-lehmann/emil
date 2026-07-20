@@ -440,6 +440,10 @@ pub trait EventSink: Send {
     /// after the stream ends. Reasoning never enters history; sinks that don't
     /// care simply ignore it.
     fn reasoning(&mut self, _text: &str) {}
+    /// A single reasoning fragment, delivered live as it streams — before the
+    /// whole-round `reasoning` call. Lets sinks react while the model is still
+    /// thinking (e.g. emil's speculative name pre-validation).
+    fn reasoning_delta(&mut self, _delta: &str) {}
     fn tool_started(&mut self, name: &str, input: &Value);
     fn tool_finished(&mut self, name: &str, result: &ToolResult);
     fn notice(&mut self, msg: &str);

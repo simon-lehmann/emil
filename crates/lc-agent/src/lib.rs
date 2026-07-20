@@ -49,6 +49,12 @@ pub struct Agent {
     session: StatsSnapshot,
     cache_key: Option<String>,
     max_rounds: usize,
+    /// Dispatch tool calls while the model response is still streaming (the
+    /// decoder emits a call as soon as its arguments JSON completes). Execution
+    /// starts earlier; history shape and execution order are unchanged. Calls
+    /// whose policy answers `Ask` fall back to post-stream dispatch (the
+    /// permission prompt holds the sink across an await).
+    stream_dispatch: bool,
     /// Called once per tool round, after every tool result of the round is in
     /// history: fresh context that arrived while the tools ran (events, world
     /// changes). A `Some` return is appended to the round's last tool-result
@@ -86,9 +92,15 @@ impl Agent {
             session: StatsSnapshot::default(),
             cache_key: None,
             max_rounds: MAX_ROUNDS,
+            stream_dispatch: true,
             midturn_injector: None,
         }
     }
+
+    /// Toggle stream-dispatch (see the field doc). On by default; embedders can
+    /// disable it for A/B comparison — behavior is then byte-identical to the
+    /// historical drain-then-dispatch loop.
+    pub fn set_stream_dispatch(&mut self, on: bool) { self.stream_dispatch = on; }
 
     /// Install the mid-turn context injector (see the field doc). Embedders
     /// use this to stream fresh events into a running turn at tool-round
@@ -139,24 +151,82 @@ impl Agent {
             let mut calls: Vec<Call> = vec![];
             let mut bad_calls: Vec<(String, String, String)> = vec![]; // (id, name, reason)
 
-            while let Some(ev) = stream.next().await {
-                match ev? {
-                    Event::TextDelta(d) => {
-                        sink.text(&d);
-                        text.push_str(&d);
+            // Stream-dispatch: with the flag on, a tool call starts executing the
+            // moment the decoder emits it — while the model is still generating.
+            // Execution stays strictly sequential (one in-flight call; the bot
+            // body has a single activity slot), and results are buffered so
+            // history is written post-stream in the legacy order and shape.
+            let mut pending: std::collections::VecDeque<usize> = Default::default();
+            let mut deferred: Vec<usize> = vec![]; // flag off, or policy said Ask
+            let mut results: Vec<Option<Dispatch>> = vec![];
+            let mut in_flight: Option<(usize, futures::future::BoxFuture<'_, ToolResult>)> = None;
+            let mut stream_open = true;
+            let mut stream_err: Option<Error> = None;
+
+            while stream_open || in_flight.is_some() || !pending.is_empty() {
+                if in_flight.is_none() {
+                    if let Some(idx) = pending.pop_front() {
+                        match self.start_dispatch(&calls[idx], sink) {
+                            Start::Run(fut) => in_flight = Some((idx, fut)),
+                            Start::Ready(d) => {
+                                let (Dispatch::Ran(r) | Dispatch::Denied(r)) = &d;
+                                sink.tool_finished(&calls[idx].name, r);
+                                results[idx] = Some(d);
+                            }
+                            Start::NeedsAsk => deferred.push(idx),
+                        }
+                        continue;
                     }
-                    Event::ReasoningDelta(d) => reasoning.push_str(&d),
-                    Event::ToolCall(c) => calls.push(c),
-                    Event::ToolCallError { id, name, raw_args: _, reason } => {
-                        bad_calls.push((id, name, reason));
-                    }
-                    Event::Done { usage } => {
-                        total.prompt_tokens += usage.prompt_tokens;
-                        total.completion_tokens += usage.completion_tokens;
-                        total.cached_tokens += usage.cached_tokens;
+                }
+                tokio::select! {
+                    biased; // drain the stream first: cheap, keeps the decoder hot
+                    ev = stream.next(), if stream_open => match ev {
+                        None => stream_open = false,
+                        Some(Err(e)) => {
+                            // Don't propagate yet: dropping an in-flight tool future
+                            // would orphan its result (the bot activity keeps running).
+                            // Stop reading, don't start anything new, drain, then fail.
+                            stream_err = Some(e);
+                            stream_open = false;
+                            pending.clear();
+                        }
+                        Some(Ok(ev)) => match ev {
+                            Event::TextDelta(d) => {
+                                sink.text(&d);
+                                text.push_str(&d);
+                            }
+                            Event::ReasoningDelta(d) => {
+                                sink.reasoning_delta(&d);
+                                reasoning.push_str(&d);
+                            }
+                            Event::ToolCall(c) => {
+                                calls.push(c);
+                                results.push(None);
+                                let idx = calls.len() - 1;
+                                if self.stream_dispatch { pending.push_back(idx); }
+                                else { deferred.push(idx); }
+                            }
+                            Event::ToolCallError { id, name, raw_args: _, reason } => {
+                                bad_calls.push((id, name, reason));
+                            }
+                            Event::Done { usage } => {
+                                total.prompt_tokens += usage.prompt_tokens;
+                                total.completion_tokens += usage.completion_tokens;
+                                total.cached_tokens += usage.cached_tokens;
+                            }
+                        }
+                    },
+                    // Lazy block so the disabled arm never touches the None.
+                    res = async { in_flight.as_mut().unwrap().1.as_mut().await },
+                            if in_flight.is_some() => {
+                        let (idx, _) = in_flight.take().unwrap();
+                        sink.tool_finished(&calls[idx].name, &res);
+                        results[idx] = Some(Dispatch::Ran(res));
                     }
                 }
             }
+            drop(in_flight); // release the &self borrow before history writes
+            if let Some(e) = stream_err { return Err(e); }
 
             // Reasoning goes to the sink only (log/display) — never into history:
             // resending thinking as context would diverge from how the model was
@@ -210,18 +280,32 @@ impl Agent {
                 self.history.push(Message::tool_result(id, msg));
             }
 
-            for call in calls {
-                match self.dispatch(&call, sink).await {
+            // Post-stream dispatch for calls that couldn't run mid-stream: the
+            // whole round when the flag is off (legacy path), or Ask-policy calls
+            // (the permission prompt holds the sink across an await).
+            for idx in deferred {
+                let d = if self.stream_dispatch {
+                    // prologue already ran (tool_started fired); continue from Ask
+                    self.finish_ask_dispatch(&calls[idx], sink).await
+                } else {
+                    self.dispatch(&calls[idx], sink).await
+                };
+                let (Dispatch::Ran(r) | Dispatch::Denied(r)) = &d;
+                sink.tool_finished(&calls[idx].name, r);
+                results[idx] = Some(d);
+            }
+            // Replay buffered results into history in call order — identical
+            // rows and bookkeeping to the historical dispatch-then-record loop.
+            for (call, slot) in calls.iter().zip(results.iter_mut()) {
+                match slot.take().expect("every call has a result") {
                     Dispatch::Denied(result) => {
                         // Surface the denial and pair the tool_call id, but don't grow
                         // read-budget bookkeeping — nothing was read.
                         consecutive_rejections += 1;
-                        sink.tool_finished(&call.name, &result);
                         self.history.push(Message::tool_result(&call.id, result.content));
                     }
                     Dispatch::Ran(result) => {
                         consecutive_rejections = 0;
-                        sink.tool_finished(&call.name, &result);
                         let (capped, _) = truncate(&result.content, self.limits.read_cap_bytes, TruncateHint::HeadTail);
                         self.turn_read_bytes += capped.len();
                         let budget = self.limits.turn_read_budget_bytes;
@@ -385,6 +469,46 @@ impl Agent {
         names
     }
 
+    /// Synchronous dispatch prologue for the stream-dispatch path: tool lookup,
+    /// `tool_started`, policy check. Returns the run future without awaiting it
+    /// so the turn loop can poll it alongside the response stream. `Ask` is
+    /// deferred (`NeedsAsk`) because the permission prompt needs the sink held
+    /// across an await, which the stream loop cannot do.
+    fn start_dispatch<'a>(&'a self, call: &Call, sink: &mut dyn EventSink) -> Start<'a> {
+        let Some(tool) = self.tools.get(&call.name) else {
+            return Start::Ready(Dispatch::Ran(ToolResult::err(format!("unknown tool '{}'", call.name))));
+        };
+        sink.tool_started(&call.name, &call.arguments);
+        let action = tool.action(&call.arguments);
+        match self.policy.check(&action) {
+            Decision::Allow => {}
+            Decision::Deny => return Start::Ready(Dispatch::Denied(ToolResult::err(DENY_MSG))),
+            Decision::Ask => return Start::NeedsAsk,
+        }
+        let cx = ToolCx { cwd: self.cwd.clone() };
+        let args = call.arguments.clone();
+        Start::Run(Box::pin(async move { tool.run(args, &cx).await }))
+    }
+
+    /// Continuation for a call whose prologue answered `NeedsAsk` — `tool_started`
+    /// has already fired, so this only asks and runs.
+    async fn finish_ask_dispatch(&self, call: &Call, sink: &mut dyn EventSink) -> Dispatch {
+        let Some(tool) = self.tools.get(&call.name) else {
+            return Dispatch::Ran(ToolResult::err(format!("unknown tool '{}'", call.name)));
+        };
+        let action = tool.action(&call.arguments);
+        match sink.ask_permission(&action).await {
+            PermissionChoice::Deny => return Dispatch::Denied(ToolResult::err(DENY_MSG)),
+            PermissionChoice::AllowOnce => {}
+            PermissionChoice::AllowAndRemember { allow_bash_entry } => {
+                self.policy.add_allow_bash(&allow_bash_entry);
+                sink.notice(&format!("added to allow_bash: {allow_bash_entry}"));
+            }
+        }
+        let cx = ToolCx { cwd: self.cwd.clone() };
+        Dispatch::Ran(tool.run(call.arguments.clone(), &cx).await)
+    }
+
     async fn dispatch(&self, call: &Call, sink: &mut dyn EventSink) -> Dispatch {
         let Some(tool) = self.tools.get(&call.name) else {
             return Dispatch::Ran(ToolResult::err(format!("unknown tool '{}'", call.name)));
@@ -415,6 +539,16 @@ impl Agent {
 enum Dispatch {
     Ran(ToolResult),
     Denied(ToolResult),
+}
+
+/// Outcome of the stream-dispatch prologue. `Run` carries the not-yet-awaited
+/// tool future (borrows the agent's tool table); `Ready` is an immediately
+/// available result (unknown tool, policy deny); `NeedsAsk` defers the call to
+/// post-stream dispatch so the permission prompt can await on the sink.
+enum Start<'a> {
+    Run(futures::future::BoxFuture<'a, ToolResult>),
+    Ready(Dispatch),
+    NeedsAsk,
 }
 
 #[cfg(test)]
@@ -1148,5 +1282,111 @@ mod tests {
         agent.set_max_rounds(Some(3));
         let _ = agent.turn("go", &mut Sink0).await.unwrap();
         assert_eq!(*calls.lock().unwrap(), 3, "loop must stop after 3 rounds");
+    }
+
+    /// Model whose round-1 stream gates a trailing TextDelta on a Notify that the
+    /// tool fires when it RUNS. If dispatch waited for stream end (legacy), the
+    /// stream could never finish — the turn only completes if the call executed
+    /// mid-stream. Round 2 is a plain final answer.
+    struct GatedModel {
+        notify: std::sync::Arc<tokio::sync::Notify>,
+        round: Mutex<usize>,
+    }
+    #[async_trait]
+    impl Model for GatedModel {
+        async fn complete(&self, _req: Request) -> Result<EventStream, Error> {
+            let mut round = self.round.lock().unwrap();
+            *round += 1;
+            if *round == 1 {
+                let n = self.notify.clone();
+                let call = Call { id: "g1".into(), name: "notify".into(), arguments: json!({}) };
+                let s = futures::stream::iter(vec![Ok(Event::ToolCall(call))])
+                    .chain(futures::stream::once(async move {
+                        n.notified().await;
+                        Ok(Event::TextDelta("tail".into()))
+                    }))
+                    .chain(futures::stream::iter(vec![Ok(Event::Done { usage: Usage::default() })]));
+                Ok(Box::pin(s))
+            } else {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(Event::TextDelta("done".into())),
+                    Ok(Event::Done { usage: Usage::default() }),
+                ])))
+            }
+        }
+    }
+
+    struct NotifyTool(std::sync::Arc<tokio::sync::Notify>);
+    #[async_trait]
+    impl Tool for NotifyTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "notify".into(), description: "n".into(), parameters: json!({"type":"object"}) }
+        }
+        async fn run(&self, _i: Value, _cx: &ToolCx) -> ToolResult {
+            self.0.notify_one();
+            ToolResult::ok("ran")
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_dispatch_runs_tool_while_stream_is_still_open() {
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut a = Agent::new(
+            Box::new(GatedModel { notify: notify.clone(), round: Mutex::new(0) }),
+            Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(NotifyTool(notify))],
+            Box::new(AllowAll), "sys".into(), None,
+        );
+        let mut sink = CollectSink::default();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), a.turn("go", &mut sink))
+            .await
+            .expect("deadlock: tool did not run while the stream was open")
+            .unwrap();
+        assert_eq!(out.text, "done");
+        assert_eq!(sink.finished, vec![("notify".to_string(), false, "ran".to_string())]);
+        // round-1 text arrived after the tool ran and still made it into history
+        let h = a.debug_history();
+        assert!(h.iter().any(|m| m.role == Role::Assistant && m.content == "tail"));
+    }
+
+    fn two_call_script() -> ScriptModel {
+        ScriptModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                vec![
+                    Event::ToolCall(Call { id: "c1".into(), name: "echo".into(), arguments: json!({"msg":"a"}) }),
+                    Event::ToolCall(Call { id: "c2".into(), name: "echo".into(), arguments: json!({"msg":"b"}) }),
+                    Event::Done { usage: Usage::default() },
+                ],
+                vec![Event::TextDelta("done".into()), Event::Done { usage: Usage::default() }],
+            ])),
+        }
+    }
+
+    #[tokio::test]
+    async fn history_shape_identical_with_stream_dispatch_on_and_off() {
+        let mut on = agent_with(two_call_script());
+        on.set_stream_dispatch(true);
+        let mut off = agent_with(two_call_script());
+        off.set_stream_dispatch(false);
+        let mut s1 = CollectSink::default();
+        let mut s2 = CollectSink::default();
+        on.turn("go", &mut s1).await.unwrap();
+        off.turn("go", &mut s2).await.unwrap();
+        let j = |a: &Agent| serde_json::to_value(a.debug_history()).unwrap();
+        assert_eq!(j(&on), j(&off), "transcripts must be byte-identical across the flag");
+        assert_eq!(s1.finished, s2.finished);
+    }
+
+    #[tokio::test]
+    async fn two_streamed_calls_land_results_in_call_order() {
+        let mut a = agent_with(two_call_script());
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let tool_results: Vec<&str> = a.debug_history().iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(tool_results, vec!["a", "b"]);
+        assert_eq!(sink.finished.iter().map(|f| f.2.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
     }
 }

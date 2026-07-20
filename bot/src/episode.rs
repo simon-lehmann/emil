@@ -20,6 +20,12 @@ pub fn now_ts() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Millisecond timestamp for latency telemetry (`ts` stays seconds for
+/// backward compatibility; rows that feed latency metrics carry both).
+pub fn now_ts_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 impl EpisodeLog {
     pub fn create(
         dir: &str,
@@ -52,19 +58,56 @@ impl EpisodeLog {
 
     /// A new agent turn: the observation sent as the user message.
     pub fn turn(&self, obs: &str) {
-        self.line(json!({"kind": "turn", "ts": now_ts(), "obs": obs}));
+        self.line(json!({"kind": "turn", "ts": now_ts(), "ts_ms": now_ts_ms(), "obs": obs}));
     }
 
     /// A tool call the model made within the current turn.
     pub fn action(&self, name: &str, args: &Value) {
-        self.line(json!({"kind": "action", "ts": now_ts(), "name": name, "arguments": args}));
+        self.line(json!({
+            "kind": "action", "ts": now_ts(), "ts_ms": now_ts_ms(),
+            "name": name, "arguments": args,
+        }));
     }
 
     /// The result fed back for the most recent action.
     pub fn result(&self, name: &str, content: &str, is_error: bool) {
         self.line(json!({
-            "kind": "result", "ts": now_ts(),
+            "kind": "result", "ts": now_ts(), "ts_ms": now_ts_ms(),
             "name": name, "content": content, "is_error": is_error,
+        }));
+    }
+
+    /// A static name repair: what the model typed (`raw`), what it resolved to
+    /// (`canonical` — the best suggestion when not applied, null on a miss),
+    /// which repair layer fired, and whether the repaired form was auto-applied.
+    /// build_dataset.py rewrites applied raws to canonical in SFT targets so the
+    /// next model generation emits correct names natively.
+    pub fn repair(&self, tool: &str, raw: &str, canonical: Option<&str>, kind: &str, applied: bool) {
+        self.line(json!({
+            "kind": "repair", "ts": now_ts(), "ts_ms": now_ts_ms(),
+            "tool": tool, "raw": raw, "canonical": canonical,
+            "repair": kind, "applied": applied,
+        }));
+    }
+
+    /// A speculative tool/name mention recognized in the reasoning stream:
+    /// whether static validation resolved it, whether a matching real call
+    /// followed this turn, and how much earlier the mention was (the latency
+    /// acting-from-reasoning could have saved). Telemetry only — nothing
+    /// executes from reasoning.
+    pub fn speculation(
+        &self,
+        tool: &str,
+        raw_mention: &str,
+        resolved: Option<&str>,
+        matched: bool,
+        headstart_ms: Option<u64>,
+    ) {
+        self.line(json!({
+            "kind": "speculation", "ts": now_ts(), "ts_ms": now_ts_ms(),
+            "tool": tool, "raw_mention": raw_mention,
+            "resolved": resolved, "resolve_ok": resolved.is_some(),
+            "matched": matched, "headstart_ms": headstart_ms,
         }));
     }
 

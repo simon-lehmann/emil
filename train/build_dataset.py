@@ -362,6 +362,42 @@ def _obs_has_player_line(obs_str) -> bool:
 # --------------------------------------------------------------------------------------
 # Source (a): real episodes, filtered + scored
 # --------------------------------------------------------------------------------------
+def _apply_repairs(name, args: dict, repairs: list[dict], drops: dict) -> dict:
+    """Rewrite auto-applied name repairs (raw -> canonical) into the SFT target args.
+
+    The bot repaired the name at serve time and the result the model saw notes the
+    canonical form; training on the canonical argument teaches the next model
+    generation to emit correct names natively, so the repair crutch trains away.
+    Only `applied` repairs rewrite; a raw that matches no argument value is counted
+    (repair_unmatched) and left untouched — never guess."""
+    for rep in repairs:
+        if not rep.get("applied"):
+            continue
+        raw, canonical = rep.get("raw"), rep.get("canonical")
+        if not raw or not canonical:
+            continue
+        done = False
+        for key in ("kind", "item"):
+            if args.get(key) == raw:
+                args = {**args, key: canonical}
+                done = True
+                break
+        if not done and name == "use_chest":
+            for side in ("put", "take"):
+                entries = args.get(side)
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    if isinstance(entry, dict) and entry.get("item") == raw:
+                        entry["item"] = canonical
+                        done = True
+                        break
+                if done:
+                    break
+        drops["repair_rewrites" if done else "repair_unmatched"] += 1
+    return args
+
+
 def build_from_episodes(episodes_dir: str, system_prompt: str,
                         min_score: float,
                         min_epoch: int = DEFAULT_EPISODE_MIN_EPOCH,
@@ -397,7 +433,9 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
     drops = {"pre_cutoff_episodes": 0, "no_success_turns": 0, "meta_chat_actions": 0,
              "diversity_turns": 0, "low_score_turns": 0,
              "error_context_invalid_turns": 0, "diary_recall_turns": 0,
-             "sandboxed_episodes": 0}
+             "sandboxed_episodes": 0, "repair_rewrites": 0, "repair_unmatched": 0}
+    # Speculation telemetry (reasoning-mention rows) — summarized, never rendered.
+    spec = {"mentions": 0, "resolve_ok": 0, "matched": 0, "headstarts_ms": []}
     for path in sorted(glob.glob(os.path.join(episodes_dir, "ep-*.jsonl"))):
         ep_id = os.path.splitext(os.path.basename(path))[0]  # e.g. ep-1784283316-Emil
 
@@ -450,9 +488,24 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             elif kind == "result":
                 if cur is not None and cur.get("_pending"):
                     act = cur["_pending"].pop(0)
-                    cur["pairs"].append((act.get("name"), act.get("arguments") or {},
+                    args = _apply_repairs(act.get("name"), act.get("arguments") or {},
+                                          act.get("_repairs") or [], drops)
+                    cur["pairs"].append((act.get("name"), args,
                                          rec.get("content", ""),
                                          bool(rec.get("is_error"))))
+            elif kind == "repair":
+                # Emitted by the running tool, i.e. after its `action` row and
+                # before its `result` row — attach to the most recent action.
+                if cur is not None and cur.get("_pending"):
+                    cur["_pending"][-1].setdefault("_repairs", []).append(rec)
+            elif kind == "speculation":
+                spec["mentions"] += 1
+                if rec.get("resolve_ok"):
+                    spec["resolve_ok"] += 1
+                if rec.get("matched"):
+                    spec["matched"] += 1
+                    if rec.get("headstart_ms") is not None:
+                        spec["headstarts_ms"].append(rec["headstart_ms"])
             elif kind == "recall":
                 # MEMORY GUARD (see the drop below): mark turns whose context was fed
                 # per-world memory. Only the diary is per-world; knowledge-corpus hits
@@ -566,6 +619,13 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                 first = False
             examples.append(Example(ex_id=ep_id, source="episodes",
                                     messages=msgs, score=score))
+    if spec["mentions"]:
+        hs = sorted(spec["headstarts_ms"])
+        median = hs[len(hs) // 2] if hs else None
+        print(f"speculation telemetry: {spec['mentions']} mentions, "
+              f"{spec['resolve_ok']} resolved, {spec['matched']} matched a call"
+              f" (hit rate {spec['matched'] / spec['mentions']:.0%}), "
+              f"median headstart {median} ms", file=sys.stderr)
     return examples, drops
 
 

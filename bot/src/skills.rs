@@ -26,6 +26,7 @@ use crate::types::{
 pub struct SkillCx {
     pub bot: Client,
     pub shared: Shared,
+    pub log: Arc<crate::episode::EpisodeLog>,
 }
 
 /// Shown to the model when a movement tool is called after the turn's walking
@@ -136,11 +137,38 @@ impl Named for BlockKind {
     }
 }
 
-/// Outcome of resolving a model-typed name against a registry: a confident hit,
-/// an actionable suggestion, or an outright miss. Callers keep their own miss
-/// wording while sharing the repair logic.
+/// Which repair layer turned the model's raw name into a registry hit. `None`
+/// in `NameHit::Kind` means the input was already canonical (PascalCase Debug
+/// form or exact snake_case) — nothing to log.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum RepairKind {
+    /// case/space/hyphen drift collapsed by `canon` ("Grass Block" → GrassBlock)
+    Normalized,
+    /// singular⇄plural morphology (OakPlank → OakPlanks)
+    Plural,
+    /// hand-curated alias table (WheatCrop → Wheat)
+    Alias,
+    /// unique edit-distance-1 typo (Cobblstone → Cobblestone)
+    Edit1,
+}
+
+impl RepairKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            RepairKind::Normalized => "normalized",
+            RepairKind::Plural => "plural",
+            RepairKind::Alias => "alias",
+            RepairKind::Edit1 => "edit1",
+        }
+    }
+}
+
+/// Outcome of resolving a model-typed name against a registry: a confident hit
+/// (with the repair layer that produced it, if any), an actionable suggestion,
+/// or an outright miss. Callers keep their own miss wording while sharing the
+/// repair logic.
 pub(crate) enum NameHit<K> {
-    Kind(K),
+    Kind(K, Option<RepairKind>),
     DidYouMean(String),
     Miss,
 }
@@ -163,35 +191,47 @@ const ALIASES: &[(&str, &str)] = &[("wheat_crop", "wheat")];
 pub(crate) fn resolve_name<K: Named>(input: &str) -> NameHit<K> {
     let base = canon(input);
     if let Some(k) = K::parse(&base) {
-        return NameHit::Kind(k);
+        // Canonical already if the model typed the Debug form (OakLog) or the
+        // exact snake id (oak_log); anything else (spacing/hyphens/mixed case)
+        // was drift worth logging.
+        let repair = if input == base || input == format!("{k:?}") {
+            None
+        } else {
+            Some(RepairKind::Normalized)
+        };
+        return NameHit::Kind(k, repair);
     }
     // Morphology: add or strip a single trailing `s`, accepting only a form that
     // parses — this can never invent a name.
     if let Some(k) = K::parse(&format!("{base}s")) {
-        return NameHit::Kind(k);
+        return NameHit::Kind(k, Some(RepairKind::Plural));
     }
     if let Some(singular) = base.strip_suffix('s') {
         if let Some(k) = K::parse(singular) {
-            return NameHit::Kind(k);
+            return NameHit::Kind(k, Some(RepairKind::Plural));
         }
     }
     // Stale/wrong-word aliases fuzzy can't reach.
     for &(from, to) in ALIASES {
         if base == from {
             if let Some(k) = K::parse(to) {
-                return NameHit::Kind(k);
+                return NameHit::Kind(k, Some(RepairKind::Alias));
             }
         }
     }
-    // Bounded edit-distance fallback over the cached candidate set. A near miss is
-    // only ever a SUGGESTION, never a silent rewrite: auto-correcting a real MC
-    // concept that isn't in this registry (e.g. mine_block "Coal" → "Coral", one
-    // edit apart) would silently mine the wrong block. Suggest-and-retry keeps the
-    // model the decider; the safe fixups above (case/spacing, ±plural, aliases)
-    // stay silent because they can only ever resolve to the name the model meant.
+    // Bounded edit-distance fallback over the cached candidate set. A UNIQUE
+    // one-edit typo auto-applies: at distance 1 with no tie the intended name is
+    // near-certain, the tool result notes the interpretation, and the repair row
+    // feeds the flywheel so the crutch trains away. The hazard (a real MC concept
+    // one edit from a different registry entry, e.g. mine_block "Coal" → "Coral")
+    // is contained by the note + the model's next-round correction; if flywheel
+    // stats show edit1 repairs correlating with errored follow-ups, demote this
+    // back to a suggestion. Ties and distance ≥ 2 stay suggestions — the model
+    // remains the decider.
     let cap = base.len().div_ceil(4).max(2);
     match nearest(&base, K::names(), cap) {
-        Some((name, _, _)) => match K::parse(name) {
+        Some((name, d, unique)) => match K::parse(name) {
+            Some(k) if d == 1 && unique => NameHit::Kind(k, Some(RepairKind::Edit1)),
             Some(k) => NameHit::DidYouMean(format!("{k:?}")),
             None => NameHit::Miss,
         },
@@ -374,6 +414,38 @@ pub(crate) const FUEL_PRIORITY: &[ItemKind] = &[
 ];
 
 impl SkillCx {
+    /// Resolve a model-typed item/block name through `resolve_name`, logging
+    /// every non-exact outcome as a `repair` episode row. On an auto-applied
+    /// repair (anything beyond bare normalization) also returns a note for the
+    /// tool result, so the model sees the canonical name it should have used.
+    /// Suggestion/miss outcomes are logged with `applied:false`; the caller
+    /// keeps its own error wording.
+    pub(crate) fn resolve_logged<K: Named>(&self, tool: &str, raw: &str) -> (NameHit<K>, Option<String>) {
+        let hit = resolve_name::<K>(raw);
+        match &hit {
+            NameHit::Kind(k, Some(repair)) => {
+                let canonical = format!("{k:?}");
+                self.log.repair(tool, raw, Some(&canonical), repair.as_str(), true);
+                let note = if *repair == RepairKind::Normalized {
+                    None // pure case/spacing drift; the name the model meant
+                } else {
+                    Some(format!("(interpreted '{raw}' as {canonical})"))
+                };
+                (hit, note)
+            }
+            NameHit::Kind(_, None) => (hit, None),
+            NameHit::DidYouMean(n) => {
+                let n = n.clone();
+                self.log.repair(tool, raw, Some(&n), "suggested", false);
+                (hit, None)
+            }
+            NameHit::Miss => {
+                self.log.repair(tool, raw, None, "miss", false);
+                (hit, None)
+            }
+        }
+    }
+
     async fn run_activity(&self, kind: Activity) -> ToolResult {
         // Every movement activity flows through here, so the per-turn budget is
         // enforced in one place: fail fast instead of starting another walk.
@@ -436,6 +508,19 @@ pub fn all(cx: &SkillCx, writer: Arc<dyn MemoryWriter>) -> Vec<Box<dyn Tool>> {
 
 fn spec(name: &str, description: &str, parameters: Value) -> ToolSpec {
     ToolSpec { name: name.into(), description: description.into(), parameters }
+}
+
+/// Append an auto-repair note ("(interpreted 'X' as Y)") to a finished tool
+/// result — success or error, the model should always learn the canonical name.
+fn with_note(mut res: ToolResult, note: Option<String>) -> ToolResult {
+    if let Some(n) = note {
+        if res.content.is_empty() {
+            res.content = n;
+        } else {
+            res.content = format!("{} {n}", res.content);
+        }
+    }
+    res
 }
 
 struct Chat(SkillCx);
@@ -675,6 +760,7 @@ impl Tool for MineBlock {
         // before. Nothing below touches budget/activity/tick state; it is pure
         // arg parsing that runs before any Activity is installed.
         let budget_ms = self.0.shared.move_budget_remaining();
+        let mut repair_note: Option<String> = None;
         // Mode inference — a strict superset of the old two-branch guard. An
         // explicit `count` is a request for a QUANTITY of a kind, which only kind
         // mode delivers, so kind+count wins even when a stray coordinate rides
@@ -704,8 +790,9 @@ impl Tool for MineBlock {
                 budget_ms,
             }
         } else if let Some(kind_str) = input["kind"].as_str().filter(|s| !s.is_empty()) {
-            let k = match resolve_name::<BlockKind>(kind_str) {
-                NameHit::Kind(k) => k,
+            let (hit, note) = self.0.resolve_logged::<BlockKind>("mine_block", kind_str);
+            let k = match hit {
+                NameHit::Kind(k, _) => k,
                 NameHit::DidYouMean(n) => {
                     return ToolResult::err(format!(
                         "don't recognize block kind '{kind_str}' — did you mean {n}?"
@@ -717,6 +804,7 @@ impl Tool for MineBlock {
                     ));
                 }
             };
+            repair_note = note;
             let count = (input["count"].as_i64().unwrap_or(1).clamp(1, 16)) as usize;
             let radius = input["radius"].as_i64().unwrap_or(16).clamp(1, 32) as i32;
             Activity::Mine {
@@ -740,7 +828,7 @@ impl Tool for MineBlock {
                 "say which block: give x,y,z coordinates, or a kind like OakLog (I'll mine 1 by default; add count for more)",
             );
         };
-        self.0.run_activity(kind_activity).await
+        with_note(self.0.run_activity(kind_activity).await, repair_note)
     }
 }
 
@@ -757,9 +845,26 @@ impl Tool for Eat {
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let want = input["item"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        let raw = input["item"].as_str().filter(|s| !s.is_empty());
+        let mut note = None;
+        let want = match raw {
+            None => None,
+            Some(raw) => {
+                let (hit, n) = self.0.resolve_logged::<ItemKind>("eat", raw);
+                note = n;
+                match hit {
+                    NameHit::Kind(k, _) => Some(format!("{k:?}")),
+                    NameHit::DidYouMean(n) => {
+                        return ToolResult::err(format!("unknown food '{raw}' — did you mean {n}?"));
+                    }
+                    NameHit::Miss => {
+                        return ToolResult::err(format!("unknown food '{raw}'"));
+                    }
+                }
+            }
+        };
         let display = want.clone().unwrap_or_default();
-        self.0
+        let res = self.0
             .run_action(Activity::Eat {
                 want,
                 display,
@@ -767,7 +872,8 @@ impl Tool for Eat {
                 hunger_before: 0,
                 use_at: None,
             })
-            .await
+            .await;
+        with_note(res, note)
     }
 }
 
@@ -793,8 +899,9 @@ impl Tool for Craft {
         }
         // Resolve the model-facing name to an ItemKind through the shared
         // normalizer (the same path mine_block uses), then to a recipe.
-        let kind = match resolve_name::<ItemKind>(item) {
-            NameHit::Kind(k) => k,
+        let (hit, note) = self.0.resolve_logged::<ItemKind>("craft", item);
+        let kind = match hit {
+            NameHit::Kind(k, _) => k,
             NameHit::DidYouMean(n) => {
                 return ToolResult::err(format!("unknown item '{item}' — did you mean {n}?"));
             }
@@ -808,7 +915,7 @@ impl Tool for Craft {
             return ToolResult::err(format!("no recipe known for {kind:?}"));
         };
         let wanted = input["count"].as_i64().unwrap_or(1).clamp(1, 64) as u32;
-        self.0
+        let res = self.0
             .run_action(Activity::Craft {
                 output: kind,
                 // Canonical name so downstream display/logging stays consistent
@@ -825,7 +932,8 @@ impl Tool for Craft {
                 fill_i: 0,
                 fill_b: 0,
             })
-            .await
+            .await;
+        with_note(res, note)
     }
 }
 
@@ -842,12 +950,28 @@ impl Tool for Equip {
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let display = input["item"].as_str().filter(|s| !s.is_empty()).unwrap_or_default().to_string();
-        let want = input["item"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(fold_name);
-        self.0
+        let raw = input["item"].as_str().filter(|s| !s.is_empty());
+        let mut note = None;
+        let (want, display) = match raw {
+            None => (None, String::new()),
+            Some(raw) => {
+                let (hit, n) = self.0.resolve_logged::<ItemKind>("equip", raw);
+                note = n;
+                match hit {
+                    NameHit::Kind(k, _) => {
+                        let canonical = format!("{k:?}");
+                        (Some(fold_name(&canonical)), canonical)
+                    }
+                    NameHit::DidYouMean(n) => {
+                        return ToolResult::err(format!("don't recognize '{raw}' — did you mean {n}?"));
+                    }
+                    NameHit::Miss => {
+                        return ToolResult::err(format!("don't recognize item '{raw}'"));
+                    }
+                }
+            }
+        };
+        let res = self.0
             .run_action(Activity::Equip {
                 want,
                 display,
@@ -855,7 +979,8 @@ impl Tool for Equip {
                 phase: EquipPhase::Act,
                 phase_start: Instant::now(),
             })
-            .await
+            .await;
+        with_note(res, note)
     }
 }
 
@@ -883,9 +1008,19 @@ impl Tool for PlaceBlock {
         };
         // Resolve the model-facing name to an ItemKind; an unresolvable name is,
         // by definition, not a block in your hotbar.
-        let Ok(kind) = ItemKind::from_str(&fold_name(item)) else {
-            return ToolResult::err(format!("don't have {item} in your hotbar — equip it first"));
+        let (hit, note) = self.0.resolve_logged::<ItemKind>("place_block", item);
+        let kind = match hit {
+            NameHit::Kind(k, _) => k,
+            NameHit::DidYouMean(n) => {
+                return ToolResult::err(format!(
+                    "don't recognize '{item}' — did you mean {n}? Hold it in your hotbar first (see equip)"
+                ));
+            }
+            NameHit::Miss => {
+                return ToolResult::err(format!("don't have {item} in your hotbar — equip it first"));
+            }
         };
+        let display = format!("{kind:?}");
         let has_xyz =
             input.get("x").is_some() && input.get("y").is_some() && input.get("z").is_some();
         let under_self = input["under_self"].as_bool().unwrap_or(false);
@@ -896,7 +1031,7 @@ impl Tool for PlaceBlock {
             let wanted = input["count"].as_i64().unwrap_or(1).clamp(1, 4) as u32;
             Activity::PlaceBlock {
                 item: kind,
-                display: item.to_string(),
+                display: display.clone(),
                 pillar: true,
                 target: BlockPos::default(),
                 against: None,
@@ -915,7 +1050,7 @@ impl Tool for PlaceBlock {
             );
             Activity::PlaceBlock {
                 item: kind,
-                display: item.to_string(),
+                display: display.clone(),
                 pillar: false,
                 target: BlockPos::new(x, y, z),
                 against: None,
@@ -931,7 +1066,7 @@ impl Tool for PlaceBlock {
                 "give x/y/z to place at a spot, or under_self:true to pillar up",
             );
         };
-        self.0.run_activity(activity).await
+        with_note(self.0.run_activity(activity).await, note)
     }
 }
 
@@ -968,8 +1103,14 @@ impl Tool for UseBlock {
 }
 
 /// Parse a use_chest transfer list (`[{item, count?}]`) into folded
-/// `(kind, count)` pairs, validating every item name up front.
-fn parse_transfer(v: &Value, side: &str) -> Result<Vec<(String, u32)>, String> {
+/// `(kind, count)` pairs, validating (and repairing) every item name up front
+/// through the shared resolver. Collects repair notes into `notes`.
+fn parse_transfer(
+    cx: &SkillCx,
+    v: &Value,
+    side: &str,
+    notes: &mut Vec<String>,
+) -> Result<Vec<(String, u32)>, String> {
     let Some(arr) = v.as_array() else { return Ok(vec![]) };
     let mut out = Vec::new();
     for e in arr {
@@ -977,12 +1118,17 @@ fn parse_transfer(v: &Value, side: &str) -> Result<Vec<(String, u32)>, String> {
         if name.is_empty() {
             return Err(format!("each {side} entry needs an item name"));
         }
-        let folded = fold_name(name);
-        if ItemKind::from_str(&folded).is_err() {
-            return Err(format!("unknown item '{name}' in {side}"));
-        }
+        let (hit, note) = cx.resolve_logged::<ItemKind>("use_chest", name);
+        let kind = match hit {
+            NameHit::Kind(k, _) => k,
+            NameHit::DidYouMean(n) => {
+                return Err(format!("unknown item '{name}' in {side} — did you mean {n}?"));
+            }
+            NameHit::Miss => return Err(format!("unknown item '{name}' in {side}")),
+        };
+        notes.extend(note);
         let count = e["count"].as_i64().unwrap_or(i64::MAX).clamp(1, 2304) as u32;
-        out.push((folded, count));
+        out.push((fold_name(&format!("{kind:?}")), count));
     }
     Ok(out)
 }
@@ -1011,15 +1157,17 @@ impl Tool for UseChest {
         else {
             return ToolResult::err("give the x/y/z of the chest");
         };
-        let put = match parse_transfer(&input["put"], "put") {
+        let mut notes = Vec::new();
+        let put = match parse_transfer(&self.0, &input["put"], "put", &mut notes) {
             Ok(v) => v,
             Err(e) => return ToolResult::err(e),
         };
-        let take = match parse_transfer(&input["take"], "take") {
+        let take = match parse_transfer(&self.0, &input["take"], "take", &mut notes) {
             Ok(v) => v,
             Err(e) => return ToolResult::err(e),
         };
-        self.0
+        let note = if notes.is_empty() { None } else { Some(notes.join(" ")) };
+        let res = self.0
             .run_activity(Activity::Chest {
                 pos: BlockPos::new(x as i32, y as i32, z as i32),
                 put,
@@ -1030,7 +1178,8 @@ impl Tool for UseChest {
                 phase_start: Instant::now(),
                 inv_before: None,
             })
-            .await
+            .await;
+        with_note(res, note)
     }
 }
 
@@ -1054,20 +1203,26 @@ impl Tool for DropItem {
         if item.is_empty() {
             return ToolResult::err("name an item to drop");
         }
-        let folded = fold_name(item);
-        if ItemKind::from_str(&folded).is_err() {
-            return ToolResult::err(format!("unknown item '{item}'"));
-        }
+        let (hit, note) = self.0.resolve_logged::<ItemKind>("drop_item", item);
+        let kind = match hit {
+            NameHit::Kind(k, _) => k,
+            NameHit::DidYouMean(n) => {
+                return ToolResult::err(format!("unknown item '{item}' — did you mean {n}?"));
+            }
+            NameHit::Miss => return ToolResult::err(format!("unknown item '{item}'")),
+        };
+        let display = format!("{kind:?}");
         let wanted = input["count"].as_i64().unwrap_or(64).clamp(1, 2304) as u32;
-        self.0
+        let res = self.0
             .run_action(Activity::DropItem {
-                want: folded,
-                display: item.to_string(),
+                want: fold_name(&display),
+                display,
                 wanted,
                 dropped: 0,
                 done_at: None,
             })
-            .await
+            .await;
+        with_note(res, note)
     }
 }
 
@@ -1113,7 +1268,7 @@ impl Tool for Remember {
 mod tests {
     use super::goto_timeout_s;
     use super::fold_name;
-    use super::{canon, resolve_name, NameHit};
+    use super::{canon, resolve_name, NameHit, RepairKind};
     use super::{recipe_for, RECIPES};
     use crate::types::Station;
     use azalea::registry::builtin::{BlockKind, ItemKind};
@@ -1156,15 +1311,29 @@ mod tests {
     }
 
     #[test]
+    fn resolve_exact_forms_carry_no_repair() {
+        // Canonical inputs (Debug form or exact snake) are not "repairs" — they
+        // must not generate repair rows.
+        assert!(matches!(
+            resolve_name::<BlockKind>("OakLog"),
+            NameHit::Kind(BlockKind::OakLog, None)
+        ));
+        assert!(matches!(
+            resolve_name::<BlockKind>("oak_log"),
+            NameHit::Kind(BlockKind::OakLog, None)
+        ));
+    }
+
+    #[test]
     fn resolve_fixes_singular_plural() {
         // Morphology, and it can only ever return a name that parses.
         assert!(matches!(
             resolve_name::<ItemKind>("OakPlank"),
-            NameHit::Kind(ItemKind::OakPlanks)
+            NameHit::Kind(ItemKind::OakPlanks, Some(RepairKind::Plural))
         ));
         assert!(matches!(
             resolve_name::<ItemKind>("SprucePlank"),
-            NameHit::Kind(ItemKind::SprucePlanks)
+            NameHit::Kind(ItemKind::SprucePlanks, Some(RepairKind::Plural))
         ));
     }
 
@@ -1172,11 +1341,11 @@ mod tests {
     fn resolve_fixes_spacing_for_blocks() {
         assert!(matches!(
             resolve_name::<BlockKind>("Grass Block"),
-            NameHit::Kind(BlockKind::GrassBlock)
+            NameHit::Kind(BlockKind::GrassBlock, Some(RepairKind::Normalized))
         ));
         assert!(matches!(
             resolve_name::<BlockKind>("Oak Log"),
-            NameHit::Kind(BlockKind::OakLog)
+            NameHit::Kind(BlockKind::OakLog, Some(RepairKind::Normalized))
         ));
     }
 
@@ -1185,7 +1354,7 @@ mod tests {
         // Fuzzy can't bridge WheatCrop → Wheat; the alias table does.
         assert!(matches!(
             resolve_name::<BlockKind>("WheatCrop"),
-            NameHit::Kind(BlockKind::Wheat)
+            NameHit::Kind(BlockKind::Wheat, Some(RepairKind::Alias))
         ));
     }
 
@@ -1195,13 +1364,41 @@ mod tests {
     }
 
     #[test]
-    fn resolve_near_typo_is_a_suggestion_not_silent() {
-        // A single-char typo yields a "did you mean" suggestion — never a silent
-        // rewrite (which could mine the wrong block) and never a miss.
+    fn resolve_unique_one_edit_typo_auto_applies() {
+        // A unique single-char typo now auto-applies (flagged Edit1 so it's
+        // logged and the result carries an "(interpreted …)" note). Cobblstone
+        // has exactly one candidate at distance 1.
         assert!(matches!(
             resolve_name::<BlockKind>("Cobblstone"),
-            NameHit::DidYouMean(_)
+            NameHit::Kind(BlockKind::Cobblestone, Some(RepairKind::Edit1))
         ));
+    }
+
+    #[test]
+    fn resolve_two_edit_near_miss_stays_a_suggestion() {
+        // Two edits away ("Cobblstne") is a did-you-mean, never silent.
+        assert!(matches!(
+            resolve_name::<BlockKind>("Cobblstne"),
+            NameHit::DidYouMean(n) if n == "Cobblestone"
+        ));
+    }
+
+    /// Pin the documented Edit1 hazard: mine_block "Coal" (an ItemKind concept,
+    /// not a BlockKind) is one edit from "coral". Whatever this resolves to must
+    /// be a conscious choice — today `coal` isn't a block, `coral` is not unique
+    /// at distance 1? Document the actual behavior so a registry bump that
+    /// changes it fails loudly.
+    #[test]
+    fn resolve_coal_vs_coral_edge_is_pinned() {
+        match resolve_name::<BlockKind>("Coal") {
+            // If unique-d1 finds a single candidate it will auto-apply — record it.
+            NameHit::Kind(k, Some(RepairKind::Edit1)) => {
+                assert_eq!(format!("{k:?}"), "CoalOre".to_string(), "unexpected Edit1 target");
+            }
+            NameHit::Kind(k, r) => panic!("unexpected hit: {k:?} via {r:?}"),
+            // Tie or >1 edit: suggestion/miss are both acceptable, model decides.
+            NameHit::DidYouMean(_) | NameHit::Miss => {}
+        }
     }
 
     /// mine_block writes `format!("{k:?}")` into kind_display and craft into

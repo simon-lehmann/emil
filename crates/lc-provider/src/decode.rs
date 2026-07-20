@@ -7,6 +7,12 @@ struct PartialCall { id: String, name: String, args: String }
 
 pub(crate) struct StreamDecoder {
     partials: BTreeMap<i64, PartialCall>,
+    // Calls already emitted mid-stream (idx -> (id, name)). A fragment arriving for
+    // an emitted index is a protocol violation — it goes to `late`, never resurrects
+    // a partial (which could double-emit the call).
+    emitted: BTreeMap<i64, (String, String)>,
+    late: Vec<(String, String, String)>, // (id, name, stray fragment)
+    max_index: i64,
     done_seen: bool,
     usage: Option<Usage>,
     finish_reason: Option<String>,
@@ -14,7 +20,15 @@ pub(crate) struct StreamDecoder {
 
 impl StreamDecoder {
     pub(crate) fn new() -> Self {
-        Self { partials: BTreeMap::new(), done_seen: false, usage: None, finish_reason: None }
+        Self {
+            partials: BTreeMap::new(),
+            emitted: BTreeMap::new(),
+            late: Vec::new(),
+            max_index: -1,
+            done_seen: false,
+            usage: None,
+            finish_reason: None,
+        }
     }
 
     /// Feed one raw SSE line. Returns any events that line completed.
@@ -60,10 +74,44 @@ impl StreamDecoder {
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for c in calls {
                 let idx = c.get("index").and_then(Value::as_i64).unwrap_or(0);
+                self.max_index = self.max_index.max(idx);
+                if let Some((id, name)) = self.emitted.get(&idx) {
+                    if let Some(a) = c.pointer("/function/arguments").and_then(Value::as_str) {
+                        if !a.is_empty() { self.late.push((id.clone(), name.clone(), a.to_string())); }
+                    }
+                    continue;
+                }
                 let p = self.partials.entry(idx).or_default();
                 if let Some(id) = c.get("id").and_then(Value::as_str) { p.id = id.to_string(); }
                 if let Some(name) = c.pointer("/function/name").and_then(Value::as_str) { p.name = name.to_string(); }
                 if let Some(a) = c.pointer("/function/arguments").and_then(Value::as_str) { p.args.push_str(a); }
+            }
+            // Eager emission: a call whose accumulated arguments parse as complete
+            // JSON is done — the model has moved on (or will). Emitting now lets the
+            // consumer start executing while the rest of the response still streams.
+            // serde_json requires the full string consumed, so a prefix like
+            // `{"a": 1` can never false-positive; strings with embedded braces are
+            // handled by the real parser. A no-argument call (args stay empty) is
+            // only known complete once a HIGHER index appears; otherwise it waits
+            // for the end-of-stream flush.
+            let ready: Vec<i64> = self.partials.iter()
+                .filter(|(i, p)| {
+                    let a = p.args.trim();
+                    (!a.is_empty() && a.starts_with('{')
+                        && serde_json::from_str::<Value>(a).is_ok())
+                        || (a.is_empty() && !p.name.is_empty() && **i < self.max_index)
+                })
+                .map(|(i, _)| *i)
+                .collect();
+            for i in ready {
+                let p = self.partials.remove(&i).unwrap();
+                self.emitted.insert(i, (p.id.clone(), p.name.clone()));
+                let arguments = if p.args.trim().is_empty() {
+                    Value::Object(Default::default())
+                } else {
+                    serde_json::from_str(&p.args).expect("checked above")
+                };
+                out.push(Event::ToolCall(Call { id: p.id, name: p.name, arguments }));
             }
         }
         out
@@ -85,7 +133,16 @@ impl StreamDecoder {
 
     fn flush_tool_calls(&mut self) -> Vec<Event> {
         let fr = self.finish_reason.clone();
-        std::mem::take(&mut self.partials)
+        // Stray fragments after a call's JSON already completed (shouldn't happen
+        // with a well-behaved server): surface loudly rather than double-emit.
+        let mut out: Vec<Event> = std::mem::take(&mut self.late)
+            .into_iter()
+            .map(|(id, name, frag)| Event::ToolCallError {
+                id, name, raw_args: frag,
+                reason: "arguments continued after JSON completed".to_string(),
+            })
+            .collect();
+        out.extend(std::mem::take(&mut self.partials)
             .into_values()
             .map(|p| {
                 if p.args.trim().is_empty() {
@@ -103,8 +160,8 @@ impl StreamDecoder {
                         Event::ToolCallError { id: p.id, name: p.name, raw_args: p.args, reason }
                     }
                 }
-            })
-            .collect()
+            }));
+        out
     }
 }
 
@@ -197,6 +254,74 @@ mod tests {
             Event::ToolCall(Call { id: "c0".into(), name: "now".into(), arguments: json!({}) }),
             Event::Done { usage: Usage::default() },
         ]);
+    }
+
+    #[test]
+    fn emits_tool_call_eagerly_when_args_json_completes() {
+        let mut d = StreamDecoder::new();
+        assert!(d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"c1","function":{"name":"mine_block","arguments":"{\"kind\""}}]}}]}))).is_empty());
+        // args complete on THIS line — call must be emitted now, before [DONE]
+        let ev = d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"function":{"arguments":": \"oak_log\"}"}}]}}]})));
+        assert_eq!(ev, vec![Event::ToolCall(Call {
+            id: "c1".into(), name: "mine_block".into(), arguments: json!({"kind":"oak_log"}),
+        })]);
+        // trailing text still streams; flush emits nothing extra
+        let ev = d.push_line(&data(json!({"choices":[{"delta":{"content":"on it"}}]})));
+        assert_eq!(ev, vec![Event::TextDelta("on it".into())]);
+        let ev = d.push_line("data: [DONE]");
+        assert_eq!(ev, vec![Event::Done { usage: Usage::default() }]);
+        assert!(d.finish().is_empty());
+    }
+
+    #[test]
+    fn two_calls_emit_at_their_own_boundaries_no_reemission() {
+        let mut d = StreamDecoder::new();
+        let ev = d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"c0","function":{"name":"mine_block","arguments":"{\"kind\":\"oak_log\"}"}}]}}]})));
+        assert_eq!(ev.len(), 1, "call 0 emits when its JSON completes, before index 1 exists");
+        let ev = d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+            {"index":1,"id":"c1","function":{"name":"craft","arguments":"{\"item\":"}}]}}]})));
+        assert!(ev.is_empty());
+        let ev = d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+            {"index":1,"function":{"arguments":"\"stick\"}"}}]}}]})));
+        assert_eq!(ev, vec![Event::ToolCall(Call {
+            id: "c1".into(), name: "craft".into(), arguments: json!({"item":"stick"}),
+        })]);
+        let ev = d.push_line("data: [DONE]");
+        assert_eq!(ev, vec![Event::Done { usage: Usage::default() }]);
+    }
+
+    #[test]
+    fn no_arg_call_flushes_when_higher_index_appears() {
+        let mut d = StreamDecoder::new();
+        assert!(d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"c0","function":{"name":"wait","arguments":""}}]}}]}))).is_empty());
+        let ev = d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+            {"index":1,"id":"c1","function":{"name":"chat","arguments":"{"}}]}}]})));
+        assert_eq!(ev, vec![Event::ToolCall(Call {
+            id: "c0".into(), name: "wait".into(), arguments: json!({}),
+        })]);
+    }
+
+    #[test]
+    fn late_fragment_after_emission_becomes_error_not_duplicate() {
+        let mut d = StreamDecoder::new();
+        let ev = d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"c0","function":{"name":"eat","arguments":"{\"item\":\"bread\"}"}}]}}]})));
+        assert_eq!(ev.len(), 1);
+        assert!(d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"function":{"arguments":"garbage"}}]}}]}))).is_empty());
+        let ev = d.push_line("data: [DONE]");
+        assert_eq!(ev.len(), 2);
+        match &ev[0] {
+            Event::ToolCallError { id, reason, .. } => {
+                assert_eq!(id, "c0");
+                assert!(reason.contains("after JSON completed"));
+            }
+            other => panic!("expected ToolCallError, got {other:?}"),
+        }
     }
 
     #[test]
