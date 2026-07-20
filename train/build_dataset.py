@@ -863,6 +863,58 @@ def render_situation_to_obs(situation: dict) -> str:
     return json.dumps(obs, sort_keys=True, separators=(",", ":"))
 
 
+# Tools that ENQUEUE under the Phase 6 body-action queue (TOOLS.md amendment
+# 2026-07-20): their serve-time result is an ack, never the outcome.
+MOVEMENT_TOOLS = frozenset({"goto", "follow_player", "hunt_player", "hunt_mob", "mine_block"})
+
+
+def _movement_label(name: str, args: dict) -> str:
+    """The human plan label — mirrors bot/src/skills.rs enqueue call sites."""
+    a = args or {}
+    if name == "goto":
+        return f"walking to ({a.get('x', 0)}, {a.get('y', 64)}, {a.get('z', 0)})"
+    if name == "follow_player":
+        return f"walking to {a.get('name', 'them')}"
+    if name == "hunt_player":
+        return f"hunting player {a.get('name', 'them')}"
+    if name == "hunt_mob":
+        return f"hunting the {a.get('kind', 'mob')}"
+    # mine_block: kind mode or exact mode
+    if a.get("kind"):
+        return f"mining {a.get('count', 1)} {a.get('kind')}"
+    return f"mining the block at ({a.get('x', 0)}, {a.get('y', 0)}, {a.get('z', 0)})"
+
+
+def _movement_ack(label: str, step: int) -> str:
+    """The exact serve-time ack wording (bot/src/skills.rs::enqueue_body)."""
+    if step == 0:
+        return (f"queued: {label} — starting now; you'll wake when the plan finishes "
+                f"or something happens. You can keep talking or end the turn.")
+    return f"queued: {label} (step {step + 1} of the plan)"
+
+
+def _bodydone_obs(obs_str: str, done: list[tuple[str, dict, str]]) -> str | None:
+    """Synthesize the follow-up observation after a queued plan completes:
+    the original obs with events replaced by `{tool} done: {result}` lines and
+    `you.pos` moved to the last goto target. Returns None when the obs JSON
+    can't be parsed (the caller falls back to a single-turn render)."""
+    try:
+        obs = json.loads(obs_str)
+        if not isinstance(obs, dict):
+            return None
+    except json.JSONDecodeError:
+        return None
+    obs["events"] = [f"{tool} done: {result}" for (tool, _args, result) in done]
+    for (tool, args, _result) in reversed(done):
+        if tool == "goto" and all(k in (args or {}) for k in ("x", "y", "z")):
+            you = obs.get("you")
+            if isinstance(you, dict):
+                you["pos"] = [float(args["x"]), float(args["y"]), float(args["z"])]
+            break
+    obs.pop("body", None)  # plan finished — body is idle in the follow-up
+    return json.dumps(obs, sort_keys=True, separators=(",", ":"))
+
+
 def build_from_scenarios(scenarios_dir: str,
                          system_prompt: str,
                          multicall: bool = True) -> tuple[list[Example], dict[str, int]]:
@@ -882,7 +934,8 @@ def build_from_scenarios(scenarios_dir: str,
     FORMAT-VERIFY: see render_situation_to_obs re: observation field set.
     """
     examples: list[Example] = []
-    drops = {"meta_chat_actions": 0}
+    drops = {"meta_chat_actions": 0, "scenario_ack_rewrites": 0,
+             "scenario_followup_turns": 0, "scenario_followup_unparseable": 0}
     if not os.path.isdir(scenarios_dir):
         return examples, drops
     # STAGED VISIBILITY GUARD: this build reads only scenarios_dir/*.json{,l} and
@@ -948,19 +1001,70 @@ def build_from_scenarios(scenarios_dir: str,
             if not pairs:
                 # every action was dropped (e.g. a lone meta chat) — nothing to train.
                 continue
-            # MULTI-CALL: ideal_actions are an upfront plan, so merging is honest by
-            # construction; the shared heuristic still guards result-derived args.
-            runs = _merge_runs(pairs, obs_str) if multicall else [[p] for p in pairs]
+
+            # PHASE 6 ASYNC CONTRACT (TOOLS.md amendment 2026-07-20): movement
+            # results in the authored scenario are OUTCOMES ("arrived"), but at
+            # serve time movement returns an ACK and the outcome arrives as a
+            # BodyDone wake event. Re-render each scenario as the contract the
+            # model actually lives:
+            #   * segment the ideal plan into TURNS — a quick action after a
+            #     movement needs that movement DONE, so it opens a new turn;
+            #   * within a turn, movement results become the exact ack strings;
+            #   * between turns, synthesize the follow-up observation carrying
+            #     `{tool} done: {authored result}` events (pos moved to the last
+            #     goto target) — teaching queue → yield → wake → continue.
+            # Falls back to the flat single-turn ack render (no follow-up obs)
+            # when the obs JSON can't be parsed.
+            segments: list[list] = [[]]
+            for pair in pairs:
+                seg = segments[-1]
+                seg_has_movement = any(p[0] in MOVEMENT_TOOLS for p in seg)
+                if seg_has_movement and pair[0] not in MOVEMENT_TOOLS:
+                    segments.append([pair])
+                else:
+                    seg.append(pair)
+
             ci = 0
-            for run in runs:
-                calls, results_msgs = [], []
-                for (name, args, result, _err) in run:
-                    call_id = _synth_id(scn_id, ci, name or "?", args)
-                    ci += 1
-                    calls.append(_tool_call(name, args, call_id))
-                    results_msgs.append(_tool_msg(result, call_id))
-                msgs.append(_assistant_msg("", calls))
-                msgs.extend(results_msgs)
+            cur_obs = obs_str
+            for si, seg in enumerate(segments):
+                # Movement results -> acks; remember the authored outcomes for
+                # the synthetic follow-up observation.
+                move_step = 0
+                rendered_seg = []
+                done: list[tuple[str, dict, str]] = []
+                for (name, args, result, err) in seg:
+                    if name in MOVEMENT_TOOLS:
+                        ack = _movement_ack(_movement_label(name, args), move_step)
+                        move_step += 1
+                        done.append((name, args, result))
+                        rendered_seg.append((name, args, ack, False))
+                        drops["scenario_ack_rewrites"] += 1
+                    else:
+                        rendered_seg.append((name, args, result, err))
+
+                runs = (_merge_runs(rendered_seg, cur_obs)
+                        if multicall else [[p] for p in rendered_seg])
+                for run in runs:
+                    calls, results_msgs = [], []
+                    for (name, args, result, _err) in run:
+                        call_id = _synth_id(scn_id, ci, name or "?", args)
+                        ci += 1
+                        calls.append(_tool_call(name, args, call_id))
+                        results_msgs.append(_tool_msg(result, call_id))
+                    msgs.append(_assistant_msg("", calls))
+                    msgs.extend(results_msgs)
+
+                # More turns follow: wake the model with the plan's outcomes.
+                if si + 1 < len(segments):
+                    follow = _bodydone_obs(obs_str, done) if done else None
+                    if follow is None:
+                        # Un-parseable obs (or no movement): can't fake a wake —
+                        # render the rest flat in this same turn.
+                        drops["scenario_followup_unparseable"] += 1
+                        continue
+                    msgs.append({"role": "user", "content": follow})
+                    cur_obs = follow
+                    drops["scenario_followup_turns"] += 1
             examples.append(Example(ex_id=scn_id, source="scenarios",
                                     messages=msgs, score=1.0))
     return examples, drops
@@ -1459,7 +1563,7 @@ def main() -> int:
     print("dropped (episodes): "
           + " ".join(f"{k}={v}" for k, v in sorted(ep_drops.items())))
     print("dropped (scenarios): "
-          f"meta_chat_actions={scn_drops['meta_chat_actions']}")
+          + " ".join(f"{k}={v}" for k, v in sorted(scn_drops.items())))
     print("dropped (knowledge_qa): "
           f"empty_qa_lines={qa_drops['empty_qa_lines']}")
     print("dropped (converted): "
