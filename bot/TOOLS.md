@@ -618,3 +618,41 @@ question resolves to *granularity*, not a new architecture.
   trace generators should treat a tool result as `result core + optional [meanwhile] tail`.
 - **Not covered**: an event can still not preempt a round already being generated or a tool
   already walking — that's Phase 6 (interruptible turns), unchanged.
+
+### Amendment 2026-07-20 — Phase 6: the body action queue (movement yields the turn)
+
+The single largest contract change since the freeze. Supersedes every reference to the
+per-turn movement budget above (`EMIL_TURN_MOVE_BUDGET_S`, `move_budget_*`,
+`"movement budget for this turn is spent"` results) — the budget is DELETED, not tuned.
+
+- **Two action classes.** Movement tools — `goto`, `follow_player`, `hunt_player`,
+  `hunt_mob`, `mine_block` — are now ASYNC: the call validates args exactly as before,
+  enqueues a body action, and returns an immediate ack
+  (`queued: walking to (120, 64, -30) — starting now; you'll wake when the plan finishes
+  or something happens…`, later steps `queued: mining 3 OakLog (step 2 of the plan)`).
+  The ack is an acceptance, never an outcome. Quick tools — `eat`, `equip`, `craft`,
+  `place_block`, `use_block`, `use_chest`, `drop_item`, `chat`, `remember`, `wait` —
+  keep awaited semantics and real in-turn results, unchanged.
+- **Completion is a wake event.** The tick pump executes the queue sequentially and posts
+  `GameEvent::BodyDone { tool, msg, is_error }` per queued action; rendered in events as
+  `goto done: arrived` / `mine_block failed: … — plan abandoned, N queued action(s)
+  dropped`. A FAILURE flushes the rest of the plan; the model re-plans against reality.
+- **Re-plan rule (fixed, dumb — content policy stays in the model).** The first enqueue
+  of a NEWER brain turn supersedes the old plan (dropped items summarized in one
+  `plan` event). Same-turn enqueues append (that IS the plan, cap 8 — enqueue #9 errors).
+  Chat-only turns never touch the queue: answering a question mid-walk leaves the body
+  working. An AWAITED action while a queued run is in flight PAUSES the walk (requeued at
+  front) and resumes after — eat-then-keep-walking works.
+- **Observation.** New `body` field whenever the body is busy:
+  `"body": {"doing": "walking to (120, 64, -30) (12s in)", "queued": ["mining 3 OakLog"]}`.
+- **Body bounds.** Per-activity timeouts remain (distance-scaled goto timeout, cap
+  `EMIL_GOTO_TIMEOUT_CAP_S`); the mine sweep's budget snapshot became a wall-clock cap
+  from the same knob (`sweep time cap reached` replaces `movement budget spent` wording).
+- **Reflex floor unchanged**, with one fix: `activity::abort` now also flushes the queue
+  and its wake fires even when the bot is idle (previously a silent no-op).
+- **SFT impact — ERA BOUNDARY.** Pre-amendment episodes teach await-semantics movement
+  (results like `arrived` on the goto call itself); post-amendment episodes pair movement
+  calls with acks and deliver outcomes as events. Do not mix: bump
+  `--episode-min-epoch` to the first post-amendment episode for the next dataset build.
+  Ack results are uninformative by definition, so the multi-call merge may merge across
+  them freely.

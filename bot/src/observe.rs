@@ -169,6 +169,29 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         "recent_chat": &*shared.recent_chat.lock(),
         "events": events,
     });
+    // Body state (Phase 6): what the queued-body plan is doing right now. The
+    // model must never have to guess whether it's mid-plan — issuing new body
+    // actions replaces what's shown here; just talking leaves it running.
+    {
+        let doing = shared.activity.lock().as_ref().and_then(|run| {
+            run.from_queue.map(|_| {
+                let label = run.queue_label.as_deref().unwrap_or("busy");
+                format!("{label} ({}s in)", run.started.elapsed().as_secs())
+            })
+        });
+        let queued: Vec<String> =
+            shared.body_queue.lock().iter().map(|b| b.label.clone()).collect();
+        if doing.is_some() || !queued.is_empty() {
+            let mut body = serde_json::Map::new();
+            if let Some(d) = doing {
+                body.insert("doing".into(), json!(d));
+            }
+            if !queued.is_empty() {
+                body.insert("queued".into(), json!(queued));
+            }
+            obs["body"] = Value::Object(body);
+        }
+    }
     // Only surface `furnace_ready` when a furnace has finished output to collect;
     // omit the key entirely otherwise (per TOOLS.md §3 — no null noise).
     if let Some(ready) = &snap.furnace_ready {

@@ -454,7 +454,10 @@ def _merge_runs(pairs: list, obs_str: str, cap: int = 4) -> list[list]:
             prior_args_text = " ".join(
                 json.dumps(p[1] or {}).lower() for p in run)
             prev_result_l = (prev_result or "").lower()
-            dependent = any(
+            # Phase 6 acks ("queued: ...") are uninformative by construction —
+            # they echo the call's own args and carry no world feedback, so they
+            # can never make the next call result-dependent.
+            dependent = not prev_result_l.startswith("queued:") and any(
                 v in prev_result_l and v not in obs_l and v not in prior_args_text
                 for v in leaf_values(args or {}))
             if (len(run) < cap and not prev_err

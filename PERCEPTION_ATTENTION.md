@@ -245,3 +245,26 @@ Two follow-ups the same day, both brain/observe-side:
   granularity, not architecture. Reaction latency is now per tool round.
   What remains for Phase 6 is strictly *preemption* — aborting an in-flight
   generation/walk — and its trigger channel (this wake path) now exists.
+
+## Addendum 2026-07-20 — Phase 6 shipped as the body action queue
+
+Phase 6 landed, but NOT as the in-flight turn-abort this doc sketched. The
+queued-tool-calls architecture (stream-dispatch + multi-call SFT rounds) made a
+simpler shape strictly better: **movement yields the turn** (the direction
+memo's framing). Movement tools enqueue body actions and return immediate acks;
+the tick pump executes the plan and posts `BodyDone` wake events; a failure
+flushes the plan; a newer turn's first enqueue supersedes the old plan; awaited
+quick actions pause-and-resume an in-flight walk. The per-turn movement budget
+is deleted. Details: TOOLS.md §7 amendment 2026-07-20.
+
+Consequences for this doc:
+- Turns are now short (the model plans, then yields), so the wake channel (§4)
+  covers almost everything turn-abort was for: mid-walk events wake a fresh
+  turn immediately while the body keeps working. Aborting an in-flight
+  *generation* (vLLM stream cancel, prefix-cache hazards) was deliberately not
+  built; revisit only if eval shows reaction latency still bounded by
+  generation length.
+- The activity.rs:81 hazard is fixed: `activity::abort` wakes unconditionally
+  (idle abort is no longer a silent no-op) and flushes the queue.
+- D4 is resolved: reflex floor + wake channel + short turns; no tiered
+  interrupt semantics needed.

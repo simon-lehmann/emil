@@ -132,7 +132,7 @@ fn parse_death(line: &str) -> Option<String> {
 
 fn start_brain(bot: Client, shared: Shared) {
     let cfg = Config::from_env();
-    shared.set_move_config(cfg.goto_timeout_cap_s, cfg.turn_move_budget_s);
+    shared.set_move_config(cfg.goto_timeout_cap_s);
     let system = prompt::system_prompt(&cfg.mc_username);
 
     let model = Box::new(FireworksModel::new(ProviderConfig {

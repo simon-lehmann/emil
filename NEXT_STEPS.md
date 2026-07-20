@@ -32,11 +32,16 @@ LoRA → merge → NVFP4 → serve flywheel is verified end-to-end on it, spike 
    (`EVAL_MINUTES=30 LLM_MODEL=nemotron-nano ./eval/run_eval.sh`). Watch tool
    calls/turn, tool-error rate, deaths, advancements — and the malformed
    tool-call rate (1/9 seen once on the untuned base; must not grow).
-4. **Movement must yield the turn.** Unchanged priority from before the pivot:
-   an invisible, un-yieldable movement budget reads to the model as random
-   tool failure — the root cause of the high eval tool-error rate. Real fix:
-   interruptible turns (`PERCEPTION_ATTENTION.md` Phase 6). Mid-turn event
-   injection (`[meanwhile]` lines) already ships as partial relief.
+4. ✅ **Movement yields the turn — the body action queue** (shipped 2026-07-20,
+   TOOLS.md Phase 6 amendment). Movement tools enqueue and return acks; the
+   tick pump executes the plan and posts `BodyDone` wake events; a failure
+   flushes the plan; new-turn enqueues supersede old plans; awaited quick
+   actions pause-and-resume a walk. Movement budget DELETED (was ~27% of eval
+   errors as rational model behavior vs an invisible gate). The `body` obs
+   field + prompt teach the contract. Turn-abort of in-flight generation was
+   deliberately NOT built — with short turns the wake channel covers it.
+   ⚠️ ERA BOUNDARY for SFT: bump `--episode-min-epoch` past the last
+   await-semantics episode before the npc-v6 build.
 5. **Queued tool calls: make stream-dispatch actually pay.** Shipped
    2026-07-20 (research basis: AsyncLM 2412.07017, Speculative Interaction
    Agents 2605.13360, PASTE 2603.18897): the decoder emits each tool call the

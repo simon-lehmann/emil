@@ -29,10 +29,6 @@ pub struct SkillCx {
     pub log: Arc<crate::episode::EpisodeLog>,
 }
 
-/// Shown to the model when a movement tool is called after the turn's walking
-/// budget is spent. Actionable: it tells the model to wrap up rather than retry.
-pub(crate) const BUDGET_SPENT: &str = "movement budget for this turn is spent — wrap up this turn (answer chat, take stock); movement is available again next wake";
-
 /// Fold the model-facing PascalCase item/block name (the `{:?}` Debug string it
 /// reads in `holding`/`inventory`/`nearby_blocks`) to the snake_case form
 /// azalea's `FromStr` expects, e.g. `OakLog` → `oak_log`. Idempotent on names
@@ -446,14 +442,26 @@ impl SkillCx {
         }
     }
 
+    /// Awaited body actions that may involve a SHORT walk (place/use/chest):
+    /// still block the turn for their real result. Long movement goes through
+    /// `enqueue_body` instead (Phase 6: movement yields the turn).
     async fn run_activity(&self, kind: Activity) -> ToolResult {
-        // Every movement activity flows through here, so the per-turn budget is
-        // enforced in one place: fail fast instead of starting another walk.
-        if self.shared.move_budget_exhausted() {
-            return ToolResult::err(BUDGET_SPENT);
-        }
         let rx = activity::install(&self.shared, kind);
         Self::await_outcome(rx).await
+    }
+
+    /// Enqueue an async body action and return the immediate ack (Phase 6).
+    /// The real outcome arrives later as a `BodyDone` wake event; the ack tells
+    /// the model the plan is accepted, not that anything happened yet.
+    fn enqueue_body(&self, kind: Activity, tool: &'static str, label: String) -> ToolResult {
+        match activity::enqueue(&self.shared, kind, tool, label.clone()) {
+            Ok(0) => ToolResult::ok(format!(
+                "queued: {label} — starting now; you'll wake when the plan finishes \
+                 or something happens. You can keep talking or end the turn."
+            )),
+            Ok(n) => ToolResult::ok(format!("queued: {label} (step {} of the plan)", n + 1)),
+            Err(e) => ToolResult::err(e),
+        }
     }
 
     /// Like `run_activity` but for non-movement body actions (eat/craft/equip):
@@ -562,14 +570,17 @@ impl Tool for HuntPlayer {
         if target.is_empty() {
             return ToolResult::err("missing player name");
         }
-        self.0
-            .run_activity(Activity::Hunt {
+        let label = format!("hunting player {target}");
+        self.0.enqueue_body(
+            Activity::Hunt {
                 target,
                 last_seen: Instant::now(),
                 last_goto: None,
                 swings: 0,
-            })
-            .await
+            },
+            "hunt_player",
+            label,
+        )
     }
 }
 
@@ -615,8 +626,9 @@ impl Tool for HuntMob {
                 "no {kind_label} in sight within {radius} blocks — move or look around"
             ));
         };
-        self.0
-            .run_activity(Activity::HuntMob {
+        let label = format!("hunting the {kind_display}");
+        self.0.enqueue_body(
+            Activity::HuntMob {
                 target: entity,
                 kind_display,
                 last_seen: Instant::now(),
@@ -626,8 +638,10 @@ impl Tool for HuntMob {
                 last_pos: None,
                 inv_before: None,
                 kill_at: None,
-            })
-            .await
+            },
+            "hunt_mob",
+            label,
+        )
     }
 }
 
@@ -660,16 +674,19 @@ impl Tool for Goto {
         // fast and only long treks get the full headroom.
         let dist = self.0.shared.snapshot.lock().pos.map(|p| p.distance_to(pos));
         let timeout_s = goto_timeout_s(dist, self.0.shared.goto_cap_s());
-        self.0
-            .run_activity(Activity::Goto {
+        let label = format!("walking to ({}, {}, {})", x as i64, y as i64, z as i64);
+        self.0.enqueue_body(
+            Activity::Goto {
                 pos,
                 radius: 2.0,
                 started_nav: false,
                 timeout_s,
                 allow_break,
                 saw_partial: false,
-            })
-            .await
+            },
+            "goto",
+            label,
+        )
     }
 }
 
@@ -694,16 +711,19 @@ impl Tool for FollowPlayer {
         let Some(pos) = target else {
             return ToolResult::err(format!("can't see any player named {name}"));
         };
-        self.0
-            .run_activity(Activity::Goto {
+        let label = format!("walking to {name}");
+        self.0.enqueue_body(
+            Activity::Goto {
                 pos,
                 radius: 2.5,
                 started_nav: false,
                 timeout_s: 30,
                 allow_break: true,
                 saw_partial: false,
-            })
-            .await
+            },
+            "follow_player",
+            label,
+        )
     }
 }
 
@@ -756,10 +776,9 @@ impl Tool for MineBlock {
         let has_kind = input["kind"].as_str().is_some_and(|s| !s.is_empty());
         let has_count = input.get("count").is_some();
 
-        // Fetched once and threaded into whichever mode we install — exactly as
-        // before. Nothing below touches budget/activity/tick state; it is pure
-        // arg parsing that runs before any Activity is installed.
-        let budget_ms = self.0.shared.move_budget_remaining();
+        // Sweep wall-clock cap from the goto ceiling — the body's own bound now
+        // that the per-turn movement budget is gone (Phase 6).
+        let cap_ms = self.0.shared.goto_cap_s().saturating_mul(1000);
         let mut repair_note: Option<String> = None;
         // Mode inference — a strict superset of the old two-branch guard. An
         // explicit `count` is a request for a QUANTITY of a kind, which only kind
@@ -769,12 +788,14 @@ impl Tool for MineBlock {
         // Otherwise full coordinates are the most specific signal and mine the one
         // named block; a kind alone mines by kind with count defaulting to 1. The
         // old both/neither error only survives as the clearer true-neither message.
+        let label;
         let kind_activity = if has_xyz && !(has_kind && has_count) {
             let (x, y, z) = (
                 input["x"].as_i64().unwrap_or(0) as i32,
                 input["y"].as_i64().unwrap_or(0) as i32,
                 input["z"].as_i64().unwrap_or(0) as i32,
             );
+            label = format!("mining the block at ({x}, {y}, {z})");
             Activity::Mine {
                 kind_display: String::new(),
                 exact: true,
@@ -787,7 +808,7 @@ impl Tool for MineBlock {
                 phase: MinePhase::Reach,
                 started_nav: false,
                 phase_start: Instant::now(),
-                budget_ms,
+                cap_ms,
             }
         } else if let Some(kind_str) = input["kind"].as_str().filter(|s| !s.is_empty()) {
             let (hit, note) = self.0.resolve_logged::<BlockKind>("mine_block", kind_str);
@@ -807,6 +828,7 @@ impl Tool for MineBlock {
             repair_note = note;
             let count = (input["count"].as_i64().unwrap_or(1).clamp(1, 16)) as usize;
             let radius = input["radius"].as_i64().unwrap_or(16).clamp(1, 32) as i32;
+            label = format!("mining {count} {k:?}");
             Activity::Mine {
                 // Canonical PascalCase: activity.rs re-resolves this via
                 // `fold_name` + `from_str`, so it must round-trip to `k`.
@@ -821,14 +843,14 @@ impl Tool for MineBlock {
                 phase: MinePhase::Plan,
                 started_nav: false,
                 phase_start: Instant::now(),
-                budget_ms,
+                cap_ms,
             }
         } else {
             return ToolResult::err(
                 "say which block: give x,y,z coordinates, or a kind like OakLog (I'll mine 1 by default; add count for more)",
             );
         };
-        with_note(self.0.run_activity(kind_activity).await, repair_note)
+        with_note(self.0.enqueue_body(kind_activity, "mine_block", label), repair_note)
     }
 }
 

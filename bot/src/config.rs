@@ -26,7 +26,6 @@ pub struct Config {
     pub goto_timeout_cap_s: u64,
     /// Per-turn movement-time budget, in seconds — total wall-clock a single
     /// brain turn may spend pathfinding before movement tools fail fast.
-    pub turn_move_budget_s: u64,
     /// Per-turn tool-round cap — after this many model rounds the turn ends
     /// gracefully (pending chat still goes out). Bounds turn latency, since a
     /// tool round costs ~20s of inference on the 9B.
@@ -84,7 +83,6 @@ impl Config {
                 if live { "../data/sessions" } else { "../data/sandbox/sessions" },
             ),
             goto_timeout_cap_s: env_or("EMIL_GOTO_TIMEOUT_CAP_S", "120").parse().unwrap_or(120),
-            turn_move_budget_s: env_or("EMIL_TURN_MOVE_BUDGET_S", "90").parse().unwrap_or(90),
             turn_round_cap: env_or("EMIL_TURN_ROUND_CAP", "6").parse().unwrap_or(6),
             knowledge_dir: env_or("EMIL_KNOWLEDGE_DIR", "../data/datasets/knowledge"),
             diary_dir: env_or(

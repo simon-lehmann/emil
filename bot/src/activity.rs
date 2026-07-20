@@ -20,7 +20,7 @@ use azalea::{BlockPos, Client, EntityRef, Vec3};
 use std::ops::RangeInclusive;
 use std::str::FromStr;
 
-use crate::skills::{fold_name, recipe_for, Recipe, BUDGET_SPENT, FUEL_PRIORITY};
+use crate::skills::{fold_name, recipe_for, Recipe, FUEL_PRIORITY};
 use crate::types::{
     Activity, ActivityRun, AnimalSnap, BlockSnap, ChestPhase, CraftPhase, EatPhase, EntityScan,
     EquipPhase, GameEvent, ItemSnap, MinePhase, MonsterSnap, PlacePhase, PlayerIntent, PlayerSnap,
@@ -179,7 +179,21 @@ pub fn tick(bot: &Client, shared: &Shared) {
 
     // Step the current activity, if any. Take it out of the slot while
     // stepping so a finishing activity can't be observed half-done.
+    // No current activity: pop the next queued body action (Phase 6) so a
+    // multi-action plan advances tick-to-tick without the brain in the loop.
     let mut slot = shared.activity.lock();
+    if slot.is_none() {
+        if let Some(next) = shared.body_queue.lock().pop_front() {
+            *slot = Some(ActivityRun {
+                kind: next.kind,
+                started: std::time::Instant::now(),
+                done: None,
+                is_movement: true,
+                from_queue: Some((next.tool, next.turn_seq)),
+                queue_label: Some(next.label),
+            });
+        }
+    }
     let Some(mut run) = slot.take() else { return };
 
     // Stale-mining guard. azalea's Mining is a persistent, force=true action that
@@ -204,16 +218,29 @@ pub fn tick(bot: &Client, shared: &Shared) {
 
     match outcome {
         Some((msg, is_error)) => {
-            // Charge the turn's movement budget with the time this activity ran —
-            // but only for movement activities; pure body actions (eat/craft/equip)
-            // are ungated and uncharged.
-            if run.is_movement {
-                shared.charge_move_budget(run.started.elapsed());
-            }
-            if let Some(done) = run.done.take() {
+            if let Some((tool, _seq)) = run.from_queue {
+                // Queued (async) body action: report through the wake channel.
+                // A FAILURE flushes the rest of the plan — its remaining steps
+                // were premised on this one succeeding; the model re-plans
+                // against reality on the wake this event fires.
+                let mut msg = msg;
+                if is_error {
+                    let dropped = {
+                        let mut q = shared.body_queue.lock();
+                        let n = q.len();
+                        q.clear();
+                        n
+                    };
+                    if dropped > 0 {
+                        msg.push_str(&format!(
+                            " — plan abandoned, {dropped} queued action(s) dropped"));
+                    }
+                }
+                shared.send(GameEvent::BodyDone { tool, msg, is_error });
+            } else if let Some(done) = run.done.take() {
                 let _ = done.send((msg, is_error));
             }
-            // run is dropped; slot stays empty
+            // run is dropped; slot stays empty (next queued item pops next tick)
         }
         None => *slot = Some(run),
     }
@@ -408,7 +435,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             phase,
             started_nav,
             phase_start,
-            budget_ms,
+            cap_ms,
         } => {
             // Baseline the inventory once, so the "got N" diff reflects only what
             // this run's drops added (vanilla auto-collects within ~1 block).
@@ -417,16 +444,20 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             }
             let got = || inv_total(snap) - got_before.unwrap_or(0);
 
-            // Mid-sweep movement-budget stop: charging happens once on completion,
-            // so compare elapsed against the budget snapshotted at install.
-            if run.started.elapsed().as_millis() as u64 >= *budget_ms {
+            // Sweep wall-clock cap (the body's own bound; the per-turn movement
+            // budget is gone — Phase 6). A capped sweep reports partial progress
+            // and the model re-plans on the wake.
+            if run.started.elapsed().as_millis() as u64 >= *cap_ms {
                 bot.stop_pathfinding();
                 if *mined == 0 {
-                    return Some((BUDGET_SPENT.to_string(), true));
+                    return Some((
+                        "mine sweep hit its time cap before reaching any target".to_string(),
+                        true,
+                    ));
                 }
                 return Some((
                     format!(
-                        "mined {mined} of {wanted} {kind_display} — movement budget spent (got {})",
+                        "mined {mined} of {wanted} {kind_display} — sweep time cap reached (got {})",
                         got()
                     ),
                     false,
@@ -2499,8 +2530,10 @@ pub fn install(shared: &Shared, kind: Activity) -> tokio::sync::oneshot::Receive
     install_with(shared, kind, true)
 }
 
-/// Install a non-movement body action (eat/craft/equip): skips the movement
-/// budget gate and is never charged against it. The tool-round cap is its governor.
+/// Install a non-movement body action (eat/craft/equip). The tool-round cap is
+/// its governor. If a QUEUED movement run is in flight, it is put back at the
+/// queue FRONT instead of being killed — the walk resumes after the quick body
+/// action (its timeout clock restarts on resume; acceptable for a paused walk).
 pub fn install_action(
     shared: &Shared,
     kind: Activity,
@@ -2516,15 +2549,74 @@ fn install_with(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut slot = shared.activity.lock();
     if let Some(mut old) = slot.take() {
-        if old.is_movement {
-            shared.charge_move_budget(old.started.elapsed());
-        }
-        if let Some(done) = old.done.take() {
+        if let Some((tool, seq)) = old.from_queue {
+            // Pause, don't kill: an awaited action interleaving with the plan
+            // (model queued a walk, then called eat) resumes the walk after.
+            let label = old.queue_label.take().unwrap_or_else(|| format!("resume {tool}"));
+            shared.body_queue.lock().push_front(crate::types::QueuedBody {
+                kind: old.kind,
+                tool,
+                label,
+                turn_seq: seq,
+            });
+        } else if let Some(done) = old.done.take() {
             let _ = done.send(("replaced by a new action".to_string(), true));
         }
     }
-    *slot = Some(ActivityRun { kind, started: Instant::now(), done: Some(tx), is_movement });
+    *slot = Some(ActivityRun {
+        kind,
+        started: Instant::now(),
+        done: Some(tx),
+        is_movement,
+        from_queue: None,
+        queue_label: None,
+    });
     rx
+}
+
+/// Cap on queued body actions per plan — enqueue past this returns an error
+/// result to the model instead of silently growing an unbounded plan.
+pub const QUEUE_CAP: usize = 8;
+
+/// Enqueue an async body action (Phase 6). Returns the queue position (0 =
+/// starts next tick) or an error string when the plan is full.
+///
+/// RE-PLAN RULE: the first enqueue of a NEWER brain turn supersedes the old
+/// plan — remaining queue items are dropped and an in-flight queued run is
+/// replaced (one summary `BodyDone` so the model's episode shows the handoff;
+/// no ECS calls here — the tick pump's stale-mining guard and the next
+/// activity's nav override clean up the body, same as install_with always has).
+pub fn enqueue(
+    shared: &Shared,
+    kind: Activity,
+    tool: &'static str,
+    label: String,
+) -> Result<usize, &'static str> {
+    let seq = shared.current_turn_seq();
+    let mut slot = shared.activity.lock();
+    let mut q = shared.body_queue.lock();
+
+    let stale_head = q.front().is_some_and(|b| b.turn_seq < seq);
+    let stale_run = matches!(&*slot, Some(r) if r.from_queue.is_some_and(|(_, s)| s < seq));
+    if stale_head || stale_run {
+        let mut dropped = q.len();
+        q.clear();
+        if stale_run {
+            slot.take();
+            dropped += 1;
+        }
+        shared.send(GameEvent::BodyDone {
+            tool: "plan",
+            msg: format!("previous plan replaced ({dropped} action(s) superseded)"),
+            is_error: false,
+        });
+    }
+
+    if q.len() >= QUEUE_CAP {
+        return Err("plan is full — at most 8 queued actions; wait for some to finish");
+    }
+    q.push_back(crate::types::QueuedBody { kind, tool, label, turn_seq: seq });
+    Ok(q.len() - 1)
 }
 
 /// Cancel any in-flight block-mining action. Mirrors how `Client::start_mining`
@@ -2538,13 +2630,16 @@ fn stop_mining(bot: &Client) {
     }
 }
 
-/// Used by reflexes: abort the current activity with a reason.
+/// Used by reflexes: abort the current activity AND the queued plan.
 pub fn abort(shared: &Shared, bot: &Client, reason: &str) {
+    let dropped = {
+        let mut q = shared.body_queue.lock();
+        let n = q.len();
+        q.clear();
+        n
+    };
     let mut slot = shared.activity.lock();
     if let Some(mut old) = slot.take() {
-        if old.is_movement {
-            shared.charge_move_budget(old.started.elapsed());
-        }
         bot.stop_pathfinding();
         // If we're preempting a Mine mid-dig, cancel the in-flight mining too —
         // otherwise the abandoned block keeps breaking server-side after this
@@ -2554,8 +2649,15 @@ pub fn abort(shared: &Shared, bot: &Client, reason: &str) {
         if let Some(done) = old.done.take() {
             let _ = done.send((reason.to_string(), true));
         }
-        shared.send(GameEvent::Reflex { name: "activity_aborted", detail: reason.to_string() });
     }
+    // Wake UNCONDITIONALLY — the old inside-the-if-let placement made an
+    // idle-bot abort a silent no-op (PERCEPTION_ATTENTION.md:81 hazard).
+    let detail = if dropped > 0 {
+        format!("{reason} ({dropped} queued action(s) dropped)")
+    } else {
+        reason.to_string()
+    };
+    shared.send(GameEvent::Reflex { name: "activity_aborted", detail });
 }
 
 #[cfg(test)]

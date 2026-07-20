@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use azalea::ecs::entity::Entity;
 use azalea::registry::builtin::{BlockKind, EntityKind, ItemKind};
@@ -30,6 +30,10 @@ pub enum GameEvent {
     /// vision: an attended object's sudden offset captures attention. It wakes
     /// the model; it never acts on its own (reflexes stay survival-only).
     LostSight { what: String, dir: String, dist: u32 },
+    /// A QUEUED body action finished (Phase 6: movement yields the turn).
+    /// Movement tools return an immediate ack; the real outcome arrives as this
+    /// wake event once the tick thread finishes (or fails) the queued action.
+    BodyDone { tool: &'static str, msg: String, is_error: bool },
 }
 
 /// Shared between the azalea event handler (sync-ish, per-tick) and the brain
@@ -68,6 +72,17 @@ pub struct Shared {
     pub snapshot: Arc<Mutex<Snapshot>>,
     /// The currently executing tick-driven activity, if any.
     pub activity: Arc<Mutex<Option<ActivityRun>>>,
+    /// Queued body actions (Phase 6). Movement tools enqueue here and return an
+    /// immediate ack; the tick pump pops the next item when the current activity
+    /// finishes and posts `GameEvent::BodyDone` per completion. A failure
+    /// flushes the remainder (the model re-plans against reality).
+    pub body_queue: Arc<Mutex<VecDeque<QueuedBody>>>,
+    /// Monotonic brain-turn counter (bumped at each turn start). Queue items
+    /// carry the seq they were enqueued under: the first enqueue of a NEWER
+    /// turn flushes older items — each turn's plan supersedes the last, while
+    /// same-turn enqueues append (that IS the plan). Chat-only turns never
+    /// touch the queue.
+    pub turn_seq: Arc<AtomicU64>,
     /// Prevents overlapping tick bodies (handlers are spawned per event).
     pub tick_gate: Arc<Mutex<()>>,
     /// True while we were dead on the previous tick — edge-detects the
@@ -85,12 +100,6 @@ pub struct Shared {
     /// Distance-scaled `goto` timeout ceiling, in seconds (EMIL_GOTO_TIMEOUT_CAP_S).
     /// Set once at startup; 0 until then.
     pub goto_cap_s: Arc<AtomicU64>,
-    /// Per-turn movement-time budget, in milliseconds: total (reset target) and
-    /// remaining. Charged on the tick thread as movement activities run, reset
-    /// by the brain at the top of each turn. Caps how long one turn can spend
-    /// walking so chat replies don't lag behind minutes of pathfinding.
-    pub move_budget_total_ms: Arc<AtomicU64>,
-    pub move_budget_remaining_ms: Arc<AtomicU64>,
     /// Throttle for the `nearby_blocks` world sweep — a block scan is far more
     /// expensive than the entity/inventory reads `build_snapshot` otherwise
     /// does, so it runs at most a few times a second and the last result is
@@ -315,12 +324,32 @@ pub struct SalienceLedger {
 pub struct ActivityRun {
     pub kind: Activity,
     pub started: Instant,
+    /// Present for AWAITED body actions (eat/craft/equip …): the skill blocks on
+    /// this oneshot. Queued (async) movement runs carry `from_queue` instead and
+    /// report through `GameEvent::BodyDone`.
     pub done: Option<oneshot::Sender<(String, bool)>>,
-    /// True for activities that pathfind (charged against and gated by the
-    /// per-turn movement budget). False for pure body actions (eat/craft/equip)
-    /// installed via `install_action` — they skip the budget gate and aren't
-    /// charged, since their global governor is the per-turn tool-round cap.
+    /// True for activities that pathfind. (The per-turn movement budget is gone
+    /// — Phase 6; movement yields the turn instead of being budget-gated.)
     pub is_movement: bool,
+    /// Set when this run was popped from `body_queue` (tool name + the brain
+    /// turn_seq it was enqueued under): on completion the pump posts
+    /// `BodyDone { tool, .. }` instead of resolving a oneshot; the seq drives
+    /// the re-plan rule for in-flight runs.
+    pub from_queue: Option<(&'static str, u64)>,
+    /// Human label carried from the queue ("walking to (120, 64, -30)") for the
+    /// observation's `body.doing` line. None for awaited actions.
+    pub queue_label: Option<String>,
+}
+
+/// A body action waiting its turn on the tick thread (Phase 6 queue).
+pub struct QueuedBody {
+    pub kind: Activity,
+    /// Tool name for the eventual `BodyDone` event ("goto", "mine_block", …).
+    pub tool: &'static str,
+    /// Short human label for the observation's `queued` list ("mine 3 OakLog").
+    pub label: String,
+    /// Brain-turn sequence this was enqueued under (re-plan rule).
+    pub turn_seq: u64,
 }
 
 /// Sub-state for the `Mine` activity's per-block walk→dig loop.
@@ -511,9 +540,10 @@ pub enum Activity {
         started_nav: bool,
         /// When the current phase began (per-target reach/dig timeout).
         phase_start: Instant,
-        /// Remaining movement budget (ms) snapshotted at install, so the run can
-        /// stop mid-sweep with a partial-ok when it has walked past the budget.
-        budget_ms: u64,
+        /// Sweep wall-clock cap (ms), derived from goto_cap_s at install — the
+        /// body's own bound now that the per-turn movement budget is gone; a
+        /// capped sweep stops with a partial-ok and the model re-plans.
+        cap_ms: u64,
     },
     /// Eat a food item from the hotbar (named, or best-nutrition auto-pick),
     /// holding through the vanilla eat animation, then report the new hunger.
@@ -665,42 +695,26 @@ impl Shared {
         *self.death_cause.lock() = Some(cause);
     }
 
-    /// Wire the movement knobs from config and prime the per-turn budget.
-    pub fn set_move_config(&self, goto_cap_s: u64, turn_budget_s: u64) {
+    /// Wire the movement knobs from config. (The per-turn movement budget is
+    /// gone — Phase 6: movement yields the turn instead of being budget-gated;
+    /// per-activity timeouts derived from `goto_cap_s` are the body's bound.)
+    pub fn set_move_config(&self, goto_cap_s: u64) {
         self.goto_cap_s.store(goto_cap_s, Ordering::Relaxed);
-        let ms = turn_budget_s.saturating_mul(1000);
-        self.move_budget_total_ms.store(ms, Ordering::Relaxed);
-        self.move_budget_remaining_ms.store(ms, Ordering::Relaxed);
     }
 
     pub fn goto_cap_s(&self) -> u64 {
         self.goto_cap_s.load(Ordering::Relaxed)
     }
 
-    /// Refill the movement budget at the start of a brain turn.
-    pub fn reset_move_budget(&self) {
-        let total = self.move_budget_total_ms.load(Ordering::Relaxed);
-        self.move_budget_remaining_ms.store(total, Ordering::Relaxed);
+    /// Bump the brain-turn sequence at each turn start; queue items are tagged
+    /// with the seq current at enqueue time (re-plan rule: a newer turn's first
+    /// enqueue flushes older items).
+    pub fn bump_turn_seq(&self) -> u64 {
+        self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Deduct time a movement activity consumed (saturating at zero).
-    pub fn charge_move_budget(&self, elapsed: Duration) {
-        let ms = elapsed.as_millis() as u64;
-        let _ = self.move_budget_remaining_ms.try_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |v| Some(v.saturating_sub(ms)),
-        );
-    }
-
-    pub fn move_budget_exhausted(&self) -> bool {
-        self.move_budget_remaining_ms.load(Ordering::Relaxed) == 0
-    }
-
-    /// Remaining movement budget in milliseconds — snapshotted into a mine sweep
-    /// so it can stop mid-run once it has walked past the turn's allowance.
-    pub fn move_budget_remaining(&self) -> u64 {
-        self.move_budget_remaining_ms.load(Ordering::Relaxed)
+    pub fn current_turn_seq(&self) -> u64 {
+        self.turn_seq.load(Ordering::Relaxed)
     }
 
     /// Record a death and return whether `victim` is among the deaths we just
@@ -733,23 +747,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn move_budget_charges_and_resets() {
+    fn turn_seq_bumps_monotonically() {
         let s = Shared::default();
-        s.set_move_config(120, 90);
-        assert!(!s.move_budget_exhausted());
-        assert_eq!(s.move_budget_remaining_ms.load(Ordering::Relaxed), 90_000);
-
-        s.charge_move_budget(Duration::from_secs(30));
-        assert_eq!(s.move_budget_remaining_ms.load(Ordering::Relaxed), 60_000);
-        assert!(!s.move_budget_exhausted());
-
-        // Overspend saturates at zero and marks the budget exhausted.
-        s.charge_move_budget(Duration::from_secs(90));
-        assert_eq!(s.move_budget_remaining_ms.load(Ordering::Relaxed), 0);
-        assert!(s.move_budget_exhausted());
-
-        s.reset_move_budget();
-        assert_eq!(s.move_budget_remaining_ms.load(Ordering::Relaxed), 90_000);
-        assert!(!s.move_budget_exhausted());
+        assert_eq!(s.current_turn_seq(), 0);
+        assert_eq!(s.bump_turn_seq(), 1);
+        assert_eq!(s.bump_turn_seq(), 2);
+        assert_eq!(s.current_turn_seq(), 2);
     }
 }

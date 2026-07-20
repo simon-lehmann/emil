@@ -73,11 +73,11 @@ impl Brain {
             let raw = self.shared.drain_events();
             log_life_events(&self.log, &raw);
             self.shared.event_pending.store(false, std::sync::atomic::Ordering::Relaxed);
-            // A new turn starts with a clean interrupt flag and a full movement
-            // budget — walking time is metered per turn so chat replies don't
-            // wait behind minutes of pathfinding.
+            // A new turn starts with a clean interrupt flag and a fresh turn
+            // sequence — body actions enqueued this turn carry the new seq, so
+            // the first enqueue supersedes any older plan (Phase 6 re-plan rule).
             self.shared.interrupt.store(false, std::sync::atomic::Ordering::Relaxed);
-            self.shared.reset_move_budget();
+            self.shared.bump_turn_seq();
 
             // Coalesce/rank/cap the drained burst into a compact, importance-ordered
             // event list — repeated damage/reflex lines are the dominant token cost,
@@ -156,6 +156,13 @@ fn describe(ev: &GameEvent) -> String {
         GameEvent::LostSight { what, dir, dist } => {
             format!("lost sight of {what} — slipped behind cover {dir}{dist}")
         }
+        GameEvent::BodyDone { tool, msg, is_error } => {
+            if *is_error {
+                format!("{tool} failed: {msg}")
+            } else {
+                format!("{tool} done: {msg}")
+            }
+        }
     }
 }
 
@@ -220,6 +227,13 @@ fn summarize_events(raw: &[GameEvent], me: &str) -> Vec<String> {
                 } else {
                     Rank::Ambient
                 };
+                rows.push((rank, describe(ev)));
+            }
+            // Plan progress (Phase 6): completion of a queued body action. A
+            // failure ranks with directed chat — the plan is dead and the model
+            // must re-decide; successes are informative but not urgent.
+            GameEvent::BodyDone { is_error, .. } => {
+                let rank = if *is_error { Rank::DirectedChat } else { Rank::World };
                 rows.push((rank, describe(ev)));
             }
         }
