@@ -21,14 +21,24 @@ pub fn now_ts() -> u64 {
 }
 
 impl EpisodeLog {
-    pub fn create(dir: &str, npc: &str, model: &str, system_prompt: &str) -> std::io::Result<Self> {
+    pub fn create(
+        dir: &str,
+        npc: &str,
+        model: &str,
+        system_prompt: &str,
+        sandboxed: bool,
+        mc_port: u16,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = PathBuf::from(dir).join(format!("ep-{}-{}.jsonl", now_ts(), npc));
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let log = Self { file: Mutex::new(file), path };
+        // sandboxed episodes (eval/smoke/training runs) must never train:
+        // their facts belong to throwaway worlds. build_dataset.py drops them.
         log.line(json!({
             "kind": "session", "ts": now_ts(),
             "npc": npc, "model": model, "system_prompt": system_prompt,
+            "sandboxed": sandboxed, "mc_port": mc_port,
         }));
         Ok(log)
     }
@@ -56,6 +66,19 @@ impl EpisodeLog {
             "kind": "result", "ts": now_ts(),
             "name": name, "content": content, "is_error": is_error,
         }));
+    }
+
+    /// A memory recall that fed snippets into the current turn's context.
+    /// Recorded so build_dataset can tell which turns were influenced by
+    /// per-world memory (diary) — those turns are excluded from SFT: the
+    /// retrieval block is not part of the rebuilt example, so training on
+    /// them would teach the model to state world facts ungrounded in obs.
+    pub fn recall(&self, snippets: &[(String, String)]) {
+        let snips: Vec<Value> = snippets
+            .iter()
+            .map(|(source, text)| json!({"source": source, "text": text}))
+            .collect();
+        self.line(json!({"kind": "recall", "ts": now_ts(), "snippets": snips}));
     }
 
     /// The model's reasoning text for one completion round (vLLM's separated

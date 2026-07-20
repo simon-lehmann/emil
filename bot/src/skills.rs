@@ -13,7 +13,10 @@ use lc_core::{MemoryWriter, NewMemory, Tool, ToolCx, ToolResult, ToolSpec};
 use serde_json::{Value, json};
 
 use crate::activity;
-use crate::types::{Activity, CraftPhase, EatPhase, EquipPhase, MinePhase, PlacePhase, Shared, Station};
+use crate::types::{
+    Activity, ChestPhase, CraftPhase, EatPhase, EquipPhase, MinePhase, PlacePhase, Shared, Station,
+    UsePhase,
+};
 
 /// Everything a skill needs to act on the world. Instant skills (chat, wait)
 /// run inline; anything that touches the world installs a tick-driven Activity
@@ -424,6 +427,9 @@ pub fn all(cx: &SkillCx, writer: Arc<dyn MemoryWriter>) -> Vec<Box<dyn Tool>> {
         Box::new(Craft(cx.clone())),
         Box::new(Equip(cx.clone())),
         Box::new(PlaceBlock(cx.clone())),
+        Box::new(UseBlock(cx.clone())),
+        Box::new(UseChest(cx.clone())),
+        Box::new(DropItem(cx.clone())),
         Box::new(Remember(writer)),
     ]
 }
@@ -521,7 +527,7 @@ impl Tool for HuntMob {
                 .map(|k| format!("{k:?}"))
                 .unwrap_or_else(|_| kind.to_string());
             return ToolResult::err(format!(
-                "no {kind_label} within {radius} blocks — widen radius or move closer"
+                "no {kind_label} in sight within {radius} blocks — move or look around"
             ));
         };
         self.0
@@ -532,6 +538,7 @@ impl Tool for HuntMob {
                 last_goto: None,
                 swings: 0,
                 last_dist: f64::MAX,
+                last_pos: None,
                 inv_before: None,
                 kill_at: None,
             })
@@ -925,6 +932,142 @@ impl Tool for PlaceBlock {
             );
         };
         self.0.run_activity(activity).await
+    }
+}
+
+struct UseBlock(SkillCx);
+
+#[async_trait]
+impl Tool for UseBlock {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "use_block",
+            "Right-click a block you can see: open/close doors and gates, flip levers, press buttons, sleep in a bed. Walks into reach first. For chests use use_chest.",
+            json!({"type":"object","properties":{
+                "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}
+            },"required":["x","y","z"]}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        let (Some(x), Some(y), Some(z)) =
+            (input["x"].as_i64(), input["y"].as_i64(), input["z"].as_i64())
+        else {
+            return ToolResult::err("give the x/y/z of the block to use");
+        };
+        self.0
+            .run_activity(Activity::UseBlock {
+                pos: BlockPos::new(x as i32, y as i32, z as i32),
+                display: String::new(),
+                phase: UsePhase::Reach,
+                started_nav: false,
+                phase_start: Instant::now(),
+            })
+            .await
+    }
+}
+
+/// Parse a use_chest transfer list (`[{item, count?}]`) into folded
+/// `(kind, count)` pairs, validating every item name up front.
+fn parse_transfer(v: &Value, side: &str) -> Result<Vec<(String, u32)>, String> {
+    let Some(arr) = v.as_array() else { return Ok(vec![]) };
+    let mut out = Vec::new();
+    for e in arr {
+        let name = e["item"].as_str().unwrap_or_default();
+        if name.is_empty() {
+            return Err(format!("each {side} entry needs an item name"));
+        }
+        let folded = fold_name(name);
+        if ItemKind::from_str(&folded).is_err() {
+            return Err(format!("unknown item '{name}' in {side}"));
+        }
+        let count = e["count"].as_i64().unwrap_or(i64::MAX).clamp(1, 2304) as u32;
+        out.push((folded, count));
+    }
+    Ok(out)
+}
+
+struct UseChest(SkillCx);
+
+#[async_trait]
+impl Tool for UseChest {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "use_chest",
+            "Open a chest (or barrel) you can see and move whole stacks: put stores items in, take pulls items out; either may be empty (just looking reports the contents). Reports what moved and what the chest holds.",
+            json!({"type":"object","properties":{
+                "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
+                "put":{"type":"array","items":{"type":"object","properties":{
+                    "item":{"type":"string"},"count":{"type":"integer","minimum":1}},"required":["item"]}},
+                "take":{"type":"array","items":{"type":"object","properties":{
+                    "item":{"type":"string"},"count":{"type":"integer","minimum":1}},"required":["item"]}}
+            },"required":["x","y","z"]}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        let (Some(x), Some(y), Some(z)) =
+            (input["x"].as_i64(), input["y"].as_i64(), input["z"].as_i64())
+        else {
+            return ToolResult::err("give the x/y/z of the chest");
+        };
+        let put = match parse_transfer(&input["put"], "put") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e),
+        };
+        let take = match parse_transfer(&input["take"], "take") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e),
+        };
+        self.0
+            .run_activity(Activity::Chest {
+                pos: BlockPos::new(x as i32, y as i32, z as i32),
+                put,
+                take,
+                phase: ChestPhase::Reach,
+                started_nav: false,
+                opened: false,
+                phase_start: Instant::now(),
+                inv_before: None,
+            })
+            .await
+    }
+}
+
+struct DropItem(SkillCx);
+
+#[async_trait]
+impl Tool for DropItem {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "drop_item",
+            "Toss items from your inventory onto the ground in front of you — to give them to a player, or to make room.",
+            json!({"type":"object","properties":{
+                "item":{"type":"string"},
+                "count":{"type":"integer","minimum":1,"description":"default: the whole stack"}
+            },"required":["item"]}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        let item = input["item"].as_str().unwrap_or_default();
+        if item.is_empty() {
+            return ToolResult::err("name an item to drop");
+        }
+        let folded = fold_name(item);
+        if ItemKind::from_str(&folded).is_err() {
+            return ToolResult::err(format!("unknown item '{item}'"));
+        }
+        let wanted = input["count"].as_i64().unwrap_or(64).clamp(1, 2304) as u32;
+        self.0
+            .run_action(Activity::DropItem {
+                want: folded,
+                display: item.to_string(),
+                wanted,
+                dropped: 0,
+                done_at: None,
+            })
+            .await
     }
 }
 

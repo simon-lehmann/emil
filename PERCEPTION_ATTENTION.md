@@ -208,3 +208,40 @@ Salience = recency + importance + relevance, with importance model-assigned/trai
 - Teaching the model to set focus usefully is real, unbudgeted model work. Until trained, a NEUTRAL default (not a goal-loaded 'sensible' one) carries the load, which is honest but may under-focus the prompt and delay the payoff of Option B. This is aligned with 'capabilities from optimizing the model' but is not free.
 - Deadlock / torn-read hazards from the new machinery. Any brain-side tool that touches the ECS or holds a `Shared` lock across an `.await` deadlocks the tick thread; salience scores stored outside the `Snapshot` reintroduce a torn read against the whole-struct swap; a Phase-6 turn-abort orphans a still-stepping activity. Mitigation: the hard brain-side-tool rule + a no-MutexGuard-across-await lint, scores embedded in the `Snapshot`, and abort-on-tick-thread-first for turn cancellation.
 - Scope creep from the completeness gaps. Sound, homeostatic drives, social salience, spatial landmark memory, player intent/dynamics, and multi-goal focus are all genuine and additive, but folding them in at once risks never shipping the first slice. Mitigation: Phase 0/1/2 each deliver standalone value (bounded events, wider capture, ranked observation) before any of the richer modalities are required; the rest are sequenced behind them.
+
+---
+
+### Addendum 2026-07-19 — line-of-sight landed ahead of schedule
+
+Honest perception (LOS occlusion) was pulled forward and implemented, sitting
+between Phase 1 (capture) and Phase 2 (salience): `bot/src/visibility.rs`
+(Amanatides–Woo voxel raycast from the eye; full-cube occluders minus a
+see-through family list; unloaded chunks occlude; omnidirectional — no FOV
+cone) now gates the entire `Snapshot` (players, monsters, animals, items),
+the `nearby_blocks` sweep, and every block-targeting tool (mine kind+exact,
+find_station, use_block/use_chest). Capture-wide → LOS gate → salience rank →
+surface narrow. Sound (Phase 5) is now the *only* channel for off-screen
+danger, exactly as §D5 framed it — the LOS gate raises its priority, since
+reflexes no longer see the through-wall creeper. Details: `bot/TOOLS.md`
+amendment 2026-07-19.
+
+### Addendum 2026-07-19 (2) — wake channel opened, injection landed
+
+Two follow-ups the same day, both brain/observe-side:
+
+- **`LostSight` events** (early Phase-4 slice): a hostile mob or player that
+  leaves the snapshot *behind cover* (ray to its last position blocked) emits
+  an orienting cue — `lost sight of Creeper — slipped behind cover NE7`,
+  ranked above ambient chat, below directed speech and the survival cluster,
+  10s per-target cooldown. Visible-and-absent means it left/died — no cue.
+  The same visible-vs-blocked rule fixed `hunt_mob`'s melee-range kill
+  inference (a mob sidestepping a pillar is no longer reported killed).
+- **Mid-turn event injection**: `Shared.event_buf` + `drain_events()` (the
+  brain channel is now a pure waker) and `Agent::set_midturn_injector` in the
+  vendored lc-agent. Events drained between tool rounds render through the
+  same `summarize_events` path and are appended to the round's last tool
+  result as `[meanwhile]` lines — each event seen exactly once (mid-turn OR
+  next observation). This is the resolution of "is turn-based the only way?":
+  granularity, not architecture. Reaction latency is now per tool round.
+  What remains for Phase 6 is strictly *preemption* — aborting an in-flight
+  generation/walk — and its trigger channel (this wake path) now exists.

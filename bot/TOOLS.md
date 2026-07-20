@@ -8,9 +8,11 @@ keys, and value formats**, and (c) `prompt.rs`.
 Grounded against azalea rev `c35b57ebf82fa8b26ada77ab9eb795e3827d6c16` (0.16.0+mc26.2),
 checkout `~/.cargo/git/checkouts/azalea-55f499961895c5bc/c35b57e`.
 
-Total tools: **10** (5 existing, 1 of them extended; 4 new; 1 new + folded-in modes). Nine
-input specs were merged; four specs contribute capability without adding a tool name (see
-§Decisions).
+Total tools: **15** — the 10 of the original freeze (5 existing, 1 extended; 4 new; 1 new +
+folded-in modes; nine input specs merged, see §Decisions), plus `hunt_mob` and `remember`
+(§7 amendments 2026-07-17) and `use_block`/`use_chest`/`drop_item` (§7 amendment
+2026-07-19). The 2026-07-19 honest-perception amendment (§7) added the line-of-sight gate
+across the observation and all block targeting.
 
 ---
 
@@ -438,7 +440,7 @@ rather than editing shared lines. Ordered by value for beating the game (food/wo
 
 ## 6. Per-turn tool-round cap
 
-Inference is **~20s per tool round** on the 9B, so rounds are the dominant cost, not body time.
+Inference is **seconds-to-tens-of-seconds per tool round** (thinking tokens dominate on a reasoning base), so rounds are the dominant cost, not body time.
 Recommend a **cap of ~6 tool rounds per turn** (≈2 min of inference worst case) enforced in the
 brain loop: after N rounds, stop calling tools and force the turn to end (emit any pending chat,
 else `wait`). This bounds turn latency, complements (does not replace) the 90s movement budget,
@@ -514,3 +516,105 @@ carries `kind: EntityKind` (added alongside `hunt_mob`), so the observation can 
 - **Reason**: `hunt_mob` targeting needs the model to see kinds; the compact string also cuts
   token budget and matches the compass-string convention the scenario bank and dataset renderer
   already use for `nearby_blocks`.
+
+### Honest perception — LOS gate on everything (amendment 2026-07-19, IMPLEMENTED)
+
+**Why amended**: perception and targeting were radius scans over the ECS/chunk data — x-ray
+by construction (`nearby_blocks` surfaced ores through solid stone; mine kind-mode targeted
+unseen blocks; snapshot mobs/players/animals/items ignored walls). Simon's direction: all
+tools human-like, no hacker abilities.
+
+- **`visibility.rs`** (new): Amanatides–Woo voxel raycast from the eye (feet +1.62).
+  Occluder = full-cube collision shape (`BlockWithShape::is_collision_shape_full`) minus a
+  see-through family list (Glass/Leaves/Ice/Slime/Honey/Barrier/Spawner). Unloaded chunks
+  occlude (unknown ≠ transparent). Vision is omnidirectional — no FOV cone (a human turns
+  their head freely; yaw is pathfinder-controlled and a cone would flicker).
+- **Gated at the Snapshot** (`build_snapshot`): players, monsters (2 rays: torso/feet),
+  animals, dropped items; `nearby_blocks` sweep (2 rays: center + eye-facing face point).
+  Sort/cap/`_more` overflow counters run post-gate so "+N more" can't leak hidden entities.
+  Reflexes consume the snapshot, so a creeper behind a wall no longer triggers the flee
+  reflex (the audible-hiss case is the Phase-5 sound channel).
+- **Gated at targeting**: mine kind-mode candidates; mine exact-mode first tick (a hidden
+  coordinate errors `"you can't see (x,y,z) from here — move or dig to expose it first"` —
+  otherwise the state read is a coordinate-probing oracle); `find_station`; the new
+  `use_block`/`use_chest` reach phase. Dig-down/tunnel loops are unaffected — the block
+  underfoot and tunnel faces are always in sight.
+- **Message changes**: mine's no-target error is now `"no {Kind} in sight within {radius}
+  blocks — move, look around, or dig to expose some"` (skill-level nearest-mob miss:
+  `"no {Kind} in sight within {radius} blocks — move or look around"`).
+- **Hunts**: unchanged code, new behavior — targets tracked via the LOS-filtered snapshot,
+  so breaking line of sight starves `last_seen` and ends the hunt via the existing 15s
+  lose timeout. Human-like pursuit for free.
+- **Training impact**: traces that relied on through-wall `nearby_blocks` ores are now
+  off-distribution; underground observations shrink drastically. Expect mining-task eval
+  movement before retraining.
+
+### `use_block` / `use_chest` / `drop_item` — NEW (amendment 2026-07-19, IMPLEMENTED)
+
+**Why amended**: the vocabulary had no right-click, no container access, and no way to hand
+items to a player — all core human abilities azalea supports cleanly. (Surveyed azalea rev
+c35b57eb: bows/crossbows/shields need a release-use-item packet azalea doesn't send, sign
+writing is a stub upstream — both deferred until azalea grows support.)
+
+- **`use_block`** `{x,y,z}` — right-click a block in sight: doors, gates, levers, buttons,
+  beds. Walks into reach (movement budget). Success: `used {Kind} at (x,y,z)`. A click that
+  opens a container screen is auto-closed and redirects: `"{Kind} opened a container screen
+  — use use_chest to move items"`. Errors teach: `"you can't see (x,y,z) from here — move
+  until you can"`, `"nothing to use at (x,y,z) — it's air"`, `"couldn't get within reach"`.
+- **`use_chest`** `{x,y,z, put?:[{item,count?}], take?:[{item,count?}]}` — open a chest or
+  barrel in sight, shift-click whole stacks in/out (paced per tick), report the diff and
+  contents: `took 12 Coal, stored 32 Cobblestone. Chest now holds: 26 Coal, ...` (contents
+  capped at 10 kinds). Both lists empty = just look inside. Counts debit by clicked stack
+  whether or not the receiving side had room (termination guarantee); the report diffs the
+  player inventory, so it never overstates. Movement budget.
+- **`drop_item`** `{item, count?}` — toss items on the ground (give/discard). `ThrowClick`
+  All per stack / Single for remainders, paced; default count = 64. Success: `dropped N
+  {Item} on the ground`; error: `"no {Item} in your inventory"`. No movement budget
+  (`run_action`, like eat/craft/equip).
+- **Total tools: 15** (was 12).
+
+### LostSight events + hunt kill/cover disambiguation (amendment 2026-07-19 #2, IMPLEMENTED)
+
+**Why amended**: with the LOS gate, a tracked thing can vanish for two very different
+reasons — it died/left, or it slipped behind cover. Humans treat the sudden offset of an
+attended object as an orienting cue (attention capture, not a motor reflex). And `hunt_mob`'s
+kill inference (vanished at melee range ⇒ dead) became falsifiable by a mid-fight LOS break.
+
+- **Disambiguation rule (shared)**: raycast to the last known position. Last spot **visible
+  and empty ⇒ really gone** (dead/despawned/walked off — you watched it happen, no cue).
+  **Ray blocked ⇒ went behind cover.**
+- **`LostSight { what, dir, dist }` GameEvent** (tick thread, `collect_lost_sight`): emitted
+  for hostile mobs and players that leave the snapshot behind cover. Renders as
+  `lost sight of Creeper — slipped behind cover NE7`. Ranks at `World` — above ambient
+  chatter, below directed chat and the survival cluster. Per-target 10s cooldown
+  (`LOST_SIGHT_CD`) so a pillar-strafing mob can't flap the event at 20 Hz. Animals/items
+  excluded as noise. It wakes the model; it never acts — reflexes stay survival-only.
+- **`hunt_mob` fix**: the melee-range kill inference now requires the last position to be
+  visible; behind-cover vanishes keep hunting until the 15s lose timeout ("escaped") instead
+  of reporting a false `killed {Kind} (no drops in reach)`.
+
+### Mid-turn event injection (amendment 2026-07-19 #3, IMPLEMENTED)
+
+**Why amended**: the observation was built once per turn, so anything that happened during a
+long tool chain (a chat, a threat, a LostSight) waited a whole turn. A chat-shaped API allows
+exactly one injection point: between tool rounds. This closes most of the perceived-latency
+gap without cancelled requests and with the prefix cache intact — the streaming-input
+question resolves to *granularity*, not a new architecture.
+
+- **Plumbing**: `Shared.event_buf` now holds pending events; the mpsc channel is a pure
+  waker. `Shared::drain_events()` is called at turn start (observation events list, as
+  before) and between tool rounds — each event is seen exactly once, never both places.
+- **lc-agent hook** (vendored crate, our copy): `Agent::set_midturn_injector(f)` — called
+  once per tool round after all the round's results are in history; a `Some` return is
+  appended to the round's LAST tool-result message (inside the tool_result, so the
+  call/result pairing the API requires stays valid).
+- **Render**: same `summarize_events` coalesce/rank/cap as the turn-start path, one
+  `\n[meanwhile] <line>` per event line, e.g.
+  `arrived\n[meanwhile] <Simon> over here\n[meanwhile] lost sight of Creeper — slipped behind cover NE7`.
+  Died/Respawned still get their standalone episode-log rows on both drain paths.
+- **Prompt**: system prompt now explains `[meanwhile]` lines (react when they matter;
+  players talking always matter).
+- **SFT impact**: tool-result strings in future traces may carry `[meanwhile]` suffixes —
+  trace generators should treat a tool result as `result core + optional [meanwhile] tail`.
+- **Not covered**: an event can still not preempt a round already being generated or a tool
+  already walking — that's Phase 6 (interruptible turns), unchanged.

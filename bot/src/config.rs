@@ -17,6 +17,7 @@ pub struct Config {
     /// generation headroom: the compressor targets this figure for the
     /// prompt alone, and the serve rejects prompt+output over max_model_len.
     pub llm_context_window: u32,
+    pub llm_max_tokens: u32,
     /// Append-only training-data log, one file per session.
     pub episode_dir: String,
     /// Agent session files (message-shaped history, reloaded on restart).
@@ -38,31 +39,54 @@ pub struct Config {
     pub memory_top_k: usize,
     /// Token budget for a single memory recall (split across the stores).
     pub memory_recall_budget: usize,
+    /// True only on the live server (MC_PORT 25565). Non-live episodes are
+    /// stamped sandboxed in their header so build_dataset.py can drop them.
+    pub live: bool,
 }
 
 impl Config {
     pub fn from_env() -> Self {
+        let mc_port: u16 = env_or("MC_PORT", "25566").parse().unwrap_or(25566);
+        // Persistent memory (session + diary) follows the NPC across restarts,
+        // so anything a test run plants in it surfaces in the live NPC forever
+        // (a tellraw'd fake fact once sent live Emil drowning toward a
+        // nonexistent base). 25565 is the live server, everything else is a
+        // training/eval/smoke run: non-live runs get sandboxed memory dirs
+        // unless explicitly overridden.
+        let live = mc_port == 25565;
         Self {
             mc_host: env_or("MC_HOST", "127.0.0.1"),
-            mc_port: env_or("MC_PORT", "25566").parse().unwrap_or(25566),
+            mc_port,
             mc_username: env_or("MC_USERNAME", "Emil"),
             mc_auth: env_or("MC_AUTH", "offline"),
             llm_base_url: env_or("LLM_BASE_URL", "http://127.0.0.1:8000/v1"),
-            llm_model: env_or("LLM_MODEL", "ornith-9b"),
+            llm_model: env_or("LLM_MODEL", "nemotron-nano"),
             llm_api_key: env_or("LLM_API_KEY", "none"),
-            // serve max_model_len is 16384; leave room for 512 output tokens AND the
-            // compressor's ~15% char-based token-estimate error (proven live 2026-07-17:
-            // estimate 13.9k = real 15.9k). 12288 estimated ≈ 14.1k real ≤ 15.8k budget.
-            llm_context_window: env_or("LLM_CONTEXT_WINDOW", "12288").parse().unwrap_or(12288),
+            // serve max_model_len is 16384. Budget: estimated context + output must
+            // fit under it INCLUDING the compressor's ~15% char-based token-estimate
+            // error (proven live 2026-07-17: estimate 13.9k = real 15.9k).
+            // 10240 estimated ≈ 11.8k real + 2048 output ≤ 16384 with slack.
+            llm_context_window: env_or("LLM_CONTEXT_WINDOW", "10240").parse().unwrap_or(10240),
+            // Reasoning models need output headroom: at 512 the base burned the whole
+            // budget thinking and never reached a tool call (eval 20260720-103004,
+            // 75 rounds, 0 actions). Raise/lower together with LLM_CONTEXT_WINDOW.
+            llm_max_tokens: env_or("LLM_MAX_TOKENS", "2048").parse().unwrap_or(2048),
             episode_dir: env_or("EPISODE_DIR", "../data/episodes"),
-            session_dir: env_or("SESSION_DIR", "../data/sessions"),
+            session_dir: env_or(
+                "SESSION_DIR",
+                if live { "../data/sessions" } else { "../data/sandbox/sessions" },
+            ),
             goto_timeout_cap_s: env_or("EMIL_GOTO_TIMEOUT_CAP_S", "120").parse().unwrap_or(120),
             turn_move_budget_s: env_or("EMIL_TURN_MOVE_BUDGET_S", "90").parse().unwrap_or(90),
             turn_round_cap: env_or("EMIL_TURN_ROUND_CAP", "6").parse().unwrap_or(6),
             knowledge_dir: env_or("EMIL_KNOWLEDGE_DIR", "../data/datasets/knowledge"),
-            diary_dir: env_or("EMIL_DIARY_DIR", "../data/diary"),
+            diary_dir: env_or(
+                "EMIL_DIARY_DIR",
+                if live { "../data/diary" } else { "../data/sandbox/diary" },
+            ),
             memory_top_k: env_or("EMIL_MEMORY_TOP_K", "5").parse().unwrap_or(5),
             memory_recall_budget: env_or("EMIL_MEMORY_RECALL_BUDGET", "2000").parse().unwrap_or(2000),
+            live,
         }
     }
 }

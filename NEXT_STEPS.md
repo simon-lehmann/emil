@@ -5,49 +5,67 @@ interacts with people, has its own goals and memories, lives its life on the
 server. Intermediate goal: **beat the game** (Ender Dragon), because it forces
 the complete survival skill set and is objectively measurable. Capabilities
 come from optimizing the model, never from scripting behavior (README "The
-goal"). The hunter phase is closed (`FINDINGS.md` §9); the lc-agent brain is
-live and verified (spoke, acted, remembered across restarts — 2026-07-17).
+goal").
 
-## P0 — Make the live loop good enough to live with
+Base model: **Nemotron 3 Nano 30B-A3B** (pivoted 2026-07-20 — 2.3× decode over
+the previous base, stronger agentic benchmarks, and the full
+LoRA → merge → NVFP4 → serve flywheel is verified end-to-end on it, spike run
+`nemotron-spike`). The episode pool is sanitized and structurally guarded
+(sandbox stamps, eval episodes out of the pool, `eval/audit_episodes.py`).
 
-1. **Turn latency**: one turn can chain 10 blocking `goto`s (≤120 s each), so a
-   chat reply can lag minutes. Shorten goto timeouts for short hops, or cap
-   per-turn movement time; keep the model in charge of *what*, make *doing* cheap.
-2. **Tell the brain it died.** Respawn currently happens silently; deaths are
-   the most important event in its life. Add a died/respawned GameEvent.
-3. **Watch a long session** (hours) for context-window compaction behavior
-   (`HorizonCompressor`), session-file growth, and model drift; tune the prompt
-   where the 9B stumbles (it needed "players come first" spelled out).
+## P0 — npc-v6: first real checkpoint on the new base
 
-## P1 — The survival skill body (primitives for beating the game)
+1. **Full training run** on the complete sanitized dataset
+   (`train/data/train.jsonl`, 3121 examples): `TRAIN_IMAGE=emil-train
+   LOAD_BEST=0 ./train/sft_lora.sh`, then `merge_lora.py` →
+   `quantize_nvfp4.py` (QUANT_SCHEME=NVFP4A16) → `serve/nemotron.sh
+   MODEL=<merged-nvfp4>`. All steps proven on the spike; this is the first
+   run at scale.
+2. **Turn cadence.** The base thinks long (~500 tokens/round) and prefills
+   slowly (hybrid Mamba + Marlin dequant); eval turns run ~2.7 min. Two
+   levers, in order: (a) npc-v6 SFT itself — our data renders with empty
+   `<think>`, which trains deliberation down; (b) a server-side thinking
+   budget if SFT alone doesn't get turns under ~30 s.
+3. **Eval A/B**: npc-v6 vs. untuned base, same seed
+   (`EVAL_MINUTES=30 LLM_MODEL=nemotron-nano ./eval/run_eval.sh`). Watch tool
+   calls/turn, tool-error rate, deaths, advancements — and the malformed
+   tool-call rate (1/9 seen once on the untuned base; must not grow).
+4. **Movement must yield the turn.** Unchanged priority from before the pivot:
+   an invisible, un-yieldable movement budget reads to the model as random
+   tool failure — the root cause of the high eval tool-error rate. Real fix:
+   interruptible turns (`PERCEPTION_ATTENTION.md` Phase 6). Mid-turn event
+   injection (`[meanwhile]` lines) already ships as partial relief.
 
-4. **eat** (hunger is already observed), **mine_block**, **place_block**,
-   **collect items**, **craft**, **smelt**, **equip** — each a thin tick-driven
-   Activity like `goto`. No progression logic in Rust: the model decides what
-   to make and when.
-5. **More senses**: nearby blocks summary, time of day, light level, biome,
-   weather — compact; prompt tokens are latency.
-6. Track progress with the **advancement log** — it's the built-in eval for the
+## P1 — The survival skill body
+
+5. **More senses**: salience ledger shipped (perception Phase 2 —
+   novelty/recency/IOR ranking in `observe.rs`); remaining phases of
+   `PERCEPTION_ATTENTION.md` (wide capture: items/animals/environment, wake
+   triggers, interruptible turns) are the path.
+6. Track progress with the **advancement log** — the built-in eval for the
    beat-the-game arc. Advancements are per-player, so the goal survives other
    players finishing first; if the dragon is already dead, the eval includes
    the respawn ritual (4 end crystals → ghast tears, eyes of ender, glass).
 
 ## P2 — The model program (the actual research)
 
-7. **Version-current Minecraft knowledge.** Ornith's pretraining is stale for
-   MC 26.2. Build a current-version corpus (wiki dump, changelogs, progression
-   guides) → continued training / knowledge SFT on the Spark (arm64/cu130).
-8. **Synthetic training data.** Claude-as-teacher synthesizes decision traces
-   in the exact served message/tool format; filter+score real episodes from
-   `data/episodes/`; corrected replays of the bot's own mistakes. SFT stays a
-   filter, not a reformat.
-9. **RAG, two stores** (swap `lc_rag::NoopMemory` for the real engine):
-   *knowledge* (recipes, mobs, progression — retrieved on demand) and
-   *memories* (places, people, promises, deaths — the NPC's diary surviving
-   compaction).
-10. **Train → serve → eval flywheel**: LoRA → vLLM `--enable-lora` (runtime
-    adapter swap already wired in `serve/ornith.sh`) → eval on advancement
-    progress, survival time, interaction quality vs. previous checkpoint.
+7. **Version-current Minecraft knowledge.** RAG-first corpus built
+   (`data/datasets/knowledge/`, via `data/ingest/`); continued-training /
+   knowledge-SFT sources staged (`data/ingest/STAGED.md`: qa-700k, voyager,
+   craftassist, arqade, andy4) for a later cycle.
+8. **Synthetic training data.** Scenario factory (`data/ingest/factory/`,
+   generate → gates → judge → refute → promote) + curated QA + converted sets
+   feed `build_dataset.py`; real episodes filtered+scored. Remaining:
+   corrected replays of the bot's own mistakes (`build_from_replays` stub).
+9. **Flywheel cadence**: continuous live run (`run/live.sh`) collects data;
+   each cycle re-runs sanitization gates (`sandboxed_episodes` drop,
+   `diary_recall_turns` drop, `eval/audit_episodes.py` on anything odd)
+   before `build_dataset.py`. Checkpoint metrics stay eval-only.
+10. **Vision (exploratory)**: the evaluated alternate base (Gemma 4 26B-A4B,
+    `serve/gemma.sh`) is multimodal; if perception work ever wants
+    screenshots, that path exists — its fine-tune pipeline is documented but
+    it decodes no faster than the old 9B on this box, so text-only Nemotron
+    stays the base.
 
 ## P3 — Server & society
 

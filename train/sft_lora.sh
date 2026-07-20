@@ -3,32 +3,30 @@
 #
 # Per the dgx-spark runbook:
 #   * GB10 = aarch64 + Blackwell sm_121, CUDA 13 ONLY. Anything linked against CUDA 12
-#     fails at import (libcudart.so.12 absent). We therefore run inside an arm64 cu130
-#     image. We reuse vllm/vllm-openai:cu130-nightly — the runbook's PROVEN-good image on
-#     this box — because it already ships torch cu130 + transformers built for sm_121, so
-#     we sidestep the "no native pip install" dead-end (Triton's libcuda.so.1 link fails
-#     on ARM/Tegra). We only pip-add pure-Python trainer deps (peft/trl/datasets/
-#     accelerate) on top; those don't JIT-compile CUDA and install cleanly on arm64.
-#     FORMAT-VERIFY: confirm peft+accelerate+datasets pip-install cleanly into this image
-#     on a first real run (no cu12 transitive wheels sneak in).
+#     fails at import (libcudart.so.12 absent). Default image is emil-train
+#     (train/Dockerfile): cu130-nightly + trainer deps + the compiled Mamba kernels the
+#     base's remote code hard-requires. Build it once:
+#         docker build -t emil-train -f train/Dockerfile train/
+#     (The pip line below is a no-op re-install on emil-train; on a plain cu130-nightly
+#     image it still makes non-Mamba models trainable.)
 #   * 128 GB UNIFIED memory shared CPU+GPU, no separate VRAM, OOM-killer can take the box
-#     down. This script REFUSES to start if the serving container (ornith-npc) or any
+#     down. This script REFUSES to start if the serving container (nemotron-npc) or any
 #     other GPU job is up — teardown is the human's call, never automated here.
 #
 # Static-verify: bash -n train/sft_lora.sh
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE="${TRAIN_IMAGE:-vllm/vllm-openai:cu130-nightly}"
+IMAGE="${TRAIN_IMAGE:-emil-train}"
 RUN_NAME="${RUN_NAME:-npc-$(date +%Y%m%d-%H%M%S)}"
-MODEL="${MODEL:-deepreinforce-ai/Ornith-1.0-9B}"
+MODEL="${MODEL:-nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16}"
 
 # Host paths.
 CKPT_DIR_HOST="${REPO_ROOT}/train/checkpoints/${RUN_NAME}"
 DATA_DIR_HOST="${TRAIN_DATA_DIR:-${REPO_ROOT}/train/data}"
 HF_CACHE_HOST="${HF_CACHE:-${HOME}/.cache/huggingface}"
-# Adapter export lands in the HF cache so serve/ornith.sh (which mounts ~/.cache/
-# huggingface) can hot-swap it. In-container path mirrors the mount.
+# Adapter export lands in the HF cache; the merge/quantize steps (train/README.md)
+# read it from there. In-container path mirrors the mount.
 ADAPTER_NAME="emil-lora-${RUN_NAME}"
 
 # ---------------------------------------------------------------------------------------
@@ -36,10 +34,10 @@ ADAPTER_NAME="emil-lora-${RUN_NAME}"
 # ---------------------------------------------------------------------------------------
 echo "preflight: checking for live GPU jobs..."
 
-if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'ornith-npc'; then
-  echo "REFUSING: the serving container 'ornith-npc' is running." >&2
+if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'nemotron-npc'; then
+  echo "REFUSING: the serving container 'nemotron-npc' is running." >&2
   echo "  Training would share the 128 GB unified pool and risk an OOM box-crash." >&2
-  echo "  Tear it down yourself first (human decision):  docker rm -f ornith-npc" >&2
+  echo "  Tear it down yourself first (human decision):  docker rm -f nemotron-npc" >&2
   exit 1
 fi
 
@@ -91,7 +89,7 @@ echo "image:    ${IMAGE}"
 echo "model:    ${MODEL}"
 echo "data:     ${DATA_DIR_HOST}"
 echo "ckpts:    ${CKPT_DIR_HOST}"
-echo "adapter:  ${HF_CACHE_HOST}/${ADAPTER_NAME}  (vLLM hot-swap target)"
+echo "adapter:  ${HF_CACHE_HOST}/${ADAPTER_NAME}  (merge_lora.py input)"
 
 # ---------------------------------------------------------------------------------------
 # Launch. --ipc=host per the runbook. Entrypoint overridden to bash: the vllm image's
@@ -117,13 +115,17 @@ docker run --rm --name "emil-train-${RUN_NAME}" \
     set -euo pipefail
     echo '--- installing trainer deps (pure-python; arm64 cu130 torch already present) ---'
     pip install --no-cache-dir --upgrade 'peft>=0.11' 'trl>=0.9' 'datasets>=2.19' 'accelerate>=0.30'
+    if [ -n '${EXTRA_PIP:-}' ]; then
+      echo '--- installing EXTRA_PIP deps (model-specific, e.g. mamba-ssm for Nemotron) ---'
+      ${EXTRA_PIP:-}
+    fi
     echo '--- torch/cuda sanity ---'
     python3 -c 'import torch; print(\"torch\", torch.__version__, \"cuda\", torch.version.cuda, \"avail\", torch.cuda.is_available())'
     echo '--- training ---'
     python3 /workspace/emil/train/sft_lora.py \
       --model '${MODEL}' \
-      --train-file /workspace/emil/train/data/train.jsonl \
-      --val-file   /workspace/emil/train/data/val.jsonl \
+      --train-file '${TRAIN_FILE:-/workspace/emil/train/data/train.jsonl}' \
+      --val-file   '${VAL_FILE:-/workspace/emil/train/data/val.jsonl}' \
       --run-name '${RUN_NAME}' \
       --output-dir /workspace/emil/train/checkpoints/'${RUN_NAME}' \
       --adapter-export-dir /root/.cache/huggingface/'${ADAPTER_NAME}'
@@ -131,8 +133,7 @@ docker run --rm --name "emil-train-${RUN_NAME}" \
 
 echo ""
 echo "done. adapter at: ${HF_CACHE_HOST}/${ADAPTER_NAME}"
-echo "re-serve with the adapter (after serve/ornith.sh is up):"
-echo "  curl -X POST http://127.0.0.1:8000/v1/load_lora_adapter \\"
-echo "    -H 'Content-Type: application/json' \\"
-echo "    -d '{\"lora_name\":\"${RUN_NAME}\",\"lora_path\":\"/root/.cache/huggingface/${ADAPTER_NAME}\"}'"
-echo "then point the bot at it:  LLM_MODEL=${RUN_NAME}"
+echo "next (see train/README.md steps 4-6): merge -> quantize -> serve"
+echo "  merge:    train/merge_lora.py --base ${MODEL} --adapter ${CKPT_DIR_HOST}/checkpoint-<N> --out .../\\${RUN_NAME}-merged"
+echo "  quantize: QUANT_IMAGE=emil-train QUANT_SCHEME=NVFP4A16 MODEL=.../${RUN_NAME}-merged OUT_NAME=${RUN_NAME}-nvfp4 ./train/quantize_nvfp4.sh"
+echo "  serve:    MODEL=/root/.cache/huggingface/${RUN_NAME}-nvfp4 ./serve/nemotron.sh"

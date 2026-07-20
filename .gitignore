@@ -5,6 +5,7 @@ data/episodes/
 data/datasets/
 data/sessions/
 data/diary/
+data/sandbox/
 server/data/
 .env
 *.log
@@ -14,3 +15,4 @@ eval/results/
 data/ingest/raw/
 data/ingest/staged/
 train/checkpoints/
+run/logs/

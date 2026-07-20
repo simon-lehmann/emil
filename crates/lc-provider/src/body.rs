@@ -1,0 +1,213 @@
+use lc_core::{Message, Request, Role};
+use serde_json::{json, Map, Value};
+
+fn role_str(r: Role) -> &'static str {
+    match r {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+fn message_json(m: &Message) -> Value {
+    let mut obj = Map::new();
+    obj.insert("role".into(), json!(role_str(m.role)));
+    obj.insert("content".into(), json!(m.content));
+    if let Some(id) = &m.tool_call_id {
+        obj.insert("tool_call_id".into(), json!(id));
+    }
+    if !m.tool_calls.is_empty() {
+        let calls: Vec<Value> = m
+            .tool_calls
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "type": "function",
+                    "function": { "name": c.name, "arguments": c.arguments.to_string() }
+                })
+            })
+            .collect();
+        obj.insert("tool_calls".into(), json!(calls));
+    }
+    Value::Object(obj)
+}
+
+pub(crate) fn build_body(model: &str, req: &Request) -> Value {
+    let mut messages = vec![json!({ "role": "system", "content": req.context.system })];
+    messages.extend(req.context.messages.iter().map(message_json));
+
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        "temperature": req.params.temperature,
+        "max_tokens": req.params.max_tokens,
+    });
+
+    if let Some(key) = &req.cache_key {
+        body["prompt_cache_key"] = json!(key);
+    }
+
+    if let Some(stop) = &req.params.stop {
+        body["stop"] = json!(stop);
+    }
+    if let Some(seed) = req.params.seed {
+        body["seed"] = json!(seed);
+    }
+
+    if !req.context.tools.is_empty() {
+        let tools: Vec<Value> = req
+            .context
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters
+                    }
+                })
+            })
+            .collect();
+        body["tools"] = json!(tools);
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lc_core::{Context, Message, Request, SamplingParams, ToolSpec};
+    use serde_json::json;
+
+    #[test]
+    fn builds_openai_chat_body_with_tools_and_stream() {
+        let req = Request {
+            context: Context {
+                system: "be terse".into(),
+                messages: vec![Message::user("hi")],
+                tools: vec![ToolSpec {
+                    name: "read_file".into(),
+                    description: "read a file".into(),
+                    parameters: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+                }],
+            },
+            params: SamplingParams { temperature: 0.2, max_tokens: 256, stop: None, seed: None },
+            cache_key: None,
+        };
+        let body = build_body("accounts/x/models/y#accounts/x/deployments/z", &req);
+
+        assert_eq!(body["model"], "accounts/x/models/y#accounts/x/deployments/z");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert_eq!(body["temperature"], 0.2);
+        assert_eq!(body["max_tokens"], 256);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][0]["content"], "be terse");
+        assert_eq!(body["messages"][1]["role"], "user");
+        assert_eq!(body["messages"][1]["content"], "hi");
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+    }
+
+    #[test]
+    fn omits_tools_key_when_empty() {
+        let req = Request {
+            context: Context { system: "s".into(), messages: vec![Message::user("hi")], tools: vec![] },
+            params: SamplingParams::default(),
+            cache_key: None,
+        };
+        let body = build_body("m", &req);
+        assert!(body.get("tools").is_none());
+    }
+
+    #[test]
+    fn serializes_tool_call_and_tool_result_messages() {
+        use lc_core::Call;
+
+        let mut assistant_msg = Message::assistant("");
+        assistant_msg.tool_calls = vec![Call {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "a.txt"}),
+        }];
+        let tool_result_msg = Message::tool_result("c1", "file contents");
+
+        let req = Request {
+            context: Context {
+                system: "s".into(),
+                messages: vec![assistant_msg, tool_result_msg],
+                tools: vec![],
+            },
+            params: SamplingParams::default(),
+            cache_key: None,
+        };
+        let body = build_body("m", &req);
+
+        // messages[0] = system, messages[1] = assistant, messages[2] = tool result
+        let asst = &body["messages"][1];
+        let tc = &asst["tool_calls"][0];
+        assert_eq!(tc["id"], "c1");
+        assert_eq!(tc["type"], "function");
+        assert_eq!(tc["function"]["name"], "read_file");
+        // arguments must be a JSON-encoded string, not an object
+        assert_eq!(tc["function"]["arguments"], json!({"path": "a.txt"}).to_string());
+
+        let tool_msg = &body["messages"][2];
+        assert_eq!(tool_msg["role"], "tool");
+        assert_eq!(tool_msg["tool_call_id"], "c1");
+        assert_eq!(tool_msg["content"], "file contents");
+    }
+
+    #[test]
+    fn emits_prompt_cache_key_when_set() {
+        let req = Request {
+            context: Context { system: "s".into(), messages: vec![Message::user("hi")], tools: vec![] },
+            params: SamplingParams::default(),
+            cache_key: Some("sess-42".into()),
+        };
+        let body = build_body("m", &req);
+        assert_eq!(body["prompt_cache_key"], "sess-42");
+    }
+
+    #[test]
+    fn omits_prompt_cache_key_when_none() {
+        let req = Request {
+            context: Context { system: "s".into(), messages: vec![Message::user("hi")], tools: vec![] },
+            params: SamplingParams::default(),
+            cache_key: None,
+        };
+        let body = build_body("m", &req);
+        assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn emits_stop_and_seed_when_set() {
+        let req = Request {
+            context: Context { system: "s".into(), messages: vec![Message::user("hi")], tools: vec![] },
+            params: SamplingParams { temperature: 0.2, max_tokens: 256,
+                stop: Some(vec!["\n\n".into(), "END".into()]), seed: Some(7) },
+            cache_key: None,
+        };
+        let body = build_body("m", &req);
+        assert_eq!(body["stop"], json!(["\n\n", "END"]));
+        assert_eq!(body["seed"], 7);
+    }
+
+    #[test]
+    fn omits_stop_and_seed_when_none() {
+        let req = Request {
+            context: Context { system: "s".into(), messages: vec![Message::user("hi")], tools: vec![] },
+            params: SamplingParams::default(),
+            cache_key: None,
+        };
+        let body = build_body("m", &req);
+        assert!(body.get("stop").is_none());
+        assert!(body.get("seed").is_none());
+    }
+}

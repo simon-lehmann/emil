@@ -25,14 +25,25 @@ pub enum GameEvent {
     /// We respawned (auto-respawn is handled by azalea's AutoRespawnPlugin);
     /// `pos` is the new spawn position.
     Respawned { pos: Option<Vec3> },
+    /// Something we were seeing (hostile mob / player) slipped behind cover —
+    /// the ray to its last position is now blocked. The orienting cue of human
+    /// vision: an attended object's sudden offset captures attention. It wakes
+    /// the model; it never acts on its own (reflexes stay survival-only).
+    LostSight { what: String, dir: String, dist: u32 },
 }
 
 /// Shared between the azalea event handler (sync-ish, per-tick) and the brain
 /// task. Azalea clones State per event, so everything is Arc'd.
 #[derive(Clone, Default)]
 pub struct Shared {
-    /// Brain wake-up channel; set once the brain task is spawned.
-    pub tx: Arc<Mutex<Option<mpsc::UnboundedSender<GameEvent>>>>,
+    /// Brain wake-up channel (pure waker); set once the brain task is spawned.
+    /// The events themselves live in `event_buf` so they can also be drained
+    /// MID-turn (injected into tool results) — the channel only wakes.
+    pub tx: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
+    /// Pending events the brain hasn't consumed yet. Drained at turn start
+    /// (the observation's events list) and between tool rounds (mid-turn
+    /// injection); each event is seen exactly once.
+    pub event_buf: Arc<Mutex<Vec<GameEvent>>>,
     /// Set by reflexes to preempt the currently running skill.
     pub interrupt: Arc<AtomicBool>,
     /// Health at the previous tick, for damage detection.
@@ -44,6 +55,9 @@ pub struct Shared {
     pub event_pending: Arc<AtomicBool>,
     /// Rolling log of recent chat lines (for the observation).
     pub recent_chat: Arc<Mutex<Vec<String>>>,
+    /// Per-target cooldown for LostSight events, keyed by the rendered name —
+    /// a mob strafing a pillar edge would otherwise flap the event at 20 Hz.
+    pub lost_sight_cd: Arc<Mutex<HashMap<String, Instant>>>,
     /// Player names we've seen die since the last hunt checked — the reliable
     /// kill signal (death despawns the entity, so proximity alone can't tell a
     /// kill from an escape). Read via `take_deaths`.
@@ -384,6 +398,30 @@ pub enum PlacePhase {
     Pillar,
 }
 
+/// Sub-state for the `UseBlock` activity.
+#[derive(Clone, Copy, PartialEq)]
+pub enum UsePhase {
+    /// Walk into interaction reach of the target block.
+    Reach,
+    /// Look at the block and fire the right-click.
+    Act,
+    /// Let the interaction land (door swings, menu opens) before reporting.
+    Settle,
+}
+
+/// Sub-state for the `Chest` activity. Flows Reach→Open→Transfer→Report.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ChestPhase {
+    /// Walk into interaction reach of the container block.
+    Reach,
+    /// Right-click it and wait for the container menu to open.
+    Open,
+    /// Shift-click the requested stacks in/out (paced per tick).
+    Transfer,
+    /// Read the final contents, close, and report the diff.
+    Report,
+}
+
 /// Sub-state for the `Equip` activity.
 #[derive(Clone, Copy, PartialEq)]
 pub enum EquipPhase {
@@ -419,6 +457,9 @@ pub enum Activity {
         /// Last observed distance to the target — a kill is inferred when the
         /// target vanishes from the snapshot while it was in melee range.
         last_dist: f64,
+        /// Last observed position — disambiguates a vanish at melee range:
+        /// last spot visible+empty = dead; ray blocked = slipped behind cover.
+        last_pos: Option<Vec3>,
         /// Inventory snapshot at the start, for the drop diff on a kill.
         inv_before: Option<Vec<(String, i32)>>,
         /// Set when the kill is detected; the report waits a beat so freshly
@@ -556,14 +597,66 @@ pub enum Activity {
         /// fired yet (each sub-step is fire-once then wait-and-check).
         acted: bool,
     },
+    /// Right-click a block in sight (doors, gates, levers, buttons, beds, ...).
+    /// Walks into reach first; the target must pass the LOS gate at install.
+    UseBlock {
+        pos: BlockPos,
+        /// PascalCase kind of the clicked block, learned at Act for the report.
+        display: String,
+        phase: UsePhase,
+        started_nav: bool,
+        phase_start: Instant,
+    },
+    /// Open a chest-like container in sight and move whole stacks: `put` stores
+    /// inventory stacks in, `take` pulls container stacks out. Reports what
+    /// actually moved plus the container's remaining contents.
+    Chest {
+        pos: BlockPos,
+        /// Folded (snake_case) kinds to store, with requested counts.
+        put: Vec<(String, u32)>,
+        /// Folded (snake_case) kinds to take, with requested counts.
+        take: Vec<(String, u32)>,
+        phase: ChestPhase,
+        started_nav: bool,
+        /// Whether the block-interact to open the container has been fired.
+        opened: bool,
+        phase_start: Instant,
+        /// Per-kind player-inventory counts at Open, for the what-moved diff.
+        inv_before: Option<Vec<(String, i32)>>,
+    },
+    /// Toss items from the inventory onto the ground (give/discard). Paced
+    /// drop-clicks on the tick thread; no movement.
+    DropItem {
+        /// Folded (snake_case) requested item.
+        want: String,
+        /// PascalCase name for messages.
+        display: String,
+        /// How many to drop.
+        wanted: u32,
+        /// How many have been tossed so far.
+        dropped: u32,
+        /// Settle deadline after the last click, before the report.
+        done_at: Option<Instant>,
+    },
 }
 
 impl Shared {
     pub fn send(&self, ev: GameEvent) {
         if let Some(tx) = self.tx.lock().as_ref() {
+            self.event_buf.lock().push(ev);
             self.event_pending.store(true, Ordering::Relaxed);
-            let _ = tx.send(ev);
+            let _ = tx.send(());
         }
+    }
+
+    /// Take every pending event (turn start or mid-turn injection). Clears the
+    /// pending flag — a send racing the drain re-sets it, so nothing is lost.
+    pub fn drain_events(&self) -> Vec<GameEvent> {
+        let drained = std::mem::take(&mut *self.event_buf.lock());
+        if !drained.is_empty() {
+            self.event_pending.store(false, Ordering::Relaxed);
+        }
+        drained
     }
 
     /// Stash our own death message (from the chat handler) as the cause the

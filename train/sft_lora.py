@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 """
-sft_lora.py — PEFT LoRA SFT of Ornith-1.0-9B for the emil NPC, DGX-Spark-correct.
+sft_lora.py — PEFT LoRA SFT of the emil NPC's base model, DGX-Spark-correct.
 
-This runs INSIDE the training container (see sft_lora.sh); it is never launched on the
-host directly. It does plain bf16 LoRA (NOT QLoRA/4-bit): bitsandbytes is not a reliable
-arm64/sm_121 target on this box, and a 9B in bf16 (~18 GB weights) fits the unified pool
-with room to spare, so 4-bit would only add fragility for no memory win.
+This runs INSIDE the training container (see sft_lora.sh, TRAIN_IMAGE=emil-train); it is
+never launched on the host directly. It does plain bf16 LoRA (NOT QLoRA/4-bit):
+bitsandbytes is not a reliable arm64/sm_121 target on this box, and 4-bit interacts
+poorly with MoE routing anyway. Target discovery is arch-agnostic (meta-device walk);
+MoE routers are excluded; remote-code checkpoints resolve through auto_map.
 
 Chat rendering: examples are served-format {"messages":[...]} with tool_calls on the
 assistant turns and `tool`-role results. We render each to a training string via the
 tokenizer's chat template.
-  FORMAT-VERIFY: whether the Ornith (qwen3-derived) tokenizer chat template renders our
-  flat {"id","name","arguments":<dict>} tool_calls + `tool` role the way vLLM serves them
-  is the one thing only a live serve can confirm. If the template rejects the flat shape
-  or expects arguments as a JSON string nested under "function", convert in
-  `messages_to_text` (helper stub below) BEFORE training — otherwise the model learns a
-  tool-call surface that does not match serve/ornith.sh (qwen3_xml parser) and eval will
-  regress. Verify by diffing one rendered training string against a real
-  data/sessions/*.jsonl exchange re-tokenized through the same template.
+  FORMAT-VERIFY: whether the base tokenizer's chat template renders our flat
+  {"id","name","arguments":<dict>} tool_calls + `tool` role the way vLLM's tool parser
+  serves them is the one thing only a live serve can confirm (verified for Nemotron 3
+  Nano + qwen3_coder 2026-07-20). If the template rejects the flat shape, convert in
+  `messages_to_text` BEFORE training — otherwise the model learns a tool-call surface
+  the serve-time parser can't read and eval will regress. Verify by diffing one
+  rendered training string against a real data/sessions/*.jsonl exchange.
 """
 
 from __future__ import annotations
@@ -31,8 +31,8 @@ import sys
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="deepreinforce-ai/Ornith-1.0-9B",
-                    help="base model (matches serve/ornith.sh)")
+    ap.add_argument("--model", default="nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+                    help="base model (BF16 — LoRA trains on full-precision weights)")
     ap.add_argument("--train-file", required=True)
     ap.add_argument("--val-file", default=None)
     ap.add_argument("--run-name", required=True,
@@ -40,10 +40,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--output-dir", required=True,
                     help="checkpoint dir (train/checkpoints/<run> inside the container)")
     ap.add_argument("--adapter-export-dir", required=True,
-                    help="final adapter dir on the HF cache volume, named for vLLM "
-                         "--enable-lora hot-swap (see serve/ornith.sh)")
-    # LoRA — rank capped at 32 because serve/ornith.sh runs vLLM with --max-lora-rank 32.
-    # A rank above that would train fine but FAIL TO LOAD at serve time.
+                    help="final adapter dir on the HF cache volume "
+                         "(merge_lora.py reads it from there)")
+    # LoRA rank: 16 is the working default; the adapter is merged into the base
+    # (merge_lora.py) rather than runtime-loaded, so serve-side rank caps don't apply.
     ap.add_argument("--lora-r", type=int, default=16)
     ap.add_argument("--lora-alpha", type=int, default=32)
     ap.add_argument("--lora-dropout", type=float, default=0.05)
@@ -82,15 +82,13 @@ def parse_args() -> argparse.Namespace:
 
 # LoRA target modules are DISCOVERED AT RUNTIME, not hardcoded — see resolve_lora_targets().
 #
-# WHY (critical): Ornith-1.0-9B is Qwen3_5ForConditionalGeneration (model_type qwen3_5) — a
-# HYBRID text backbone. Per its config.json text_config.layer_types, only 8 of 32 decoder
-# layers are `full_attention` (with q/k/v/o_proj); the other 24 are `linear_attention`
-# layers whose mixer is a gated-delta / linear-attention block with a DIFFERENT projection
-# set (e.g. in_proj_*/out_proj/conv — names vary by transformers version, hence discovery).
-# The old hardcoded ["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj"]
-# list SILENTLY skipped every linear-attention mixer: those 24 layers got LoRA on their MLP
-# only, never on their token-mixing projections. Discovery walks the real module tree on the
-# meta device and adapts to whatever this exact build names them.
+# WHY (critical): hybrid backbones mix layer types with DIFFERENT projection sets. The
+# current base (NemotronH: Mamba-2 in_proj/out_proj + MoE expert up/down_proj + a few
+# attention q/k/v/o layers) is one example; the previous 9B (24/32 linear-attention
+# layers) burned us first: a hardcoded ["q_proj","k_proj",...] list SILENTLY skipped
+# every non-attention mixer — those layers got LoRA on their MLP only, never on their
+# token-mixing projections. Discovery walks the real module tree on the meta device and
+# adapts to whatever this exact build names them (MoE routers excluded).
 #
 # Manual override: set LORA_TARGET_REGEX to a Python regex; modules whose fully-qualified
 # name re.fullmatch()es it (restricted to the text backbone) become the targets instead.
@@ -139,18 +137,29 @@ def _to_openai_toolcalls(messages: list) -> list:
 def resolve_model_class(config, transformers_mod):
     """Resolve the concrete model class to load, from config.architectures.
 
-    WHY (critical): AutoModelForCausalLM is the WRONG Auto class for this arch. Ornith's
-    config.architectures is ["Qwen3_5ForConditionalGeneration"] — a *ForConditionalGeneration
-    multimodal (vision+text) class. AutoModelForCausalLM maps to a text-only causal head and
-    would either fail to build this arch or silently drop the multimodal wrapper. We instead
-    resolve the exact class the config names (getattr on transformers), falling back to the
-    image-text-to-text / base Auto classes if this transformers build doesn't expose it by
-    name. We still train TEXT-ONLY (vision tower frozen + excluded from LoRA); loading the
-    full class just keeps the module tree faithful so discovery + weights line up.
+    Two rules, in priority order:
+    1. Remote-code checkpoints (config.auto_map) load through AutoModelForCausalLM so
+       transformers pulls the repo's own modeling_*.py — a native class of the same
+       name can be a DIFFERENT architecture (NemotronHForCausalLM exists natively as
+       dense Nemotron-H; the MoE variant lives only in the checkpoint's remote code).
+    2. Otherwise honor the exact class config.architectures names (getattr on
+       transformers) — blind AutoModelForCausalLM would build a text-only head for a
+       *ForConditionalGeneration multimodal arch and silently drop the wrapper.
+       (Multimodal classes still train TEXT-ONLY: vision tower frozen + excluded from
+       LoRA; loading the full class keeps discovery + weights lined up.)
 
     Returns (model_cls, resolved_name).
     """
     archs = list(getattr(config, "architectures", None) or [])
+    # Remote-code checkpoints (config.auto_map) MUST go through the Auto class so
+    # transformers loads the repo's own modeling_*.py. getattr(transformers, name)
+    # can resolve to a NATIVE class with the same name but a different architecture:
+    # NemotronHForCausalLM exists natively as dense Nemotron-H, while the Nemotron 3
+    # Nano MoE variant lives only in the checkpoint's modeling_nemotron_h.py.
+    auto_map = getattr(config, "auto_map", None) or {}
+    if "AutoModelForCausalLM" in auto_map:
+        return (transformers_mod.AutoModelForCausalLM,
+                "AutoModelForCausalLM (remote code via auto_map)")
     for name in archs:
         cls = getattr(transformers_mod, name, None)
         if cls is not None:
@@ -198,7 +207,10 @@ def resolve_lora_targets(args, config, transformers_mod, torch_mod):
 
     with init_empty_weights():
         if hasattr(model_cls, "from_config"):  # Auto* classes
-            meta = model_cls.from_config(config)
+            try:  # remote-code archs need the flag; native classes reject the kwarg
+                meta = model_cls.from_config(config, trust_remote_code=True)
+            except TypeError:
+                meta = model_cls.from_config(config)
         else:  # concrete classes (e.g. Qwen3_5ForConditionalGeneration) construct directly
             meta = model_cls(config)
 
@@ -212,8 +224,13 @@ def resolve_lora_targets(args, config, transformers_mod, torch_mod):
 
     # 2) All nn.Linear leaves, partitioned into text-backbone vs vision vs head.
     _HEAD_SUFFIXES = ("lm_head",)  # output projection(s): not a decoder-layer target
+    # MoE routers stay LoRA-free: adapting the routing Linear destabilizes expert
+    # selection and is exactly where LoRA-merge breaks on expert-parallel archs.
+    # Whole path SEGMENTS only, so a dense MLP's 'gate_proj' is NOT excluded.
+    _ROUTER_SEGMENTS = {"router", "gate"}
     text_linears: list[str] = []
     vision_linears: list[str] = []
+    router_linears: list[str] = []
     for name, mod in meta.named_modules():
         if not isinstance(mod, nn.Linear):
             continue
@@ -222,8 +239,13 @@ def resolve_lora_targets(args, config, transformers_mod, torch_mod):
             vision_linears.append(name)
         elif leaf in _HEAD_SUFFIXES:
             continue  # skip output head(s)
+        elif any(seg in _ROUTER_SEGMENTS for seg in name.split(".")):
+            router_linears.append(name)
         else:
             text_linears.append(name)
+    if router_linears:
+        print(f"MoE router Linears excluded from LoRA ({len(router_linears)}): "
+              f"e.g. {router_linears[0]}")
 
     if not text_linears:
         raise RuntimeError("target discovery found NO text-backbone nn.Linear modules — "
@@ -427,7 +449,13 @@ def main() -> int:
         # set present, save_model()/save_pretrained() below then write the best-val
         # adapter. save_total_limit=3 never evicts the best checkpoint while
         # load_best_model_at_end is set.
-        load_best_model_at_end=("validation" in tokenized),
+        # LOAD_BEST=0 escape hatch: on transformers-v5 nightlies the end-of-train
+        # best-model reload crashes in peft's WeightConverter shim
+        # ("unexpected keyword argument 'distributed_operation'", seen 2026-07-20
+        # on the Nemotron spike) AFTER all steps + checkpoints are complete —
+        # the final adapter is fine, only the reload/export path dies.
+        load_best_model_at_end=("validation" in tokenized
+                                and os.environ.get("LOAD_BEST", "1") != "0"),
         metric_for_best_model="eval_loss",
         greater_is_better=False,
         report_to=[],
@@ -452,19 +480,15 @@ def main() -> int:
 
     # Save the LoRA adapter twice:
     #  1) into the run checkpoint dir (audit / resume),
-    #  2) into the HF-cache export dir named for vLLM hot-swap. serve/ornith.sh mounts
-    #     ~/.cache/huggingface into the serving container and loads an adapter via
-    #     POST /v1/load_lora_adapter {"lora_name":"npc-v1","lora_path":"<export dir>"}.
+    #  2) into the HF-cache export dir, where merge_lora.py picks it up for the
+    #     merge -> quantize -> serve chain (train/README.md steps 4-6).
     trainer.save_model(args.output_dir)
     os.makedirs(args.adapter_export_dir, exist_ok=True)
     model.save_pretrained(args.adapter_export_dir)
     tokenizer.save_pretrained(args.adapter_export_dir)
-    print(f"adapter exported for vLLM hot-swap -> {args.adapter_export_dir}")
-    print("load at serve time with:")
-    print("  curl -X POST http://127.0.0.1:8000/v1/load_lora_adapter "
-          "-H 'Content-Type: application/json' \\")
-    print(f"    -d '{{\"lora_name\":\"{args.run_name}\","
-          f"\"lora_path\":\"{args.adapter_export_dir}\"}}'")
+    print(f"adapter exported -> {args.adapter_export_dir}")
+    print("next: merge_lora.py -> quantize_nvfp4.sh (NVFP4A16) -> serve/nemotron.sh "
+          "(train/README.md)")
     return 0
 
 

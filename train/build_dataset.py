@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-build_dataset.py — assemble SFT training data for the emil NPC (Ornith-1.0-9B LoRA).
+build_dataset.py — assemble SFT training data for the emil NPC.
 
 Emits chat-format JSONL that matches the SERVED format exactly. The served format was
 derived from real logs, NOT invented:
@@ -206,7 +206,7 @@ def _tool_call(name: str, arguments: dict, call_id: str) -> dict:
     # FORMAT-VERIFY: flat {id,name,arguments-as-dict} — the shape the app LOGS. The
     # OpenAI wire schema nests under "function" with arguments as a JSON *string*. Which
     # one the trainer's chat template expects must be confirmed against a live serve /
-    # the Ornith tokenizer template; sft_lora.py is where the reconciliation happens.
+    # the base tokenizer template; sft_lora.py is where the reconciliation happens.
     return {"id": call_id, "name": name, "arguments": _normalize_args(name, arguments)}
 
 
@@ -219,7 +219,7 @@ def _assistant_msg(text: str, tool_calls: list) -> dict:
 
 def _tool_msg(content: str, call_id: str) -> dict:
     # FORMAT-VERIFY: tool result carried as {"role":"tool","content":..,"tool_call_id":..}
-    # exactly as seen in data/sessions/*.jsonl. Confirm the Ornith chat template renders
+    # exactly as seen in data/sessions/*.jsonl. Confirm the base chat template renders
     # the `tool` role + tool_call_id linkage the same way at serve time.
     return {"role": "tool", "content": content, "tool_call_id": call_id}
 
@@ -396,7 +396,8 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
     examples: list[Example] = []
     drops = {"pre_cutoff_episodes": 0, "no_success_turns": 0, "meta_chat_actions": 0,
              "diversity_turns": 0, "low_score_turns": 0,
-             "error_context_invalid_turns": 0}
+             "error_context_invalid_turns": 0, "diary_recall_turns": 0,
+             "sandboxed_episodes": 0}
     for path in sorted(glob.glob(os.path.join(episodes_dir, "ep-*.jsonl"))):
         ep_id = os.path.splitext(os.path.basename(path))[0]  # e.g. ep-1784283316-Emil
 
@@ -408,6 +409,14 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             continue
 
         records = _read_jsonl(path)
+
+        # SANDBOX GUARD: eval/smoke/training-run episodes (session header stamped
+        # sandboxed by the bot for any non-25565 port) never train — their world
+        # facts are only true in throwaway worlds. Older episodes lack the field;
+        # those are covered by the era cutoff + quarantine dir (issue #1).
+        if any(r.get("kind") == "session" and r.get("sandboxed") for r in records):
+            drops["sandboxed_episodes"] += 1
+            continue
 
         # Split the flat record stream into turns. A `turn` or a `step` record opens a
         # turn; `session`/`event`/`text` records are boundaries/noise.
@@ -444,6 +453,14 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                     cur["pairs"].append((act.get("name"), act.get("arguments") or {},
                                          rec.get("content", ""),
                                          bool(rec.get("is_error"))))
+            elif kind == "recall":
+                # MEMORY GUARD (see the drop below): mark turns whose context was fed
+                # per-world memory. Only the diary is per-world; knowledge-corpus hits
+                # ("file.md#Heading" sources) are world-agnostic and don't taint.
+                if cur is not None and any(
+                        str(s.get("source", "")).startswith("diary:")
+                        for s in rec.get("snippets", [])):
+                    cur["diary_recall"] = True
             elif kind == "text":
                 if cur is not None and not cur["text"]:
                     cur["text"] = rec.get("text", "")
@@ -452,6 +469,17 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
 
         # Turn each accepted turn into a chat example.
         for ti, turn in enumerate(turns):
+            # MEMORY GUARD: per-world memory must never make it into training —
+            # worlds are procedurally generated, so a remembered fact (coordinates,
+            # player names, bases) is only true for the world that wrote it; RAG is
+            # its home. The retrieval block the model actually saw is NOT part of
+            # the rebuilt example, so a diary-influenced turn would additionally
+            # train reasoning/actions that reference facts absent from the visible
+            # context — i.e. teach the model to invent world facts. Drop the turn.
+            if turn.get("diary_recall"):
+                drops["diary_recall_turns"] += 1
+                continue
+
             good = [(n, a, r, e) for (n, a, r, e) in turn["pairs"] if not e and n]
             if not good:
                 drops["no_success_turns"] += 1
@@ -1214,13 +1242,10 @@ def main() -> int:
           f"converted={len(converted)} total={len(all_examples)}")
     print(f"episode era cutoff: EPISODE_MIN_EPOCH={args.episode_min_epoch}")
     print(f"keep_error_context: {args.keep_error_context}")
+    # every counter, dynamically — a counter that exists but never prints can't
+    # be verified (diary_recall_turns was invisible here from 07-19 to 07-20)
     print("dropped (episodes): "
-          f"pre_cutoff_episodes={ep_drops['pre_cutoff_episodes']} "
-          f"no_success_turns={ep_drops['no_success_turns']} "
-          f"meta_chat_actions={ep_drops['meta_chat_actions']} "
-          f"diversity_turns={ep_drops['diversity_turns']} "
-          f"low_score_turns={ep_drops['low_score_turns']} "
-          f"error_context_invalid_turns={ep_drops['error_context_invalid_turns']}")
+          + " ".join(f"{k}={v}" for k, v in sorted(ep_drops.items())))
     print("dropped (scenarios): "
           f"meta_chat_actions={scn_drops['meta_chat_actions']}")
     print("dropped (knowledge_qa): "

@@ -1,0 +1,21 @@
+[package]
+name = "lc-provider"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "lc_provider"
+path = "src/lib.rs"
+
+[dependencies]
+lc-core = { path = "../lc-core" }
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+async-stream.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true

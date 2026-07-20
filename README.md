@@ -2,15 +2,16 @@
 
 AI research project: a **local model** playing Minecraft as a player-like NPC on
 Simon's server. Body written in Rust (azalea); brain is any OpenAI-compatible
-endpoint — baseline Ornith-1.0-9B served by vLLM on the DGX Spark, later the same
-model fine-tuned (LoRA) on logged gameplay.
+endpoint — **Nemotron 3 Nano 30B-A3B** (hybrid Mamba+MoE, ~3.6B active params)
+served NVFP4 by vLLM on the DGX Spark at ~80 tok/s, fine-tuned on logged
+gameplay through the train → merge → quantize → serve → eval flywheel.
 
 ## The goal
 
 A **fully autonomous AI agent living in a Minecraft world**: it interacts with
 people naturally, has its own goals, plans, and memories, and lives its own
 life on the server — a neighbor, not a chatbot with legs. Every decision is
-the model's, made through the reused **lc-agent** loop from lehmann-code.
+the model's, made through the **lc-agent** loop (vendored in `crates/`).
 
 **Intermediate goal: beat the game.** Survive the first night → tools → iron →
 diamonds → the Nether → blaze rods → eyes of ender → the End → dragon down.
@@ -40,14 +41,22 @@ responsible for fast things* — the split a nervous system uses.
 | Layer | Rate | Who | Job |
 |-------|------|-----|-----|
 | **Reflexes** (`reflexes.rs`) | 20 Hz | pure code | melee mobs in range, retreat at low health, damage→wake. Preempts skills. |
-| **Skills / activities** (`skills.rs`, `activity.rs`) | seconds | classical code | `chat`, `goto`, `follow_player`, `hunt_player`, `wait` as `lc_core::Tool`s. Pathfinding & combat timing are code. |
+| **Skills / activities** (`skills.rs`, `activity.rs`) | seconds | classical code | the 15-tool vocabulary (`bot/TOOLS.md`) as `lc_core::Tool`s — movement, combat, mining, crafting, containers, chat, memory. Pathfinding & combat timing are code. |
 | **Deliberation** (`brain.rs`) | ~1 s, event-driven | the model | each wake is one **lc-agent turn**: observation in, the model chains tool calls until it's done. |
 
-The brain wakes on events (chat, damage, reflex fired) plus a 45 s idle
-self-wake — an NPC living its own life re-evaluates even when nothing happens
-to it. History, session persistence (`data/sessions/<npc>.jsonl`, reloaded on
-restart), context-window compaction, and the tool loop all come from
-`lc-agent`; the bot only supplies tools, the observation, and a compactor.
+The brain wakes on events (chat, damage, reflex fired, lost sight of a tracked
+mob/player) plus a 45 s idle self-wake — an NPC living its own life
+re-evaluates even when nothing happens to it. History, session persistence
+(`data/sessions/<npc>.jsonl`, reloaded on restart), context-window compaction,
+and the tool loop all come from `lc-agent`; the bot only supplies tools, the
+observation, and a compactor.
+
+A turn is not a blind spot: events that arrive while tools run are **injected
+mid-turn** — drained between tool rounds and appended to the last tool result
+as `[meanwhile]` lines (`Agent::set_midturn_injector`, TOOLS.md amendment
+2026-07-19 #3). Reaction latency is per tool round, not per turn; only
+preempting an in-flight round remains future work (interruptible turns,
+`PERCEPTION_ATTENTION.md` Phase 6).
 
 ### Concurrency model (learned the hard way)
 azalea is Bevy-ECS. Querying the ECS from the brain/skill tasks while the client
@@ -56,23 +65,44 @@ ECS — it rebuilds a cheap `Snapshot` (self, players, monsters) each tick and
 steps the one active `ActivityRun`. Skills install an activity and `await` a
 oneshot; the brain and observation read the snapshot, never the ECS.
 
+**Honest perception**: everything in the snapshot — and every block a tool can
+target — passes a line-of-sight raycast from the eye (`bot/src/visibility.rs`).
+No x-ray, no through-wall targeting; what walls hide, Emil doesn't know
+(TOOLS.md amendment 2026-07-19).
+
 ## Layout
 
 - `bot/` — the Rust agent (nightly; azalea pinned to a git rev for MC 26.2).
-  Reuses `lc-agent` (the agent loop), `lc-core` (trait vocabulary),
-  `lc-provider` (streaming OpenAI client), and `lc-rag` from **lehmann-code**
-  as path deps.
-- `server/` — superflat, offline-mode **training** arena (compose), `127.0.0.1:25566`.
-- `serve/` — vLLM serve script for Ornith on the Spark.
-- `run/` — `npc.sh` (launch one NPC; env-driven).
-- `train/` — LoRA SFT pipeline (next phase).
-- `data/episodes/` — JSONL gameplay logs (gitignored) — the training flywheel.
+- `crates/` — `lc-agent` (the agent loop), `lc-core` (trait vocabulary),
+  `lc-provider` (streaming OpenAI client), and `lc-rag`, **vendored from
+  lehmann-code** (2026-07-19, v0.2.13) so emil is self-contained and owns
+  their evolution. The repo root is the cargo workspace.
+- `server/` — offline-mode **training/eval** server (compose), `127.0.0.1:25566`.
+- `serve/` — vLLM serve scripts: `nemotron.sh` (the base; Marlin MoE backend —
+  the proven NVFP4 path on sm_121), `gemma.sh` (evaluated alternate),
+  `ornith.sh` (previous era, kept for reproducing old checkpoints).
+- `run/` — `npc.sh` (launch one NPC; env-driven), `live.sh` (supervised
+  continuous live run — the data-collection mode).
+- `eval/` — the measuring stick: controlled runs on :25566 + `scoreboard.py`;
+  `bench_tps.py` (serve-side decode + tool-call gate for model candidates),
+  `audit_episodes.py` (memory-leak audit for the training pool).
+  **All checkpoint metrics come from here, never from the live run.**
+- `train/` — the flywheel: `build_dataset.py` (episodes + scenarios + QA +
+  converted sources), `sft_lora.py` (LoRA), `merge_lora.py` (merge with
+  expert-exact verification), `quantize_nvfp4.py`, `Dockerfile` (the
+  `emil-train` image with compiled Mamba kernels).
+- `data/episodes/` — append-only JSONL gameplay logs (gitignored) — the flywheel's fuel.
 - `data/sessions/` — per-NPC agent history (its memory across restarts).
+- `data/ingest/` — staged external sources (wiki, QA, Voyager, CraftAssist …),
+  converters, QA curation, and the verified scenario **factory**.
+- `data/datasets/` — curated corpora consumed by `build_dataset.py`
+  (scenarios, qa, knowledge for RAG, converted).
+- `data/diary/` — the NPC's RAG memory store (written via the `remember` tool).
 
 ## Running an NPC
 
 ```bash
-./serve/ornith.sh                                # vLLM on :8000 (see dgx-spark runbook)
+./serve/nemotron.sh                              # vLLM on :8000 (see dgx-spark runbook)
 docker compose -f server/compose.yml up -d       # training server on :25566
 run/npc.sh                                       # joins as Emil, model-driven
 ```
@@ -81,7 +111,16 @@ Everything is an env var (`run/npc.sh` header lists them): `MC_USERNAME`,
 `MC_HOST`/`MC_PORT`, `MC_AUTH` (`offline` | `microsoft`), `LLM_BASE_URL`,
 `LLM_MODEL`, `LLM_CONTEXT_WINDOW`. Any OpenAI-compatible endpoint works as the
 brain. Joining the live server (`MC_PORT=25565`) needs the name whitelisted —
-an admin action that stays Simon's.
+an admin action that stays Simon's (Emil is whitelisted since 2026-07-19).
+
+For a continuous live presence use `run/live.sh` (start/stop/status): a
+supervisor that preflights the model + server, restarts the bot on crash with
+backoff, and logs to `run/logs/live/`. This is the flywheel's data-collection
+mode — episodes accumulate in `data/episodes/` for the next
+sanitization/retraining cycle. **Live episodes are training data only; all
+metrics come from controlled eval runs** (`eval/README.md`), because the live
+world's uncertainties (other players, persistent world, restarts) make live
+numbers incomparable across checkpoints.
 
 ## Research roadmap
 
@@ -91,57 +130,85 @@ an admin action that stays Simon's.
    interacts, remembers across restarts, logs every turn (first live session
    2026-07-17: it died to slimes, was asked later what killed it, and answered
    "Slimes!" from reloaded memory).
-3. **The skill body for survival** — eat, mine, craft, smelt, place, loot,
-   equip: the primitive vocabulary beating the game requires. Primitives only;
-   the ordering and the goals stay in the model.
-4. **The model program** (the actual research — see below): Minecraft
-   knowledge, synthetic training data, RAG for knowledge + memories, SFT/LoRA
-   flywheel on the Spark.
+3. **The skill body for survival** ✅ — the frozen 12-tool vocabulary
+   (`bot/TOOLS.md`): chat, goto, follow_player, wait, hunt_player, hunt_mob,
+   mine_block, place_block, craft (crafting + smelting unified), equip, eat,
+   remember. Primitives only; ordering and goals stay in the model.
+4. **The model program** (the actual research — see below, in progress):
+   Minecraft knowledge, synthetic training data, RAG for knowledge + memories,
+   SFT flywheel on the Spark. Base model is **Nemotron 3 Nano 30B-A3B**
+   (2.3× the decode speed of the previous 9B dense base at higher agentic
+   quality); the full LoRA → merge → NVFP4 → serve cycle is verified
+   end-to-end on it. Continuous live-server data collection via `run/live.sh`.
 5. **Beat the game** — dragon down, measured by the advancement log; then the
    NPC retires to its real job: living on the server with people.
 6. **Stretch** — multi-NPC society (the runtime is cheap).
 
 ## The model program
 
-A 9B needs help to *know* Minecraft and to *remember* its life. Planned lanes:
+A small local model needs help to *know* Minecraft and to *remember* its life.
+The lanes and where they stand:
 
-- **Version-current game knowledge.** Ornith's pretraining is stale relative
-  to the server (MC 26.2): recipes, mechanics, mob behavior, biomes have all
-  shifted. Continued training on current-version sources (wiki dumps,
-  changelogs) so the model's instincts match the world it lives in.
-- **Synthetic training data.** Claude-as-teacher synthesizes decision traces
-  in the exact served format: observation → good tool calls → outcome. Plus
-  filtered/scored real episodes from `data/episodes/` (SFT is a filter, not a
-  reformat) and corrected replays of the bot's own mistakes.
-- **RAG, two stores.** *Knowledge*: recipes, mob facts, progression guides
-  retrieved into context when relevant (how do I make a blast furnace?).
-  *Memories*: the NPC's own life — places, people, promises, deaths — beyond
-  what fits in the session window. `lc-rag` is already a dependency; today it
-  runs the no-op store.
-- **Train → serve → eval loop.** LoRA on the Spark (arm64/cu130), served via
-  vLLM `--enable-lora` (runtime adapter swap is already wired in
-  `serve/ornith.sh`). Eval = advancement progress, survival time, and
-  interaction quality vs. the previous checkpoint.
+- **Version-current game knowledge** — *RAG-first, corpus built.* Any base
+  model's pretraining is stale relative to the server (MC 26.2), so
+  current-version knowledge (wiki, recipes, progression) lives in the RAG corpus
+  (`data/datasets/knowledge/`, built by `data/ingest/`) and is retrieved on
+  demand. Continued-training/knowledge-SFT sources are staged
+  (`data/ingest/STAGED.md`) for a later cycle.
+- **Synthetic training data** — *pipeline shipped.* The scenario **factory**
+  (`data/ingest/factory/`) mass-generates decision traces in the exact served
+  format and promotes only what passes mechanical gates + LLM judge + refute.
+  Plus curated QA, converted external sets (Andy-4 …), and filtered/scored
+  real episodes from `data/episodes/` (SFT is a filter, not a reformat).
+  Corrected replays of the bot's own mistakes are the remaining stub
+  (`build_from_replays`).
+- **RAG, two stores** — *live.* `lc_rag::KnowledgeStore` (game knowledge) +
+  `DiaryStore` (its own life — places, people, promises, deaths — written via
+  the `remember` tool into `data/diary/`), combined into the agent's memory.
+- **Train → merge → quantize → serve → eval flywheel** — *verified end-to-end
+  on the current base.* `build_dataset.py` → `sft_lora.sh` (LoRA in the
+  `emil-train` image) → `merge_lora.py` (merge into the base, with expert-exact
+  verification — a silently half-merged MoE must never reach serving) →
+  `quantize_nvfp4.py` (weight-only NVFP4, calibration-free; Marlin serves
+  W4A16 so activation scales would be dead weight) → `serve/nemotron.sh` →
+  controlled eval (`eval/run_eval.sh`) vs. the previous checkpoint.
+  Merged-then-quantized replaces runtime LoRA hot-swap: ~3× decode on this
+  bandwidth-bound box and the quantizer calibrates the weights actually
+  served. Real-world interactions stream in via `run/live.sh` (data only —
+  see the metrics rule above).
+- **Perception & attention** — *phase 2 of the design shipped.* Salience
+  ledger ranks percepts by novelty/recency/inhibition-of-return before they
+  spend prompt tokens (`bot/src/observe.rs`; design in
+  `PERCEPTION_ATTENTION.md`).
 
 ## Known gaps (the next eval/training targets)
 - **Pathfinding in obstructed terrain**: proven in the open; gets stuck in
   caves/ravines/walls (target 2 blocks away, no path). Terrain-survival (fall
   damage) kills the unwary. Real worlds need path-recovery + fall avoidance.
-- **Turn latency**: a turn can chain 10 blocking `goto`s (up to 120 s each), so
-  chat replies can lag minutes behind. Needs cheaper movement rounds or a cap.
-- **Death is invisible to the brain** — the bot respawns without being told it
-  died; the event should reach the observation.
-- **Goal persistence lives only in chat history** — no explicit goal state
-  survives compaction; RAG memories are the plan.
+- **Movement blocks the turn**: capped today (goto timeout cap, per-turn move
+  budget, round cap), but a budget the model can't see or yield to reads as
+  random tool failure — the root cause of the high eval tool-error rate. The
+  real fix is interruptible turns / movement-yields-the-turn
+  (`PERCEPTION_ATTENTION.md` Phase 6); the caps are a stopgap.
+- **Goal persistence**: the diary (`remember` tool) survives compaction, but
+  there is no explicit goal state — long-horizon plans still live in chat
+  history.
+- **Turn cadence**: the base is a reasoning model; the output budget
+  (`LLM_MAX_TOKENS`, default 2048) must cover its thinking or turns truncate
+  into no-ops, and long thinks + slow hybrid-arch prefill stretch turns to
+  minutes. Fine-tuning on our short-deliberation data (empty `<think>` in the
+  rendered examples) is the lever; a server-side thinking budget is the backup.
 
 ## Box constraints (DGX Spark)
 vLLM: `cu130-nightly` only, pin `--max-model-len` + `--gpu-memory-utilization`
-(≤0.4 for the 9B alongside the game server). Tear down other GPU jobs before a
-training run. See `~/.claude/skills/dgx-spark`.
+(0.5 for the 30B-A3B NVFP4). MoE NVFP4 must run the **Marlin** backend
+(`--moe-backend marlin`) — the low-batch winner on sm_121. No speculative
+decoding (corrupts tool calls). Tear down other GPU jobs before a training
+run. See `~/.claude/skills/dgx-spark`.
 
 ## Related work
 - **Voyager** (GPT-4 + Mineflayer): our lane, but frontier-API prompting; we swap
-  in a *trained local* 9B.
+  in a *trained local* model.
 - **Mindcraft / "Andy" models**: closest prior — SFT'd small models driving bots.
 - **MineStudio / VPT / STEVE-1** ([arXiv:2412.18293](https://arxiv.org/abs/2412.18293)):
   vision-based, 20 Hz pixel policies + RL — different lane; not applicable to a

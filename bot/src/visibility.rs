@@ -1,0 +1,199 @@
+//! Line-of-sight: the honest-perception gate.
+//!
+//! Everything the model perceives (blocks, mobs, animals, items, players) must
+//! pass a voxel raycast from Emil's eye — no x-ray, no through-wall targeting.
+//! Vision is omnidirectional (no FOV cone): a human turns their head freely,
+//! and a flickering cone tied to pathfinder-controlled yaw would be noise, not
+//! realism. What walls hide, Emil does not know.
+//!
+//! Occlusion rule: a voxel blocks sight iff its collision shape is a full
+//! 1×1×1 cube AND it is not see-through (glass, leaves, ice, ...). Water,
+//! fences, slabs, torches etc. have non-full collision and never occlude.
+//! An UNLOADED chunk occludes: unknown terrain is not transparent terrain.
+
+use azalea::BlockPos;
+use azalea::Vec3;
+use azalea::physics::collision::BlockWithShape;
+use azalea::registry::builtin::BlockKind;
+use azalea::world::World;
+
+/// Eye height of a standing player (vanilla 1.62 over feet).
+pub const EYE_HEIGHT: f64 = 1.62;
+
+/// Emil's eye position given his feet position.
+pub fn eye(feet: Vec3) -> Vec3 {
+    feet.up(EYE_HEIGHT)
+}
+
+/// Full-cube blocks the eye can nevertheless see through. Matched on the
+/// `BlockKind` debug name so one substring covers whole families (16 stained
+/// glass colors, all leaf types, ...). Only consulted for collision-full
+/// states, so the string render is off the hot path.
+fn see_through(kind: BlockKind) -> bool {
+    let name = format!("{kind:?}");
+    ["Glass", "Leaves", "Ice", "Slime", "Honey", "Barrier", "Spawner"]
+        .iter()
+        .any(|t| name.contains(t))
+}
+
+/// Does this block state block sight?
+fn occludes(state: azalea::block::BlockState) -> bool {
+    if state.is_air() || !state.is_collision_shape_full() {
+        return false;
+    }
+    !see_through(state.as_block_kind())
+}
+
+/// Amanatides–Woo voxel traversal from `from` to `to`. Returns true when no
+/// voxel strictly between the endpoints' voxels occludes (per the closure).
+/// The start and end voxels themselves are never tested: the eye may sit in a
+/// non-full block, and a target block obviously occupies its own voxel.
+pub fn ray_clear_with(mut occ: impl FnMut(BlockPos) -> bool, from: Vec3, to: Vec3) -> bool {
+    let d = to - from;
+    let len = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
+    if len < 1e-9 {
+        return true;
+    }
+    let start = from.to_block_pos_floor();
+    let end = to.to_block_pos_floor();
+
+    let (mut x, mut y, mut z) = (start.x, start.y, start.z);
+    let step = |v: f64| if v > 0.0 { 1i32 } else { -1i32 };
+    let (sx, sy, sz) = (step(d.x), step(d.y), step(d.z));
+    // Parametric t to the first boundary crossing per axis, and per-voxel delta.
+    let bound = |p: f64, dir: f64| -> f64 {
+        if dir == 0.0 {
+            return f64::INFINITY;
+        }
+        let frac = p - p.floor();
+        let dist = if dir > 0.0 { 1.0 - frac } else { frac };
+        dist / dir.abs()
+    };
+    let (mut tx, mut ty, mut tz) = (bound(from.x, d.x), bound(from.y, d.y), bound(from.z, d.z));
+    let (dtx, dty, dtz) = (
+        if d.x == 0.0 { f64::INFINITY } else { 1.0 / d.x.abs() },
+        if d.y == 0.0 { f64::INFINITY } else { 1.0 / d.y.abs() },
+        if d.z == 0.0 { f64::INFINITY } else { 1.0 / d.z.abs() },
+    );
+
+    // Worst case (64 m player range) is ~200 voxels; 512 is a hard backstop.
+    for _ in 0..512 {
+        // Advance to the next voxel along the smallest t.
+        if tx <= ty && tx <= tz {
+            if tx > 1.0 {
+                return true;
+            }
+            x += sx;
+            tx += dtx;
+        } else if ty <= tz {
+            if ty > 1.0 {
+                return true;
+            }
+            y += sy;
+            ty += dty;
+        } else {
+            if tz > 1.0 {
+                return true;
+            }
+            z += sz;
+            tz += dtz;
+        }
+        let here = BlockPos::new(x, y, z);
+        if here == end {
+            return true;
+        }
+        if occ(here) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Ray test against the live world. Unloaded chunks occlude.
+fn ray_clear(world: &World, from: Vec3, to: Vec3) -> bool {
+    ray_clear_with(
+        |bp| world.get_block_state(bp).map_or(true, occludes),
+        from,
+        to,
+    )
+}
+
+/// Can the eye see this block? Casts to the center, then to a point pulled
+/// 0.499 toward the eye along the dominant axis (the face we'd be looking at),
+/// so a block exposed only on one face still registers.
+pub fn sees_block(world: &World, eye: Vec3, target: BlockPos) -> bool {
+    let center = target.center();
+    if ray_clear(world, eye, center) {
+        return true;
+    }
+    let d = eye - center;
+    let (ax, ay, az) = (d.x.abs(), d.y.abs(), d.z.abs());
+    let face = if ax >= ay && ax >= az {
+        Vec3::new(center.x + 0.499 * d.x.signum(), center.y, center.z)
+    } else if ay >= az {
+        Vec3::new(center.x, center.y + 0.499 * d.y.signum(), center.z)
+    } else {
+        Vec3::new(center.x, center.y, center.z + 0.499 * d.z.signum())
+    };
+    ray_clear(world, eye, face)
+}
+
+/// Can the eye see an entity standing at `feet`? Tests torso height then feet,
+/// which covers tall and short mobs without per-kind hitboxes.
+pub fn sees_entity(world: &World, eye: Vec3, feet: Vec3) -> bool {
+    ray_clear(world, eye, feet.up(0.9)) || ray_clear(world, eye, feet.up(0.2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wall_at_x(wx: i32) -> impl FnMut(BlockPos) -> bool {
+        move |bp: BlockPos| bp.x == wx
+    }
+
+    #[test]
+    fn clear_ray_passes() {
+        assert!(ray_clear_with(|_| false, Vec3::new(0.5, 1.6, 0.5), Vec3::new(10.5, 1.5, 4.5)));
+    }
+
+    #[test]
+    fn wall_blocks() {
+        assert!(!ray_clear_with(wall_at_x(5), Vec3::new(0.5, 1.6, 0.5), Vec3::new(10.5, 1.6, 0.5)));
+    }
+
+    #[test]
+    fn target_voxel_itself_never_blocks() {
+        // Occluder only at the endpoint's own voxel — must still be visible.
+        assert!(ray_clear_with(
+            |bp| bp == BlockPos::new(10, 1, 0),
+            Vec3::new(0.5, 1.6, 0.5),
+            BlockPos::new(10, 1, 0).center(),
+        ));
+    }
+
+    #[test]
+    fn start_voxel_never_blocks() {
+        assert!(ray_clear_with(
+            |bp| bp == BlockPos::new(0, 1, 0),
+            Vec3::new(0.5, 1.6, 0.5),
+            Vec3::new(6.5, 1.6, 0.5),
+        ));
+    }
+
+    #[test]
+    fn vertical_ray_terminates() {
+        assert!(ray_clear_with(|_| false, Vec3::new(0.5, 1.6, 0.5), Vec3::new(0.5, 60.0, 0.5)));
+        assert!(!ray_clear_with(
+            |bp| bp.y == 30,
+            Vec3::new(0.5, 1.6, 0.5),
+            Vec3::new(0.5, 60.0, 0.5),
+        ));
+    }
+
+    #[test]
+    fn diagonal_wall_blocks() {
+        // Solid plane x=3 with no holes; diagonal ray must be caught crossing it.
+        assert!(!ray_clear_with(wall_at_x(3), Vec3::new(0.5, 1.6, 0.5), Vec3::new(7.3, 4.2, 6.8)));
+    }
+}

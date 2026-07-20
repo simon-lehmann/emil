@@ -1,0 +1,29 @@
+# emil workspace: the bot plus the vendored lc-* agent crates.
+#
+# lc-agent / lc-core / lc-provider / lc-rag were copied from lehmann-code
+# (v0.2.13, 2026-07-19) to decouple the repos — lehmann-code bootstrapped the
+# agent loop, but emil owns and evolves these copies independently now.
+[workspace]
+resolver = "3"
+members = ["bot", "crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "LicenseRef-Proprietary"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+futures = "0.3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "blocking"] }
+async-stream = "0.3"
+tempfile = "3"
+wiremock = "0.6"
+
+# azalea pathfinding is unusably slow at opt-level 0; optimize deps even in dev
+[profile.dev.package."*"]
+opt-level = 3

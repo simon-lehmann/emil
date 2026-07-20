@@ -37,16 +37,23 @@ COMPOSE="$REPO_DIR/server/compose.yml"
 SERVER_DATA="$REPO_DIR/server/data"
 WORLD_DIR="$SERVER_DATA/world"
 BACKUP_ROOT="$SERVER_DATA/world-backups"
-EPISODE_DIR="$REPO_DIR/data/episodes"
-SESSION_DIR="$REPO_DIR/data/sessions"
+# Eval episodes live INSIDE the run's results dir, not the shared training pool
+# (issue #1: eval episodes in data/episodes/ leaked eval-world facts into SFT).
+# The bot also stamps non-live episodes `sandboxed` and build_dataset.py drops
+# them — this redirect is the first line of defense, the stamp the second.
+# NOTE: set after RUN_ID below.
+EPISODE_DIR=""
+SESSION_DIR="$REPO_DIR/data/sandbox/sessions"
 # EVAL_FRESH_SESSION=1 (default): each eval starts from an empty per-run session dir —
 # reproducible conditions, and a reloaded oversized history can't 400 the opening turns
 # (lc-agent only compacts post-turn). The NPC's real session file is left untouched.
-# Set 0 to eval with the persistent shared session.
+# Set 0 to eval with the shared sandbox session (never the live one — the bot
+# sandboxes session+diary itself for any non-25565 port; see bot/src/config.rs).
 EVAL_FRESH_SESSION="${EVAL_FRESH_SESSION:-1}"
 
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 RESULTS_DIR="$SCRIPT_DIR/results/$RUN_ID"
+EPISODE_DIR="$RESULTS_DIR/episodes"
 
 log() { echo "[eval $(date +%H:%M:%S)] $*"; }
 die() { echo "[eval ABORT] $*" >&2; exit 1; }
@@ -196,16 +203,27 @@ END_EPOCH="$(date +%s)"
 
 # ---- (e) stop the bot cleanly ------------------------------------------------
 log "stopping bot"
+# Only ever kill emil-bot processes that target the TRAINING server: a live
+# bot (run/live.sh) runs with MC_PORT=25565 and must survive eval teardown.
+# (Group-scoped pkill is not enough — setsid may fork, orphaning $BOT_PID.)
+eval_bot_pids() {
+  local pid
+  for pid in $(pgrep -x emil-bot 2>/dev/null); do
+    if tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx "MC_PORT=$MC_PORT"; then
+      echo "$pid"
+    fi
+  done
+}
 # Primary: SIGTERM the launcher's process group (setsid made it a group leader).
 kill -TERM "-$BOT_PID" 2>/dev/null || true
 sleep 5
-# Fallback: kill the bot binary by exact name (never -f).
-pkill -x emil-bot 2>/dev/null || true
+# Fallback: kill this run's bot binary, matched by training-server env.
+for pid in $(eval_bot_pids); do kill -TERM "$pid" 2>/dev/null || true; done
 sleep 2
-if pgrep -x emil-bot >/dev/null 2>&1; then
-  log "bot still running, sending final pkill -x emil-bot"
-  pkill -x emil-bot 2>/dev/null || true
-fi
+for pid in $(eval_bot_pids); do
+  log "eval bot pid $pid still running, sending SIGKILL"
+  kill -KILL "$pid" 2>/dev/null || true
+done
 log "bot stopped"
 
 # ---- (f) score ---------------------------------------------------------------

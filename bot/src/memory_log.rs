@@ -11,21 +11,33 @@
 //! subscriber runs at `info` for every module except `azalea`, so an
 //! `emil_bot::memory_log` line is not filtered out.
 
+use crate::episode::EpisodeLog;
 use lc_core::{Memory, Snippet, TokenBudget};
+use std::sync::Arc;
 
 /// Wraps a [`Memory`] and logs each recall (query preview, hit count, sources,
-/// total recalled size) before handing the snippets back untouched.
-pub struct LoggingMemory<M: Memory>(pub M);
+/// total recalled size) before handing the snippets back untouched. When given
+/// an [`EpisodeLog`], each non-empty recall is also recorded there so
+/// build_dataset can exclude memory-influenced turns from SFT.
+pub struct LoggingMemory<M: Memory> {
+    inner: M,
+    episode: Option<Arc<EpisodeLog>>,
+}
 
 impl<M: Memory> LoggingMemory<M> {
     pub fn new(inner: M) -> Self {
-        Self(inner)
+        Self { inner, episode: None }
+    }
+
+    pub fn with_episode_log(mut self, log: Arc<EpisodeLog>) -> Self {
+        self.episode = Some(log);
+        self
     }
 }
 
 impl<M: Memory> Memory for LoggingMemory<M> {
     fn recall(&self, query: &str, budget: TokenBudget) -> Vec<Snippet> {
-        let snippets = self.0.recall(query, budget);
+        let snippets = self.inner.recall(query, budget);
 
         // First ~80 chars of the query, newlines flattened to spaces so the log
         // line stays on one greppable row.
@@ -45,6 +57,16 @@ impl<M: Memory> Memory for LoggingMemory<M> {
             total_chars,
             sources,
         );
+
+        if let Some(log) = &self.episode {
+            if !snippets.is_empty() {
+                let snips: Vec<(String, String)> = snippets
+                    .iter()
+                    .map(|s| (s.source.clone(), s.text.clone()))
+                    .collect();
+                log.recall(&snips);
+            }
+        }
 
         snippets
     }
@@ -80,7 +102,7 @@ mod tests {
         let got = mem.recall("some\nquery", TokenBudget(256));
 
         assert_eq!(got, out, "wrapper must return the inner snippets unchanged");
-        assert_eq!(mem.0.calls.load(Ordering::SeqCst), 1, "inner recall called exactly once");
+        assert_eq!(mem.inner.calls.load(Ordering::SeqCst), 1, "inner recall called exactly once");
     }
 
     #[test]

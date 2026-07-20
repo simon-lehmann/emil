@@ -9,7 +9,7 @@ use azalea::entity::{
 use azalea::entity::inventory::Inventory;
 use azalea::inventory::components::{AttributeModifiers, EquipmentSlot, Equippable, Food};
 use azalea::inventory::default_components::get_default_component;
-use azalea::inventory::operations::{ClickOperation, PickupClick, QuickMoveClick, SwapClick};
+use azalea::inventory::operations::{ClickOperation, PickupClick, QuickMoveClick, SwapClick, ThrowClick};
 use azalea::inventory::{ItemStack, Menu};
 use azalea::mining::StopMiningBlockEvent;
 use azalea::pathfinder::goals::{RadiusGoal, ReachBlockPosGoal};
@@ -22,9 +22,9 @@ use std::str::FromStr;
 
 use crate::skills::{fold_name, recipe_for, Recipe, BUDGET_SPENT, FUEL_PRIORITY};
 use crate::types::{
-    Activity, ActivityRun, AnimalSnap, BlockSnap, CraftPhase, EatPhase, EntityScan, EquipPhase,
-    GameEvent, ItemSnap, MinePhase, MonsterSnap, PlacePhase, PlayerIntent, PlayerSnap, Shared,
-    Snapshot, Station,
+    Activity, ActivityRun, AnimalSnap, BlockSnap, ChestPhase, CraftPhase, EatPhase, EntityScan,
+    EquipPhase, GameEvent, ItemSnap, MinePhase, MonsterSnap, PlacePhase, PlayerIntent, PlayerSnap,
+    Shared, Snapshot, Station, UsePhase,
 };
 
 /// How close (blocks) to a target block counts as "in reach" once pathfinding
@@ -50,6 +50,12 @@ const CRAFT_SETTLE: Duration = Duration::from_millis(600);
 const EQUIP_SETTLE: Duration = Duration::from_millis(400);
 /// Rough vanilla smelt time per item (~10s) for the "~Ns to finish" estimate.
 const SMELT_SECS_PER_ITEM: u32 = 10;
+/// Settle time after a `use_block` right-click before reporting (door swing,
+/// menu open, redstone latch).
+const USE_SETTLE: Duration = Duration::from_millis(500);
+/// Settle time after the last drop-click so the tossed entities spawn before
+/// the report (and any auto-pickup race resolves).
+const DROP_SETTLE: Duration = Duration::from_millis(400);
 /// How often the notable-block sweep for `nearby_blocks` may run.
 const NEARBY_THROTTLE: Duration = Duration::from_millis(500);
 /// Only surface notable blocks within this many blocks of the bot.
@@ -105,12 +111,71 @@ const MOB_KILL_RANGE: f64 = 4.5;
 /// After a mob kill, wait this long before the drop diff so freshly dropped
 /// items have a tick or two to auto-collect into the inventory.
 const MOB_DROP_SETTLE: Duration = Duration::from_millis(800);
+/// Per-target cooldown between LostSight events — a mob strafing a pillar edge
+/// re-appears and re-vanishes constantly; one orienting cue per spell is enough.
+const LOST_SIGHT_CD: Duration = Duration::from_secs(10);
+
+/// LostSight events for hostile mobs / players that were in the previous
+/// snapshot but not the new one AND whose last position is now behind cover
+/// (blocked ray). Visible-but-absent means dead/despawned/walked-off — a human
+/// watched that happen, no cue needed. Animals/items are excluded as noise.
+fn collect_lost_sight(
+    bot: &Client,
+    shared: &Shared,
+    prev: &Snapshot,
+    new: &Snapshot,
+) -> Vec<GameEvent> {
+    if prev.monsters.is_empty() && prev.players.is_empty() {
+        return vec![];
+    }
+    let Some(pos) = new.pos else { return vec![] };
+    let Ok(world) = bot.world() else { return vec![] };
+    let world = world.read();
+    let eye = crate::visibility::eye(pos);
+    let mut out: Vec<GameEvent> = Vec::new();
+    let mut cd = shared.lost_sight_cd.lock();
+    cd.retain(|_, t| t.elapsed() < LOST_SIGHT_CD);
+
+    let mut consider = |what: String, last: Vec3, dist: f64| {
+        if cd.contains_key(&what) {
+            return;
+        }
+        if crate::visibility::sees_entity(&world, eye, last) {
+            return; // last spot still visible — it left, it didn't hide
+        }
+        let d = last - pos;
+        let dir = compass(d.x.round() as i32, d.y.round() as i32, d.z.round() as i32);
+        cd.insert(what.clone(), Instant::now());
+        out.push(GameEvent::LostSight { what, dir, dist: dist.round() as u32 });
+    };
+    for m in &prev.monsters {
+        if !new.monsters.iter().any(|n| n.entity == m.entity) {
+            consider(format!("{:?}", m.kind), m.pos, m.dist);
+        }
+    }
+    for p in &prev.players {
+        if p.alive && !new.players.iter().any(|n| n.name == p.name) {
+            consider(p.name.clone(), p.pos, p.dist);
+        }
+    }
+    out
+}
 
 /// Runs on every Event::Tick, on the tick task — the ONLY place that queries
 /// the ECS. Rebuilds the world snapshot, then steps the active activity.
 pub fn tick(bot: &Client, shared: &Shared) {
     let snap = build_snapshot(bot, shared);
+    // Orienting cue, not a reflex: things we were seeing that slipped behind
+    // cover become LostSight events (the model decides how to react). Computed
+    // against the outgoing snapshot before the swap.
+    let lost = {
+        let prev = shared.snapshot.lock();
+        collect_lost_sight(bot, shared, &prev, &snap)
+    };
     *shared.snapshot.lock() = snap.clone();
+    for ev in lost {
+        shared.send(ev);
+    }
 
     // Step the current activity, if any. Take it out of the slot while
     // stepping so a finishing activity can't be observed half-done.
@@ -210,6 +275,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             last_goto,
             swings,
             last_dist,
+            last_pos,
             inv_before,
             kill_at,
         } => {
@@ -242,6 +308,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 Some(m) => {
                     *last_seen = Instant::now();
                     *last_dist = m.dist;
+                    *last_pos = Some(m.pos);
                     if m.dist <= ENGAGE_DIST {
                         bot.stop_pathfinding();
                         let target_ref = EntityRef::new(bot.clone(), m.entity);
@@ -262,13 +329,25 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     None
                 }
                 None => {
-                    // Gone from the snapshot. In melee range last we saw it ⇒ we
-                    // killed it (Dead marker / despawn dropped it); otherwise it
-                    // out-ranged us and escaped.
+                    // Gone from the snapshot. In melee range last we saw it ⇒
+                    // killed (Dead marker / despawn dropped it) — UNLESS the ray
+                    // to where it stood is blocked, which means it slipped
+                    // behind cover mid-fight, not that it died. Visible+absent
+                    // = dead; hidden = keep hunting until the lose timeout.
                     if *last_dist <= MOB_KILL_RANGE {
-                        bot.stop_pathfinding();
-                        *kill_at = Some(Instant::now());
-                        return None;
+                        let behind_cover = match (snap.pos, *last_pos, bot.world()) {
+                            (Some(p), Some(lp), Ok(world)) => !crate::visibility::sees_entity(
+                                &world.read(),
+                                crate::visibility::eye(p),
+                                lp,
+                            ),
+                            _ => false,
+                        };
+                        if !behind_cover {
+                            bot.stop_pathfinding();
+                            *kill_at = Some(Instant::now());
+                            return None;
+                        }
                     }
                     if last_seen.elapsed() > LOSE_AFTER {
                         bot.stop_pathfinding();
@@ -360,14 +439,29 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     if let Ok(kind) = BlockKind::from_str(&fold_name(kind_display)) {
                         let states: BlockStates = kind.into();
                         if let Ok(world) = bot.world() {
+                            let world = world.read();
                             let origin: BlockPos = snap.pos.map(BlockPos::from).unwrap_or_default();
+                            let eye = snap.pos.map(crate::visibility::eye);
                             let mut found: Vec<BlockPos> = Vec::new();
-                            for bp in world.read().find_blocks(origin, &states) {
+                            let mut examined = 0usize;
+                            for bp in world.find_blocks(origin, &states) {
+                                // Bound the sweep: LOS rays aren't free, and
+                                // find_blocks iterates out to 32 chunks.
+                                examined += 1;
+                                if examined > 256 {
+                                    break;
+                                }
                                 let d = snap
                                     .pos
                                     .map(|p| p.distance_to(bp.center()))
                                     .unwrap_or(f64::MAX);
                                 if d as i32 > *radius {
+                                    continue;
+                                }
+                                // HONEST PERCEPTION GATE: only mine what the eye
+                                // can see — kind-mode must not be an x-ray scan.
+                                if !eye.is_some_and(|e| crate::visibility::sees_block(&world, e, bp))
+                                {
                                     continue;
                                 }
                                 found.push(bp);
@@ -381,7 +475,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     if targets.is_empty() {
                         return Some((
                             format!(
-                                "no {kind_display} found within {radius} blocks — widen radius or move closer"
+                                "no {kind_display} in sight within {radius} blocks — move, look around, or dig to expose some"
                             ),
                             true,
                         ));
@@ -401,7 +495,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         if *mined == 0 {
                             return Some((
                                 format!(
-                                    "no {kind_display} found within {radius} blocks — widen radius or move closer"
+                                    "no {kind_display} in sight within {radius} blocks — move, look around, or dig to expose some"
                                 ),
                                 true,
                             ));
@@ -418,6 +512,31 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                             )
                         });
                     };
+                    // HONEST PERCEPTION GATE (exact mode, first tick): a
+                    // coordinate the eye can't see is unknown terrain — no
+                    // reading its state ("already air", its kind) would be a
+                    // coordinate-probing oracle. Dig-down/tunnel loops are
+                    // unaffected: the block underfoot and tunnel faces are
+                    // always in sight.
+                    if *exact && !*started_nav {
+                        let hidden = match (snap.pos, bot.world()) {
+                            (Some(p), Ok(world)) => !crate::visibility::sees_block(
+                                &world.read(),
+                                crate::visibility::eye(p),
+                                target,
+                            ),
+                            _ => true,
+                        };
+                        if hidden {
+                            return Some((
+                                format!(
+                                    "you can't see ({},{},{}) from here — move or dig to expose it first",
+                                    target.x, target.y, target.z
+                                ),
+                                true,
+                            ));
+                        }
+                    }
                     let state = block_at(bot, target);
                     // Exact mode learns the kind name from the block it was pointed at.
                     if *exact && kind_display.is_empty() {
@@ -713,7 +832,352 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 )
             }
         }
+        Activity::UseBlock { pos, display, phase, started_nav, phase_start } => {
+            use_block_step(bot, snap, *pos, display, phase, started_nav, phase_start)
+        }
+        Activity::Chest {
+            pos,
+            put,
+            take,
+            phase,
+            started_nav,
+            opened,
+            phase_start,
+            inv_before,
+        } => chest_step(bot, snap, *pos, put, take, phase, started_nav, opened, phase_start, inv_before),
+        Activity::DropItem { want, display, wanted, dropped, done_at } => {
+            drop_step(bot, want, display, *wanted, dropped, done_at)
+        }
     }
+}
+
+/// Shared reach helper for block-interaction activities (`use_block`, chest):
+/// LOS-gate the target on the first tick, then pathfind into `REACH_DIST`.
+/// `Some(Ok(()))` = in reach; `Some(Err(msg))` = terminal error; `None` = still
+/// walking.
+fn reach_block_step(
+    bot: &Client,
+    snap: &Snapshot,
+    target: BlockPos,
+    started_nav: &mut bool,
+    phase_start: &mut Instant,
+) -> Option<Result<(), String>> {
+    if !*started_nav {
+        // HONEST PERCEPTION GATE: interact only with blocks the eye can see.
+        let visible = match (snap.pos, bot.world()) {
+            (Some(p), Ok(world)) => {
+                crate::visibility::sees_block(&world.read(), crate::visibility::eye(p), target)
+            }
+            _ => false,
+        };
+        if !visible {
+            return Some(Err(format!(
+                "you can't see ({},{},{}) from here — move until you can",
+                target.x, target.y, target.z
+            )));
+        }
+    }
+    let close = snap
+        .pos
+        .map(|p| p.distance_to(target.center()) <= REACH_DIST)
+        .unwrap_or(false);
+    if close {
+        bot.stop_pathfinding();
+        return Some(Ok(()));
+    }
+    if !*started_nav {
+        if let Ok(world) = bot.world() {
+            let chunks = world.read().chunks.clone();
+            bot.start_goto(ReachBlockPosGoal::new(target, chunks));
+        }
+        *started_nav = true;
+        *phase_start = Instant::now();
+        return None;
+    }
+    if phase_start.elapsed() > MINE_REACH_TIMEOUT
+        || (phase_start.elapsed() > Duration::from_millis(300)
+            && !bot.is_calculating_path()
+            && !bot.is_executing_path())
+    {
+        return Some(Err(format!(
+            "couldn't get within reach of ({},{},{})",
+            target.x, target.y, target.z
+        )));
+    }
+    None
+}
+
+/// One tick of a `use_block` activity: reach → right-click → settle → report.
+fn use_block_step(
+    bot: &Client,
+    snap: &Snapshot,
+    pos: BlockPos,
+    display: &mut String,
+    phase: &mut UsePhase,
+    started_nav: &mut bool,
+    phase_start: &mut Instant,
+) -> Option<(String, bool)> {
+    match *phase {
+        UsePhase::Reach => match reach_block_step(bot, snap, pos, started_nav, phase_start) {
+            Some(Err(msg)) => Some((msg, true)),
+            Some(Ok(())) => {
+                *phase = UsePhase::Act;
+                *phase_start = Instant::now();
+                None
+            }
+            None => None,
+        },
+        UsePhase::Act => {
+            let state = block_at(bot, pos);
+            if state.is_air() {
+                return Some((
+                    format!("nothing to use at ({},{},{}) — it's air", pos.x, pos.y, pos.z),
+                    true,
+                ));
+            }
+            *display = format!("{:?}", state.as_block_kind());
+            bot.look_at(pos.center());
+            bot.block_interact(pos);
+            *phase = UsePhase::Settle;
+            *phase_start = Instant::now();
+            None
+        }
+        UsePhase::Settle => {
+            if phase_start.elapsed() < USE_SETTLE {
+                return None;
+            }
+            // If the click opened a container screen (chest, barrel, ...), close
+            // it — a menu left open wedges later crafts — and teach the redirect.
+            let opened_menu = bot
+                .component::<Inventory>()
+                .map(|inv| inv.id != 0)
+                .unwrap_or(false);
+            if opened_menu {
+                close_container(bot);
+                return Some((
+                    format!("{display} opened a container screen — use use_chest to move items"),
+                    false,
+                ));
+            }
+            Some((
+                format!("used {display} at ({},{},{})", pos.x, pos.y, pos.z),
+                false,
+            ))
+        }
+    }
+}
+
+/// The container region of an open container menu: slots `0..=len-1` before
+/// the player slots begin. Empty (1..=0) when no container region exists.
+fn container_range(menu: &Menu) -> RangeInclusive<usize> {
+    let start = *menu.player_slots_range().start();
+    if start == 0 { 1..=0 } else { 0..=start - 1 }
+}
+
+/// Per-kind item counts over a slot range of a menu, keyed by PascalCase name.
+fn counts_in_range(menu: &Menu, range: RangeInclusive<usize>) -> Vec<(String, i32)> {
+    let mut counts = std::collections::BTreeMap::<String, i32>::new();
+    for i in range {
+        if let Some((kind, c)) = present_at(menu, i) {
+            *counts.entry(format!("{kind:?}")).or_insert(0) += c;
+        }
+    }
+    counts.into_iter().collect()
+}
+
+/// One tick of a chest activity: reach → open → paced stack transfer → report.
+#[allow(clippy::too_many_arguments)]
+fn chest_step(
+    bot: &Client,
+    snap: &Snapshot,
+    pos: BlockPos,
+    put: &mut Vec<(String, u32)>,
+    take: &mut Vec<(String, u32)>,
+    phase: &mut ChestPhase,
+    started_nav: &mut bool,
+    opened: &mut bool,
+    phase_start: &mut Instant,
+    inv_before: &mut Option<Vec<(String, i32)>>,
+) -> Option<(String, bool)> {
+    match *phase {
+        ChestPhase::Reach => match reach_block_step(bot, snap, pos, started_nav, phase_start) {
+            Some(Err(msg)) => Some((msg, true)),
+            Some(Ok(())) => {
+                *phase = ChestPhase::Open;
+                *phase_start = Instant::now();
+                None
+            }
+            None => None,
+        },
+        ChestPhase::Open => {
+            if !*opened {
+                bot.look_at(pos.center());
+                bot.block_interact(pos);
+                *opened = true;
+                *phase_start = Instant::now();
+                return None;
+            }
+            let container_open = bot.component::<Inventory>().map(|i| i.id != 0).unwrap_or(false);
+            if container_open {
+                if let Some(menu) = read_menu(bot) {
+                    *inv_before = Some(counts_in_range(&menu, menu.player_slots_range()));
+                }
+                *phase = ChestPhase::Transfer;
+                *phase_start = Instant::now();
+                return None;
+            }
+            if phase_start.elapsed() > OPEN_TIMEOUT {
+                return Some((
+                    format!(
+                        "nothing opened at ({},{},{}) — is that actually a chest?",
+                        pos.x, pos.y, pos.z
+                    ),
+                    true,
+                ));
+            }
+            None
+        }
+        ChestPhase::Transfer => {
+            // Shift-click whole stacks, a few clicks per tick. Requested counts
+            // are debited by the stack that was clicked whether or not the
+            // receiving side had room — guarantees termination; the Report
+            // phase diffs reality, so the message never overstates.
+            let mut done = 0u32;
+            while done < FILL_CLICKS_PER_TICK {
+                let Some(menu) = read_menu(bot) else { break };
+                // Head of `take`, then head of `put`.
+                if let Some((want, remaining)) = take.first_mut() {
+                    let kind = ItemKind::from_str(want).ok();
+                    let slot = kind.and_then(|k| slot_of_kind(&menu, k, container_range(&menu)));
+                    match slot {
+                        Some(s) => {
+                            let c = present_at(&menu, s).map(|(_, c)| c.max(1) as u32).unwrap_or(1);
+                            click(bot, QuickMoveClick::Left { slot: s as u16 });
+                            *remaining = remaining.saturating_sub(c);
+                            if *remaining == 0 {
+                                take.remove(0);
+                            }
+                        }
+                        None => {
+                            take.remove(0);
+                        }
+                    }
+                    done += 1;
+                    continue;
+                }
+                if let Some((want, remaining)) = put.first_mut() {
+                    let kind = ItemKind::from_str(want).ok();
+                    let range = menu.player_slots_range();
+                    let slot = kind.and_then(|k| slot_of_kind(&menu, k, range));
+                    match slot {
+                        Some(s) => {
+                            let c = present_at(&menu, s).map(|(_, c)| c.max(1) as u32).unwrap_or(1);
+                            click(bot, QuickMoveClick::Left { slot: s as u16 });
+                            *remaining = remaining.saturating_sub(c);
+                            if *remaining == 0 {
+                                put.remove(0);
+                            }
+                        }
+                        None => {
+                            put.remove(0);
+                        }
+                    }
+                    done += 1;
+                    continue;
+                }
+                break;
+            }
+            if take.is_empty() && put.is_empty() {
+                *phase = ChestPhase::Report;
+                *phase_start = Instant::now();
+            }
+            None
+        }
+        ChestPhase::Report => {
+            // Let the server's authoritative slot updates land before reading.
+            if phase_start.elapsed() < CRAFT_SETTLE {
+                return None;
+            }
+            let Some(menu) = read_menu(bot) else { return None };
+            let inv_now = counts_in_range(&menu, menu.player_slots_range());
+            let contents = counts_in_range(&menu, container_range(&menu));
+            close_container(bot);
+            // What moved, from the player-inventory diff.
+            let before = inv_before.take().unwrap_or_default();
+            let mut moved: Vec<String> = Vec::new();
+            let mut keys: Vec<&String> =
+                before.iter().map(|(k, _)| k).chain(inv_now.iter().map(|(k, _)| k)).collect();
+            keys.sort();
+            keys.dedup();
+            for k in keys {
+                let b = before.iter().find(|(n, _)| n == k).map(|(_, c)| *c).unwrap_or(0);
+                let n = inv_now.iter().find(|(n, _)| n == k).map(|(_, c)| *c).unwrap_or(0);
+                match n - b {
+                    d if d > 0 => moved.push(format!("took {d} {k}")),
+                    d if d < 0 => moved.push(format!("stored {} {k}", -d)),
+                    _ => {}
+                }
+            }
+            let moved = if moved.is_empty() { "nothing moved".to_string() } else { moved.join(", ") };
+            let held = if contents.is_empty() {
+                "empty".to_string()
+            } else {
+                let mut parts: Vec<String> =
+                    contents.iter().take(10).map(|(k, c)| format!("{c} {k}")).collect();
+                if contents.len() > 10 {
+                    parts.push(format!("+{} more kinds", contents.len() - 10));
+                }
+                parts.join(", ")
+            };
+            Some((format!("{moved}. Chest now holds: {held}"), false))
+        }
+    }
+}
+
+/// One tick of a `drop_item` activity: paced drop-clicks, then a settle wait.
+fn drop_step(
+    bot: &Client,
+    want: &str,
+    display: &str,
+    wanted: u32,
+    dropped: &mut u32,
+    done_at: &mut Option<Instant>,
+) -> Option<(String, bool)> {
+    if let Some(t) = *done_at {
+        if t.elapsed() < DROP_SETTLE {
+            return None;
+        }
+        return Some(if *dropped == 0 {
+            (format!("no {display} in your inventory"), true)
+        } else {
+            (format!("dropped {dropped} {display} on the ground"), false)
+        });
+    }
+    let Ok(kind) = ItemKind::from_str(want) else {
+        return Some((format!("unknown item '{display}'"), true));
+    };
+    let mut clicks = 0u32;
+    while clicks < FILL_CLICKS_PER_TICK && *dropped < wanted {
+        let Some(menu) = read_menu(bot) else { break };
+        let Some(slot) = slot_of_kind(&menu, kind, menu.player_slots_range()) else {
+            *done_at = Some(Instant::now());
+            return None;
+        };
+        let c = present_at(&menu, slot).map(|(_, c)| c.max(1) as u32).unwrap_or(1);
+        let remaining = wanted - *dropped;
+        if c <= remaining {
+            click(bot, ThrowClick::All { slot: slot as u16 });
+            *dropped += c;
+        } else {
+            click(bot, ThrowClick::Single { slot: slot as u16 });
+            *dropped += 1;
+        }
+        clicks += 1;
+    }
+    if *dropped >= wanted {
+        *done_at = Some(Instant::now());
+    }
+    None
 }
 
 /// One tick of a `craft` activity. Split out of `step` to keep the giant match
@@ -1006,8 +1470,12 @@ fn find_station(bot: &Client, kind: BlockKind) -> Option<BlockPos> {
     let pos = bot.position().ok()?;
     let world = bot.world().ok()?;
     let states = azalea::block::BlockStates::from(&[kind][..]);
-    let bp = world.read().find_block(pos, &states)?;
-    (pos.distance_to(bp.center()) <= REACH_DIST).then_some(bp)
+    let world = world.read();
+    let bp = world.find_block(pos, &states)?;
+    // In reach AND in sight — a station through a wall/floor is not usable.
+    (pos.distance_to(bp.center()) <= REACH_DIST
+        && crate::visibility::sees_block(&world, crate::visibility::eye(pos), bp))
+    .then_some(bp)
 }
 
 /// The teaching error for a missing station.
@@ -1652,6 +2120,9 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
     // populated inside the ecs block by the throttled gate, then folded into the
     // Snapshot on this tick thread. Empty on ticks with no bot position.
     let mut escan = EntityScan::default();
+    // True only on ticks where the slow-cadence sweep actually ran: those are
+    // the ticks that must pay the entity LOS gate and refresh the cache.
+    let mut escan_fresh = false;
 
     if let Some(bot_pos) = pos {
         let mut ecs = bot.ecs.write();
@@ -1792,9 +2263,8 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
                             animals.push(AnimalSnap { entity, kind: kind.0, pos: **position, dist });
                         }
                     }
-                    animals.sort_by(|a, b| a.dist.total_cmp(&b.dist));
-                    scan.animals_more = (animals.len() as u32).saturating_sub(ANIMAL_CAP as u32);
-                    animals.truncate(ANIMAL_CAP);
+                    // Sort/cap/`_more` happen AFTER the LOS gate below — a
+                    // "+N more" hint must not count animals behind walls.
                     scan.animals = animals;
                 }
                 // (b) dropped items (the most numerous class — hard-capped)
@@ -1823,9 +2293,7 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
                             }
                         }
                     }
-                    items.sort_by(|a, b| a.dist.total_cmp(&b.dist));
-                    scan.items_more = (items.len() as u32).saturating_sub(ITEM_CAP as u32);
-                    items.truncate(ITEM_CAP);
+                    // Sort/cap/`_more` after the LOS gate below, as for animals.
                     scan.items = items;
                 }
                 // (c) player intent (few players ⇒ direct component gets)
@@ -1838,10 +2306,41 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
                             .push((p.entity, PlayerIntent { vel: ph.velocity, yaw: dir.y_rot() }));
                     }
                 }
-                *shared.entity_cache.lock() = scan.clone();
+                escan_fresh = true;
                 scan
             };
         }
+    }
+    // HONEST PERCEPTION GATE: nothing enters the Snapshot without line of
+    // sight from the eye (visibility.rs) — what walls hide does not exist to
+    // the model. Players/monsters are the small per-tick lists and are gated
+    // every tick; animals/items are gated only on fresh slow-cadence scans,
+    // and the cache stores the *filtered* result so throttled ticks pay
+    // nothing. Sort/cap/`_more` run post-gate so overflow hints can't leak
+    // hidden entities.
+    if let (Some(bot_pos), Ok(world)) = (pos, bot.world()) {
+        let world = world.read();
+        let eye = crate::visibility::eye(bot_pos);
+        players.retain(|p| crate::visibility::sees_entity(&world, eye, p.pos));
+        monsters.retain(|m| crate::visibility::sees_entity(&world, eye, m.pos));
+        if escan_fresh {
+            escan.animals.retain(|a| crate::visibility::sees_entity(&world, eye, a.pos));
+            escan.items.retain(|i| crate::visibility::sees_entity(&world, eye, i.pos));
+        }
+    } else {
+        // No position or world: nothing to raycast from — surface nothing
+        // rather than an unverified through-wall list.
+        players.clear();
+        monsters.clear();
+    }
+    if escan_fresh {
+        escan.animals.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+        escan.animals_more = (escan.animals.len() as u32).saturating_sub(ANIMAL_CAP as u32);
+        escan.animals.truncate(ANIMAL_CAP);
+        escan.items.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+        escan.items_more = (escan.items.len() as u32).saturating_sub(ITEM_CAP as u32);
+        escan.items.truncate(ITEM_CAP);
+        *shared.entity_cache.lock() = escan.clone();
     }
     players.sort_by(|a, b| a.dist.total_cmp(&b.dist));
     monsters.sort_by(|a, b| a.dist.total_cmp(&b.dist));
@@ -1917,6 +2416,12 @@ fn nearby_blocks(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Vec<BlockS
             continue;
         }
         let Some(state) = world.get_block_state(bp) else { continue };
+        // HONEST PERCEPTION GATE: only blocks the eye can actually see. This
+        // is what keeps buried ore invisible until a cave or Emil's own tunnel
+        // exposes it — find_blocks alone is x-ray.
+        if !crate::visibility::sees_block(&world, crate::visibility::eye(bot_pos), bp) {
+            continue;
+        }
         found.push((d, BlockSnap { pos: bp, kind: state.as_block_kind() }));
     }
     found.sort_by(|a, b| a.0.total_cmp(&b.0));

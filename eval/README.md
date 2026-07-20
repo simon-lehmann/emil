@@ -6,6 +6,36 @@ model, and score what happened. Nothing here ever touches the live `minecraft`
 server or any GPU container, and no world data is ever deleted (old worlds are
 moved aside).
 
+Two smaller tools live here too:
+- `bench_tps.py` — the cheap first gate for a model/serve change: single-stream
+  decode tok/s + tool-call wire validity against the OpenAI endpoint on :8000.
+  Not a substitute for a full eval run.
+- `audit_episodes.py` — flags memory-shaped facts (coordinates, names) that an
+  episode *states* but never *observed* — the diary-leak signature the
+  turn-level recall filter can't see in episodes that predate recall logging.
+  Output is a human-review list; quarantine hits into
+  `data/episodes/quarantine/` (+ MANIFEST.md entry).
+
+Eval runs write their episodes into `results/<run>/episodes/` — never into the
+shared training pool — and the bot additionally stamps them `sandboxed` so
+`build_dataset.py` drops them even if one ever strays.
+
+## Eval run vs live run — where metrics come from
+
+**All checkpoint metrics and comparisons come from these controlled eval runs,
+never from the continuous live run** (`run/live.sh` on :25565). An eval holds
+the conditions fixed — fresh world, known seed, fixed wall-clock window, fresh
+session, no other players — so scoreboards are comparable across checkpoints.
+The live run has none of that (persistent world, real players interfering with
+advancements/combat stats, supervisor restarts splitting episodes), so its
+episodes are **training data for the flywheel only**; never score them or quote
+them as model performance.
+
+Evals are safe to run while the live bot is up: the two never share a server
+(eval is :25566 only), and teardown kills only `emil-bot` processes whose
+environment says `MC_PORT=25566`, matched via `/proc/<pid>/environ` — a live
+bot (`MC_PORT=25565`) can never match.
+
 ## Usage
 
 ```bash

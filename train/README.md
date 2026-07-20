@@ -1,37 +1,60 @@
-# emil training — the LoRA flywheel
+# emil training — the flywheel
 
 Turn emil's own play into a better emil. Real episodes + curated scenarios become SFT
-data, we LoRA-tune Ornith-1.0-9B on this DGX Spark, hot-swap the adapter into the running
-vLLM server, and re-run the eval to see if the scoreboard moved. Then repeat.
+data; we LoRA-tune **Nemotron 3 Nano 30B-A3B** on this DGX Spark, **merge** the adapter
+into the base, **NVFP4-quantize** the merged weights, serve them, and re-run the eval to
+see if the scoreboard moved. Then repeat.
 
-This directory is **scaffolding only**. Nothing here touches the GPU on import; you run the
-steps below by hand, one at a time, and you decide when to tear down the serving container.
+Merged-then-quantized (not runtime LoRA hot-swap): ~3× decode on this bandwidth-bound
+box, no per-token adapter overhead, and the quantizer operates on the weights actually
+served. Each cycle produces a fresh merged+quantized checkpoint.
+
+This directory is **scaffolding only**. Nothing here touches the GPU on import; you run
+the steps below by hand, one at a time, and you decide when to tear down the serving
+container.
 
 ## The loop
 
 ```
   data/episodes/*.jsonl  ─┐
   data/datasets/scenarios ├─▶ build_dataset.py ─▶ train/data/{train,val}.jsonl
-  data/datasets/replays  ─┘                              │
+  data/datasets/…        ─┘                              │
                                                          ▼
-                              (YOU tear down serve/ornith.sh: docker rm -f ornith-npc)
-                                                         │
-                                                         ▼
-                              sft_lora.sh ─▶ container ─▶ sft_lora.py
-                                                         │
-                                       train/checkpoints/<run>/  +  adapter export
-                                       (~/.cache/huggingface/emil-lora-<run>)
+                              (YOU tear down the serving container:
+                               docker rm -f nemotron-npc)
                                                          │
                                                          ▼
-                              serve/ornith.sh  (re-serve base + --enable-lora)
-                                POST /v1/load_lora_adapter  {lora_name, lora_path}
+                              TRAIN_IMAGE=emil-train sft_lora.sh ─▶ sft_lora.py
+                                       train/checkpoints/<run>/
                                                          │
                                                          ▼
-                              LLM_MODEL=<run> eval/run_eval.sh  ─▶ eval/scoreboard.py
+                              merge_lora.py  (adapter → base, expert-exact verify)
+                                 ~/.cache/huggingface/<run>-merged
                                                          │
-                                          compare scoreboards (base vs adapter)
+                                                         ▼
+                              quantize_nvfp4.sh  (QUANT_SCHEME=NVFP4A16)
+                                 ~/.cache/huggingface/<run>-nvfp4
+                                                         │
+                                                         ▼
+                              MODEL=…/<run>-nvfp4 serve/nemotron.sh
+                                                         │
+                                                         ▼
+                              eval/run_eval.sh  ─▶  eval/scoreboard.py
+                                                         │
+                                          compare scoreboards (base vs tuned)
                                                          └────────── repeat ──────────▶
 ```
+
+### 0. The training image (once per base-image bump)
+
+```bash
+docker build -t emil-train -f train/Dockerfile train/
+```
+
+`train/Dockerfile` = cu130-nightly + trainer deps + **compiled Mamba kernels**
+(the base's remote code hard-requires `mamba_ssm`). The two build landmines are
+documented in the Dockerfile: causal-conv1d needs its hardcoded Jetson arch list
+patched to sm_120, and mamba-ssm must be ≥2.3.2 (2.2.5 cannot compile on CUDA 13).
 
 ### 1. Build the dataset
 
@@ -41,127 +64,129 @@ python3 train/build_dataset.py            # defaults read data/, write train/dat
 #   --min-score 1.0            keep only episode turns with >=1 successful high-value action
 #   --val-frac 0.1             fraction of episode/scenario IDs held out for val
 #   --split-seed ...           stable seed for the deterministic, id-keyed split
-#   --episode-min-epoch N      drop pre-skill-body (goto-only) episodes below epoch N
+#   --episode-min-epoch N      drop pre-skill-body episodes below epoch N
 #                              (env EPISODE_MIN_EPOCH; default 1784292620; 0 disables)
 ```
 
-> **npc-v1 regression fix:** episodes below `--episode-min-epoch` are the goto-only era and
-> are excluded by default; episode turns are further filtered for tool diversity (a real
-> non-goto/wait success, or a chat that answers a player), and any chat whose message reads
-> as an internal notice ("idle wake", "movement budget", "tool rounds", …) is dropped from
-> both episodes and scenarios. The build's `dropped (...)` line reports each reason's count.
-
-Three sources, each a function in `build_dataset.py`:
-- **episodes** (`data/episodes/ep-*.jsonl`) — real play, **filtered + scored**. SFT is a
-  filter: only turns whose actions returned `is_error:false` and cleared `--min-score`
-  survive; errored (action,result) pairs are dropped so the model never imitates a call
-  the game rejected.
-- **scenarios** (`data/datasets/scenarios/`) — curated `ideal_actions` rendered to
-  system+observation → assistant tool calls. Optional; skipped cleanly if the dir is empty
-  (it was still generating at scaffold time).
-- **replays** (`data/datasets/replays/`) — corrected episodes. **Stubbed** (`TODO`);
-  returns nothing until the replay-correction tool exists.
+Sanitization gates (all counted in the build's `dropped (...)` line — verify it):
+- **sandboxed_episodes** — eval/smoke/training-run episodes (stamped by the bot for any
+  non-live port) never train; world facts belong to throwaway worlds.
+- **diary_recall_turns** — turns whose context was fed by diary recall are dropped:
+  the retrieval block isn't in rebuilt examples, so training on them teaches stating
+  world facts ungrounded in observation.
+- Era cutoff, tool-diversity, meta-chat, score filters (see script docstrings).
+- Suspect episodes: quarantine to `data/episodes/quarantine/` (+ MANIFEST.md entry);
+  `eval/audit_episodes.py` flags stated-but-never-observed facts.
 
 The script **refuses to write anything** if any assembled tool call fails validation
-against the frozen vocabulary in `bot/TOOLS.md` (unknown tool name, unknown/missing arg,
-out-of-range value). It prints train/val counts and a per-split tool mix.
-
-Output: `train/data/train.jsonl`, `train/data/val.jsonl` — served-format
-`{"messages":[...]}` lines (system / user-observation / assistant-with-tool_calls / tool),
-plus a `meta` block (id, source, score) the trainer ignores.
+against the frozen vocabulary in `bot/TOOLS.md`. Output: `train/data/{train,val}.jsonl`
+— served-format `{"messages":[...]}` lines the tokenizer's chat template renders at
+train time (model-agnostic; a base swap needs no data rewrite).
 
 ### 2. Tear down the serving container (YOUR call)
 
 Training and serving share the **128 GB unified memory pool** — running both risks an
-OOM-killer box crash. `sft_lora.sh` will **refuse to start** while `ornith-npc` (or any
-other GPU job) is up. Free the GPU yourself:
+OOM-killer box crash. `sft_lora.sh` refuses to start while any GPU container/process is
+up. Free the GPU yourself:
 
 ```bash
-docker rm -f ornith-npc
+docker rm -f nemotron-npc
 ```
 
 ### 3. Train
 
 ```bash
-./train/sft_lora.sh
-# env knobs: RUN_NAME=my-run  MODEL=...  TRAIN_IMAGE=...  HF_HUB_OFFLINE=1
-#            EPOCHS=2  LEARNING_RATE=2e-4      (override training length / LR)
+TRAIN_IMAGE=emil-train LOAD_BEST=0 ./train/sft_lora.sh
+# env knobs: RUN_NAME=my-run  MODEL=...  EPOCHS=2  LEARNING_RATE=2e-4
+#            TRAIN_FILE/VAL_FILE (spike slices)  GRAD_CHECKPOINT=0  BATCH_SIZE/GRAD_ACCUM
 ```
 
-> **Tiny sets (<200 examples): use `EPOCHS=2`.** The 3-epoch default overfits a small set
-> (the npc-v1 failure mode); drop to `EPOCHS=2` when the built dataset is under ~200 rows.
+Plain **bf16 LoRA** (no QLoRA — unreliable on arm64/sm_121, and 4-bit + MoE routing
+interact poorly). Target discovery is automatic (meta-device walk of all text-backbone
+Linears; MoE **routers excluded**; degenerate coverage hard-aborts). `LOAD_BEST=0`
+skips the end-of-train best-model reload — it crashes on current peft↔transformers-v5
+version skew *after* all checkpoints are safely written.
 
-Runs an arm64 **cu130** container (the runbook's proven `vllm/vllm-openai:cu130-nightly`,
-which already ships torch cu130 + transformers for sm_121), pip-adds the pure-python
-trainer deps, and runs `sft_lora.py`: plain **bf16 LoRA** (not QLoRA — bitsandbytes is not
-a reliable arm64/sm_121 target and a 9B fits bf16 fine), gradient checkpointing + batch
-size 1 for unified-memory headroom. LoRA rank defaults to 16 and **must stay ≤ 32** because
-`serve/ornith.sh` runs vLLM with `--max-lora-rank 32`.
+> **Tiny sets (<200 examples): use `EPOCHS=2`.** The 3-epoch default overfits a small
+> set; spike slices live in `train/data/*spike*.jsonl`.
 
-Outputs:
-- `train/checkpoints/<run>/` — checkpoints + final adapter (audit/resume).
-- `~/.cache/huggingface/emil-lora-<run>/` — adapter export named for vLLM hot-swap. This
-  dir is on the volume `serve/ornith.sh` mounts, so the serving container can load it.
-
-### 4. Re-serve with the adapter
+### 4. Merge (with proof)
 
 ```bash
-./serve/ornith.sh                          # base model, --enable-lora already wired
-curl -X POST http://127.0.0.1:8000/v1/load_lora_adapter \
-  -H 'Content-Type: application/json' \
-  -d '{"lora_name":"<run>","lora_path":"/root/.cache/huggingface/emil-lora-<run>"}'
+docker run --rm --entrypoint bash --ipc=host \
+  -v ~/.cache/huggingface:/root/.cache/huggingface -v "$PWD":/workspace/emil \
+  -e HF_HUB_OFFLINE=1 emil-train -lc \
+  "python3 /workspace/emil/train/merge_lora.py \
+     --base nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16 \
+     --adapter /workspace/emil/train/checkpoints/<run>/checkpoint-<N> \
+     --out /root/.cache/huggingface/<run>-merged"
 ```
 
-### 5. Eval + compare
+`merge_lora.py` recomputes B·A·scale for sampled adapter modules — **expert modules
+specifically** — and hard-fails unless every merged weight moved by exactly that delta.
+A silently half-merged MoE must never reach quantization.
+
+### 5. Quantize
 
 ```bash
-LLM_MODEL=<run> EVAL_MINUTES=30 EVAL_SEED=emil-baseline-1 ./eval/run_eval.sh
-# baseline for comparison: same seed, LLM_MODEL=ornith-9b (the un-tuned base)
+QUANT_IMAGE=emil-train QUANT_SCHEME=NVFP4A16 \
+  MODEL=/root/.cache/huggingface/<run>-merged OUT_NAME=<run>-nvfp4 \
+  ./train/quantize_nvfp4.sh
 ```
 
-`eval/run_eval.sh` runs the bot on the disposable `mc-training` server (:25566) for a fixed
-window, then `eval/scoreboard.py` scores it into `eval/results/<id>/`. Compare the tuned
-run's scoreboard against a base-model run at the **same seed** — that delta is the flywheel
-signal. Keep the adapter if it wins; feed its new episodes back into step 1.
+Weight-only NVFP4 (`NVFP4A16`), calibration-free: vLLM serves NVFP4 through the
+**Marlin** W4A16 kernel on this box, so W4A4 activation scales are dead weight — and
+full-NVFP4 calibration of a 30B model OOMs the unified pool. The keep-list is
+config-derived (attention layers + their feeder Mamba layers + routers stay BF16,
+mirroring NVIDIA's own recipe). **Sanity check: output ≈ 19 GB** — much larger means
+the experts didn't quantize.
+
+### 6. Serve + eval + compare
+
+```bash
+MODEL=/root/.cache/huggingface/<run>-nvfp4 ./serve/nemotron.sh
+python3 eval/bench_tps.py                      # quick gate: decode tok/s + tool-call wire
+EVAL_MINUTES=30 LLM_MODEL=nemotron-nano ./eval/run_eval.sh
+# baseline for comparison: same seed, MODEL=nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4
+```
+
+Compare the tuned run's scoreboard against a base-model run at the **same seed** — that
+delta is the flywheel signal. Keep the checkpoint if it wins; feed its new episodes back
+into step 1.
 
 ## Env vars
 
 | var | where | meaning |
 |-----|-------|---------|
-| `RUN_NAME` | sft_lora.sh | run id; also the vLLM `lora_name`. Default `npc-<timestamp>`. |
-| `MODEL` | sft_lora.sh / .py | base model. Default `deepreinforce-ai/Ornith-1.0-9B`. |
-| `TRAIN_IMAGE` | sft_lora.sh | training container image (arm64 cu130). |
-| `TRAIN_DATA_DIR` | sft_lora.sh | dir holding `train.jsonl`/`val.jsonl`. |
-| `HF_CACHE` | sft_lora.sh | HF cache mount; adapter export lands here. |
-| `HF_HUB_OFFLINE` | sft_lora.sh | `1` once weights are cached (flaky-network safe). |
-| `EPOCHS` | sft_lora.sh / .py | training epochs. Default `3`; use `2` for tiny sets (<200 ex). |
-| `LEARNING_RATE` | sft_lora.sh / .py | LoRA LR. Default `2e-4`. |
-| `EPISODE_MIN_EPOCH` | build_dataset.py | drop goto-only episodes below this epoch. Default `1784292620`; `0` disables. |
-| `--min-score`,`--val-frac`,`--split-seed` | build_dataset.py | filter + split control. |
-| `LLM_MODEL` | eval/run_eval.sh | model/adapter name the bot requests. |
+| `RUN_NAME` | sft_lora.sh | run id. Default `npc-<timestamp>`. |
+| `MODEL` | sft_lora.sh / quantize | base (default Nemotron BF16) / model to quantize. |
+| `TRAIN_IMAGE` / `QUANT_IMAGE` | sft_lora.sh / quantize_nvfp4.sh | container image — use `emil-train`. |
+| `TRAIN_FILE` / `VAL_FILE` | sft_lora.sh | dataset overrides (spike slices). |
+| `LOAD_BEST` | sft_lora.py | `0` skips the crash-prone end-of-train best-model reload. |
+| `EPOCHS` / `LEARNING_RATE` | sft_lora.sh / .py | training length / LR. Default 3 / 2e-4. |
+| `QUANT_SCHEME` | quantize_nvfp4.py | `NVFP4A16` (weight-only, use this) or `NVFP4` (W4A4). |
+| `QUANT_DEVICE_MAP` | quantize_nvfp4.py | default `cpu` — a `cuda` load of a big model double-resides and trips earlyoom. |
+| `CALIB_SAMPLES` / `CALIB_SEQ_LEN` | quantize_nvfp4.py | W4A4 calibration knobs (unused by A16). |
+| `EPISODE_MIN_EPOCH` | build_dataset.py | era cutoff. Default `1784292620`; `0` disables. |
+| `LLM_MODEL` | eval/run_eval.sh | served model name the bot requests (`nemotron-nano`). |
 
 ## Expected durations (rough, this box)
 
 | step | time |
 |------|------|
-| build_dataset.py | seconds (few hundred episode turns) |
-| container cold start + dep install | ~2–5 min |
-| LoRA SFT (a few hundred turns, 3 epochs, 9B bf16) | ~tens of min; bandwidth-bound (273 GB/s), not compute — scales with dataset size |
-| re-serve cold start | ~105 s (runbook) + adapter load a few s |
+| build_dataset.py | seconds |
+| LoRA SFT | ~20 s/step (bf16, grad ckpt, batch 2×4) — a few hundred steps for the full set |
+| merge + verify + save | ~10 min (CPU) |
+| NVFP4A16 quantize | ~15 min (data-free) + save |
+| serve cold start | ~2 min |
 | eval window | `EVAL_MINUTES` (default 30) + world spin-up |
 
 ## FORMAT-VERIFY markers
 
-A few format details can only be pinned against a **live serve**; they are tagged with a
-single `FORMAT-VERIFY` token so a verify pass can grep them:
-
-```bash
-grep -rn FORMAT-VERIFY train/
-```
-
-The important one: tool_calls are emitted in the **flat logged shape**
-(`{"id","name","arguments":<dict>}`) that `data/sessions/*.jsonl` records. Whether the
-Ornith (qwen3) tokenizer chat template — and vLLM's `qwen3_xml` tool parser at serve time —
-want that flat shape or the nested OpenAI `function` shape must be confirmed by diffing one
-rendered training string against a real served exchange. The conversion seam lives in one
-place: `messages_to_text` / `_to_openai_toolcalls` in `sft_lora.py`.
+Format details that can only be pinned against a **live serve** are tagged
+`FORMAT-VERIFY` (`grep -rn FORMAT-VERIFY train/`). The important one: training examples
+render through the base tokenizer's chat template into the same tool-call surface vLLM's
+`qwen3_coder` parser emits at serve time (verified for the current base 2026-07-20:
+`<tool_call><function=…><parameter=…>` XML, tool results as `<tool_response>` user
+turns, empty `<think></think>` on non-reasoning examples). Re-verify after any base or
+parser change: render one training example and diff against a served exchange.

@@ -8,6 +8,7 @@ mod prompt;
 mod reflexes;
 mod skills;
 mod types;
+mod visibility;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -142,8 +143,17 @@ fn start_brain(bot: Client, shared: Shared) {
         branch: String::new(),
     }));
 
-    let log = episode::EpisodeLog::create(&cfg.episode_dir, &cfg.mc_username, &cfg.llm_model, &system)
-        .expect("cannot create episode log");
+    let log = std::sync::Arc::new(
+        episode::EpisodeLog::create(
+            &cfg.episode_dir,
+            &cfg.mc_username,
+            &cfg.llm_model,
+            &system,
+            !cfg.live,
+            cfg.mc_port,
+        )
+        .expect("cannot create episode log"),
+    );
     tracing::info!("episode log: {}", log.path.display());
 
     let cx = skills::SkillCx { bot: bot.clone(), shared: shared.clone() };
@@ -166,9 +176,10 @@ fn start_brain(bot: Client, shared: Shared) {
     // `rag_recall:` line (query preview, hit count, sources, size) — proof in
     // bot.log that the knowledge corpus and diary actually reach the model.
     // Pure observability: the snippets handed to the agent are unchanged.
-    let memory: Box<dyn Memory> = Box::new(memory_log::LoggingMemory::new(
-        lc_rag::CombinedMemory::new(knowledge, diary.clone()),
-    ));
+    let memory: Box<dyn Memory> = Box::new(
+        memory_log::LoggingMemory::new(lc_rag::CombinedMemory::new(knowledge, diary.clone()))
+            .with_episode_log(log.clone()),
+    );
     let writer: Arc<dyn MemoryWriter> = Arc::new(diary.clone());
 
     let mut agent = Agent::new(
@@ -181,11 +192,16 @@ fn start_brain(bot: Client, shared: Shared) {
         Some(session_path),
     );
     agent.set_max_rounds(Some(cfg.turn_round_cap));
-    agent.set_params(SamplingParams { temperature: 0.7, max_tokens: 512, stop: None, seed: None });
+    agent.set_params(SamplingParams {
+        temperature: 0.7,
+        max_tokens: cfg.llm_max_tokens,
+        stop: None,
+        seed: None,
+    });
     agent.set_cache_key(Some(format!("emil-{}", cfg.mc_username)));
     agent.set_context_window(Some(cfg.llm_context_window));
 
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::unbounded_channel::<()>();
     *shared.tx.lock() = Some(tx);
 
     let brain = brain::Brain { bot, shared, agent, log };
