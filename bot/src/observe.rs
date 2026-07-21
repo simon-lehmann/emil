@@ -129,6 +129,8 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             "hunger": snap.hunger,
             "holding": snap.held,
             "inventory": snap.inventory.iter().map(|(item, n)| format!("{item} x{n}")).collect::<Vec<_>>(),
+            "dimension": snap.dimension,
+            "biome": snap.biome,
         },
         "players_nearby": snap.players.iter().map(|p| {
             // Build mutable so intent keys (facing/approach) are inserted only
@@ -272,6 +274,28 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             items.push(format!("+{} far", snap.items_more));
         }
 
+        // Villagers/vehicles aren't ledger-ranked (not opportunity percepts in
+        // the Phase-2 sense) — plain nearest-first, same rendering as above.
+        // Visible targets for the trading/riding tools (parallel track).
+        let mut villagers: Vec<String> = snap.villagers.iter().map(|v| {
+            let dx = (v.pos.x - bot_pos.x).round() as i32;
+            let dy = (v.pos.y - bot_pos.y).round() as i32;
+            let dz = (v.pos.z - bot_pos.z).round() as i32;
+            format!("{:?} {}{}", v.kind, compass(dx, dy, dz), v.dist.round() as i32)
+        }).collect();
+        if snap.villagers_more > 0 {
+            villagers.push(format!("+{} far", snap.villagers_more));
+        }
+        let mut vehicles: Vec<String> = snap.vehicles.iter().map(|v| {
+            let dx = (v.pos.x - bot_pos.x).round() as i32;
+            let dy = (v.pos.y - bot_pos.y).round() as i32;
+            let dz = (v.pos.z - bot_pos.z).round() as i32;
+            format!("{:?} {}{}", v.kind, compass(dx, dy, dz), v.dist.round() as i32)
+        }).collect();
+        if snap.vehicles_more > 0 {
+            vehicles.push(format!("+{} far", snap.vehicles_more));
+        }
+
         if let Some(map) = obs.as_object_mut() {
             map.insert("nearby_blocks".to_string(), json!(blocks));
             if !animals.is_empty() {
@@ -279,6 +303,12 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             }
             if !items.is_empty() {
                 map.insert("items".to_string(), json!(items));
+            }
+            if !villagers.is_empty() {
+                map.insert("villagers".to_string(), json!(villagers));
+            }
+            if !vehicles.is_empty() {
+                map.insert("vehicles".to_string(), json!(vehicles));
             }
         }
 

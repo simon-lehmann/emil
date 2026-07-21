@@ -1,21 +1,30 @@
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use azalea::block::{BlockState, BlockStates};
 use azalea::ecs::prelude::*;
-use azalea::entity::metadata::{AbstractAnimal, AbstractMonster, AirSupply, Item, ItemItem, OnFire, Player};
+use azalea::entity::metadata::{
+    AbstractAnimal, AbstractBoat, AbstractMinecart, AbstractMonster, AbstractVillager, AirSupply,
+    IronGolem, Item, ItemItem, OnFire, Player,
+};
 use azalea::entity::{
     ActiveEffects, Dead, EntityKindComponent, LocalEntity, LookDirection, Physics, Position,
 };
 use azalea::entity::inventory::Inventory;
-use azalea::inventory::components::{AttributeModifiers, EquipmentSlot, Equippable, Food};
+use azalea::inventory::components::{
+    AttributeModifiers, Damage, Enchantments, EquipmentSlot, Equippable, Food, MaxDamage,
+};
 use azalea::inventory::default_components::get_default_component;
 use azalea::inventory::operations::{ClickOperation, PickupClick, QuickMoveClick, SwapClick, ThrowClick};
-use azalea::inventory::{ItemStack, Menu};
+use azalea::inventory::{ItemStack, ItemStackData, Menu};
 use azalea::mining::StopMiningBlockEvent;
 use azalea::pathfinder::goals::{RadiusGoal, ReachBlockPosGoal};
 use azalea::pathfinder::{ExecutingPath, PathfinderClientExt, PathfinderOpts};
 use azalea::player::GameProfileComponent;
 use azalea::registry::builtin::{Attribute, BlockKind, ItemKind, MobEffect};
+use azalea::registry::tags::blocks;
+use azalea::registry::DataRegistry;
+use azalea::world::WorldName;
 use azalea::{BlockPos, Client, EntityRef, Vec3};
 use std::ops::RangeInclusive;
 use std::str::FromStr;
@@ -72,6 +81,15 @@ const ANIMAL_CAP: usize = 8;
 const ITEM_RADIUS: f64 = 24.0;
 /// Hard nearest-K cap on captured dropped items.
 const ITEM_CAP: usize = 8;
+/// Only surface villagers/wandering traders/iron golems within this many
+/// blocks of the bot.
+const VILLAGER_RADIUS: f64 = 24.0;
+/// Hard nearest-K cap on captured villagers (overflow becomes the "+N far" tail).
+const VILLAGER_CAP: usize = 8;
+/// Only surface boats/minecarts within this many blocks of the bot.
+const VEHICLE_RADIUS: f64 = 24.0;
+/// Hard nearest-K cap on captured vehicles (overflow becomes the "+N far" tail).
+const VEHICLE_CAP: usize = 8;
 /// Hard early-break bounding the pathological item-farm case (mirrors the block
 /// sweep's `examined > 96`). ECS iteration is not distance-ordered, so this is a
 /// cost bound, not a nearest-first guarantee; set high enough that normal scenes
@@ -1536,6 +1554,64 @@ fn present_at(menu: &Menu, slot: usize) -> Option<(ItemKind, i32)> {
     }
 }
 
+/// Whether the item in a menu slot carries any enchantments.
+fn is_enchanted_at(menu: &Menu, slot: usize) -> bool {
+    match menu.slot(slot) {
+        Some(ItemStack::Present(d)) => {
+            d.get_component::<Enchantments>().is_some_and(|e| !e.levels.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// Vanilla-style roman numeral for an enchantment level (I..X); a datapack
+/// enchant above X falls back to the plain number rather than guessing.
+fn roman_numeral(n: i32) -> String {
+    const NUMS: [&str; 10] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
+    if (1..=10).contains(&n) {
+        NUMS[(n - 1) as usize].to_string()
+    } else {
+        n.to_string()
+    }
+}
+
+/// Durability/enchantment suffix for an item, e.g. `" [dur 40% LOW]"` or
+/// `" [Sharpness II]"`. Empty for a plain item at full durability with no
+/// enchantments. Enchantment names come from the server's data-driven registry
+/// (`Enchantment` ids aren't fixed like `ItemKind`/`BlockKind` — they're
+/// assigned per-server and synced at login); an id the registry sync hasn't
+/// resolved yet falls back to `Ench#<id>` rather than guessing a name.
+fn item_nbt_suffix(bot: &Client, d: &ItemStackData) -> String {
+    let mut tags: Vec<String> = Vec::new();
+    if let (Some(dmg), Some(max)) = (d.get_component::<Damage>(), d.get_component::<MaxDamage>()) {
+        if max.amount > 0 && dmg.amount > 0 {
+            let used = ((dmg.amount * 100) / max.amount).clamp(0, 100);
+            let pct = 100 - used;
+            if pct < 15 {
+                tags.push(format!("dur {pct}% LOW"));
+            } else if pct < 100 {
+                tags.push(format!("dur {pct}%"));
+            }
+        }
+    }
+    if let Some(ench) = d.get_component::<Enchantments>() {
+        for (e, lvl) in &ench.levels {
+            let name = bot
+                .resolve_registry_key(e)
+                .ok()
+                .flatten()
+                .map(|k| format!("{k:?}"))
+                .unwrap_or_else(|| format!("Ench#{}", e.protocol_id()));
+            tags.push(format!("{name} {}", roman_numeral(*lvl)));
+        }
+    }
+    if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", tags.join(", "))
+    }
+}
+
 /// First slot in `range` holding `kind`.
 fn slot_of_kind(menu: &Menu, kind: ItemKind, range: RangeInclusive<usize>) -> Option<usize> {
     range.into_iter().find(|&i| kind_at(menu, i) == Some(kind))
@@ -1889,10 +1965,18 @@ fn auto_equip_armor(bot: &Client) -> (String, bool) {
         };
         let cur = kind_at(&menu, abs);
         let cur_score = cur.map(armor_score).unwrap_or((0.0, 0.0));
+        // An enchanted worn piece must never be auto-downgraded to a plain
+        // "better base stats" item — base `armor_score` can't weigh enchants
+        // (Protection, Thorns, …), so a swap here would silently throw value
+        // away. Sticky: only another enchanted candidate may compete with it.
+        let cur_enchanted = is_enchanted_at(&menu, abs);
         let mut best: Option<(usize, ItemKind, (f64, f64))> = None;
         for s in menu.player_slots_range() {
             let Some(k) = kind_at(&menu, s) else { continue };
             if equippable_armor_index(k) != Some(i) {
+                continue;
+            }
+            if cur_enchanted && !is_enchanted_at(&menu, s) {
                 continue;
             }
             let sc = armor_score(k);
@@ -2223,14 +2307,20 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
     let pos = bot.position().ok();
     let health = bot.health().unwrap_or(20.0);
     let mut hunger = 20u32;
-    let mut held = None;
-    let mut inventory = vec![];
+    // Raw item data captured under the ecs lock below; formatted into the
+    // final `held`/`armor`/`inventory` strings afterward (durability/enchant
+    // rendering needs `bot.resolve_registry_key`, which takes its own ecs
+    // read lock — calling it while still holding the write guard deadlocks).
+    let mut held_raw: Option<ItemStackData> = None;
+    let mut inv_raw: Vec<ItemStackData> = Vec::new();
     let mut players = vec![];
     let mut monsters = vec![];
-    // [head, chest, legs, feet]; "-" for empty. Rebuilt from the armor slots below.
-    let mut armor = vec!["-".to_string(); 4];
+    // [head, chest, legs, feet]; `None` for empty. Rebuilt from the armor slots below.
+    let mut armor_raw: Vec<Option<ItemStackData>> = vec![None, None, None, None];
     // health ≤ 0 is how azalea's own `add_dead` system marks an entity dead.
     let mut dead = health <= 0.0;
+    // Dimension the bot is currently in ("overworld" / "the_nether" / "the_end").
+    let mut dimension: Option<String> = None;
     // Self-hazard / homeostatic tags, filled from the bot's own entity below
     // (self-state, permitted on the fast path — no entity scan).
     let mut hazards: Vec<String> = vec![];
@@ -2245,6 +2335,7 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
     if let Some(bot_pos) = pos {
         let mut ecs = bot.ecs.write();
         dead = dead || ecs.get::<Dead>(bot.entity).is_some();
+        dimension = ecs.get::<WorldName>(bot.entity).map(|w| w.0.path().to_string());
         // Self-hazards: all reads are on the bot's OWN entity (self-state,
         // explicitly permitted on the 20 Hz path; no entity scan).
         if let Some(eff) = ecs.get::<ActiveEffects>(bot.entity) {
@@ -2267,16 +2358,15 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         }
         if let Some(inv) = ecs.get::<azalea::entity::inventory::Inventory>(bot.entity) {
             if let azalea::inventory::ItemStack::Present(d) = inv.held_item() {
-                held = Some(format!("{:?} x{}", d.kind, d.count));
+                held_raw = Some(d.clone());
             }
             let menu = inv.inventory_menu.as_player();
             // Worn armor, in [head, chest, legs, feet] order (the menu's slot order).
             for (i, slot) in menu.armor.iter().enumerate().take(4) {
                 if let azalea::inventory::ItemStack::Present(d) = slot {
-                    armor[i] = format!("{:?}", d.kind);
+                    armor_raw[i] = Some(d.clone());
                 }
             }
-            let mut counts = std::collections::BTreeMap::<String, i32>::new();
             let slots = menu
                 .inventory
                 .iter()
@@ -2284,10 +2374,9 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
                 .chain(std::iter::once(&menu.offhand));
             for slot in slots {
                 if let azalea::inventory::ItemStack::Present(d) = slot {
-                    *counts.entry(format!("{:?}", d.kind)).or_insert(0) += d.count;
+                    inv_raw.push(d.clone());
                 }
             }
-            inventory = counts.into_iter().collect();
             // Main-storage fullness: no free main slot ⇒ pickups spill.
             let free = menu
                 .inventory
@@ -2414,7 +2503,50 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
                     // Sort/cap/`_more` after the LOS gate below, as for animals.
                     scan.items = items;
                 }
-                // (c) player intent (few players ⇒ direct component gets)
+                // (c) villagers, wandering traders, iron golems — visible
+                // targets for a trading tool. Same radius/cap pattern as animals.
+                {
+                    let mut villagers: Vec<AnimalSnap> = Vec::new();
+                    let mut examined = 0usize;
+                    let mut q = ecs.query_filtered::<(Entity, &Position, &EntityKindComponent), (
+                        Or<(With<AbstractVillager>, With<IronGolem>)>,
+                        Without<LocalEntity>,
+                        Without<Dead>,
+                    )>();
+                    for (entity, position, kind) in q.iter(&ecs) {
+                        examined += 1;
+                        if examined > ENTITY_EXAMINE_CAP {
+                            break;
+                        }
+                        let dist = bot_pos.distance_to(**position);
+                        if dist <= VILLAGER_RADIUS {
+                            villagers.push(AnimalSnap { entity, kind: kind.0, pos: **position, dist });
+                        }
+                    }
+                    scan.villagers = villagers;
+                }
+                // (d) boats and minecarts — visible targets for a riding tool.
+                // Same radius/cap pattern as animals.
+                {
+                    let mut vehicles: Vec<AnimalSnap> = Vec::new();
+                    let mut examined = 0usize;
+                    let mut q = ecs.query_filtered::<(Entity, &Position, &EntityKindComponent), (
+                        Or<(With<AbstractBoat>, With<AbstractMinecart>)>,
+                        Without<LocalEntity>,
+                    )>();
+                    for (entity, position, kind) in q.iter(&ecs) {
+                        examined += 1;
+                        if examined > ENTITY_EXAMINE_CAP {
+                            break;
+                        }
+                        let dist = bot_pos.distance_to(**position);
+                        if dist <= VEHICLE_RADIUS {
+                            vehicles.push(AnimalSnap { entity, kind: kind.0, pos: **position, dist });
+                        }
+                    }
+                    scan.vehicles = vehicles;
+                }
+                // (e) player intent (few players ⇒ direct component gets)
                 for p in &players {
                     if let (Some(ph), Some(dir)) = (
                         ecs.get::<Physics>(p.entity),
@@ -2444,6 +2576,8 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         if escan_fresh {
             escan.animals.retain(|a| crate::visibility::sees_entity(&world, eye, a.pos));
             escan.items.retain(|i| crate::visibility::sees_entity(&world, eye, i.pos));
+            escan.villagers.retain(|v| crate::visibility::sees_entity(&world, eye, v.pos));
+            escan.vehicles.retain(|v| crate::visibility::sees_entity(&world, eye, v.pos));
         }
     } else {
         // No position or world: nothing to raycast from — surface nothing
@@ -2458,6 +2592,12 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         escan.items.sort_by(|a, b| a.dist.total_cmp(&b.dist));
         escan.items_more = (escan.items.len() as u32).saturating_sub(ITEM_CAP as u32);
         escan.items.truncate(ITEM_CAP);
+        escan.villagers.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+        escan.villagers_more = (escan.villagers.len() as u32).saturating_sub(VILLAGER_CAP as u32);
+        escan.villagers.truncate(VILLAGER_CAP);
+        escan.vehicles.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+        escan.vehicles_more = (escan.vehicles.len() as u32).saturating_sub(VEHICLE_CAP as u32);
+        escan.vehicles.truncate(VEHICLE_CAP);
         *shared.entity_cache.lock() = escan.clone();
     }
     players.sort_by(|a, b| a.dist.total_cmp(&b.dist));
@@ -2471,6 +2611,33 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
             p.yaw = Some(it.yaw);
         }
     }
+
+    // Durability/enchantment rendering happens off the ecs lock (needs
+    // `bot.resolve_registry_key`, which takes its own ecs read — recursing on
+    // the write guard held above would deadlock).
+    let held = held_raw.as_ref().map(|d| format!("{:?} x{}{}", d.kind, d.count, item_nbt_suffix(bot, d)));
+    let armor: Vec<String> = armor_raw
+        .iter()
+        .map(|slot| match slot {
+            Some(d) => format!("{:?}{}", d.kind, item_nbt_suffix(bot, d)),
+            None => "-".to_string(),
+        })
+        .collect();
+    let mut inv_counts = std::collections::BTreeMap::<String, i32>::new();
+    for d in &inv_raw {
+        let key = format!("{:?}{}", d.kind, item_nbt_suffix(bot, d));
+        *inv_counts.entry(key).or_insert(0) += d.count;
+    }
+    let inventory: Vec<(String, i32)> = inv_counts.into_iter().collect();
+
+    // Biome at the bot's feet. A second `bot.world()` (cheap; the read guard
+    // above is already dropped) — data-driven like enchantments, so the name
+    // needs the same registry resolution.
+    let biome_raw = pos.and_then(|p| {
+        let origin: BlockPos = p.into();
+        bot.world().ok()?.read().get_biome(origin)
+    });
+    let biome = biome_raw.and_then(|b| bot.resolve_registry_key(&b).ok().flatten()).map(|k| format!("{k:?}"));
 
     // Notable-block sweep is far heavier than the reads above, so throttle it and
     // reuse the cached result between scans (this runs on every 20 Hz tick).
@@ -2495,13 +2662,21 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         animals_more: escan.animals_more,
         items: escan.items,
         items_more: escan.items_more,
+        villagers: escan.villagers,
+        villagers_more: escan.villagers_more,
+        vehicles: escan.vehicles,
+        vehicles_more: escan.vehicles_more,
+        dimension,
+        biome,
         hazards,
     }
 }
 
 /// Notable blocks (ores, logs, water/lava, functional stations) near the bot,
-/// nearest-first, cap 6 — "PascalCase dir+dist" like `"OakLog N4"`. Throttled:
-/// only re-sweeps every `NEARBY_THROTTLE`, otherwise returns the cached result.
+/// priority-ordered (ores/stations before common terrain) then nearest-first
+/// within a tier, cap `NEARBY_CAP` — "PascalCase dir+dist" like `"OakLog N4"`.
+/// Throttled: only re-sweeps every `NEARBY_THROTTLE`, otherwise returns the
+/// cached result.
 fn nearby_blocks(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Vec<BlockSnap> {
     {
         let mut at = shared.nearby_scan_at.lock();
@@ -2516,14 +2691,13 @@ fn nearby_blocks(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Vec<BlockS
     let Some(bot_pos) = pos else { return shared.nearby_cache.lock().clone() };
     let Ok(world) = bot.world() else { return shared.nearby_cache.lock().clone() };
     let world = world.read();
-    let states = BlockStates::from(&NOTABLE_KINDS[..]);
     let origin: BlockPos = bot_pos.into();
 
     // Carry pos+kind (identity), not a rendered string — `observe` renders the
     // compass `DIR dist` and the salience ledger keys the block by `pos`.
     let mut found: Vec<(f64, BlockSnap)> = Vec::new();
     let mut examined = 0usize;
-    for bp in world.find_blocks(origin, &states) {
+    for bp in world.find_blocks(origin, &NOTABLE_STATES) {
         examined += 1;
         // find_blocks searches out to 32 chunks; cap the work per sweep.
         if examined > 96 {
@@ -2542,8 +2716,11 @@ fn nearby_blocks(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Vec<BlockS
         }
         found.push((d, BlockSnap { pos: bp, kind: state.as_block_kind() }));
     }
-    found.sort_by(|a, b| a.0.total_cmp(&b.0));
-    found.truncate(6);
+    // Priority tier first (ores/stations before common terrain), distance
+    // breaks ties within a tier — a torch-lit CraftingTable at N10 must not be
+    // bumped off the raised cap by a wall of OakLog at N4.
+    found.sort_by(|a, b| notable_tier(a.1.kind).cmp(&notable_tier(b.1.kind)).then(a.0.total_cmp(&b.0)));
+    found.truncate(NEARBY_CAP);
     let out: Vec<BlockSnap> = found.into_iter().map(|(_, b)| b).collect();
     *shared.nearby_cache.lock() = out.clone();
     out
@@ -2573,43 +2750,120 @@ pub(crate) fn compass(dx: i32, dy: i32, dz: i32) -> String {
     s
 }
 
-/// Blocks worth surfacing to the model in `nearby_blocks` — ores, logs,
-/// water/lava, and the early/mid-game functional stations.
-const NOTABLE_KINDS: [BlockKind; 33] = [
-    BlockKind::CoalOre,
-    BlockKind::DeepslateCoalOre,
-    BlockKind::IronOre,
-    BlockKind::DeepslateIronOre,
-    BlockKind::CopperOre,
-    BlockKind::DeepslateCopperOre,
-    BlockKind::GoldOre,
-    BlockKind::DeepslateGoldOre,
-    BlockKind::RedstoneOre,
-    BlockKind::DeepslateRedstoneOre,
-    BlockKind::LapisOre,
-    BlockKind::DeepslateLapisOre,
-    BlockKind::DiamondOre,
-    BlockKind::DeepslateDiamondOre,
-    BlockKind::EmeraldOre,
-    BlockKind::DeepslateEmeraldOre,
-    BlockKind::OakLog,
-    BlockKind::BirchLog,
-    BlockKind::SpruceLog,
-    BlockKind::JungleLog,
-    BlockKind::AcaciaLog,
-    BlockKind::DarkOakLog,
-    BlockKind::MangroveLog,
-    BlockKind::CherryLog,
-    BlockKind::Water,
-    BlockKind::Lava,
+/// Raised nearby-block cap (was 6) — priority ordering (see `notable_tier`)
+/// means the extra slots go to ores/stations first, so this doesn't just dilute
+/// the list with more of whatever terrain happens to be closest.
+const NEARBY_CAP: usize = 10;
+
+/// Functional stations with no ready-made azalea tag to derive them from.
+/// Cross-checked against `BlockKind` in azalea-registry/src/builtin.rs at the
+/// rev pinned in Cargo.toml. `Anvil`/`Campfire` variants come from their tags
+/// instead (see `NOTABLE_STATES` / `is_station`).
+const STATION_SINGLES: [BlockKind; 15] = [
     BlockKind::CraftingTable,
     BlockKind::Furnace,
     BlockKind::BlastFurnace,
     BlockKind::Smoker,
     BlockKind::Chest,
-    BlockKind::WhiteBed,
-    BlockKind::RedBed,
+    BlockKind::EnderChest,
+    BlockKind::Barrel,
+    BlockKind::EnchantingTable,
+    BlockKind::BrewingStand,
+    BlockKind::SmithingTable,
+    BlockKind::Grindstone,
+    BlockKind::Stonecutter,
+    BlockKind::Bell,
+    BlockKind::Lectern,
+    BlockKind::Spawner,
 ];
+
+/// Ores with no combined tag (nether quartz isn't grouped with the metal ores;
+/// ancient debris has no tag at all).
+const ORE_SINGLES: [BlockKind; 2] = [BlockKind::NetherQuartzOre, BlockKind::AncientDebris];
+
+/// Non-ore resources worth surfacing, without a ready-made tag (beehives come
+/// from the `BEEHIVES` tag instead).
+const RESOURCE_SINGLES: [BlockKind; 13] = [
+    BlockKind::Sand,
+    BlockKind::Gravel,
+    BlockKind::Clay,
+    BlockKind::Cactus,
+    BlockKind::SugarCane,
+    BlockKind::Pumpkin,
+    BlockKind::Melon,
+    BlockKind::AmethystCluster,
+    BlockKind::Glowstone,
+    BlockKind::Obsidian,
+    BlockKind::CryingObsidian,
+    BlockKind::NetherWart,
+    BlockKind::SoulSand,
+];
+
+/// Blocks worth surfacing to the model in `nearby_blocks`: every ore (tag-
+/// derived per metal so new variants — e.g. a future ore — never need a
+/// manual add), water/lava, every log/stem/wood species and bamboo (the
+/// `LOGS`/`BAMBOO_BLOCKS` tags — cross-checked against `skills::LOG_TO_PLANKS`,
+/// every entry there is covered), every bed color (`BEDS` tag), and the
+/// early/mid/late-game functional stations. Built once (the sweep itself is
+/// throttled in `nearby_blocks`, but the union/hashing here is redone per call
+/// otherwise).
+static NOTABLE_STATES: LazyLock<BlockStates> = LazyLock::new(|| {
+    BlockStates::from(&blocks::COAL_ORES)
+        + BlockStates::from(&blocks::IRON_ORES)
+        + BlockStates::from(&blocks::COPPER_ORES)
+        + BlockStates::from(&blocks::GOLD_ORES) // includes NetherGoldOre
+        + BlockStates::from(&blocks::REDSTONE_ORES)
+        + BlockStates::from(&blocks::LAPIS_ORES)
+        + BlockStates::from(&blocks::DIAMOND_ORES)
+        + BlockStates::from(&blocks::EMERALD_ORES)
+        + BlockStates::from(&ORE_SINGLES[..])
+        + BlockStates::from(&STATION_SINGLES[..])
+        + BlockStates::from(&blocks::ANVIL)
+        + BlockStates::from(&blocks::CAMPFIRES)
+        + BlockStates::from(&RESOURCE_SINGLES[..])
+        + BlockStates::from(&blocks::BEEHIVES)
+        + BlockStates::from(&blocks::LOGS)
+        + BlockStates::from(&blocks::BAMBOO_BLOCKS)
+        + BlockStates::from(&blocks::BEDS)
+        + BlockStates::from(&[BlockKind::Water, BlockKind::Lava][..])
+});
+
+/// Whether `kind` is an ore (any metal/gem tag, or the untagged nether quartz
+/// / ancient debris).
+fn is_ore(kind: BlockKind) -> bool {
+    blocks::COAL_ORES.contains(&kind)
+        || blocks::IRON_ORES.contains(&kind)
+        || blocks::COPPER_ORES.contains(&kind)
+        || blocks::GOLD_ORES.contains(&kind)
+        || blocks::REDSTONE_ORES.contains(&kind)
+        || blocks::LAPIS_ORES.contains(&kind)
+        || blocks::DIAMOND_ORES.contains(&kind)
+        || blocks::EMERALD_ORES.contains(&kind)
+        || ORE_SINGLES.contains(&kind)
+}
+
+/// Whether `kind` is a functional station (crafting/smelting/storage/etc).
+fn is_station(kind: BlockKind) -> bool {
+    STATION_SINGLES.contains(&kind) || blocks::ANVIL.contains(&kind) || blocks::CAMPFIRES.contains(&kind)
+}
+
+/// Whether `kind` is a resource worth calling out but not an ore or station.
+fn is_resource(kind: BlockKind) -> bool {
+    RESOURCE_SINGLES.contains(&kind) || blocks::BEEHIVES.contains(&kind)
+}
+
+/// Priority tier for `nearby_blocks` ordering: 0 = ores/stations, 1 = other
+/// notable resources, 2 = common terrain (logs, beds, water/lava). Lower
+/// sorts first, so with the raised cap a distant ore still beats a nearby log.
+fn notable_tier(kind: BlockKind) -> u8 {
+    if is_ore(kind) || is_station(kind) {
+        0
+    } else if is_resource(kind) {
+        1
+    } else {
+        2
+    }
+}
 
 /// Install a movement activity (replacing any current one — its waiter gets an
 /// error). Charged against and gated by the per-turn movement budget.
@@ -2749,7 +3003,8 @@ pub fn abort(shared: &Shared, bot: &Client, reason: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{inv_gain, is_adjacent};
+    use super::{inv_gain, is_adjacent, notable_tier, roman_numeral};
+    use azalea::registry::builtin::BlockKind;
     use azalea::BlockPos;
 
     fn s(pairs: &[(&str, i32)]) -> Vec<(String, i32)> {
@@ -2784,5 +3039,32 @@ mod tests {
         assert!(!is_adjacent(t, t));
         assert!(!is_adjacent(BlockPos::new(t.x + 1, t.y + 1, t.z), t));
         assert!(!is_adjacent(BlockPos::new(t.x + 2, t.y, t.z), t));
+    }
+
+    #[test]
+    fn roman_numeral_covers_vanilla_range_and_falls_back_above_it() {
+        assert_eq!(roman_numeral(1), "I");
+        assert_eq!(roman_numeral(4), "IV");
+        assert_eq!(roman_numeral(10), "X");
+        // Datapack enchants can exceed vanilla's cap — don't guess, show the number.
+        assert_eq!(roman_numeral(11), "11");
+        // Defensive: a 0/negative level should never panic (underflow), even
+        // though the protocol says levels are 1-indexed.
+        assert_eq!(roman_numeral(0), "0");
+        assert_eq!(roman_numeral(-1), "-1");
+    }
+
+    #[test]
+    fn notable_tier_ranks_ores_and_stations_before_common_terrain() {
+        assert_eq!(notable_tier(BlockKind::DiamondOre), 0);
+        assert_eq!(notable_tier(BlockKind::DeepslateGoldOre), 0);
+        assert_eq!(notable_tier(BlockKind::NetherGoldOre), 0);
+        assert_eq!(notable_tier(BlockKind::CraftingTable), 0);
+        assert_eq!(notable_tier(BlockKind::ChippedAnvil), 0);
+        assert_eq!(notable_tier(BlockKind::Sand), 1);
+        assert_eq!(notable_tier(BlockKind::Beehive), 1);
+        assert_eq!(notable_tier(BlockKind::OakLog), 2);
+        assert_eq!(notable_tier(BlockKind::WhiteBed), 2);
+        assert_eq!(notable_tier(BlockKind::Water), 2);
     }
 }
