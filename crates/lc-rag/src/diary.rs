@@ -340,6 +340,24 @@ impl DiaryStore {
         if text.is_empty() {
             return None;
         }
+        // Near-duplicate guard: a model in a loop will re-remember the same
+        // fact each turn (six "stone_coal_torch_stage" twins in one evening,
+        // 2026-07-21). A new entry whose token set ≥80%-overlaps a recent one
+        // silently resolves to that entry instead of appending.
+        {
+            let st = self.0.state.lock().unwrap();
+            let new_toks: std::collections::HashSet<&str> =
+                text.split_whitespace().collect();
+            for prev in st.entries.iter().rev().take(20) {
+                let prev_toks: std::collections::HashSet<&str> =
+                    prev.text.split_whitespace().collect();
+                let shared = new_toks.intersection(&prev_toks).count();
+                let union = new_toks.len() + prev_toks.len() - shared;
+                if union > 0 && shared * 10 >= union * 8 {
+                    return Some(prev.ts);
+                }
+            }
+        }
         let entry = DiaryEntry { ts: now_millis(), text: text.to_string(), tags };
         let mut line = serde_json::to_string(&entry).ok()?;
         // Include the trailing newline in the same buffer and issue a single
@@ -563,15 +581,41 @@ mod tests {
     #[test]
     fn recency_bias_prefers_the_newer_of_two_equal_matches() {
         let dir = tempfile::tempdir().unwrap();
-        let diary = DiaryStore::open(dir.path().join("diary.jsonl"), 5, 2000);
-        // Two entries with identical wording → identical BM25 score; recency
-        // must break the tie toward whichever was appended last.
-        let older = diary.append("I found diamonds in a deep cave", vec![]).unwrap();
-        let newer = diary.append("I found diamonds in a deep cave", vec![]).unwrap();
+        let path = dir.path().join("diary.jsonl");
+        // Two rows with identical wording → identical BM25 score; recency must
+        // break the tie toward the newer ts. Written straight to disk: the
+        // append path now dedupes near-identical entries, but historical twins
+        // on disk still load and must rank sensibly.
+        std::fs::write(
+            &path,
+            "{\"ts\":1000,\"text\":\"I found diamonds in a deep cave\",\"tags\":[]}\n\
+             {\"ts\":2000,\"text\":\"I found diamonds in a deep cave\",\"tags\":[]}\n",
+        )
+        .unwrap();
+        let diary = DiaryStore::open(&path, 5, 2000);
         let snips = diary.recall("diamonds cave", TokenBudget(2000));
         assert_eq!(snips.len(), 2);
-        assert_eq!(snips[0].source, format!("diary:{newer}"), "newest match ranks first");
-        assert_eq!(snips[1].source, format!("diary:{older}"));
+        assert_eq!(snips[0].source, "diary:2000", "newest match ranks first");
+        assert_eq!(snips[1].source, "diary:1000");
+    }
+
+    #[test]
+    fn append_dedupes_a_near_identical_recent_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let diary = DiaryStore::open(dir.path().join("diary.jsonl"), 5, 2000);
+        let first = diary
+            .append("Step 1: mine 8 cobblestone for furnace and extra for stone tools", vec![])
+            .unwrap();
+        // Shuffled near-twin resolves to the existing entry, no new row.
+        let dup = diary
+            .append("Step 1: mine 8 cobblestone for furnace + extra for stone tools", vec![])
+            .unwrap();
+        assert_eq!(dup, first, "near-duplicate resolves to the existing entry");
+        assert_eq!(diary.len(), 1);
+        // Genuinely different content still appends.
+        let other = diary.append("met a wandering trader at the birch forest edge", vec![]).unwrap();
+        assert_ne!(other, first);
+        assert_eq!(diary.len(), 2);
     }
 
     #[test]
@@ -652,16 +696,21 @@ mod tests {
     fn legacy_undated_row_loses_a_bm25_tie_to_a_dated_match_via_recency() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("diary.jsonl");
-        // A legacy row (no ts) and a fresh append with identical wording, so
+        // A legacy row (no ts) and a dated row with identical wording, so
         // BM25 scores them exactly the same — recency must be what decides.
-        std::fs::write(&path, "{\"text\":\"chopped wood by the river\",\"tags\":[]}\n").unwrap();
+        // Both written straight to disk: the append path dedupes twins now.
+        std::fs::write(
+            &path,
+            "{\"text\":\"chopped wood by the river\",\"tags\":[]}\n\
+             {\"ts\":5000,\"text\":\"chopped wood by the river\",\"tags\":[]}\n",
+        )
+        .unwrap();
         let diary = DiaryStore::open(&path, 5, 2000);
-        let newer = diary.append("chopped wood by the river", vec![]).unwrap();
         let snips = diary.recall("chopped wood river", TokenBudget(2000));
         assert_eq!(snips.len(), 2);
         assert_eq!(
             snips[0].source,
-            format!("diary:{newer}"),
+            "diary:5000",
             "recency=0 for the undated legacy row loses to the dated row's real recency"
         );
     }

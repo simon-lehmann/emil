@@ -815,6 +815,11 @@ impl Tool for SetPlan {
         // A plan longer than ~1200 chars stops being a todo list and starts
         // being a context tax on every future turn.
         let plan: String = plan.chars().take(1200).collect();
+        if plan == self.0.shared.plan() {
+            return ToolResult::ok(
+                "plan unchanged — it's already set; work on the next step instead",
+            );
+        }
         self.0.shared.set_plan(&plan);
         ToolResult::ok("plan updated")
     }
