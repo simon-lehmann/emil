@@ -215,8 +215,20 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             obs["plan"] = json!(plan);
         }
         // Deterministic tech-tree pointer: keeps the plan aimed at game
-        // progression instead of orbiting the current biome forever.
-        obs["progression"] = json!(progression_hint(&snap.inventory));
+        // progression instead of orbiting the current biome forever. At night
+        // with no bed the pointer leads with survival — three deaths in one
+        // evening (Phantom, 2× Drowned) came from grinding the tech tree in
+        // the open after dark (2026-07-21).
+        let mut prog = progression_hint(&snap.inventory);
+        let is_night = snap.day_time.is_some_and(|t| (13000..23000).contains(&(t % 24000)));
+        let has_bed = snap.inventory.iter().any(|(item, n)| *n > 0 && item.ends_with("Bed"));
+        if is_night && !has_bed {
+            prog = format!(
+                "survive the night first: stay out of water and away from mobs, dig into a \
+                 hillside or hole and seal yourself in until dawn — then {prog}"
+            );
+        }
+        obs["progression"] = json!(prog);
     }
     // Body state (Phase 6): what the queued-body plan is doing right now. The
     // model must never have to guess whether it's mid-plan — issuing new body
