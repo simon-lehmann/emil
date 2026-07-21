@@ -5,23 +5,33 @@ fetch_minecraft_data.py — pull structured Minecraft facts from PrismarineJS/mi
 and (b) a few generated knowledge reference sheets for the RAG store.
 
 WHY minecraft-data: it is the cleanest permissively-licensed source of *structured* facts
-(item/block/entity names, recipes, food values, enchantments, biomes) and it is
-version-tagged. This box's timeline runs Minecraft 26.2 (year-versioning), but the emil
-knowledge corpus deliberately uses stable ~1.21-era Java as its factual baseline (see
+(item/block/entity names, food values, enchantments, biomes) and it is version-tagged.
+This box's timeline runs Minecraft 26.2 (year-versioning), but the emil knowledge corpus
+deliberately uses stable ~1.21-era Java as its factual baseline (see
 data/datasets/knowledge/INDEX.md), so by default we auto-resolve the newest real release
 minecraft-data fully carries (--version latest; falls back to the 1.21.11 pin if that
 fails). Anything genuinely 26.2-specific is out of scope here and stays flagged as
 unverified framing in the hand-authored sheets.
+
+RECIPES AND LOOT ARE THE ONE EXCEPTION: those two generated sheets no longer come from
+minecraft-data at all. They are built from data/mc/recipes.json / data/mc/loot_tables.json
+— the server's OWN jar data, extracted by scripts/extract_mc_data.py from
+server/data/cache/mojang_<ver>.jar. That is exact ground truth for the version Emil
+actually plays (see data/mc/VERSION), and the bot loads that same recipes.json at startup
+(bot/src/recipes.rs), so the recipe sheet can never contradict the body's live recipe
+table the way a minecraft-data-1.21.11 sheet could. Re-run scripts/extract_mc_data.py
+after a server upgrade, then this script, to refresh both.
 
 Outputs (all under the repo, CPU/IO only — no GPU, no training):
   * data/ingest/raw/<version>/*.json        cached upstream JSON (gitignored)
   * data/ingest/item_names.json             the allowlist (snake_case names) used by
                                              schematic_to_buildplan.py / scenario review to
                                              confirm a block/item name actually exists.
-  * data/datasets/knowledge/gen/recipes-reference.md
   * data/datasets/knowledge/gen/foods-reference.md
   * data/datasets/knowledge/gen/enchantments-reference.md
   * data/datasets/knowledge/gen/mobs-roster-reference.md
+  * data/datasets/knowledge/gen/recipes-reference.md   (from data/mc/recipes.json)
+  * data/datasets/knowledge/gen/loot-reference.md      (from data/mc/loot_tables.json)
 
 NAME CONVENTION: minecraft-data uses snake_case, no namespace ("oak_planks"). The bot serves
 and resolves azalea's PascalCase Debug form ("OakPlanks") via fold_name() -> from_str()
@@ -43,8 +53,10 @@ RAW_BASE = "https://raw.githubusercontent.com/PrismarineJS/minecraft-data/master
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Resources we consume. minecraft-data resolves each via dataPaths.json (a resource can be
-# pinned to an older version dir than the requested one — e.g. recipes for 1.21.x).
-RESOURCES = ("items", "blocks", "entities", "foods", "enchantments", "biomes", "recipes")
+# pinned to an older version dir than the requested one). Recipes are NOT here — the
+# recipes-reference.md sheet is generated from the server's own data/mc/recipes.json instead
+# (see module docstring), so we never fetch minecraft-data's recipes resource at all.
+RESOURCES = ("items", "blocks", "entities", "foods", "enchantments", "biomes")
 
 # Pinned fallback when --version latest can't be resolved (network down, dataPaths moved).
 FALLBACK_VERSION = "1.21.11"
@@ -255,6 +267,32 @@ def gen_mobs(version: str, data: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+# --------------------------------------------------------------------------------------
+# Recipes + loot: sourced from the server's own jar dump (data/mc/), NOT minecraft-data.
+# See the module docstring for why. This keeps the two generators fully independent of the
+# RESOURCES/data dict above; they load their own files.
+# --------------------------------------------------------------------------------------
+def _jar_version_note(version: str, dump_name: str) -> str:
+    extra = (", and the bot loads this same file at startup (bot/src/recipes.rs), so this "
+             "sheet cannot drift from the body's live recipe table"
+             if dump_name == "recipes.json" else "")
+    return (
+        f"Version note: generated directly from the Minecraft {version} server's own jar "
+        f"data (data/mc/{dump_name}), extracted by scripts/extract_mc_data.py from "
+        "server/data/cache/mojang_<ver>.jar — see data/mc/VERSION. This is exact ground "
+        f"truth for the version Emil actually plays, not a minecraft-data/wiki "
+        f"approximation{extra}.\n"
+    )
+
+
+def _load_mc_dump(name: str) -> dict | None:
+    path = os.path.join(REPO_ROOT, "data", "mc", name)
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
 # Curated progression items worth an explicit recipe line. Kept close to the bot's own
 # RECIPES table (bot/src/skills.rs) plus the key gear/utility items an agent needs.
 _RECIPE_PICKS = [
@@ -270,94 +308,118 @@ _RECIPE_PICKS = [
 ]
 
 
-# minecraft-data lists one recipe VARIANT per accepted tag material (e.g. 12–13 stick
-# variants, one per plank/bamboo type; 3 furnace variants for cobblestone/cobbled_deepslate/
-# blackstone), and its `inShape` names a single representative — alphabetically first, i.e.
-# cherry_planks, cobbled_deepslate. Rendering recs[0] blindly therefore prints WRONG recipes
-# ("Stick = 2× CherryPlanks", "Furnace = 8× CobbledDeepslate"). We collapse tag families to a
-# canonical member and pick the dominant normalized variant so the sheet reads truthfully and
-# matches the bot's own oak/cobblestone recipe table (bot/src/skills.rs).
+# The server jar already stores one recipe PER wood species for species-specific outputs
+# (e.g. a whole "oak_planks" recipe file and a separate "birch_planks" one), so — unlike
+# minecraft-data's inShape collapsing — there is no alphabetical-representative bug to work
+# around: _RECIPE_PICKS names the exact jar recipe key directly. What still needs collapsing
+# is the INGREDIENT side: shared tags like `#minecraft:planks` or `#minecraft:stone_crafting_
+# materials` legitimately accept any family member, and we want that shown as "any species'
+# planks" (OakPlanks) rather than the raw tag name — matching the bot's own oak/cobblestone
+# recipe-table phrasing (bot/src/recipes.rs).
 _WOOD_SPECIES = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove",
                  "cherry", "pale_oak", "bamboo", "crimson", "warped")
 
 
 def _canon_material(name: str) -> str:
-    """Collapse a tag-family member to the canonical member the bot's recipe table uses, so
-    the sheet reads truthfully instead of printing the alphabetically-first representative
-    minecraft-data happens to store."""
+    """Collapse a tag-family member to one canonical member so the sheet reads as "any
+    species' planks/logs/cobble" instead of enumerating every tag member."""
     if name.endswith("_planks"):
         return "oak_planks"
     if name in {"cobblestone", "cobbled_deepslate", "blackstone"}:
         return "cobblestone"
-    # any-log tag (logs / stems / hyphae / stripped or bark variants)
     if (name.endswith(("_log", "_wood", "_stem", "_hyphae"))
             or name.startswith("stripped_")):
         return "oak_log"
-    # any wooden-slab tag (guard against stone/other slabs by requiring a wood prefix)
     if name.endswith("_slab") and name[:-5] in _WOOD_SPECIES:
         return "oak_slab"
     return name
 
 
-def _recipe_counts(rec: dict, id2name: dict) -> dict[str, int] | None:
-    """Normalized ingredient-count map for one recipe variant (families collapsed)."""
+def _bare_id(s: str) -> str:
+    return s[len("minecraft:"):] if s.startswith("minecraft:") else s
+
+
+def _tag_members(tag: str, tags: dict, seen: set) -> list[str]:
+    """Fully resolve a jar tag to raw (bare) item ids, following nested `#tag` refs."""
+    if tag in seen:
+        return []
+    seen.add(tag)
+    out: list[str] = []
+    for entry in tags.get(tag, []):
+        if entry.startswith("#"):
+            out.extend(_tag_members(_bare_id(entry[1:]), tags, seen))
+        else:
+            out.append(_bare_id(entry))
+    return out
+
+
+def _resolve_ingredient(spec, tags: dict) -> list[str]:
+    """One recipe cell (`"minecraft:x"`, `"#minecraft:tag"`, a list of either, or the
+    legacy `{"item": ...}` form) -> the bare item ids it accepts."""
+    if isinstance(spec, str):
+        if spec.startswith("#"):
+            return _tag_members(_bare_id(spec[1:]), tags, set())
+        return [_bare_id(spec)]
+    if isinstance(spec, list):
+        out = []
+        for s in spec:
+            out.extend(_resolve_ingredient(s, tags))
+        return out
+    if isinstance(spec, dict) and "item" in spec:
+        return _resolve_ingredient(spec["item"], tags)
+    return []
+
+
+def _display_ingredient(raw_ids: list[str]) -> str:
+    canon = sorted({_canon_material(rid) for rid in raw_ids})
+    return "/".join(_to_pascal(c) for c in canon)
+
+
+def _jar_recipe_counts(rec: dict, tags: dict) -> dict[str, int] | None:
+    """Ingredient -> count for one server-jar recipe (already the exact recipe the bot
+    loads — no variant selection needed, unlike the old minecraft-data path)."""
+    ty = rec.get("type")
     cells = []
-    if "inShape" in rec:
-        for row in rec["inShape"]:
-            cells.extend(row)
-    elif "ingredients" in rec:
-        cells = list(rec["ingredients"])
+    if ty == "minecraft:crafting_shaped":
+        key = rec.get("key", {})
+        for row in rec.get("pattern", []):
+            for ch in row:
+                if ch != " " and ch in key:
+                    cells.append(key[ch])
+    elif ty == "minecraft:crafting_shapeless":
+        cells = rec.get("ingredients", [])
+    elif ty == "minecraft:smelting" and "ingredient" in rec:
+        cells = [rec["ingredient"]]
     else:
         return None
     counts: dict[str, int] = {}
-    for c in cells:
-        if c is None:
+    for spec in cells:
+        raw = _resolve_ingredient(spec, tags)
+        if not raw:
             continue
-        cid = c["id"] if isinstance(c, dict) else c
-        if cid is None:
-            continue
-        counts[_canon_material(id2name.get(cid, f"id{cid}"))] = \
-            counts.get(_canon_material(id2name.get(cid, f"id{cid}")), 0) + 1
+        label = _display_ingredient(raw)
+        counts[label] = counts.get(label, 0) + 1
     return counts or None
 
 
-def _dominant_recipe(recs: list, id2name: dict) -> tuple[dict[str, int], int] | None:
-    """Pick the most common normalized variant across all listed recipe alternatives.
-    Returns (ingredient counts, yield). The mode is the tag-family recipe (e.g. the plank
-    variants outvote a lone bamboo alternative)."""
-    sig_count: dict[tuple, int] = {}
-    sig_data: dict[tuple, tuple] = {}
-    for rec in recs:
-        counts = _recipe_counts(rec, id2name)
-        if not counts:
-            continue
-        sig = tuple(sorted(counts.items()))
-        sig_count[sig] = sig_count.get(sig, 0) + 1
-        sig_data[sig] = (counts, rec.get("result", {}).get("count", 1))
-    if not sig_count:
-        return None
-    best = max(sig_count, key=lambda s: sig_count[s])
-    return sig_data[best]
-
-
-def _fmt_counts(counts: dict[str, int]) -> str:
-    parts = [f"{n}× {_to_pascal(name)}" for name, n in
+def _fmt_jar_counts(counts: dict[str, int]) -> str:
+    parts = [f"{n}× {label}" for label, n in
              sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
     return " + ".join(parts)
 
 
-def gen_recipes(version: str, data: dict) -> str:
-    id2name = {i["id"]: i["name"] for i in data.get("items", [])}
-    name2id = {v: k for k, v in id2name.items()}
-    recipes = data.get("recipes", {})
+def gen_recipes(mc: dict) -> str:
+    version = mc.get("version", "?")
+    recipes = mc.get("recipes", {})
+    tags = mc.get("tags", {})
     lines = ["# Crafting Recipe Reference (key progression items)", "",
-             _version_note(version), "",
+             _jar_version_note(version, "recipes.json"), "",
              "### Notes",
              "- Ingredient counts are per single craft; `makes N` is the yield.",
-             "- **`OakPlanks` stands for any wood's planks; `Cobblestone` for any stone-tier "
-             "cobble** (cobblestone / cobbled deepslate / blackstone). The recipe accepts any "
-             "member of that family — oak/cobblestone are shown because that's what the bot's "
-             "curated recipe table uses.",
+             "- **`OakPlanks` stands for any wood species' planks; `Cobblestone` for any "
+             "stone-tier cobble** (cobblestone / cobbled deepslate / blackstone). The "
+             "recipe accepts any member of that family — oak/cobblestone are shown because "
+             "that's what the bot's curated recipe table uses.",
              "- Names are in the bot's PascalCase form. `craft` in the tool vocabulary only "
              "knows a small curated recipe table (early/mid game); recipes here beyond that "
              "table document the goal even when the agent must gather/smelt/trade the result "
@@ -365,14 +427,174 @@ def gen_recipes(version: str, data: dict) -> str:
              "| Item | Ingredients | Makes |",
              "| --- | --- | --- |"]
     for name in _RECIPE_PICKS:
-        iid = name2id.get(name)
-        recs = (recipes.get(str(iid)) or recipes.get(iid)) if iid is not None else None
-        dom = _dominant_recipe(recs, id2name) if recs else None
-        if not dom:
+        rec = recipes.get(name)
+        counts = _jar_recipe_counts(rec, tags) if rec else None
+        if not counts:
             lines.append(f"| {_to_pascal(name)} | *(not a craft — gather/smelt/trade)* | — |")
             continue
-        counts, makes = dom
-        lines.append(f"| {_to_pascal(name)} | {_fmt_counts(counts)} | {makes} |")
+        makes = rec.get("result", {}).get("count", 1)
+        lines.append(f"| {_to_pascal(name)} | {_fmt_jar_counts(counts)} | {makes} |")
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------------------
+# Loot: mob drops (entities/*) + key chest loot (chests/* top level, incl. nether fortress
+# == chests/nether_bridge). village/* and trial_chambers/* subtrees are summarized rather
+# than enumerated (14 + 13 near-duplicate variant tables) — full detail lives in
+# data/mc/loot_tables.json itself. Block-drop tables ("grass drops itself") are out of
+# scope for this sheet entirely.
+# --------------------------------------------------------------------------------------
+_IGNORED_LOOT_CONDITIONS = {"minecraft:killed_by_player"}
+
+
+def _loot_set_count(entry: dict) -> tuple[float, float]:
+    for fn in entry.get("functions", []) or []:
+        if fn.get("function") == "minecraft:set_count":
+            c = fn.get("count", 1)
+            if isinstance(c, dict):
+                return c.get("min", 1), c.get("max", 1)
+            return c, c
+    return 1, 1
+
+
+def _loot_condition(conditions) -> tuple[float | None, bool]:
+    """(probability, situational) from a pool's or entry's `conditions` list. `killed_by_
+    player` is ignored (near-universal, not worth flagging on every combat drop); anything
+    else that isn't a plain random-chance condition marks the drop situational rather than
+    inventing a false percentage for it."""
+    prob = None
+    situational = False
+    for cond in conditions or []:
+        c = cond.get("condition", "")
+        if c == "minecraft:random_chance":
+            prob = cond.get("chance")
+        elif c == "minecraft:random_chance_with_enchanted_bonus":
+            prob = cond.get("unenchanted_chance")
+        elif c in _IGNORED_LOOT_CONDITIONS:
+            continue
+        else:
+            situational = True
+    return prob, situational
+
+
+def _flatten_loot_entries(entries) -> list[dict]:
+    out = []
+    for e in entries or []:
+        ty = e.get("type", "")
+        if ty == "minecraft:item":
+            out.append(e)
+        elif ty in ("minecraft:alternatives", "minecraft:group", "minecraft:sequence"):
+            out.extend(_flatten_loot_entries(e.get("entries", [])))
+        # 'minecraft:empty' (nothing rolled) and the rare 'minecraft:loot_table'/'tag'/
+        # 'dynamic' entry types are out of scope for this summary.
+    return out
+
+
+def _fmt_loot_range(mn: float, mx: float) -> str:
+    mn, mx = max(0, int(mn)), max(0, int(mx))
+    return f"{mn}" if mn == mx else f"{mn}-{mx}"
+
+
+def _summarize_loot_table(table: dict) -> str:
+    pools = table.get("pools") or []
+    if not pools:
+        return "no direct drops (special mechanic)"
+    parts = []
+    for pool in pools:
+        leaves = _flatten_loot_entries(pool.get("entries", []))
+        if not leaves:
+            continue
+        pool_prob, pool_situational = _loot_condition(pool.get("conditions"))
+        total_w = sum(e.get("weight", 1) for e in leaves) or 1
+        items: list[tuple[str, float | None]] = []
+        for e in leaves:
+            name = _to_pascal(_bare_id(e["name"]))
+            rng = _fmt_loot_range(*_loot_set_count(e))
+            entry_prob, entry_situational = _loot_condition(e.get("conditions"))
+            situational = pool_situational or entry_situational
+            probs = [p for p in (pool_prob, entry_prob) if p is not None]
+            frac = e.get("weight", 1) / total_w
+            if situational:
+                chance = None
+            elif probs:
+                chance = frac
+                for p in probs:
+                    chance *= p
+            elif len(leaves) > 1:
+                chance = frac
+            else:
+                chance = None  # sole entry, no gate at all: guaranteed
+            label = name if rng == "1" else f"{name} {rng}"
+            if situational:
+                label += " (situational)"
+            items.append((label, chance))
+        # Merge identical (label, both-numeric-or-both-None) pairs by summing chance — the
+        # jar commonly splits one logical drop into enchanted/unenchanted weighted variants.
+        merged: dict[str, float | None] = {}
+        order: list[str] = []
+        for label, chance in items:
+            if label not in merged:
+                order.append(label)
+                merged[label] = chance
+            elif chance is not None and merged[label] is not None:
+                merged[label] += chance
+        parts.append(", ".join(
+            f"{label} ({merged[label] * 100:.1f}%)" if merged[label] is not None else label
+            for label in order))
+    return "; ".join(parts)
+
+
+def gen_loot(mc: dict) -> str:
+    version = mc.get("version", "?")
+    tables = mc.get("loot_tables", {})
+    entities = sorted(k for k in tables if k.startswith("entities/"))
+    chests = sorted(k for k in tables
+                     if k.startswith("chests/") and "/" not in k[len("chests/"):])
+    lines = ["# Loot Table Reference (mob drops + key chest loot)", "",
+             _jar_version_note(version, "loot_tables.json"), "",
+             "### How to read this",
+             "- **Chance** is the probability of that item from a *single roll* of its "
+             "pool (item weight ÷ the pool's total weight, times any explicit "
+             "random-chance condition on the pool/entry). Multiple rolls per pool and the "
+             "Looting enchantment's bonus rolls are NOT compounded into one number here — "
+             "read it as per-roll odds, and expect roughly +1 to the count max and a small "
+             "chance bump per Looting level on top.",
+             "- No `(...%)` suffix at all = **guaranteed** every time (the pool's only "
+             "entry, no gate).",
+             "- **(situational)** = drops only under a specific condition this sheet "
+             "doesn't reduce to a flat percentage (e.g. \"only if riding a chicken\", "
+             "\"only from a charged creeper explosion\") — see data/mc/loot_tables.json "
+             "for the exact predicate.",
+             "- Sheep are collapsed to one row (`Sheep`, any color) — only the wool color "
+             "differs across the 16 per-color loot tables.",
+             "- Chest loot below is the top-level chest tables only (nether fortress = "
+             "`nether_bridge`). Village per-profession loot (14 tables) and Trial Chambers "
+             "reward tiers (13 tables) exist in the full dump "
+             "(data/mc/loot_tables.json, keys `chests/village/*` / "
+             "`chests/trial_chambers/*`) but aren't enumerated here.", "",
+             "### Mob drops", "",
+             "| Mob | Drops |", "| --- | --- |"]
+    # Group by display name so plain "sheep" (mutton, on death) and the 16 per-color
+    # "sheep/<color>" tables (wool, collapsed to one white-wool representative) merge into
+    # a single Sheep row instead of two.
+    grouped: dict[str, list[str]] = {}
+    seen_sheep_color = False
+    for key in entities:
+        if key.startswith("entities/sheep/"):
+            if seen_sheep_color:
+                continue
+            seen_sheep_color = True
+            base, table = "sheep", tables["entities/sheep/white"]
+        else:
+            base, table = _bare_id(key[len("entities/"):]), tables[key]
+        grouped.setdefault(_to_pascal(base), []).append(_summarize_loot_table(table))
+    for name, summaries in grouped.items():
+        lines.append(f"| {name} | {'; '.join(summaries)} |")
+    lines += ["", "### Key chest loot (structures)", "",
+              "| Structure | Loot |", "| --- | --- |"]
+    for key in chests:
+        name = _to_pascal(_bare_id(key[len("chests/"):]))
+        lines.append(f"| {name} | {_summarize_loot_table(tables[key])} |")
     return "\n".join(lines) + "\n"
 
 
@@ -455,14 +677,13 @@ def main() -> int:
     print(f"wrote allowlist: {len(allow['items'])} items, {len(allow['blocks'])} blocks, "
           f"{len(allow['entities'])} entities -> {allow_path}")
 
-    # Generated knowledge sheets
+    # Generated knowledge sheets (minecraft-data sourced)
     gen_dir = os.path.join(REPO_ROOT, "data", "datasets", "knowledge", "gen")
     os.makedirs(gen_dir, exist_ok=True)
     sheets = {
         "foods-reference.md": gen_foods,
         "enchantments-reference.md": gen_enchantments,
         "mobs-roster-reference.md": gen_mobs,
-        "recipes-reference.md": gen_recipes,
     }
     for fname, fn in sheets.items():
         try:
@@ -473,6 +694,26 @@ def main() -> int:
         with open(os.path.join(gen_dir, fname), "w", encoding="utf-8") as fh:
             fh.write(md)
         print(f"wrote knowledge sheet -> gen/{fname}")
+
+    # Generated knowledge sheets (server-jar sourced — see module docstring)
+    jar_sheets = {
+        "recipes-reference.md": ("recipes.json", gen_recipes),
+        "loot-reference.md": ("loot_tables.json", gen_loot),
+    }
+    for fname, (dump_name, fn) in jar_sheets.items():
+        mc = _load_mc_dump(dump_name)
+        if mc is None:
+            print(f"WARN: data/mc/{dump_name} missing; skipping {fname} "
+                  f"(run scripts/extract_mc_data.py first)", file=sys.stderr)
+            continue
+        try:
+            md = fn(mc)
+        except Exception as exc:  # noqa: BLE001 — one bad sheet shouldn't kill the rest
+            print(f"WARN: failed to build {fname}: {exc}", file=sys.stderr)
+            continue
+        with open(os.path.join(gen_dir, fname), "w", encoding="utf-8") as fh:
+            fh.write(md)
+        print(f"wrote knowledge sheet -> gen/{fname} (from data/mc/{dump_name})")
     return 0
 
 
