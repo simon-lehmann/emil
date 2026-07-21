@@ -575,12 +575,16 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                                 true,
                             ));
                         }
+                        // Zero yield despite broken blocks means the wrong (or
+                        // no) tool — say so, or the model re-mines all night
+                        // wondering where its cobblestone went.
+                        let note = if got() == 0 { zero_drop_note(kind_display) } else { "" };
                         return Some(if *mined == *wanted {
-                            (format!("mined {mined} {kind_display} (got {})", got()), false)
+                            (format!("mined {mined} {kind_display} (got {}{note})", got()), false)
                         } else {
                             (
                                 format!(
-                                    "mined {mined} {kind_display} — none left within {radius} blocks (got {})",
+                                    "mined {mined} {kind_display} — none left within {radius} blocks (got {}{note})",
                                     got()
                                 ),
                                 false,
@@ -2386,6 +2390,36 @@ fn craft_prereq_hint(menu: &Menu, ing: &Ingredient) -> String {
             .into();
     }
     String::new()
+}
+
+/// Why a broken block yielded nothing — the tech-tree chokepoints only.
+/// Hand-authored for the tool-tier cases that stall progression; the proper
+/// data-driven fix reads the match_tool conditions in data/mc/loot_tables.json
+/// (dumped 2026-07-21, not yet parsed for this).
+fn zero_drop_note(kind_display: &str) -> &'static str {
+    let k = kind_display;
+    if k.contains("DiamondOre") || k.contains("EmeraldOre") || k.contains("GoldOre")
+        || k.contains("RedstoneOre")
+    {
+        return " — drops nothing without an IRON pickaxe or better"
+    }
+    if k.contains("IronOre") || k.contains("CopperOre") || k.contains("LapisOre") {
+        return " — drops nothing without a STONE pickaxe or better"
+    }
+    if k == "Obsidian" {
+        return " — drops nothing without a DIAMOND pickaxe"
+    }
+    if k.contains("Ore")
+        || k == "Stone" || k.contains("Cobblestone") || k.contains("Deepslate")
+        || k == "Andesite" || k == "Diorite" || k == "Granite" || k == "Tuff"
+        || k == "Furnace" || k.contains("Bricks")
+    {
+        return " — stone-type blocks drop nothing without a pickaxe equipped; craft a WoodenPickaxe first"
+    }
+    if k.contains("Leaves") {
+        return " — leaves only rarely drop saplings; use shears to collect the leaf block itself"
+    }
+    ""
 }
 
 fn missing_ingredient(menu: &Menu, recipe: &Recipe, wanted: u32) -> Option<(Ingredient, u32, u32)> {
