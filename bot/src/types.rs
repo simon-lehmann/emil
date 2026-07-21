@@ -880,11 +880,62 @@ impl Shared {
             chat.drain(..len - 12);
         }
     }
+
+    /// True when `msg` is a near-duplicate of something we ourselves said
+    /// recently (the `<you (...)>` lines the chat handler stashes). Guards both
+    /// chat paths against the acknowledge-loop failure mode: a model that keeps
+    /// re-answering its recall/idle context re-says the same line every turn.
+    pub fn is_repeat_chat(&self, msg: &str) -> bool {
+        let candidate = chat_tokens(msg);
+        if candidate.is_empty() {
+            return false;
+        }
+        let chat = self.recent_chat.lock();
+        chat.iter()
+            .filter_map(|l| l.strip_prefix("<you ").and_then(|r| r.split_once("> ")).map(|(_, m)| m))
+            .any(|own| {
+                let prev = chat_tokens(own);
+                if prev.is_empty() {
+                    return false;
+                }
+                let shared = candidate.iter().filter(|t| prev.contains(*t)).count();
+                let union = candidate.len() + prev.len() - shared;
+                shared * 10 >= union * 7 // token-set Jaccard ≥ 0.7
+            })
+    }
+}
+
+/// Lowercased alphanumeric token set for repeat-chat comparison.
+fn chat_tokens(s: &str) -> std::collections::HashSet<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_chat_catches_acknowledge_loop_but_not_fresh_lines() {
+        let s = Shared::default();
+        s.push_chat(
+            "<you (Emil)> Got it, thanks! I’ll keep stacking logs to raise the platform \
+             above 24 blocks, light up nearby caves, and keep my hunger and saturation topped up."
+                .into(),
+        );
+        // the real spam from ep-1784660439: same plan re-acknowledged with shuffled wording
+        assert!(s.is_repeat_chat(
+            "Got it, thanks! I’ll start stacking logs to get the platform high enough, \
+             light up nearby caves, and keep my hunger and saturation topped up."
+        ));
+        // fresh content passes
+        assert!(!s.is_repeat_chat("found a village across the river, heading over"));
+        // other people's lines never count as our own
+        s.push_chat("<M1neBot> emil, stop yapping go do something".into());
+        assert!(!s.is_repeat_chat("emil, stop yapping go do something"));
+    }
 
     #[test]
     fn turn_seq_bumps_monotonically() {

@@ -3,7 +3,17 @@ use lc_core::{Context, Message, Snippet, ToolSpec};
 pub fn assemble(system_base: &str, snippets: &[Snippet], history: &[Message], tools: &[ToolSpec]) -> Context {
     let mut messages = history.to_vec();
     if !snippets.is_empty() {
-        let mut block = String::from("## Retrieved context\n");
+        // The block rides in a user-role message (the only role every chat API
+        // accepts mid-conversation for non-assistant content), so the framing
+        // must make unmistakable that no *person* is speaking — an unlabeled
+        // "here are some facts" tail message reads as the interlocutor's latest
+        // turn and gets politely acknowledged in chat, forever.
+        let mut block = String::from(
+            "[memory recall — background reference your own memory surfaced just \
+             now. Nobody said this to you and it is not part of the conversation: \
+             use it silently to inform what you do next, and never thank, \
+             acknowledge, or reply to it.]\n",
+        );
         for s in snippets {
             block.push_str(&format!("\n[{}]\n{}\n", s.source, s.text));
         }
@@ -30,6 +40,10 @@ mod tests {
         assert_eq!(last.role, lc_core::Role::User);
         assert!(last.content.contains("remember X"));
         assert!(last.content.contains("mem/a.md"));
+        // the framing must mark the block as non-conversational — an unlabeled
+        // facts message reads as the user speaking and gets acknowledged in chat
+        assert!(last.content.starts_with("[memory recall"));
+        assert!(last.content.contains("never thank"));
     }
 
     #[test]

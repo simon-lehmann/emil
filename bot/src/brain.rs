@@ -137,9 +137,19 @@ impl Brain {
                     let text = outcome.text.trim();
                     if !text.is_empty() {
                         // Final turn text is the NPC talking — send it to chat
-                        // so nothing the model says is lost.
+                        // so nothing the model says is lost. Except near-repeats
+                        // of our own recent lines: those are the acknowledge-loop
+                        // (re-answering recall/idle context every turn), and
+                        // broadcasting them spams the server.
                         let msg: String = text.chars().take(CHAT_LIMIT).collect();
-                        self.bot.chat(&msg);
+                        if self.shared.is_repeat_chat(&msg) {
+                            self.log.event(
+                                "chat_suppressed",
+                                "final text nearly identical to a recent own chat line — not broadcast",
+                            );
+                        } else {
+                            self.bot.chat(&msg);
+                        }
                         self.log.text(text);
                     }
                 }

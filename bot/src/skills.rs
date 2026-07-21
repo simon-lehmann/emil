@@ -824,6 +824,12 @@ impl Tool for Chat {
         if msg.is_empty() {
             return ToolResult::err("empty message");
         }
+        if self.0.shared.is_repeat_chat(msg) {
+            return ToolResult::err(
+                "not sent — that's nearly identical to something you just said. \
+                 Don't repeat yourself; stay quiet or go act on your plan instead.",
+            );
+        }
         self.0.bot.chat(msg);
         ToolResult::ok("said it")
     }
