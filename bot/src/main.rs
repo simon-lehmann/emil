@@ -48,10 +48,14 @@ async fn main() -> AppExit {
              {} other-station skipped, {} unknown-item dropped)",
             s.usable(), s.version, s.shaped, s.shapeless, s.smelting, s.other_type, s.unknown_item
         ),
-        Err(e) => tracing::warn!(
-            "recipe dump not loaded ({e}) — using the curated fallback table; \
-             run scripts/extract_mc_data.py"
-        ),
+        Err(e) => {
+            tracing::error!(
+                "recipe dump not loaded ({e}) — using the curated fallback table (a small, \
+                 stale, oak-biased subset); run scripts/extract_mc_data.py and restart. Every \
+                 craft result will carry a visible warning until this is fixed."
+            );
+            skills::mark_fallback_recipes_active();
+        }
     }
     let account = match cfg.mc_auth.as_str() {
         "microsoft" => Account::microsoft(&cfg.mc_username)

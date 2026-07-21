@@ -22,7 +22,7 @@ use std::str::FromStr;
 use azalea::registry::builtin::ItemKind;
 use serde_json::Value;
 
-use crate::skills::{install_recipes, Ingredient, Recipe};
+use crate::skills::{install_recipes, install_wood_tags, Ingredient, Recipe, WoodTags};
 use crate::types::Station;
 
 /// Load counters for the startup log line.
@@ -36,6 +36,13 @@ pub struct LoadStats {
     pub other_type: usize,
     /// Recipes dropped because an item id is unknown to the pinned azalea rev.
     pub unknown_item: usize,
+    /// `#minecraft:logs` members (every species; log/wood/stripped forms) —
+    /// installed as the real `is_log` family via `install_wood_tags`.
+    pub logs: Vec<ItemKind>,
+    /// `#minecraft:planks` members (every species).
+    pub planks: Vec<ItemKind>,
+    /// `#minecraft:wooden_slabs` members (every species).
+    pub slabs: Vec<ItemKind>,
 }
 
 impl LoadStats {
@@ -51,6 +58,19 @@ pub fn init(path: &str) -> Result<LoadStats, String> {
     let (recipes, stats) = parse(&raw)?;
     if !install_recipes(recipes) {
         return Err("recipe table already installed".into());
+    }
+    if stats.logs.is_empty() || stats.planks.is_empty() || stats.slabs.is_empty() {
+        tracing::warn!(
+            "recipe dump has no logs/planks/wooden_slabs tag data — is_log/is_planks fall \
+             back to the hand-authored species table"
+        );
+    }
+    if !install_wood_tags(WoodTags {
+        logs: stats.logs.clone(),
+        planks: stats.planks.clone(),
+        slabs: stats.slabs.clone(),
+    }) {
+        tracing::warn!("wood tag families already installed — ignoring this dump's copy");
     }
     Ok(stats)
 }
@@ -97,6 +117,9 @@ fn parse(raw: &str) -> Result<(Vec<Recipe>, LoadStats), String> {
     for name in tag_values.keys() {
         resolve(name, tag_values, &mut tags, 0);
     }
+    stats.logs = tags.get("logs").cloned().unwrap_or_default();
+    stats.planks = tags.get("planks").cloned().unwrap_or_default();
+    stats.slabs = tags.get("wooden_slabs").cloned().unwrap_or_default();
 
     let mut out = vec![];
     for (name, r) in recipes_in {

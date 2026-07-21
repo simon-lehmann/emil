@@ -987,6 +987,28 @@ fn use_block_step(
                 .unwrap_or(false);
             if opened_menu {
                 close_container(bot);
+                // Enchanting/brewing/anvil/smithing screens aren't item-move
+                // containers — use_chest can't drive them (no enchant/brew/
+                // repair/upgrade tool exists yet). Say so instead of pointing
+                // at a tool that will just fail again.
+                let kind = block_at(bot, pos).as_block_kind();
+                if matches!(
+                    kind,
+                    BlockKind::EnchantingTable
+                        | BlockKind::BrewingStand
+                        | BlockKind::Anvil
+                        | BlockKind::ChippedAnvil
+                        | BlockKind::DamagedAnvil
+                        | BlockKind::SmithingTable
+                ) {
+                    return Some((
+                        format!(
+                            "{display} opened, but operating a {display} isn't supported yet — \
+                             no tool drives that screen"
+                        ),
+                        false,
+                    ));
+                }
                 return Some((
                     format!("{display} opened a container screen — use use_chest to move items"),
                     false,
