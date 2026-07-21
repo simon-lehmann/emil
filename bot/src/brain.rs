@@ -226,8 +226,10 @@ fn summarize_events(raw: &[GameEvent], me: &str) -> Vec<String> {
             // The orienting cue: worth surfacing above ambient chatter, but it
             // never outranks a player talking to us or the survival cluster.
             GameEvent::LostSight { .. } => rows.push((Rank::World, describe(ev))),
-            GameEvent::Chat { content, .. } => {
-                let rank = if chat_is_directed(content, me) {
+            GameEvent::Chat { sender, content } => {
+                // Own messages never rank as directed (belt-and-braces: the
+                // event source already drops them — self-chat loop, 2026-07-21).
+                let rank = if sender != me && chat_is_directed(content, me) {
                     Rank::DirectedChat
                 } else {
                     Rank::Ambient
@@ -436,6 +438,18 @@ mod tests {
         assert!(chat_is_directed("hey EMIL come here", "Emil"));
         assert!(chat_is_directed("where are you?", "Emil"));
         assert!(!chat_is_directed("nice weather today", "Emil"));
+    }
+
+    #[test]
+    fn own_chat_never_ranks_directed() {
+        // Self-chat loop (live, 2026-07-21): Emil's own broadcast questions must
+        // not outrank ambient noise, or he answers himself forever.
+        let raw = vec![
+            GameEvent::Chat { sender: "Emil".into(), content: "got any seeds, Emil?".into() },
+            GameEvent::Chat { sender: "bob".into(), content: "Emil help".into() },
+        ];
+        let out = summarize_events(&raw, "Emil");
+        assert_eq!(out[0], "<bob> Emil help", "real directed chat ranks first: {out:?}");
     }
 
     #[test]

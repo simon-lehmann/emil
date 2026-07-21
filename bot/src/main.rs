@@ -65,9 +65,16 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
         azalea::Event::Chat(m) => {
             match m.split_sender_and_content() {
                 (Some(sender), content) => {
-                    state.shared.push_chat(format!("<{sender}> {content}"));
-                    // Don't wake the brain for our own messages.
-                    if sender != bot.username() {
+                    // Our own line stays in recent_chat (the model should
+                    // remember what it already said) but labeled as self:
+                    // rendered as `<Emil> ...` it reads as an incoming question
+                    // and Emil politely answers himself, forever (live
+                    // self-chat loop, 2026-07-21). And never wake the brain
+                    // for our own messages.
+                    if sender == bot.username() {
+                        state.shared.push_chat(format!("<you ({sender})> {content}"));
+                    } else {
+                        state.shared.push_chat(format!("<{sender}> {content}"));
                         state.shared.send(GameEvent::Chat { sender, content });
                     }
                 }
