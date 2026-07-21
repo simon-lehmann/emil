@@ -172,6 +172,9 @@ pub(crate) enum NameHit<K> {
 /// Stale/wrong-word fixups fuzzy matching can't bridge — the model's MC
 /// knowledge predates some block renames. Keys are canonical snake_case; each
 /// value must itself parse. Consulted after morphology, before edit-distance.
+/// Hand-curated drift fixups, not derived from any data dump — revisit this
+/// list by hand on every server/version upgrade (new renames need new pairs;
+/// old ones may stop parsing and start silently no-op'ing).
 const ALIASES: &[(&str, &str)] = &[("wheat_crop", "wheat")];
 
 /// Repair a model-typed item/block name into a registry variant, layered
@@ -346,7 +349,12 @@ impl Recipe {
 use ItemKind as I;
 
 /// log/stem → its planks (species-exact, as in vanilla) and the planks yield.
-/// Drives the fallback planks recipes plus the `is_planks`/`is_log` families.
+/// Drives the fallback planks recipes always, and the `is_planks`/`is_log`
+/// families only when the server tag dump (`recipes::init` →
+/// `install_wood_tags`) hasn't installed the real `#minecraft:logs`/
+/// `#minecraft:planks` membership — i.e. the dump is missing. Keep this list
+/// in sync with vanilla species by hand; it's the emergency fallback, not the
+/// source of truth.
 const LOG_TO_PLANKS: &[(ItemKind, ItemKind, u32)] = &[
     (I::OakLog, I::OakPlanks, 4),
     (I::SpruceLog, I::SprucePlanks, 4),
@@ -362,43 +370,154 @@ const LOG_TO_PLANKS: &[(ItemKind, ItemKind, u32)] = &[
     (I::BambooBlock, I::BambooPlanks, 2),
 ];
 
+/// Wood-species slabs (`#minecraft:wooden_slabs`) — burn as furnace fuel like
+/// their species' planks. Static fallback list (mirrors `LOG_TO_PLANKS`'
+/// species plus bamboo/cherry, which the dump's tag also carries), used only
+/// when `install_wood_tags` hasn't installed the real tag membership.
+const WOODEN_SLABS_FALLBACK: &[ItemKind] = &[
+    I::OakSlab,
+    I::SpruceSlab,
+    I::BirchSlab,
+    I::JungleSlab,
+    I::AcaciaSlab,
+    I::DarkOakSlab,
+    I::MangroveSlab,
+    I::CherrySlab,
+    I::PaleOakSlab,
+    I::CrimsonSlab,
+    I::WarpedSlab,
+    I::BambooSlab,
+];
+
+/// Tag-derived wood families, installed once at startup from the server's own
+/// `#minecraft:logs`/`#minecraft:planks`/`#minecraft:wooden_slabs` dump
+/// (`recipes::init`). `is_planks`/`is_log`/`is_wooden_slab` fall back to the
+/// hand-authored statics above when nothing was installed (dump missing).
+pub(crate) struct WoodTags {
+    pub logs: Vec<ItemKind>,
+    pub planks: Vec<ItemKind>,
+    pub slabs: Vec<ItemKind>,
+}
+
+static WOOD_TAGS: OnceLock<WoodTags> = OnceLock::new();
+
+/// Install the tag-derived wood families. First call wins, mirroring
+/// `install_recipes`; returns false if something already installed (should
+/// not happen — `recipes::init` calls this once, before the brain starts).
+pub(crate) fn install_wood_tags(tags: WoodTags) -> bool {
+    WOOD_TAGS.set(tags).is_ok()
+}
+
+fn wood_tags() -> &'static WoodTags {
+    WOOD_TAGS.get_or_init(|| WoodTags {
+        logs: LOG_TO_PLANKS.iter().map(|&(l, _, _)| l).collect(),
+        planks: LOG_TO_PLANKS.iter().map(|&(_, p, _)| p).collect(),
+        slabs: WOODEN_SLABS_FALLBACK.to_vec(),
+    })
+}
+
 /// Any plank species (the `#minecraft:planks` family).
 pub(crate) fn is_planks(k: ItemKind) -> bool {
-    LOG_TO_PLANKS.iter().any(|&(_, p, _)| p == k)
+    wood_tags().planks.contains(&k)
 }
 
-/// Any log/stem species.
+/// Any log/stem species (the `#minecraft:logs` family — includes stripped and
+/// `_wood`/`_hyphae` forms when the tag dump is installed; the static
+/// fallback only knows the bare log/stem).
 pub(crate) fn is_log(k: ItemKind) -> bool {
-    LOG_TO_PLANKS.iter().any(|&(l, _, _)| l == k)
+    wood_tags().logs.contains(&k)
 }
 
-/// Whether inventory item `have` satisfies fuel-priority entry `want`: the
-/// planks/log entries stand for their whole family — minus the nether woods,
-/// which are fireproof and don't burn in a furnace.
+/// Any wood-species slab (the `#minecraft:wooden_slabs` family).
+fn is_wooden_slab(k: ItemKind) -> bool {
+    wood_tags().slabs.contains(&k)
+}
+
+/// `bamboo_block`/`stripped_bamboo_block` burn like planks but live in their
+/// own `#minecraft:bamboo_blocks` tag, not `#minecraft:logs` — called out
+/// separately so fuel matching still covers them once `is_log` switches to
+/// the real (bamboo-free) server tag.
+fn is_bamboo_block(k: ItemKind) -> bool {
+    matches!(k, I::BambooBlock | I::StrippedBambooBlock)
+}
+
+/// Wooden tools/weapons — last-resort fuel (burns like one plank), no
+/// covering vanilla tag at all. Kept as its own family purely so
+/// `fuel_matches` can equate the wanted/held tool kinds.
+fn is_wooden_tool(k: ItemKind) -> bool {
+    matches!(
+        k,
+        I::WoodenSword | I::WoodenPickaxe | I::WoodenAxe | I::WoodenShovel | I::WoodenHoe
+    )
+}
+
+/// Whether inventory item `have` satisfies fuel-priority entry `want`: each
+/// priority entry stands for its whole family — minus the nether woods (logs,
+/// planks, *and* slabs), which are fireproof and don't burn in a furnace.
 pub(crate) fn fuel_matches(want: ItemKind, have: ItemKind) -> bool {
     let fireproof = matches!(
         have,
-        I::CrimsonStem | I::WarpedStem | I::CrimsonPlanks | I::WarpedPlanks
+        I::CrimsonStem
+            | I::WarpedStem
+            | I::CrimsonPlanks
+            | I::WarpedPlanks
+            | I::CrimsonSlab
+            | I::WarpedSlab
     );
     want == have
         || (!fireproof
-            && ((is_planks(want) && is_planks(have)) || (is_log(want) && is_log(have))))
+            && ((is_planks(want) && is_planks(have))
+                || (is_log(want) && is_log(have))
+                || (is_wooden_slab(want) && is_wooden_slab(have))
+                || (is_bamboo_block(want) && is_bamboo_block(have))
+                || (is_wooden_tool(want) && is_wooden_tool(have))))
 }
 
-/// Fuel priority for smelting, best-first: Coal > Charcoal > planks/logs >
-/// LavaBucket. The furnace path picks the first of these it holds.
+/// Fuel priority for smelting, best-first. Coal/charcoal/dried kelp
+/// block/blaze rod are singleton picks; the wood-family entries are
+/// representatives — `fuel_matches` expands each to its whole
+/// species/family. Burn *durations* aren't in the server-jar dump (no
+/// recipe or tag carries them, only crafting/smelting inputs), so this order
+/// is a hand-authored best-to-worst preference, not measured from data —
+/// re-check it by hand if vanilla changes fuel values.
 pub(crate) const FUEL_PRIORITY: &[ItemKind] = &[
     ItemKind::Coal,
     ItemKind::Charcoal,
+    ItemKind::DriedKelpBlock,
+    ItemKind::BlazeRod,
     ItemKind::OakPlanks,
     ItemKind::OakLog,
+    ItemKind::OakSlab,
+    ItemKind::BambooBlock,
+    ItemKind::Stick,
     ItemKind::LavaBucket,
+    ItemKind::WoodenPickaxe,
+    ItemKind::WoodenAxe,
+    ItemKind::WoodenShovel,
+    ItemKind::WoodenHoe,
+    ItemKind::WoodenSword,
 ];
 
 /// The recipe table. Installed once at startup from the server's datapack dump
 /// (`recipes::init`); anything running without an install — tests, or a
 /// missing dump — sees the curated fallback.
 static TABLE: std::sync::OnceLock<Vec<Recipe>> = std::sync::OnceLock::new();
+
+/// Set once, at startup, if `data/mc/recipes.json` failed to load — main.rs
+/// logs a `tracing::error!` and calls `mark_fallback_recipes_active`. The
+/// `craft` tool then appends a visible warning to every result it returns, so
+/// the old failure mode (dump silently missing, stale oak-only table serving
+/// unnoticed) can never happen again quietly.
+static FALLBACK_RECIPES_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn mark_fallback_recipes_active() {
+    FALLBACK_RECIPES_ACTIVE.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn fallback_recipes_active() -> bool {
+    FALLBACK_RECIPES_ACTIVE.load(Ordering::SeqCst)
+}
 
 /// Install the startup-loaded table. First call wins; returns false if a table
 /// was already in place (the fallback got queried first — should not happen in
@@ -1018,7 +1137,24 @@ impl Tool for Craft {
         )
     }
 
-    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+    async fn run(&self, input: Value, cx: &ToolCx) -> ToolResult {
+        let res = self.run_inner(input, cx).await;
+        // Every craft result — success, teaching error, or unknown-item miss —
+        // carries this note while the dump is missing, so the old silent-stale-
+        // recipe-table failure mode can never return unnoticed.
+        if fallback_recipes_active() {
+            with_note(
+                res,
+                Some("(using minimal fallback recipe table — server dump missing)".into()),
+            )
+        } else {
+            res
+        }
+    }
+}
+
+impl Craft {
+    async fn run_inner(&self, input: Value, _cx: &ToolCx) -> ToolResult {
         let item = input["item"].as_str().unwrap_or_default();
         if item.is_empty() {
             return ToolResult::err("unknown item '' — check spelling/case (e.g. OakPlanks)");
