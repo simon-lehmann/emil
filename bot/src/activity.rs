@@ -20,7 +20,7 @@ use azalea::{BlockPos, Client, EntityRef, Vec3};
 use std::ops::RangeInclusive;
 use std::str::FromStr;
 
-use crate::skills::{fold_name, recipe_for, Recipe, FUEL_PRIORITY};
+use crate::skills::{fold_name, fuel_matches, ingredient_matches, is_planks, recipe_for, Recipe, FUEL_PRIORITY};
 use crate::types::{
     Activity, ActivityRun, AnimalSnap, BlockSnap, ChestPhase, CraftPhase, EatPhase, EntityScan,
     EquipPhase, GameEvent, ItemSnap, MinePhase, MonsterSnap, PlacePhase, PlayerIntent, PlayerSnap,
@@ -1241,7 +1241,12 @@ fn craft_step(
             // Grid recipes: fail early if the ingredients aren't there.
             if station != Station::Furnace {
                 if let Some((ing, have, need)) = missing_ingredient(&menu, recipe, wanted) {
-                    return Some((format!("not enough {ing:?} — have {have}, need {need}"), true));
+                    let name = if is_planks(ing) {
+                        "Planks (any wood)".to_string()
+                    } else {
+                        format!("{ing:?}")
+                    };
+                    return Some((format!("not enough {name} — have {have}, need {need}"), true));
                 }
             }
             match station {
@@ -1484,6 +1489,14 @@ fn slot_of_kind(menu: &Menu, kind: ItemKind, range: RangeInclusive<usize>) -> Op
     range.into_iter().find(|&i| kind_at(menu, i) == Some(kind))
 }
 
+/// First slot in `range` satisfying pattern cell `want` (`ingredient_matches`:
+/// exact kind, or any plank species where the cell names planks).
+fn slot_of_ingredient(menu: &Menu, want: ItemKind, range: RangeInclusive<usize>) -> Option<usize> {
+    range
+        .into_iter()
+        .find(|&i| kind_at(menu, i).is_some_and(|k| ingredient_matches(want, k)))
+}
+
 /// Total count of `kind` across `range`.
 fn count_kind(menu: &Menu, kind: ItemKind, range: RangeInclusive<usize>) -> u32 {
     let slots = menu.slots();
@@ -1537,9 +1550,20 @@ fn container_ready(bot: &Client, station: Station) -> bool {
 fn missing_ingredient(menu: &Menu, recipe: &Recipe, wanted: u32) -> Option<(ItemKind, u32, u32)> {
     let batches = wanted.div_ceil(recipe.yield_);
     let range = menu.player_slots_range();
+    let slots = menu.slots();
     for (k, per) in recipe.ingredients() {
         let need = per * batches;
-        let have = count_kind(menu, k, range.clone());
+        // Family-aware count: a cell naming planks is satisfied by any species.
+        let have: u32 = range
+            .clone()
+            .filter_map(|i| slots.get(i))
+            .filter_map(|s| match s {
+                ItemStack::Present(d) if ingredient_matches(k, d.kind) => {
+                    Some(d.count.max(0) as u32)
+                }
+                _ => None,
+            })
+            .sum();
         if have < need {
             return Some((k, have, need));
         }
@@ -1551,7 +1575,7 @@ fn missing_ingredient(menu: &Menu, recipe: &Recipe, wanted: u32) -> Option<(Item
 /// in, return the remainder). Returns false if no source stack was found.
 fn place_one(bot: &Client, kind: ItemKind, target: usize) -> bool {
     let Some(menu) = read_menu(bot) else { return false };
-    let Some(src) = slot_of_kind(&menu, kind, menu.player_slots_range()) else { return false };
+    let Some(src) = slot_of_ingredient(&menu, kind, menu.player_slots_range()) else { return false };
     click(bot, PickupClick::Left { slot: Some(src as u16) });
     click(bot, PickupClick::Right { slot: Some(target as u16) });
     click(bot, PickupClick::Left { slot: Some(src as u16) });
@@ -1571,10 +1595,18 @@ fn move_stack_into(bot: &Client, kind: ItemKind, target: usize, range: RangeIncl
 
 /// Find fuel in the inventory by priority (Coal > Charcoal > planks/logs > lava).
 fn find_fuel(menu: &Menu, range: RangeInclusive<usize>) -> Option<ItemKind> {
-    FUEL_PRIORITY
-        .iter()
-        .copied()
-        .find(|&f| slot_of_kind(menu, f, range.clone()).is_some())
+    // Family-aware: the planks/log priority entries stand for their whole
+    // species family (every wood burns). Return the concrete kind held so the
+    // furnace loader moves a real stack.
+    for &want in FUEL_PRIORITY {
+        let held = range.clone().find_map(|i| {
+            kind_at(menu, i).filter(|&k| fuel_matches(want, k))
+        });
+        if held.is_some() {
+            return held;
+        }
+    }
+    None
 }
 
 /// Assemble the grid-craft success line, e.g. `crafted 4x Stick from 2x OakPlanks`.
@@ -1583,7 +1615,12 @@ fn craft_report(recipe: &Recipe, display: &str, wanted: u32, made: u32) -> Strin
     let from = recipe
         .ingredients()
         .iter()
-        .map(|(k, per)| format!("{}x {k:?}", per * batches_made))
+        .map(|(k, per)| {
+            // A planks cell may have been filled by any species — don't claim
+            // it was oak.
+            let name = if is_planks(*k) { "Planks".to_string() } else { format!("{k:?}") };
+            format!("{}x {name}", per * batches_made)
+        })
         .collect::<Vec<_>>()
         .join(" + ");
     if made >= wanted {

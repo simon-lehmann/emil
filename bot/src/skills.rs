@@ -324,8 +324,33 @@ use ItemKind as I;
 /// beat-the-game arc. Full recipe parity is deferred (see TOOLS.md §Decisions).
 pub(crate) const RECIPES: &[Recipe] = &[
     // --- 2×2 (player inventory grid, no station) ---
+    // Planks: one entry per wood species (species-exact, as in vanilla — a
+    // birch log makes birch planks). Downstream recipes name OakPlanks as the
+    // family representative; `ingredient_matches` accepts any planks there.
     Recipe { output: I::OakPlanks, yield_: 4, station: Station::Inventory2x2,
         pattern: &[Some(I::OakLog), None, None, None] },
+    Recipe { output: I::SprucePlanks, yield_: 4, station: Station::Inventory2x2,
+        pattern: &[Some(I::SpruceLog), None, None, None] },
+    Recipe { output: I::BirchPlanks, yield_: 4, station: Station::Inventory2x2,
+        pattern: &[Some(I::BirchLog), None, None, None] },
+    Recipe { output: I::JunglePlanks, yield_: 4, station: Station::Inventory2x2,
+        pattern: &[Some(I::JungleLog), None, None, None] },
+    Recipe { output: I::AcaciaPlanks, yield_: 4, station: Station::Inventory2x2,
+        pattern: &[Some(I::AcaciaLog), None, None, None] },
+    Recipe { output: I::DarkOakPlanks, yield_: 4, station: Station::Inventory2x2,
+        pattern: &[Some(I::DarkOakLog), None, None, None] },
+    Recipe { output: I::MangrovePlanks, yield_: 4, station: Station::Inventory2x2,
+        pattern: &[Some(I::MangroveLog), None, None, None] },
+    Recipe { output: I::CherryPlanks, yield_: 4, station: Station::Inventory2x2,
+        pattern: &[Some(I::CherryLog), None, None, None] },
+    Recipe { output: I::PaleOakPlanks, yield_: 4, station: Station::Inventory2x2,
+        pattern: &[Some(I::PaleOakLog), None, None, None] },
+    Recipe { output: I::CrimsonPlanks, yield_: 4, station: Station::Inventory2x2,
+        pattern: &[Some(I::CrimsonStem), None, None, None] },
+    Recipe { output: I::WarpedPlanks, yield_: 4, station: Station::Inventory2x2,
+        pattern: &[Some(I::WarpedStem), None, None, None] },
+    Recipe { output: I::BambooPlanks, yield_: 2, station: Station::Inventory2x2,
+        pattern: &[Some(I::BambooBlock), None, None, None] },
     Recipe { output: I::Stick, yield_: 4, station: Station::Inventory2x2,
         pattern: &[Some(I::OakPlanks), None, Some(I::OakPlanks), None] },
     Recipe { output: I::CraftingTable, yield_: 1, station: Station::Inventory2x2,
@@ -394,9 +419,41 @@ pub(crate) const RECIPES: &[Recipe] = &[
     Recipe { output: I::CookedPorkchop, yield_: 1, station: Station::Furnace, pattern: &[Some(I::Porkchop)] },
 ];
 
-/// Look up a recipe by output item. Linear scan — the table is ~20 entries.
+/// Look up a recipe by output item. Linear scan — the table is ~30 entries.
 pub(crate) fn recipe_for(item: ItemKind) -> Option<&'static Recipe> {
     RECIPES.iter().find(|r| r.output == item)
+}
+
+/// Any plank species. Pattern cells that name `OakPlanks` accept all of these
+/// (vanilla: plank species are interchangeable in downstream recipes).
+pub(crate) fn is_planks(k: ItemKind) -> bool {
+    matches!(k,
+        I::OakPlanks | I::SprucePlanks | I::BirchPlanks | I::JunglePlanks
+        | I::AcaciaPlanks | I::DarkOakPlanks | I::MangrovePlanks | I::CherryPlanks
+        | I::PaleOakPlanks | I::CrimsonPlanks | I::WarpedPlanks | I::BambooPlanks)
+}
+
+/// Any log/stem species (fuel equivalence; NOT ingredient equivalence — a
+/// planks recipe is species-exact, so an OakLog must never fill a
+/// BirchPlanks grid).
+pub(crate) fn is_log(k: ItemKind) -> bool {
+    matches!(k,
+        I::OakLog | I::SpruceLog | I::BirchLog | I::JungleLog | I::AcaciaLog
+        | I::DarkOakLog | I::MangroveLog | I::CherryLog | I::PaleOakLog
+        | I::CrimsonStem | I::WarpedStem | I::BambooBlock)
+}
+
+/// Whether inventory item `have` satisfies pattern cell `want`: exact kind, or
+/// any planks where the pattern names planks. The wood family is the only
+/// equivalence class in the curated table.
+pub(crate) fn ingredient_matches(want: ItemKind, have: ItemKind) -> bool {
+    want == have || (is_planks(want) && is_planks(have))
+}
+
+/// Whether inventory item `have` satisfies fuel-priority entry `want`: like
+/// `ingredient_matches`, plus any log for the log entry — every wood burns.
+pub(crate) fn fuel_matches(want: ItemKind, have: ItemKind) -> bool {
+    ingredient_matches(want, have) || (is_log(want) && is_log(have))
 }
 
 /// Fuel priority for smelting, best-first: Coal > Charcoal > planks/logs >
@@ -1457,6 +1514,45 @@ mod tests {
         assert_eq!(r.output, ItemKind::WoodenPickaxe);
         assert_eq!(r.station, Station::Table3x3);
         assert_eq!(r.yield_, 1);
+    }
+
+    #[test]
+    fn every_wood_species_has_a_planks_recipe() {
+        // Live 2026-07-21: Emil spawned in a birch forest and "craft
+        // BirchPlanks" answered "no recipe known" — the table was oak-only,
+        // walling off the whole tech tree in any non-oak biome.
+        use super::{is_log, is_planks};
+        for (log, planks) in [
+            (ItemKind::OakLog, ItemKind::OakPlanks),
+            (ItemKind::SpruceLog, ItemKind::SprucePlanks),
+            (ItemKind::BirchLog, ItemKind::BirchPlanks),
+            (ItemKind::JungleLog, ItemKind::JunglePlanks),
+            (ItemKind::AcaciaLog, ItemKind::AcaciaPlanks),
+            (ItemKind::DarkOakLog, ItemKind::DarkOakPlanks),
+            (ItemKind::MangroveLog, ItemKind::MangrovePlanks),
+            (ItemKind::CherryLog, ItemKind::CherryPlanks),
+            (ItemKind::PaleOakLog, ItemKind::PaleOakPlanks),
+            (ItemKind::CrimsonStem, ItemKind::CrimsonPlanks),
+            (ItemKind::WarpedStem, ItemKind::WarpedPlanks),
+            (ItemKind::BambooBlock, ItemKind::BambooPlanks),
+        ] {
+            let r = recipe_for(planks).unwrap_or_else(|| panic!("no recipe for {planks:?}"));
+            assert_eq!(r.ingredients(), vec![(log, 1)], "{planks:?} crafts from its own log");
+            assert!(is_log(log) && is_planks(planks));
+        }
+    }
+
+    #[test]
+    fn planks_are_interchangeable_as_ingredients_but_logs_are_not() {
+        use super::ingredient_matches;
+        // Any species fills a cell that names OakPlanks (sticks, table, tools).
+        assert!(ingredient_matches(ItemKind::OakPlanks, ItemKind::BirchPlanks));
+        assert!(ingredient_matches(ItemKind::OakPlanks, ItemKind::BambooPlanks));
+        // But a planks recipe is species-exact: an OakLog must never fill a
+        // BirchPlanks grid (the crafted result would be OakPlanks).
+        assert!(!ingredient_matches(ItemKind::BirchLog, ItemKind::OakLog));
+        // Non-wood ingredients stay exact.
+        assert!(!ingredient_matches(ItemKind::Cobblestone, ItemKind::OakPlanks));
     }
 
     #[test]
