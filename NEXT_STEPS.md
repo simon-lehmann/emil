@@ -15,32 +15,33 @@ LoRA → merge → NVFP4 → serve flywheel is verified end-to-end on it, spike 
 
 ## P0 — npc-v6: first real checkpoint on the new base
 
-1. 🌙 **v6.0 IN FLIGHT (overnight chain, launched 2026-07-20 ~21:00).**
-   Detached (`setsid`, survives SSH loss); log:
-   `<scratchpad>/npc-v6-chain.log`, final line `CHAIN-RESULT: SUCCESS` or
-   `FALLBACK`. Steps: train 2 epochs on 3111 purely-synthetic async-contract
-   examples → `merge_lora.py` (expert-verified) → NVFP4A16 quantize (size
-   gate) → serve as `nemotron-nano` → bench gate (≥5/6 tool calls, else
-   fallback to the untuned base) → `run/live.sh` collects all night either way.
-   Era cutoff is `1784568188` (first Phase-6 episode); the await-semantics
-   eras never mix into v6+.
-2. **Morning checklist**: chain log tail → live episode health → **eval A/B**
-   npc-v6 vs untuned base, same seed (`EVAL_MINUTES=30 LLM_MODEL=nemotron-nano
-   ./eval/run_eval.sh`; baseline runs exist for seed emil-baseline-1). Watch
-   tool calls/turn, tool-error rate (untuned base is 33% post-Phase-6, all
-   grounding-class), deaths, advancements, malformed tool-call rate, and turn
-   cadence. Then the **stream-dispatch A/B** (`EMIL_STREAM_DISPATCH=0` vs `1`)
-   — v6's multi-call training is what should finally make it pay.
-3. **v6.1 — the think lever.** v6.0 ships with EMPTY-think targets (episodes=0
-   in its build: the sole post-era episode was diary-filtered, so
-   `short_thinks_attached=0`). Once tonight's collection yields real
-   async-contract episodes: re-run `train/distill_thinks.py` (compresses each
-   turn's own logged reasoning to 1–2 sentences → `reasoning_content`
-   targets), rebuild, retrain — v6.1 learns think-briefly-then-act rather
-   than not-thinking-at-all. Server-side thinking budget stays in reserve if
-   cadence still isn't <~30 s/turn. Also consider scenario-think synthesis
-   (LLM-authored 1–2-sentence thinks for the scenario bank) if episode volume
-   stays thin.
+1. ☠️ **v6.0 POSTMORTEM (2026-07-21 morning).** The pipeline worked; the model
+   didn't. Training completed (778 steps; two chain bugs fixed en route:
+   BATCH_SIZE=1 GRAD_ACCUM=8 for the activation-peak OOM, LOAD_BEST env
+   forwarding), merge+quantize clean, but the checkpoint is DEGENERATE:
+   * **Empty-think targets broke think-closing** — with thinking on, tool
+     calls land inside an unterminated `<think>` and the parser drops them
+     (0/6 bench). `NO_THINK=1` in serve/nemotron.sh rescues the format
+     (`--default-chat-template-kwargs '{"enable_thinking": false}'`)…
+   * …but the real loop then shows **repetition collapse + memorization**:
+     identical remember/goto loops within a turn, hallucinated equips,
+     knowledge-corpus text regurgitated into `remember` bodies. Purely
+     synthetic data (58% knowledge_qa), 2 epochs @ 2e-4 = overfit.
+   Untuned base is back on live; the degenerate-window live episode is
+   quarantined (ep-1784612359). v6.0 checkpoint kept for A/B forensics only.
+2. **v6.1 — the actual fix list** (train only after a day+ of real post-era
+   episodes):
+   * **Real episodes as the anchor** (collecting now on base) + short-think
+     targets from `train/distill_thinks.py` — teaches think-close AND keeps
+     deliberation, fixing v6.0's root break.
+   * **Rebalance sources**: cap knowledge_qa well below its 58% share (it is
+     the memorization source); real+scenario examples carry the behavior.
+   * **Gentler training**: 1 epoch first, LR ≤1e-4; judge by eval, not loss.
+   * **Bench gate must use the real serve surface** (real system prompt + obs
+     + 15-tool set): the toy-prompt bench both under- and over-reads a
+     specialized checkpoint (memory rule from 07-20, now proven twice).
+   * Then the morning checklist as before: eval A/B vs base (same seed) and
+     the stream-dispatch A/B on multi-call-trained weights.
 4. ✅ **Movement yields the turn — the body action queue** (shipped 2026-07-20,
    TOOLS.md Phase 6 amendment). Movement tools enqueue and return acks; the
    tick pump executes the plan and posts `BodyDone` wake events; a failure

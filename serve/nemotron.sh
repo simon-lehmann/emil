@@ -15,6 +15,12 @@ MODEL="${MODEL:-nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4}"
 MOE_BACKEND="${MOE_BACKEND:-marlin}"
 EXTRA=()
 [ "$MOE_BACKEND" != "auto" ] && EXTRA+=(--moe-backend "$MOE_BACKEND")
+# NO_THINK=1: disable the think block via template kwargs. REQUIRED for npc-v6+
+# merged checkpoints: they are trained on empty-think targets and never learned
+# to CLOSE a think after content — with thinking on, tool calls land inside an
+# unterminated <think> and the parser swallows them (0/6 bench, 2026-07-21).
+# Leave unset for the untuned base (its quality rides on its reasoning).
+[ "${NO_THINK:-0}" = "1" ] && EXTRA+=(--default-chat-template-kwargs '{"enable_thinking": false}')
 
 docker rm -f "$NAME" 2>/dev/null || true
 
