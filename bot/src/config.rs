@@ -24,8 +24,6 @@ pub struct Config {
     pub session_dir: String,
     /// Ceiling for the distance-scaled `goto` timeout, in seconds.
     pub goto_timeout_cap_s: u64,
-    /// Per-turn movement-time budget, in seconds — total wall-clock a single
-    /// brain turn may spend pathfinding before movement tools fail fast.
     /// Per-turn tool-round cap — after this many model rounds the turn ends
     /// gracefully (pending chat still goes out). Bounds turn latency, since a
     /// tool round costs ~20s of inference on the 9B.
@@ -48,6 +46,12 @@ pub struct Config {
     /// Recognize + statically validate tool mentions in the reasoning stream
     /// (telemetry-only `speculation` episode rows; default on).
     pub speculate: bool,
+    /// Consecutive transport-level LLM failures (connection refused/reset,
+    /// 5xx, timeout — never ordinary model-output errors) before the brain
+    /// probes `llm_base_url`'s `/models` endpoint and, if it's unreachable,
+    /// exits so live.sh's restart loop and LLM preflight gate on it coming
+    /// back.
+    pub transport_fail_threshold: u32,
 }
 
 impl Config {
@@ -94,6 +98,9 @@ impl Config {
             live,
             stream_dispatch: env_or("EMIL_STREAM_DISPATCH", "1") != "0",
             speculate: env_or("EMIL_SPECULATE", "1") != "0",
+            transport_fail_threshold: env_or("EMIL_TRANSPORT_FAIL_THRESHOLD", "10")
+                .parse()
+                .unwrap_or(10),
         }
     }
 }

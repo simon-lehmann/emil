@@ -206,7 +206,15 @@ fn start_brain(bot: Client, shared: Shared) {
     let (tx, rx) = mpsc::unbounded_channel::<()>();
     *shared.tx.lock() = Some(tx);
 
-    let brain = brain::Brain { bot, shared, agent, log, speculate: cfg.speculate };
+    let brain = brain::Brain {
+        bot,
+        shared,
+        agent,
+        log,
+        speculate: cfg.speculate,
+        llm_base_url: cfg.llm_base_url.clone(),
+        transport_fail_threshold: cfg.transport_fail_threshold,
+    };
     let handle = tokio::spawn(brain.run(rx));
     tokio::spawn(async move {
         match handle.await {
