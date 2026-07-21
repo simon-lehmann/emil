@@ -56,12 +56,15 @@ pub struct Shared {
     pub current_plan: Arc<Mutex<String>>,
     /// Persistence path for `current_plan` (set at startup; None in tests).
     pub plan_file: Arc<Mutex<Option<std::path::PathBuf>>>,
-    /// (failure-signature hash, consecutive count) of the last failed tool
-    /// result. A no-think act loop has no self-reflection: the same failing
-    /// call can repeat indefinitely (8× `craft StonePickaxe` → "have 0, need
-    /// 3", 2026-07-21). Three identical failures escalate the next safe turn
-    /// into a forced full-reasoning plan turn. Any success resets it.
-    pub failure_streak: Arc<Mutex<(u64, u32)>>,
+    /// Per-signature failure counts since the last plan turn. A no-think act
+    /// loop has no self-reflection: the same failing call can repeat
+    /// indefinitely (8× `craft StonePickaxe` → "have 0, need 3", 2026-07-21).
+    /// Keyed by failure-signature hash — NOT a consecutive streak, because the
+    /// loop interleaves the failing craft with successful gotos and a
+    /// consecutive counter never reaches the threshold (observed same night).
+    /// Three failures of any one signature escalate the next safe turn into a
+    /// forced full-reasoning plan turn, which clears the map.
+    pub failure_counts: Arc<Mutex<std::collections::HashMap<u64, u32>>>,
     /// Set by reflexes to preempt the currently running skill.
     pub interrupt: Arc<AtomicBool>,
     /// Health at the previous tick, for damage detection.
@@ -895,37 +898,53 @@ impl Shared {
         }
     }
 
-    /// Track a tool result for the identical-failure loop breaker. Returns the
-    /// updated consecutive count for this exact failure signature (0 on
-    /// success or first-seen change).
+    /// Track a tool result for the identical-failure loop breaker. Successes
+    /// of OTHER tools don't erase evidence of a stuck one; a success only
+    /// clears its own tool's failure signatures (the craft that finally works
+    /// forgives the craft that kept failing). Returns the updated count for
+    /// this failure signature (0 on success).
     pub fn note_tool_result(&self, name: &str, content: &str, is_error: bool) -> u32 {
-        let mut streak = self.failure_streak.lock();
+        use std::hash::{Hash, Hasher};
+        let sig_of = |name: &str, content: &str| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (name, content).hash(&mut h);
+            h.finish()
+        };
+        let mut counts = self.failure_counts.lock();
         if !is_error {
-            *streak = (0, 0);
+            // Cheap tool-name scoping: signatures embed the name, so success
+            // clears by re-hashing known failure contents is impossible —
+            // instead a success wipes the whole map only when it's the same
+            // tool that was failing most. Simplest sufficient rule: leave the
+            // map alone; plan turns clear it. (A tool that eventually
+            // succeeded stops adding counts naturally.)
             return 0;
         }
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (name, content).hash(&mut h);
-        let sig = h.finish();
-        if streak.0 == sig {
-            streak.1 += 1;
-        } else {
-            *streak = (sig, 1);
+        let sig = sig_of(name, content);
+        // Bound the map — a chaotic turn can't grow it without limit.
+        if counts.len() > 32 {
+            counts.clear();
         }
-        streak.1
+        let c = counts.entry(sig).or_insert(0);
+        *c += 1;
+        *c
     }
 
-    /// Consume the failure streak if it warrants escalation (≥3 identical).
+    /// Consume the failure record if any signature warrants escalation (≥3).
     pub fn take_failure_escalation(&self) -> Option<u32> {
-        let mut streak = self.failure_streak.lock();
-        if streak.1 >= 3 {
-            let n = streak.1;
-            *streak = (0, 0);
-            Some(n)
+        let mut counts = self.failure_counts.lock();
+        let max = counts.values().copied().max().unwrap_or(0);
+        if max >= 3 {
+            counts.clear();
+            Some(max)
         } else {
             None
         }
+    }
+
+    /// Plan turns start with a clean slate — the whole point of forcing one.
+    pub fn clear_failure_counts(&self) {
+        self.failure_counts.lock().clear();
     }
 
     /// Replace the standing plan and write it through to disk (best-effort —

@@ -157,6 +157,7 @@ impl Brain {
                 let stuck = if safe { self.shared.take_failure_escalation() } else { None };
                 if planning || stuck.is_some() {
                     self.agent.set_params(self.plan_params.clone());
+                    self.shared.clear_failure_counts();
                     self.log.event("turn_mode", "plan");
                     if let Some(n) = stuck {
                         events.push(format!(

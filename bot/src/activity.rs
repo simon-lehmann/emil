@@ -2376,7 +2376,14 @@ fn craft_prereq_hint(menu: &Menu, ing: &Ingredient) -> String {
         }
     }
     if ing.any.contains(&ItemKind::Cobblestone) {
-        return " — cobblestone is mined, not crafted: mine Stone with a pickaxe first".into();
+        // Naming the tool call matters: with this hint ending at "mine Stone",
+        // the act loop retried the craft all night without once issuing
+        // mine_block — stone isn't visible from the surface, and nothing said
+        // the missing move was digging (2026-07-21).
+        return " — cobblestone is mined, not crafted: with a pickaxe equipped, \
+                mine_block {\"kind\":\"Stone\",\"radius\":16} — stone sits a few blocks \
+                underground, so if none is found, first mine the Dirt/Grass under you to dig down"
+            .into();
     }
     String::new()
 }
