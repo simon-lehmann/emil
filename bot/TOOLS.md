@@ -260,7 +260,8 @@ observation and all block targeting.
 - **Impl note**: `SwapClick{source_slot, target_slot}` is the mechanism (one packet, any slot →
   hotbar/offhand/armor). Shift-click into armor is a `// TODO` in this azalea rev, so use
   `SwapClick`. After a mainhand SwapClick, `set_selected_hotbar_slot` to actually hold it. Base
-  (unenchanted) armor ranking only — see §Decisions.
+  (unenchanted) armor ranking, but auto-equip refuses to replace an enchanted worn piece with an
+  unenchanted "better base stats" one (2026-07-21, perception track) — see §Decisions.
 
 ### `eat` — NEW (survival)
 
@@ -382,8 +383,10 @@ Per-tool:
   generalization later — identical menu shape).
 - **equip vs auto-armor**: one tool, `item`-optional (present = specific, absent = best armor).
   Clearest errors, minimal count.
-- **equip armor ranking**: base (unenchanted) `Armor`/`ArmorToughness` only in v1 — may swap an
-  enchanted piece for a higher-tier plain one; per-stack enchant-aware ranking deferred.
+- **equip armor ranking**: base (unenchanted) `Armor`/`ArmorToughness` in v1, with a guard
+  (2026-07-21): auto-equip never swaps an enchanted worn piece for an unenchanted one, so a
+  higher-tier plain item no longer clobbers enchanted gear; full per-stack enchant-aware
+  ranking still deferred.
 - **goto allow_break**: azalea already digs by default (`allow_mining=true`), so `allow_break`
   only lets the model opt **out**. The valuable half of that spec is the error rework, not a new
   capability. `allow_place`/bridging is a separate future pathfinder spec (new custom move), not
@@ -569,7 +572,10 @@ writing is a stub upstream — both deferred until azalea grows support.)
 - **`use_block`** `{x,y,z}` — right-click a block in sight: doors, gates, levers, buttons,
   beds. Walks into reach (movement budget). Success: `used {Kind} at (x,y,z)`. A click that
   opens a container screen is auto-closed and redirects: `"{Kind} opened a container screen
-  — use use_chest to move items"`. Errors teach: `"you can't see (x,y,z) from here — move
+  — use use_chest to move items"` — except enchanting table / brewing stand / anvil /
+  smithing table screens, which aren't item-move containers: those return the honest
+  `"{Kind} opened, but operating a {Kind} isn't supported yet — no tool drives that screen"`
+  (2026-07-21, data-tables track). Errors teach: `"you can't see (x,y,z) from here — move
   until you can"`, `"nothing to use at (x,y,z) — it's air"`, `"couldn't get within reach"`.
 - **`use_chest`** `{x,y,z, put?:[{item,count?}], take?:[{item,count?}]}` — open a chest or
   barrel in sight, shift-click whole stacks in/out (paced per tick), report the diff and

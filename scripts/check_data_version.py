@@ -8,8 +8,9 @@ Run after any server upgrade, right after re-running scripts/extract_mc_data.py:
 
     python3 scripts/check_data_version.py
 
-NOT YET WIRED into run/live.sh as a startup pre-flight check — that integration is left
-to whoever owns live.sh next; this script alone is safe to run any time.
+Wired into run/live.sh's startup preflight (2026-07-21): a failure there prints a loud
+warning but does NOT block the run (stale recipe data degrades crafting knowledge, it
+doesn't make the live run useless). This script alone is safe to run any time.
 """
 import pathlib
 import re
