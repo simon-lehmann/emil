@@ -7,6 +7,14 @@
 //! zero-match floor as the knowledge store, so an unrelated query recalls
 //! nothing rather than dredging up the newest unrelated entry.
 //!
+//! The index only ever holds a bounded *live window* (default ~1000 entries,
+//! see [`DiaryStore::open_with_cap`] / `EMIL_DIARY_LIVE_WINDOW`): once the
+//! diary grows past the cap, the oldest entries are moved out to a
+//! `<path>.archive.jsonl` sidecar and dropped from the on-disk main file and
+//! the in-memory index. That keeps both the per-query BM25 scan (run up to
+//! 6x/turn via lc-agent) and the main file bounded no matter how long a
+//! session runs. Nothing is deleted — it's just no longer indexed or recalled.
+//!
 //! [`DiaryStore`] implements both [`lc_core::Memory`] (recall) and
 //! [`lc_core::MemoryWriter`] (the permission-gated `remember` tool), so it can
 //! drop into emil in place of `NoopMemory` on both the read and write sides.
@@ -16,7 +24,7 @@ use lc_core::{Memory, MemoryWriter, NewMemory, Snippet, TokenBudget};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// How hard recency tilts the ranking. The combined score is
@@ -25,10 +33,38 @@ use std::sync::{Arc, Mutex};
 /// break ties and near-ties toward the fresher memory.
 const RECENCY_WEIGHT: f32 = 0.5;
 
+/// Half-life, in hours, of the recency term. Wall-clock based rather than
+/// position-based: at thousands of entries the old `i/(n-1)` scheme washes
+/// out, because two neighboring entries barely move that ratio, but "how many
+/// hours old is this" keeps discriminating no matter how big the corpus gets.
+/// Three days: long enough that yesterday's memories still carry real weight,
+/// short enough that a stale entry stops crowding out a fresh one.
+const RECENCY_HALF_LIFE_HOURS: f64 = 72.0;
+
+/// Default live-window cap: how many of the newest entries stay loaded and
+/// indexed. Overridable per-call via [`DiaryStore::open_with_cap`], or for the
+/// default [`DiaryStore::open`] path via `EMIL_DIARY_LIVE_WINDOW`.
+const DEFAULT_LIVE_WINDOW: usize = 1000;
+
+/// Env var overriding [`DEFAULT_LIVE_WINDOW`] for [`DiaryStore::open`].
+const LIVE_WINDOW_ENV: &str = "EMIL_DIARY_LIVE_WINDOW";
+
+fn live_window_cap() -> usize {
+    std::env::var(LIVE_WINDOW_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_LIVE_WINDOW)
+}
+
 /// One diary entry as persisted to the JSONL file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiaryEntry {
-    /// Milliseconds since the Unix epoch, recorded at write time.
+    /// Milliseconds since the Unix epoch, recorded at write time. Defaults to
+    /// `0` for legacy rows written before this field existed, which the
+    /// recency term treats as "no signal" (see [`recency`]) rather than
+    /// crashing or getting dropped as malformed.
+    #[serde(default)]
     pub ts: u64,
     /// The memory itself (places, people, promises, deaths…).
     pub text: String,
@@ -44,9 +80,11 @@ struct State {
 
 struct Inner {
     path: PathBuf,
+    archive_path: PathBuf,
     state: Mutex<State>,
     top_k: usize,
     recall_budget: usize,
+    cap: usize,
 }
 
 /// Cheap, cloneable handle to the diary (one `Arc<Inner>`).
@@ -69,15 +107,112 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+/// Wall-clock recency in `[0, 1]`, decaying with [`RECENCY_HALF_LIFE_HOURS`].
+/// A `ts` of `0` (legacy rows with no timestamp) scores `0.0`: no recency
+/// signal either way, rather than reading as infinitely old or freshly new —
+/// ranking among those rows falls back to BM25 plus the index-position tie
+/// break in [`DiaryStore::recall`].
+fn recency(ts: u64, now: u64) -> f32 {
+    if ts == 0 {
+        return 0.0;
+    }
+    let age_hours = now.saturating_sub(ts) as f64 / 3_600_000.0;
+    2f64.powf(-age_hours / RECENCY_HALF_LIFE_HOURS) as f32
+}
+
+/// `<path>` with `.archive.jsonl` appended — the sidecar that entries evicted
+/// from the live window land in, e.g. `diary/steve.jsonl` archives to
+/// `diary/steve.jsonl.archive.jsonl`.
+fn archive_path_for(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(".archive.jsonl");
+    PathBuf::from(s)
+}
+
+/// `<path>` with `.tmp` appended — scratch file for the atomic (write + rename)
+/// rewrite of the main file after compaction.
+fn tmp_path_for(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(".tmp");
+    PathBuf::from(s)
+}
+
+fn write_jsonl(path: &Path, entries: &[DiaryEntry]) -> std::io::Result<()> {
+    let mut body = String::new();
+    for e in entries {
+        if let Ok(line) = serde_json::to_string(e) {
+            body.push_str(&line);
+            body.push('\n');
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, body)
+}
+
+fn rebuild_index(entries: &[DiaryEntry]) -> Bm25 {
+    let mut index = Bm25::new();
+    for e in entries {
+        index.add(&entry_tokens(e));
+    }
+    index
+}
+
+/// If `entries` (oldest first) holds more than `cap`, move the oldest excess
+/// out to the archive sidecar (append-only, durable) and rewrite the main
+/// file to hold only the retained live window (write-to-temp + rename, so a
+/// crash mid-rewrite never leaves a half-written main file). Returns `true`
+/// if it trimmed anything, in which case the caller must rebuild its BM25
+/// index — [`Bm25`] has no removal, so a trim always needs a fresh index over
+/// what's left. A no-op (and `false`) when already within the cap.
+fn compact_if_needed(path: &Path, archive_path: &Path, cap: usize, entries: &mut Vec<DiaryEntry>) -> bool {
+    if entries.len() <= cap {
+        return false;
+    }
+    let overflow = entries.len() - cap;
+    let archived: Vec<DiaryEntry> = entries.drain(0..overflow).collect();
+
+    let mut archive_line = String::new();
+    for e in &archived {
+        if let Ok(line) = serde_json::to_string(e) {
+            archive_line.push_str(&line);
+            archive_line.push('\n');
+        }
+    }
+    if let Some(parent) = archive_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(archive_path) {
+        let _ = f.write_all(archive_line.as_bytes());
+    }
+
+    let tmp = tmp_path_for(path);
+    if write_jsonl(&tmp, entries).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+    true
+}
+
 impl DiaryStore {
-    /// Open (or start) a diary at `path`. Existing entries are loaded from the
-    /// JSONL file in file order (oldest first) and indexed; malformed lines are
-    /// skipped, never fatal. A missing file yields an empty diary that the first
-    /// [`DiaryStore::append`] / `remember` creates on disk.
+    /// Open (or start) a diary at `path` with the default live-window cap
+    /// (see [`DEFAULT_LIVE_WINDOW`] / `EMIL_DIARY_LIVE_WINDOW`).
     pub fn open(path: impl Into<PathBuf>, top_k: usize, recall_budget: usize) -> DiaryStore {
+        Self::open_with_cap(path, top_k, recall_budget, live_window_cap())
+    }
+
+    /// Open (or start) a diary at `path`, capping the loaded/indexed live
+    /// window at `cap` entries. Existing entries are loaded from the JSONL
+    /// file in file order (oldest first); malformed lines are skipped, never
+    /// fatal. If the file already holds more than `cap` entries (a lower cap
+    /// than a previous run, or a crash before a prior compaction finished),
+    /// the oldest excess is archived and the main file rewritten immediately,
+    /// same as an in-session overflow. A missing file yields an empty diary
+    /// that the first [`DiaryStore::append`] / `remember` creates on disk.
+    pub fn open_with_cap(path: impl Into<PathBuf>, top_k: usize, recall_budget: usize, cap: usize) -> DiaryStore {
         let path = path.into();
+        let archive_path = archive_path_for(&path);
         let mut entries = Vec::new();
-        let mut index = Bm25::new();
 
         if let Ok(content) = std::fs::read_to_string(&path) {
             for line in content.lines() {
@@ -89,23 +224,29 @@ impl DiaryStore {
                     eprintln!("[diary: skipping malformed line in {}]", path.display());
                     continue;
                 };
-                index.add(&entry_tokens(&entry));
                 entries.push(entry);
             }
         }
 
+        compact_if_needed(&path, &archive_path, cap, &mut entries);
+        let index = rebuild_index(&entries);
+
         DiaryStore(Arc::new(Inner {
             path,
+            archive_path,
             state: Mutex::new(State { entries, index }),
             top_k,
             recall_budget,
+            cap,
         }))
     }
 
     /// Append a memory. Persists one JSON line (append-only) and updates the
-    /// in-memory index so it is immediately recallable — no reopen. Returns the
-    /// entry's timestamp on success, or `None` if `text` is blank or the write
-    /// fails (degrades, never panics).
+    /// in-memory index so it is immediately recallable — no reopen. If this
+    /// push carries the diary past its live-window cap, the oldest entries
+    /// are moved out to the archive sidecar and the index rebuilt over what's
+    /// left. Returns the entry's timestamp on success, or `None` if `text` is
+    /// blank or the write fails (degrades, never panics).
     pub fn append(&self, text: &str, tags: Vec<String>) -> Option<u64> {
         let text = text.trim();
         if text.is_empty() {
@@ -134,16 +275,26 @@ impl DiaryStore {
         st.index.add(&entry_tokens(&entry));
         let ts = entry.ts;
         st.entries.push(entry);
+        if compact_if_needed(&self.0.path, &self.0.archive_path, self.0.cap, &mut st.entries) {
+            st.index = rebuild_index(&st.entries);
+        }
         Some(ts)
     }
 
-    /// Number of loaded entries (test/introspection helper).
+    /// Number of entries in the live window (test/introspection helper) —
+    /// archived entries no longer count once evicted.
     pub fn len(&self) -> usize {
         self.0.state.lock().unwrap().entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Path to the sidecar archive file entries are evicted into on overflow
+    /// (test/introspection helper; the file may not exist yet).
+    pub fn archive_path(&self) -> PathBuf {
+        self.0.archive_path.clone()
     }
 }
 
@@ -159,19 +310,17 @@ impl Memory for DiaryStore {
             return vec![];
         }
         let scores = st.index.scores(&qt);
-        let last = (n - 1) as f32;
+        let now = now_millis();
 
         // Lexical floor first: an entry that matches no query term is never a
-        // candidate, so an unrelated query recalls nothing. Among the matches,
-        // add a recency nudge (newest entry = index n-1 = recency 1.0).
+        // candidate, so an unrelated query recalls nothing. Among the
+        // matches, add a wall-clock recency nudge, then break ties (and
+        // near-ties among undated legacy rows) toward the later position.
         let mut ranked: Vec<(f32, usize)> = scores
             .into_iter()
             .enumerate()
             .filter(|(_, s)| *s > 0.0)
-            .map(|(i, s)| {
-                let recency = if last > 0.0 { i as f32 / last } else { 1.0 };
-                (s + RECENCY_WEIGHT * recency, i)
-            })
+            .map(|(i, s)| (s + RECENCY_WEIGHT * recency(st.entries[i].ts, now), i))
             .collect();
         // Higher combined score first; ties broken toward the more recent entry.
         ranked.sort_by(|a, b| {
@@ -329,5 +478,101 @@ mod tests {
         let diary = DiaryStore::open(&path, 5, 2000);
         assert_eq!(diary.len(), 1, "the good line loads, the junk line is skipped");
         assert_eq!(diary.recall("wandering trader", TokenBudget(2000)).len(), 1);
+    }
+
+    #[test]
+    fn legacy_row_without_a_timestamp_loads_and_recalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diary.jsonl");
+        std::fs::write(&path, "{\"text\":\"met a wandering trader\",\"tags\":[]}\n").unwrap();
+        let diary = DiaryStore::open(&path, 5, 2000);
+        assert_eq!(diary.len(), 1, "a row with no ts field still loads, not skipped as malformed");
+        let snips = diary.recall("wandering trader", TokenBudget(2000));
+        assert_eq!(snips.len(), 1);
+        assert_eq!(snips[0].source, "diary:0", "missing ts defaults to 0");
+    }
+
+    #[test]
+    fn legacy_undated_row_loses_a_bm25_tie_to_a_dated_match_via_recency() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diary.jsonl");
+        // A legacy row (no ts) and a fresh append with identical wording, so
+        // BM25 scores them exactly the same — recency must be what decides.
+        std::fs::write(&path, "{\"text\":\"chopped wood by the river\",\"tags\":[]}\n").unwrap();
+        let diary = DiaryStore::open(&path, 5, 2000);
+        let newer = diary.append("chopped wood by the river", vec![]).unwrap();
+        let snips = diary.recall("chopped wood river", TokenBudget(2000));
+        assert_eq!(snips.len(), 2);
+        assert_eq!(
+            snips[0].source,
+            format!("diary:{newer}"),
+            "recency=0 for the undated legacy row loses to the dated row's real recency"
+        );
+    }
+
+    #[test]
+    fn overflow_archives_the_oldest_entries_and_caps_the_live_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diary.jsonl");
+        let diary = DiaryStore::open_with_cap(&path, 5, 2000, 3);
+        diary.append("entry one about a creeper", vec![]).unwrap();
+        diary.append("entry two about a creeper", vec![]).unwrap();
+        diary.append("entry three about a creeper", vec![]).unwrap();
+        assert_eq!(diary.len(), 3);
+        diary.append("entry four about a creeper", vec![]).unwrap();
+        assert_eq!(diary.len(), 3, "live window stays capped after overflow");
+
+        let archived = std::fs::read_to_string(diary.archive_path()).unwrap();
+        assert_eq!(archived.lines().count(), 1, "exactly the oldest entry moved to the archive");
+        assert!(archived.contains("entry one"));
+
+        let main = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(main.lines().count(), 3, "on-disk main file matches the retained window");
+        assert!(!main.contains("entry one"), "evicted entry is gone from the main file");
+
+        let snips = diary.recall("creeper", TokenBudget(2000));
+        assert_eq!(snips.len(), 3, "recall only ever sees the live window");
+        assert!(!snips.iter().any(|s| s.text.contains("entry one")));
+    }
+
+    #[test]
+    fn compaction_survives_a_reopen_at_the_cap_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diary.jsonl");
+        {
+            let diary = DiaryStore::open_with_cap(&path, 5, 2000, 2);
+            diary.append("first memory of the village", vec![]).unwrap();
+            diary.append("second memory of the village", vec![]).unwrap();
+            diary.append("third memory of the village", vec![]).unwrap();
+        }
+        // Reopening with a smaller cap than what's on disk must immediately
+        // re-compact rather than loading (and indexing) the overflow.
+        let reopened = DiaryStore::open_with_cap(&path, 5, 2000, 1);
+        assert_eq!(reopened.len(), 1);
+        let main = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(main.lines().count(), 1);
+        assert!(main.contains("third memory"));
+        let archived = std::fs::read_to_string(reopened.archive_path()).unwrap();
+        assert_eq!(archived.lines().count(), 2, "both the original overflow-free file and the stricter reopen contribute");
+    }
+
+    #[test]
+    fn recall_still_returns_sane_results_after_heavy_archival() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diary.jsonl");
+        let diary = DiaryStore::open_with_cap(&path, 5, 2000, 10);
+        for i in 0..50 {
+            diary.append(&format!("routine day {i} chopping wood near spawn"), vec![]).unwrap();
+        }
+        diary.append("found a stronghold portal under the swamp", vec![]).unwrap();
+        assert_eq!(diary.len(), 10, "window stays capped after many overflows");
+
+        let snips = diary.recall("stronghold portal swamp", TokenBudget(2000));
+        assert_eq!(snips.len(), 1);
+        assert!(snips[0].text.contains("stronghold portal"));
+
+        let generic = diary.recall("chopping wood spawn", TokenBudget(2000));
+        assert!(!generic.is_empty(), "the retained window still answers a generic query");
+        assert!(generic.len() <= 5, "top_k is still respected");
     }
 }
