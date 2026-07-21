@@ -68,11 +68,12 @@ impl Config {
             llm_base_url: env_or("LLM_BASE_URL", "http://127.0.0.1:8000/v1"),
             llm_model: env_or("LLM_MODEL", "nemotron-nano"),
             llm_api_key: env_or("LLM_API_KEY", "none"),
-            // serve max_model_len is 16384. Budget: estimated context + output must
-            // fit under it INCLUDING the compressor's ~15% char-based token-estimate
-            // error (proven live 2026-07-17: estimate 13.9k = real 15.9k).
-            // 10240 estimated ≈ 11.8k real + 2048 output ≤ 16384 with slack.
-            llm_context_window: env_or("LLM_CONTEXT_WINDOW", "10240").parse().unwrap_or(10240),
+            // serve/nemotron.sh max_model_len is 32768. Budget: estimated context +
+            // output must fit under it INCLUDING the compressor's ~15% char-based
+            // token-estimate error (proven live 2026-07-17: estimate 13.9k = real 15.9k).
+            // 20480 estimated ≈ 23.6k real + 4096 output ≤ 32768 with ~5k slack.
+            // Legacy 16384 serves (ornith/gemma): export LLM_CONTEXT_WINDOW=10240.
+            llm_context_window: env_or("LLM_CONTEXT_WINDOW", "20480").parse().unwrap_or(20480),
             // Reasoning models need output headroom: at 512 the base burned the whole
             // budget thinking and never reached a tool call (eval 20260720-103004,
             // 75 rounds, 0 actions). Raise/lower together with LLM_CONTEXT_WINDOW.

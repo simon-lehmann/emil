@@ -33,7 +33,7 @@ docker run -d --name "$NAME" --restart unless-stopped \
   -e HF_HUB_OFFLINE=1 \
   vllm/vllm-openai:cu130-nightly \
   --model "$MODEL" --served-model-name nemotron-nano candidate \
-  --max-model-len 16384 --gpu-memory-utilization 0.5 \
+  --max-model-len 32768 --gpu-memory-utilization 0.5 \
   --kv-cache-dtype fp8 --mamba-ssm-cache-dtype float32 \
   --enable-prefix-caching \
   --enable-auto-tool-choice --tool-call-parser qwen3_coder \

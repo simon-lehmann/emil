@@ -33,6 +33,10 @@ pub struct Brain {
     pub log: std::sync::Arc<EpisodeLog>,
     /// Reasoning-mention speculation telemetry (EMIL_SPECULATE).
     pub speculate: bool,
+    /// Write side of the NPC's diary — the sink drops a first-person entry when
+    /// the window backstop hard-resets the conversation, so future recalls know
+    /// a gap exists instead of confabulating continuity.
+    pub diary: lc_rag::DiaryStore,
 }
 
 impl Brain {
@@ -92,6 +96,7 @@ impl Brain {
             self.log.turn(&obs);
             let mut sink = NpcSink {
                 log: &self.log,
+                diary: &self.diary,
                 recog: crate::speculate::Recognizer::new(),
                 pending_specs: Vec::new(),
                 speculate: self.speculate,
@@ -292,6 +297,10 @@ impl Policy for AllowAll {
 /// messages past a horizon, never splitting an assistant tool-call from its
 /// tool results. Without this, observations accumulate until every turn
 /// overflows the context window — an NPC session never "ends".
+///
+/// This horizon bounds message COUNT only; the size guarantee lives in the
+/// agent's window backstop, which trims/resets by token estimate when a
+/// horizon's worth of fat messages still exceeds the window (live, 2026-07-21).
 pub struct HorizonCompressor;
 
 impl Compressor for HorizonCompressor {
@@ -316,6 +325,7 @@ impl Compressor for HorizonCompressor {
 /// are unreachable (AllowAll) but answered permissively for safety.
 struct NpcSink<'a> {
     log: &'a EpisodeLog,
+    diary: &'a lc_rag::DiaryStore,
     /// Live recognizer over the reasoning stream (speculation telemetry).
     recog: crate::speculate::Recognizer,
     /// Mentions from completed reasoning rounds, awaiting a matching tool call.
@@ -401,6 +411,15 @@ impl EventSink for NpcSink<'_> {
     fn notice(&mut self, msg: &str) {
         tracing::info!("agent: {msg}");
         self.log.event("notice", msg);
+        if msg.starts_with("context hard reset") {
+            let _ = self.diary.append(
+                "My conversation history overflowed and was reset mid-session — the \
+                 recent chat context is gone. Anything important from before lives in \
+                 my other diary entries; I should re-check the world before acting on \
+                 stale assumptions.",
+                vec!["context-reset".into()],
+            );
+        }
     }
 
     async fn ask_permission(&mut self, _action: &Action) -> PermissionChoice {

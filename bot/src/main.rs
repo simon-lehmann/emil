@@ -144,6 +144,15 @@ fn start_brain(bot: Client, shared: Shared) {
         branch: String::new(),
     }));
 
+    // bot_built = the running binary's mtime: a stale-binary episode (quarantine
+    // MANIFEST, 07-20) is identifiable from the header alone.
+    let bot_built = std::env::current_exe()
+        .and_then(|p| p.metadata())
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let log = std::sync::Arc::new(
         episode::EpisodeLog::create(
             &cfg.episode_dir,
@@ -152,6 +161,14 @@ fn start_brain(bot: Client, shared: Shared) {
             &system,
             !cfg.live,
             cfg.mc_port,
+            serde_json::json!({
+                "llm_max_tokens": cfg.llm_max_tokens,
+                "llm_context_window": cfg.llm_context_window,
+                "stream_dispatch": cfg.stream_dispatch,
+                "speculate": cfg.speculate,
+                "turn_round_cap": cfg.turn_round_cap,
+                "bot_built": bot_built,
+            }),
         )
         .expect("cannot create episode log"),
     );
@@ -206,7 +223,7 @@ fn start_brain(bot: Client, shared: Shared) {
     let (tx, rx) = mpsc::unbounded_channel::<()>();
     *shared.tx.lock() = Some(tx);
 
-    let brain = brain::Brain { bot, shared, agent, log, speculate: cfg.speculate };
+    let brain = brain::Brain { bot, shared, agent, log, speculate: cfg.speculate, diary };
     let handle = tokio::spawn(brain.run(rx));
     tokio::spawn(async move {
         match handle.await {

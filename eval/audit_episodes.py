@@ -3,7 +3,10 @@
 
 Issue #1: episodes recorded before the recall-logging rebuild (first live episode
 with recall records: ep-1784493517, 2026-07-19 22:38) carry no recall markers, so
-build_dataset.py's diary_recall_turns filter is blind to diary influence in them.
+build_dataset.py cannot ground diary influence in them. (Since 2026-07-21 the
+builder no longer drops recall-fed turns — it renders the logged retrieval block
+into the example, so stated facts are grounded in visible context. Pre-recall
+episodes have no logged block to render, hence this audit.)
 
 Heuristic: a coordinate (or a name in a `remember` body) that the model STATES
 (reasoning / chat / remember) but that never APPEARED in anything it observed in

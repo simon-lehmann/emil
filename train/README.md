@@ -71,9 +71,12 @@ python3 train/build_dataset.py            # defaults read data/, write train/dat
 Sanitization gates (all counted in the build's `dropped (...)` line — verify it):
 - **sandboxed_episodes** — eval/smoke/training-run episodes (stamped by the bot for any
   non-live port) never train; world facts belong to throwaway worlds.
-- **diary_recall_turns** — turns whose context was fed by diary recall are dropped:
-  the retrieval block isn't in rebuilt examples, so training on them teaches stating
-  world facts ungrounded in observation.
+- **recall_blocks_attached** (was diary_recall_turns, changed 2026-07-21) — turns
+  fed by RAG recall are no longer dropped: the builder renders the episode's logged
+  first-round snippets as the exact `## Retrieved context` user message the model
+  saw (lc-agent assemble shape), so facts the assistant states are grounded in
+  visible context. The old drop starved the flywheel (a diary-using NPC taints
+  every turn → episodes=0, the v6.0 failure) and was itself a train/serve mismatch.
 - Era cutoff, tool-diversity, meta-chat, score filters (see script docstrings).
 - Suspect episodes: quarantine to `data/episodes/quarantine/` (+ MANIFEST.md entry);
   `eval/audit_episodes.py` flags stated-but-never-observed facts.

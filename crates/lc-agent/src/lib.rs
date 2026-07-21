@@ -20,6 +20,12 @@ const MAX_EMPTY_RESPONSES: usize = 2;
 pub const DENY_MSG: &str = "permission denied — this action is blocked and will not be allowed if retried. Do not request it again; either continue without it or stop and tell the user what you need and why.";
 const RECALL_BUDGET: usize = 2000;
 const EVICTED_PREFIX: &str = "[evicted:";
+/// Window-backstop trim (stage 3) keeps at least this many recent messages so
+/// the current exchange survives; the hard reset (stage 5) may go below it.
+const TRIM_FLOOR_MESSAGES: usize = 8;
+/// Sole surviving context marker after a hard reset (stage 5): the model must
+/// know its past was dropped, not lost — durable memory lives outside context.
+const RESET_NOTE: &str = "[context reset: the earlier conversation no longer fit the model window and was dropped. Recent chat is gone from view — rely on memory recall for anything older, and re-check the world before acting on stale assumptions.]";
 
 fn estimate(system: &str, snippets: &[Snippet], history: &[Message], specs: &[lc_core::ToolSpec]) -> usize {
     assemble::assemble(system, snippets, history, specs).token_estimate()
@@ -131,8 +137,8 @@ impl Agent {
             // snippets into the request, so the guard must count them —
             // an uncounted recall block can push an otherwise-fitting
             // context over the model window (a guaranteed 400).
-            let snippets = self.memory.recall(input, TokenBudget(RECALL_BUDGET));
-            if !self.enforce_window(&snippets, sink) { break; }
+            let mut snippets = self.memory.recall(input, TokenBudget(RECALL_BUDGET));
+            if !self.enforce_window(&mut snippets, sink) { break; }
             rounds += 1;
             let specs: Vec<_> = self.tools.values().map(|t| t.spec()).collect();
             let ctx = assemble::assemble(&self.system, &snippets, &self.history, &specs);
@@ -414,18 +420,23 @@ impl Agent {
     }
 
     /// Window backstop: keep the assembled context under `window_guard_pct`% of the
-    /// model window. Evict oldest tool outputs first, then compact, then give up.
-    /// Returns false if the context cannot be made to fit (caller must stop the turn).
-    fn enforce_window(&mut self, snippets: &[Snippet], sink: &mut dyn EventSink) -> bool {
+    /// model window. Escalating ladder — evict tool outputs, compact, trim oldest
+    /// messages, shed recall snippets, hard-reset the history — so a perpetual
+    /// session always converges below the window instead of wedging (live, 2026-07-21:
+    /// a count-capped history of fat messages refused every turn for 2+ hours).
+    /// Returns false only when the fixed overhead (system prompt + tool specs +
+    /// current input) alone cannot fit; the caller must stop the turn.
+    fn enforce_window(&mut self, snippets: &mut Vec<Snippet>, sink: &mut dyn EventSink) -> bool {
         let Some(window) = self.context_window else { return true };
         let limit = (self.limits.window_guard_pct as f32 / 100.0) * window as f32;
         let specs: Vec<_> = self.tools.values().map(|t| t.spec()).collect();
+        let over = |system: &str, snips: &[Snippet], history: &[Message], specs: &[lc_core::ToolSpec]| {
+            estimate(system, snips, history, specs) as f32 > limit
+        };
 
         // 1. mechanical eviction of oldest non-stub tool outputs
         let mut evicted = 0usize;
-        loop {
-            let cur = estimate(&self.system, snippets, &self.history, &specs);
-            if cur as f32 <= limit { break; }
+        while over(&self.system, snippets, &self.history, &specs) {
             let next = self.history.iter_mut().find(|m| {
                 m.role == Role::Tool && !m.content.starts_with(EVICTED_PREFIX)
             });
@@ -438,20 +449,65 @@ impl Agent {
                 None => break, // nothing left to evict
             }
         }
-        let cur = estimate(&self.system, snippets, &self.history, &specs);
-        if (cur as f32) <= limit {
-            if evicted > 0 {
-                sink.notice(&format!("evicted {evicted} tool output(s) to fit context window"));
-            }
-            return true;
+        if evicted > 0 {
+            sink.notice(&format!("evicted {evicted} tool output(s) to fit context window"));
         }
+        if !over(&self.system, snippets, &self.history, &specs) { return true; }
 
         // 2. heavier compaction (kompress summarization when enabled; no-op otherwise)
         self.compact_now(sink);
-        let cur = estimate(&self.system, snippets, &self.history, &specs);
-        if (cur as f32) <= limit { return true; }
+        if !over(&self.system, snippets, &self.history, &specs) { return true; }
 
-        // 3. thrashing guard — never send a request that would 400
+        // 3. size-driven trim: drop the oldest messages — whole tool-call groups,
+        // never splitting a call from its results — until the estimate fits. A
+        // count horizon (the compressor) bounds message COUNT; only a size target
+        // guarantees convergence, since a horizon's worth of fat messages can
+        // exceed any window with zero evictable tool outputs left.
+        let mut trimmed = 0usize;
+        while over(&self.system, snippets, &self.history, &specs)
+            && self.history.len() > TRIM_FLOOR_MESSAGES
+        {
+            let mut cut = 1;
+            while cut < self.history.len() && self.history[cut].role == Role::Tool {
+                cut += 1;
+            }
+            if self.history.len() - cut < TRIM_FLOOR_MESSAGES { break; }
+            self.history.drain(..cut);
+            trimmed += cut;
+        }
+        if trimmed > 0 {
+            sink.notice(&format!("trimmed {trimmed} oldest message(s) to fit context window"));
+            if let Some(p) = &self.session_path { let _ = session::save(p, &self.history); }
+        }
+        if !over(&self.system, snippets, &self.history, &specs) { return true; }
+
+        // 4. shed the recall snippets — they are re-derived fresh next turn, and
+        // a turn without memory beats a dead turn.
+        if !snippets.is_empty() {
+            snippets.clear();
+            sink.notice("dropped recall snippets to fit context window");
+            if !over(&self.system, snippets, &self.history, &specs) { return true; }
+        }
+
+        // 5. hard reset. In a perpetual session "cannot fit" must be a state to
+        // recover from, not an error to report — durable memory lives outside
+        // the context (diary, episode log), so history is disposable. Keep only
+        // the newest user message (the current observation) behind a marker
+        // telling the model why its past is gone.
+        let kept = self
+            .history
+            .iter()
+            .rposition(|m| m.role == Role::User)
+            .map(|i| self.history.remove(i));
+        self.history.clear();
+        self.history.push(Message::user(RESET_NOTE));
+        self.history.extend(kept);
+        sink.notice("context hard reset: conversation history dropped to fit the model window");
+        if let Some(p) = &self.session_path { let _ = session::save(p, &self.history); }
+        if !over(&self.system, snippets, &self.history, &specs) { return true; }
+
+        // 6. thrashing guard — fixed overhead alone exceeds the window; never
+        // send a request that would 400.
         sink.notice("context exceeds window even after eviction + compaction; stopping turn");
         false
     }
@@ -818,11 +874,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn window_guard_counts_recall_snippets() {
+    async fn window_guard_counts_and_sheds_recall_snippets() {
         // Regression (emil live, 2026-07-19): system+history fit the window, but
         // assemble() then injected the memory-recall block, pushing the real
         // request over the model window — a guaranteed 400 the guard never saw.
-        // The guard must count the snippets it is about to send.
+        // The guard must count the snippets it is about to send — and since the
+        // forever-session fix, shed them (they are re-derived next turn) rather
+        // than refuse the round.
         struct FatMem;
         impl lc_core::Memory for FatMem {
             fn recall(&self, _q: &str, _b: lc_core::TokenBudget) -> Vec<lc_core::Snippet> {
@@ -830,7 +888,7 @@ mod tests {
             }
         }
         let model = ScriptModel { scripts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
-            vec![Event::TextDelta("never reached".into()), Event::Done { usage: Usage::default() }],
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
         ])) };
         let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(FatMem),
             vec![], Box::new(AllowAll), "sys".into(), None);
@@ -838,11 +896,65 @@ mod tests {
         a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
         a.seed_history_for_test(vec![Message::tool_result("c1", &"A".repeat(200))]);
         let mut sink = CollectSink::default();
-        a.turn("go", &mut sink).await.unwrap();
-        // The snippet itself is not evictable, so after evicting the tool output
-        // the guard must refuse the round rather than send an over-window request.
-        assert!(sink.notices.iter().any(|n| n.contains("context exceeds window")),
-            "guard must count recall snippets and stop: {:?}", sink.notices);
+        let out = a.turn("go", &mut sink).await.unwrap();
+        assert!(sink.notices.iter().any(|n| n.contains("dropped recall snippets")),
+            "guard must count and shed recall snippets: {:?}", sink.notices);
+        assert!(!sink.notices.iter().any(|n| n.contains("context exceeds window")),
+            "shedding snippets must let the round proceed: {:?}", sink.notices);
+        assert_eq!(out.text, "ok", "the model round must run after shedding");
+    }
+
+    #[tokio::test]
+    async fn backstop_trims_oldest_messages_when_eviction_is_not_enough() {
+        // Live wedge (2026-07-21): a count-capped horizon of fat user/assistant
+        // messages (event bursts, reasoning) held ~24k estimated tokens against a
+        // 10k guard with zero evictable tool outputs — every turn refused, forever.
+        // The backstop must trim by SIZE until the estimate fits.
+        let model = ScriptModel { scripts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![], Box::new(AllowAll), "sys".into(), None);
+        a.set_context_window(Some(1200));
+        a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
+        a.seed_history_for_test(
+            (0..20).map(|i| Message::user(format!("m{i}: {}", "E".repeat(300)))).collect(),
+        );
+        let mut sink = CollectSink::default();
+        let out = a.turn("go", &mut sink).await.unwrap();
+        assert!(sink.notices.iter().any(|n| n.contains("trimmed")),
+            "expected a trim notice: {:?}", sink.notices);
+        assert!(!a.debug_history().iter().any(|m| m.content.starts_with("m0:")),
+            "oldest message must be gone");
+        assert!(a.debug_history().iter().any(|m| m.content == "go"),
+            "current input must survive the trim");
+        assert_eq!(out.text, "ok", "the round must proceed after trimming");
+    }
+
+    #[tokio::test]
+    async fn backstop_hard_resets_rather_than_wedging_forever() {
+        // Even the trim floor's worth of messages can exceed a small window. A
+        // forever session must reset to the current input and continue — never
+        // enter a state that only a human restart exits.
+        let model = ScriptModel { scripts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![], Box::new(AllowAll), "sys".into(), None);
+        a.set_context_window(Some(200));
+        a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
+        a.seed_history_for_test(
+            (0..8).map(|i| Message::user(format!("m{i}: {}", "E".repeat(2000)))).collect(),
+        );
+        let mut sink = CollectSink::default();
+        let out = a.turn("go", &mut sink).await.unwrap();
+        assert!(sink.notices.iter().any(|n| n.contains("context hard reset")),
+            "expected a hard-reset notice: {:?}", sink.notices);
+        assert!(a.debug_history()[0].content.starts_with("[context reset:"),
+            "reset marker must lead the history");
+        assert!(a.debug_history().iter().any(|m| m.content == "go"),
+            "current input must survive the reset");
+        assert_eq!(out.text, "ok", "the round must proceed after the reset");
     }
 
     #[tokio::test]

@@ -509,7 +509,7 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
     examples: list[Example] = []
     drops = {"pre_cutoff_episodes": 0, "no_success_turns": 0, "meta_chat_actions": 0,
              "diversity_turns": 0, "low_score_turns": 0,
-             "error_context_invalid_turns": 0, "diary_recall_turns": 0,
+             "error_context_invalid_turns": 0, "recall_blocks_attached": 0,
              "sandboxed_episodes": 0, "repair_rewrites": 0, "repair_unmatched": 0,
              "multicall_runs": 0, "multicall_calls_merged": 0,
              "short_thinks_attached": 0}
@@ -599,13 +599,18 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                     if rec.get("headstart_ms") is not None:
                         spec["headstarts_ms"].append(rec["headstart_ms"])
             elif kind == "recall":
-                # MEMORY GUARD (see the drop below): mark turns whose context was fed
-                # per-world memory. Only the diary is per-world; knowledge-corpus hits
-                # ("file.md#Heading" sources) are world-agnostic and don't taint.
-                if cur is not None and any(
-                        str(s.get("source", "")).startswith("diary:")
-                        for s in rec.get("snippets", [])):
-                    cur["diary_recall"] = True
+                # MEMORY GROUNDING (rewritten 2026-07-21): keep the FIRST round's
+                # snippets so the rebuilt example carries the exact retrieved-context
+                # block the model saw (lc-agent assemble.rs shape). The old guard
+                # DROPPED any diary-fed turn — but with the diary in daily use that
+                # was every live turn (episodes=0 in the v6.0 build), and omitting
+                # the block was itself a train/serve surface mismatch: the served
+                # model always sees recall. World facts stay out of the loss-free
+                # context; the assistant tokens that reference them are grounded.
+                if cur is not None and cur.get("recall_snippets") is None:
+                    snips = rec.get("snippets", [])
+                    if snips:
+                        cur["recall_snippets"] = snips
             elif kind == "text":
                 if cur is not None and not cur["text"]:
                     cur["text"] = rec.get("text", "")
@@ -614,17 +619,6 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
 
         # Turn each accepted turn into a chat example.
         for ti, turn in enumerate(turns):
-            # MEMORY GUARD: per-world memory must never make it into training —
-            # worlds are procedurally generated, so a remembered fact (coordinates,
-            # player names, bases) is only true for the world that wrote it; RAG is
-            # its home. The retrieval block the model actually saw is NOT part of
-            # the rebuilt example, so a diary-influenced turn would additionally
-            # train reasoning/actions that reference facts absent from the visible
-            # context — i.e. teach the model to invent world facts. Drop the turn.
-            if turn.get("diary_recall"):
-                drops["diary_recall_turns"] += 1
-                continue
-
             good = [(n, a, r, e) for (n, a, r, e) in turn["pairs"] if not e and n]
             if not good:
                 drops["no_success_turns"] += 1
@@ -699,6 +693,18 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             # 2026-07-17 #3 with the legacy hostile_mobs {dist,pos} dicts still build fine.
             msgs = [{"role": "system", "content": ep_system},
                     {"role": "user", "content": obs}]
+            # Retrieved-context block, byte-matching lc-agent's assemble():
+            # "## Retrieved context\n" + "\n[{source}]\n{text}\n" per snippet,
+            # appended as a user message after the observation — where the model
+            # saw it when it produced this turn's first assistant message. (Later
+            # rounds re-append it at the tail at serve time; the flat SFT
+            # conversation renders it once, at the first-round position.)
+            if turn.get("recall_snippets"):
+                block = "## Retrieved context\n"
+                for s in turn["recall_snippets"]:
+                    block += f"\n[{s.get('source', '')}]\n{s.get('text', '')}\n"
+                msgs.append({"role": "user", "content": block})
+                drops["recall_blocks_attached"] += 1
             # Attach any reasoning text to the FIRST assistant message only. `ci` keeps the
             # synthesized tool_call_id unique within a turn — with error context a retried
             # identical call (same name+args) would otherwise collide.

@@ -34,6 +34,7 @@ impl EpisodeLog {
         system_prompt: &str,
         sandboxed: bool,
         mc_port: u16,
+        config: Value,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = PathBuf::from(dir).join(format!("ep-{}-{}.jsonl", now_ts(), npc));
@@ -41,10 +42,14 @@ impl EpisodeLog {
         let log = Self { file: Mutex::new(file), path };
         // sandboxed episodes (eval/smoke/training runs) must never train:
         // their facts belong to throwaway worlds. build_dataset.py drops them.
+        // `config` carries the behavior-shaping knobs + a binary fingerprint —
+        // header-only provenance (a model name alone couldn't identify the
+        // degenerate-v6.0 or stale-binary episodes; see quarantine MANIFEST).
         log.line(json!({
             "kind": "session", "ts": now_ts(),
             "npc": npc, "model": model, "system_prompt": system_prompt,
             "sandboxed": sandboxed, "mc_port": mc_port,
+            "config": config,
         }));
         Ok(log)
     }
