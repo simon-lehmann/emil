@@ -5,6 +5,7 @@ mod episode;
 mod memory_log;
 mod observe;
 mod prompt;
+mod recipes;
 mod reflexes;
 mod skills;
 mod speculate;
@@ -39,6 +40,19 @@ async fn main() -> AppExit {
         .init();
 
     let cfg = Config::from_env();
+    // Install the full recipe table (server-jar dump) before anything can
+    // query it; on failure the curated fallback in skills.rs serves.
+    match recipes::init(&cfg.mc_data_path) {
+        Ok(s) => tracing::info!(
+            "recipes: {} usable from server {} dump ({} shaped, {} shapeless, {} smelting; \
+             {} other-station skipped, {} unknown-item dropped)",
+            s.usable(), s.version, s.shaped, s.shapeless, s.smelting, s.other_type, s.unknown_item
+        ),
+        Err(e) => tracing::warn!(
+            "recipe dump not loaded ({e}) — using the curated fallback table; \
+             run scripts/extract_mc_data.py"
+        ),
+    }
     let account = match cfg.mc_auth.as_str() {
         "microsoft" => Account::microsoft(&cfg.mc_username)
             .await

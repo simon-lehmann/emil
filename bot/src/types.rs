@@ -558,11 +558,15 @@ pub enum Activity {
         use_at: Option<Instant>,
     },
     /// Make `wanted` of an item on the grid (2×2 / 3×3) or in a furnace. The
-    /// recipe (pattern, yield, station) is re-looked-up from `output` each step
-    /// via `skills::recipe_for`, so the enum only carries runtime state.
+    /// recipes are re-looked-up from `output` each step via
+    /// `skills::recipes_for`, so the enum only carries runtime state.
     Craft {
         /// Recipe output item (the table key).
         output: ItemKind,
+        /// Index into `recipes_for(output)` chosen at Plan (first satisfiable
+        /// grid recipe, else the furnace path) — an output can have several
+        /// recipes since full-parity loading.
+        recipe_i: Option<usize>,
         /// PascalCase output name for messages.
         output_display: String,
         /// Requested output count.

@@ -30,6 +30,9 @@ pub struct Config {
     /// gracefully (pending chat still goes out). Bounds turn latency, since a
     /// tool round costs ~20s of inference on the 9B.
     pub turn_round_cap: usize,
+    /// Combined recipe+tag dump extracted from the server jar
+    /// (scripts/extract_mc_data.py). Missing file → curated fallback table.
+    pub mc_data_path: String,
     /// Curated knowledge corpus directory (how-to notes recalled into context).
     pub knowledge_dir: String,
     /// Diary directory — the NPC's self-authored memories (one file per NPC).
@@ -85,6 +88,7 @@ impl Config {
             ),
             goto_timeout_cap_s: env_or("EMIL_GOTO_TIMEOUT_CAP_S", "120").parse().unwrap_or(120),
             turn_round_cap: env_or("EMIL_TURN_ROUND_CAP", "6").parse().unwrap_or(6),
+            mc_data_path: env_or("EMIL_MC_DATA", "../data/mc/recipes.json"),
             knowledge_dir: env_or("EMIL_KNOWLEDGE_DIR", "../data/datasets/knowledge"),
             diary_dir: env_or(
                 "EMIL_DIARY_DIR",

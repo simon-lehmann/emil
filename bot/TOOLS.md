@@ -186,8 +186,13 @@ across the observation and all block targeting.
   ```
   `count` = wanted output count; the body multiplies by the recipe yield and repeats until met
   or inputs run out.
-- **Behavior**: look `item` up in a hand-authored recipe table baked into `skills.rs`:
-  `{method: shaped|shapeless|smelt, grid: 2x2|3x3|furnace, ingredients, yield}`.
+- **Behavior**: look `item` up in the full recipe table loaded at startup from the server's own
+  datapack dump (`data/mc/recipes.json`, extracted from the server jar by
+  `scripts/extract_mc_data.py`; loader: `bot/src/recipes.rs`): all `crafting_shaped` /
+  `crafting_shapeless` / `smelting` recipes with tag ingredients expanded (`#minecraft:planks`
+  → any plank species). ~1129 recipes on 26.2, zero drift from the running server. An output
+  with several recipes is planned by inventory: first satisfiable grid recipe, else the furnace
+  path. Missing dump → curated fallback table in `skills.rs` (startup log warns).
   - **2x2 grid** (planks, sticks, torches, table…): `open_inventory()` (no station), place
     ingredients into the `craft` slots via `PickupClick`, shift-click (`QuickMoveClick`) the
     result out. Instant.
@@ -208,7 +213,7 @@ across the observation and all block targeting.
   - `nothing ready to collect yet, still cooking`
 - **Errors**:
   - `"unknown item '{item}' — check spelling/case (e.g. OakPlanks)"`
-  - `"no recipe known for {Item}"` (curated table; see §Decisions on scope)
+  - `"no recipe known for {Item}"` (not craftable on grid/furnace: stonecutter/smithing/special)
   - `"{Item} needs a crafting table — none within reach; goto near one first"`
   - `"{Item} must be smelted — no furnace within reach; goto near one first"`
   - `"not enough {Ingredient} — have {n}, need {m}"`
@@ -221,7 +226,9 @@ across the observation and all block targeting.
   (`PickupClick`/`QuickMoveClick`) — do NOT await azalea's async `open_container_at`/
   `ContainerHandle` from the brain task (awaits across ticks outside the tick handler → the
   documented cross-task ECS deadlock). azalea retains no recipe data (`ClientboundUpdateRecipes`
-  is dropped unread), so the recipe table is hand-authored.
+  is dropped unread), so the table comes from the server-jar dump instead (see Behavior) — the
+  jar is the same ground truth the packet would carry, plus exact grid layouts the modern
+  display-oriented packet no longer includes.
 
 ### `equip` — NEW (loadout: hold item / wear armor / **the hotbar mover**)
 
@@ -359,9 +366,11 @@ Per-tool:
   vs furnace is body-level. Keeps the vocab at 10 and is on-philosophy. *Product fork for the
   human*: if implementation cleanliness (instant grid vs async furnace under one tool) matters
   more than tool count, split `smelt` back out — it's a clean +1.
-- **craft recipe scope**: curated early/mid-game table (planks, sticks, table, torches, chest,
-  furnace, wood/stone/iron tools, cooked foods, iron/gold ingots) — full 450-recipe parity is
-  deferred; consuming the server's dropped `ClientboundUpdateRecipes` is a future upgrade.
+- **craft recipe scope**: full parity with the server's own recipe data since 2026-07-21
+  (server-jar dump, see §craft Behavior) — the earlier curated-table deferral bit hard when the
+  oak-only table walled off the tech tree in a birch forest. Out of scope still: stonecutter,
+  smithing table, and `crafting_special_*` (no fixed grid pattern / body has no station driver).
+  Re-run `scripts/extract_mc_data.py` after a server upgrade.
 - **craft station auto-walk**: no — `craft` hard-errors and makes the model `goto` the table/
   furnace itself (keeps `craft` a non-movement action tool; saves the "one tool silently spends
   the movement budget" surprise).

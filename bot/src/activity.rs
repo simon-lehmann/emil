@@ -20,7 +20,7 @@ use azalea::{BlockPos, Client, EntityRef, Vec3};
 use std::ops::RangeInclusive;
 use std::str::FromStr;
 
-use crate::skills::{fold_name, fuel_matches, ingredient_matches, is_planks, recipe_for, Recipe, FUEL_PRIORITY};
+use crate::skills::{fold_name, fuel_matches, recipes_for, Ingredient, Recipe, FUEL_PRIORITY};
 use crate::types::{
     Activity, ActivityRun, AnimalSnap, BlockSnap, ChestPhase, CraftPhase, EatPhase, EntityScan,
     EquipPhase, GameEvent, ItemSnap, MinePhase, MonsterSnap, PlacePhase, PlayerIntent, PlayerSnap,
@@ -803,6 +803,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
         },
         Activity::Craft {
             output,
+            recipe_i,
             output_display,
             wanted,
             station,
@@ -815,12 +816,13 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             fill_i,
             fill_b,
         } => {
-            let Some(recipe) = recipe_for(*output) else {
+            let recipes = recipes_for(*output);
+            if recipes.is_empty() {
                 return Some((format!("no recipe known for {output_display}"), true));
-            };
+            }
             craft_step(
-                bot, shared, recipe, output_display, *wanted, *station, station_pos, made_before,
-                collected_msg, phase, opened, phase_start, fill_i, fill_b,
+                bot, shared, &recipes, recipe_i, output_display, *wanted, station, station_pos,
+                made_before, collected_msg, phase, opened, phase_start, fill_i, fill_b,
             )
         }
         Activity::Equip { want, display, result, phase, phase_start } => match *phase {
@@ -1218,10 +1220,11 @@ fn drop_step(
 fn craft_step(
     bot: &Client,
     shared: &Shared,
-    recipe: &Recipe,
+    recipes: &[&'static Recipe],
+    recipe_i: &mut Option<usize>,
     output_display: &str,
     wanted: u32,
-    station: Station,
+    station: &mut Station,
     station_pos: &mut Option<BlockPos>,
     made_before: &mut Option<u32>,
     collected_msg: &mut Option<String>,
@@ -1231,6 +1234,7 @@ fn craft_step(
     fill_i: &mut usize,
     fill_b: &mut u32,
 ) -> Option<(String, bool)> {
+    let recipe = recipes[recipe_i.unwrap_or(0).min(recipes.len() - 1)];
     let output = recipe.output;
     match *phase {
         CraftPhase::Plan => {
@@ -1238,30 +1242,56 @@ fn craft_step(
             if made_before.is_none() {
                 *made_before = Some(count_kind(&menu, output, menu.player_slots_range()));
             }
+            // Choose among the output's recipes (full parity gives most outputs
+            // several): first grid recipe whose ingredients are all in the
+            // inventory; else a furnace recipe whose input is present (the
+            // smelt path handles fuel/collection itself); else stay on the
+            // primary recipe so the shortage message names its ingredients.
+            let recipe = if let Some(i) = *recipe_i {
+                recipes[i.min(recipes.len() - 1)]
+            } else {
+                let choice = recipes
+                    .iter()
+                    .position(|r| {
+                        r.station != Station::Furnace
+                            && missing_ingredient(&menu, r, wanted).is_none()
+                    })
+                    .or_else(|| {
+                        recipes.iter().position(|r| {
+                            r.station == Station::Furnace
+                                && r.pattern.first().and_then(|c| c.as_ref()).is_some_and(|ing| {
+                                    slot_of_ingredient(&menu, ing, menu.player_slots_range())
+                                        .is_some()
+                                })
+                        })
+                    })
+                    .unwrap_or(0);
+                *recipe_i = Some(choice);
+                recipes[choice]
+            };
+            *station = recipe.station;
             // Grid recipes: fail early if the ingredients aren't there.
-            if station != Station::Furnace {
+            if recipe.station != Station::Furnace {
                 if let Some((ing, have, need)) = missing_ingredient(&menu, recipe, wanted) {
-                    let name = if is_planks(ing) {
-                        "Planks (any wood)".to_string()
-                    } else {
-                        format!("{ing:?}")
-                    };
-                    return Some((format!("not enough {name} — have {have}, need {need}"), true));
+                    return Some((
+                        format!("not enough {} — have {have}, need {need}", ing.label),
+                        true,
+                    ));
                 }
             }
-            match station {
+            match recipe.station {
                 Station::Inventory2x2 => {
                     *phase = CraftPhase::Fill;
                     *phase_start = Instant::now();
                 }
                 Station::Table3x3 | Station::Furnace => {
-                    let want_block = if station == Station::Furnace {
+                    let want_block = if recipe.station == Station::Furnace {
                         BlockKind::Furnace
                     } else {
                         BlockKind::CraftingTable
                     };
                     let Some(pos) = find_station(bot, want_block) else {
-                        return Some((station_missing_msg(station, output_display), true));
+                        return Some((station_missing_msg(recipe.station, output_display), true));
                     };
                     *station_pos = Some(pos);
                     *phase = CraftPhase::Open;
@@ -1272,7 +1302,7 @@ fn craft_step(
         }
         CraftPhase::Open => {
             let Some(pos) = *station_pos else {
-                return Some((station_missing_msg(station, output_display), true));
+                return Some((station_missing_msg(*station, output_display), true));
             };
             if !*opened {
                 bot.look_at(pos.center());
@@ -1281,8 +1311,8 @@ fn craft_step(
                 *phase_start = Instant::now();
                 return None;
             }
-            if container_ready(bot, station) {
-                *phase = if station == Station::Furnace {
+            if container_ready(bot, *station) {
+                *phase = if *station == Station::Furnace {
                     CraftPhase::Smelt
                 } else {
                     CraftPhase::Fill
@@ -1291,7 +1321,7 @@ fn craft_step(
                 return None;
             }
             if phase_start.elapsed() > OPEN_TIMEOUT {
-                return Some((station_missing_msg(station, output_display), true));
+                return Some((station_missing_msg(*station, output_display), true));
             }
             None
         }
@@ -1315,8 +1345,8 @@ fn craft_step(
                     *phase_start = Instant::now();
                     return None;
                 }
-                let kind = recipe.pattern[*fill_i].expect("cell skipped above is Some");
-                if !place_one(bot, kind, 1 + *fill_i) {
+                let cell = recipe.pattern[*fill_i].as_ref().expect("cell skipped above is Some");
+                if !place_one(bot, cell, 1 + *fill_i) {
                     // Ran out of this ingredient mid-fill — craft what's placed.
                     *phase = CraftPhase::Await;
                     *phase_start = Instant::now();
@@ -1359,7 +1389,7 @@ fn craft_step(
             }
         }
         CraftPhase::Close => {
-            if station != Station::Inventory2x2 && *opened {
+            if *station != Station::Inventory2x2 && *opened {
                 close_container(bot);
                 *opened = false;
             }
@@ -1489,12 +1519,12 @@ fn slot_of_kind(menu: &Menu, kind: ItemKind, range: RangeInclusive<usize>) -> Op
     range.into_iter().find(|&i| kind_at(menu, i) == Some(kind))
 }
 
-/// First slot in `range` satisfying pattern cell `want` (`ingredient_matches`:
-/// exact kind, or any plank species where the cell names planks).
-fn slot_of_ingredient(menu: &Menu, want: ItemKind, range: RangeInclusive<usize>) -> Option<usize> {
+/// First slot in `range` satisfying pattern cell `want` (any kind the cell's
+/// ingredient set accepts — tag cells take any member species).
+fn slot_of_ingredient(menu: &Menu, want: &Ingredient, range: RangeInclusive<usize>) -> Option<usize> {
     range
         .into_iter()
-        .find(|&i| kind_at(menu, i).is_some_and(|k| ingredient_matches(want, k)))
+        .find(|&i| kind_at(menu, i).is_some_and(|k| want.matches(k)))
 }
 
 /// Total count of `kind` across `range`.
@@ -1547,25 +1577,23 @@ fn container_ready(bot: &Client, station: Station) -> bool {
 
 /// The first ingredient the inventory is short of for `wanted` outputs, as
 /// `(kind, have, need)`. `None` if everything is covered.
-fn missing_ingredient(menu: &Menu, recipe: &Recipe, wanted: u32) -> Option<(ItemKind, u32, u32)> {
+fn missing_ingredient(menu: &Menu, recipe: &Recipe, wanted: u32) -> Option<(Ingredient, u32, u32)> {
     let batches = wanted.div_ceil(recipe.yield_);
     let range = menu.player_slots_range();
     let slots = menu.slots();
-    for (k, per) in recipe.ingredients() {
+    for (ing, per) in recipe.ingredients() {
         let need = per * batches;
-        // Family-aware count: a cell naming planks is satisfied by any species.
+        // Any kind the cell accepts counts (tag cells: any plank species, …).
         let have: u32 = range
             .clone()
             .filter_map(|i| slots.get(i))
             .filter_map(|s| match s {
-                ItemStack::Present(d) if ingredient_matches(k, d.kind) => {
-                    Some(d.count.max(0) as u32)
-                }
+                ItemStack::Present(d) if ing.matches(d.kind) => Some(d.count.max(0) as u32),
                 _ => None,
             })
             .sum();
         if have < need {
-            return Some((k, have, need));
+            return Some((ing, have, need));
         }
     }
     None
@@ -1573,9 +1601,9 @@ fn missing_ingredient(menu: &Menu, recipe: &Recipe, wanted: u32) -> Option<(Item
 
 /// Place one of `kind` into grid slot `target` (pick up a source stack, drop one
 /// in, return the remainder). Returns false if no source stack was found.
-fn place_one(bot: &Client, kind: ItemKind, target: usize) -> bool {
+fn place_one(bot: &Client, cell: &Ingredient, target: usize) -> bool {
     let Some(menu) = read_menu(bot) else { return false };
-    let Some(src) = slot_of_ingredient(&menu, kind, menu.player_slots_range()) else { return false };
+    let Some(src) = slot_of_ingredient(&menu, cell, menu.player_slots_range()) else { return false };
     click(bot, PickupClick::Left { slot: Some(src as u16) });
     click(bot, PickupClick::Right { slot: Some(target as u16) });
     click(bot, PickupClick::Left { slot: Some(src as u16) });
@@ -1615,12 +1643,7 @@ fn craft_report(recipe: &Recipe, display: &str, wanted: u32, made: u32) -> Strin
     let from = recipe
         .ingredients()
         .iter()
-        .map(|(k, per)| {
-            // A planks cell may have been filled by any species — don't claim
-            // it was oak.
-            let name = if is_planks(*k) { "Planks".to_string() } else { format!("{k:?}") };
-            format!("{}x {name}", per * batches_made)
-        })
+        .map(|(ing, per)| format!("{}x {}", per * batches_made, ing.label))
         .collect::<Vec<_>>()
         .join(" + ");
     if made >= wanted {
@@ -1642,7 +1665,7 @@ fn smelt_step(
     let Some(menu) = read_menu(bot) else {
         return Err("the furnace closed before I could use it — try again".to_string());
     };
-    let Some(input_kind) = recipe.pattern.first().copied().flatten() else {
+    let Some(input) = recipe.pattern.first().and_then(|c| c.as_ref()) else {
         return Err("no recipe known for that smelt".to_string());
     };
     // Furnace slot layout: 0 ingredient, 1 fuel, 2 result.
@@ -1657,17 +1680,22 @@ fn smelt_step(
         *shared.furnace_ready.lock() = None;
     }
 
-    // 2) load a fresh batch if we have the raw ingredient.
+    // 2) load a fresh batch if we hold any accepted input kind (tag inputs:
+    // charcoal smelts from any burnable log, …). Load the concrete kind held.
     let mut loaded: Option<String> = None;
-    let have_input = count_kind(&menu, input_kind, range.clone());
-    if have_input > 0 {
-        if let Some((k, _)) = present_at(&menu, ing_slot) {
-            if k != input_kind {
-                return Err(format!(
-                    "furnace's ingredient slot has {k:?} in it — collect/clear it first"
-                ));
-            }
+    let mut load_kind = slot_of_ingredient(&menu, input, range.clone())
+        .and_then(|i| kind_at(&menu, i));
+    if let Some((k, _)) = present_at(&menu, ing_slot) {
+        if !input.matches(k) {
+            return Err(format!(
+                "furnace's ingredient slot has {k:?} in it — collect/clear it first"
+            ));
         }
+        // The slot already holds a matching kind; only same-kind stacks
+        // combine, so top up with that exact species or don't load at all.
+        load_kind = (count_kind(&menu, k, range.clone()) > 0).then_some(k);
+    }
+    if let Some(input_kind) = load_kind {
         let fuel_present = present_at(&menu, fuel_slot).is_some();
         let fuel_kind = find_fuel(&menu, range.clone());
         if !fuel_present && fuel_kind.is_none() {

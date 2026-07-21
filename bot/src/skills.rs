@@ -289,28 +289,53 @@ fn levenshtein(a: &str, b: &str, limit: usize) -> usize {
     prev[m]
 }
 
-/// One crafting/smelting recipe. Data-driven so extending the vocabulary is a
-/// table edit, not new code. `pattern` is the exact grid layout so shaped
-/// recipes (pickaxe, torch, shield) place ingredients in the right cells:
-/// 4 cells row-major for a 2×2 grid, 9 cells for a 3×3, and a single
-/// `[Some(input)]` for a smelt (fuel is auto-picked, not part of the pattern).
+/// One crafting/smelting recipe. The live table is loaded at startup from the
+/// server's own datapack dump (`bot/src/recipes.rs` ← `data/mc/recipes.json`,
+/// extracted by `scripts/extract_mc_data.py`), so crafting matches the exact
+/// server version Emil plays on. `fallback_recipes()` below is the curated
+/// emergency set, used only when the dump is missing. `pattern` is the exact
+/// grid layout so shaped recipes (pickaxe, torch, shield) place ingredients in
+/// the right cells: 4 cells row-major for a 2×2 grid, 9 cells for a 3×3, and a
+/// single `[Some(input)]` for a smelt (fuel is auto-picked, not in the pattern).
 pub(crate) struct Recipe {
     pub output: ItemKind,
     /// How many `output` items one batch produces.
     pub yield_: u32,
     pub station: Station,
-    pub pattern: &'static [Option<ItemKind>],
+    pub pattern: Vec<Option<Ingredient>>,
+}
+
+/// One pattern cell: any listed kind satisfies it — vanilla tag ingredients
+/// (`#minecraft:planks` in the stick recipe) become the tag's member set.
+/// `label` is the message-facing name: the tag's bare name with spaces for tag
+/// cells ("planks"), the item's Debug name for single-kind cells.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Ingredient {
+    pub any: Vec<ItemKind>,
+    pub label: String,
+}
+
+impl Ingredient {
+    pub fn one(k: ItemKind) -> Self {
+        Self { any: vec![k], label: format!("{k:?}") }
+    }
+    pub fn tagged(tag: &str, any: Vec<ItemKind>) -> Self {
+        Self { any, label: tag.replace('_', " ") }
+    }
+    pub fn matches(&self, k: ItemKind) -> bool {
+        self.any.contains(&k)
+    }
 }
 
 impl Recipe {
-    /// Per-batch ingredient totals `(kind, count)`, folded from the pattern.
-    pub fn ingredients(&self) -> Vec<(ItemKind, u32)> {
-        let mut v: Vec<(ItemKind, u32)> = Vec::new();
+    /// Per-batch ingredient totals `(ingredient, count)`, folded from the pattern.
+    pub fn ingredients(&self) -> Vec<(Ingredient, u32)> {
+        let mut v: Vec<(Ingredient, u32)> = Vec::new();
         for cell in self.pattern.iter().flatten() {
-            if let Some(e) = v.iter_mut().find(|(k, _)| k == cell) {
+            if let Some(e) = v.iter_mut().find(|(i, _)| i == cell) {
                 e.1 += 1;
             } else {
-                v.push((*cell, 1));
+                v.push((cell.clone(), 1));
             }
         }
         v
@@ -320,140 +345,44 @@ impl Recipe {
 // Shorthand for readable pattern literals.
 use ItemKind as I;
 
-/// Curated early/mid-game recipe table — the load-bearing set for the
-/// beat-the-game arc. Full recipe parity is deferred (see TOOLS.md §Decisions).
-pub(crate) const RECIPES: &[Recipe] = &[
-    // --- 2×2 (player inventory grid, no station) ---
-    // Planks: one entry per wood species (species-exact, as in vanilla — a
-    // birch log makes birch planks). Downstream recipes name OakPlanks as the
-    // family representative; `ingredient_matches` accepts any planks there.
-    Recipe { output: I::OakPlanks, yield_: 4, station: Station::Inventory2x2,
-        pattern: &[Some(I::OakLog), None, None, None] },
-    Recipe { output: I::SprucePlanks, yield_: 4, station: Station::Inventory2x2,
-        pattern: &[Some(I::SpruceLog), None, None, None] },
-    Recipe { output: I::BirchPlanks, yield_: 4, station: Station::Inventory2x2,
-        pattern: &[Some(I::BirchLog), None, None, None] },
-    Recipe { output: I::JunglePlanks, yield_: 4, station: Station::Inventory2x2,
-        pattern: &[Some(I::JungleLog), None, None, None] },
-    Recipe { output: I::AcaciaPlanks, yield_: 4, station: Station::Inventory2x2,
-        pattern: &[Some(I::AcaciaLog), None, None, None] },
-    Recipe { output: I::DarkOakPlanks, yield_: 4, station: Station::Inventory2x2,
-        pattern: &[Some(I::DarkOakLog), None, None, None] },
-    Recipe { output: I::MangrovePlanks, yield_: 4, station: Station::Inventory2x2,
-        pattern: &[Some(I::MangroveLog), None, None, None] },
-    Recipe { output: I::CherryPlanks, yield_: 4, station: Station::Inventory2x2,
-        pattern: &[Some(I::CherryLog), None, None, None] },
-    Recipe { output: I::PaleOakPlanks, yield_: 4, station: Station::Inventory2x2,
-        pattern: &[Some(I::PaleOakLog), None, None, None] },
-    Recipe { output: I::CrimsonPlanks, yield_: 4, station: Station::Inventory2x2,
-        pattern: &[Some(I::CrimsonStem), None, None, None] },
-    Recipe { output: I::WarpedPlanks, yield_: 4, station: Station::Inventory2x2,
-        pattern: &[Some(I::WarpedStem), None, None, None] },
-    Recipe { output: I::BambooPlanks, yield_: 2, station: Station::Inventory2x2,
-        pattern: &[Some(I::BambooBlock), None, None, None] },
-    Recipe { output: I::Stick, yield_: 4, station: Station::Inventory2x2,
-        pattern: &[Some(I::OakPlanks), None, Some(I::OakPlanks), None] },
-    Recipe { output: I::CraftingTable, yield_: 1, station: Station::Inventory2x2,
-        pattern: &[Some(I::OakPlanks), Some(I::OakPlanks), Some(I::OakPlanks), Some(I::OakPlanks)] },
-    Recipe { output: I::Torch, yield_: 4, station: Station::Inventory2x2,
-        pattern: &[Some(I::Coal), None, Some(I::Stick), None] },
-    // --- 3×3 (crafting table) ---
-    Recipe { output: I::Furnace, yield_: 1, station: Station::Table3x3, pattern: &[
-        Some(I::Cobblestone), Some(I::Cobblestone), Some(I::Cobblestone),
-        Some(I::Cobblestone), None,               Some(I::Cobblestone),
-        Some(I::Cobblestone), Some(I::Cobblestone), Some(I::Cobblestone)] },
-    Recipe { output: I::Chest, yield_: 1, station: Station::Table3x3, pattern: &[
-        Some(I::OakPlanks), Some(I::OakPlanks), Some(I::OakPlanks),
-        Some(I::OakPlanks), None,               Some(I::OakPlanks),
-        Some(I::OakPlanks), Some(I::OakPlanks), Some(I::OakPlanks)] },
-    Recipe { output: I::Bread, yield_: 1, station: Station::Table3x3, pattern: &[
-        None,          None,          None,
-        Some(I::Wheat), Some(I::Wheat), Some(I::Wheat),
-        None,          None,          None] },
-    Recipe { output: I::Shield, yield_: 1, station: Station::Table3x3, pattern: &[
-        Some(I::OakPlanks), Some(I::IronIngot), Some(I::OakPlanks),
-        Some(I::OakPlanks), Some(I::OakPlanks),  Some(I::OakPlanks),
-        None,               Some(I::OakPlanks),  None] },
-    // pickaxes: 3 heads across the top, 2 sticks down the middle
-    Recipe { output: I::WoodenPickaxe, yield_: 1, station: Station::Table3x3, pattern: &[
-        Some(I::OakPlanks), Some(I::OakPlanks), Some(I::OakPlanks),
-        None,               Some(I::Stick),     None,
-        None,               Some(I::Stick),     None] },
-    Recipe { output: I::StonePickaxe, yield_: 1, station: Station::Table3x3, pattern: &[
-        Some(I::Cobblestone), Some(I::Cobblestone), Some(I::Cobblestone),
-        None,                 Some(I::Stick),       None,
-        None,                 Some(I::Stick),       None] },
-    Recipe { output: I::IronPickaxe, yield_: 1, station: Station::Table3x3, pattern: &[
-        Some(I::IronIngot), Some(I::IronIngot), Some(I::IronIngot),
-        None,               Some(I::Stick),     None,
-        None,               Some(I::Stick),     None] },
-    // axes: 2×2 head block (top-left) + 2 sticks down the middle
-    Recipe { output: I::WoodenAxe, yield_: 1, station: Station::Table3x3, pattern: &[
-        Some(I::OakPlanks), Some(I::OakPlanks), None,
-        Some(I::OakPlanks), Some(I::Stick),     None,
-        None,               Some(I::Stick),     None] },
-    Recipe { output: I::StoneAxe, yield_: 1, station: Station::Table3x3, pattern: &[
-        Some(I::Cobblestone), Some(I::Cobblestone), None,
-        Some(I::Cobblestone), Some(I::Stick),       None,
-        None,                 Some(I::Stick),       None] },
-    Recipe { output: I::IronAxe, yield_: 1, station: Station::Table3x3, pattern: &[
-        Some(I::IronIngot), Some(I::IronIngot), None,
-        Some(I::IronIngot), Some(I::Stick),     None,
-        None,               Some(I::Stick),     None] },
-    // swords: 2 heads stacked over a stick, middle column
-    Recipe { output: I::WoodenSword, yield_: 1, station: Station::Table3x3, pattern: &[
-        None, Some(I::OakPlanks), None,
-        None, Some(I::OakPlanks), None,
-        None, Some(I::Stick),     None] },
-    Recipe { output: I::StoneSword, yield_: 1, station: Station::Table3x3, pattern: &[
-        None, Some(I::Cobblestone), None,
-        None, Some(I::Cobblestone), None,
-        None, Some(I::Stick),       None] },
-    Recipe { output: I::IronSword, yield_: 1, station: Station::Table3x3, pattern: &[
-        None, Some(I::IronIngot), None,
-        None, Some(I::IronIngot), None,
-        None, Some(I::Stick),     None] },
-    // --- smelting (furnace) ---
-    Recipe { output: I::IronIngot, yield_: 1, station: Station::Furnace, pattern: &[Some(I::RawIron)] },
-    Recipe { output: I::CookedBeef, yield_: 1, station: Station::Furnace, pattern: &[Some(I::Beef)] },
-    Recipe { output: I::CookedPorkchop, yield_: 1, station: Station::Furnace, pattern: &[Some(I::Porkchop)] },
+/// log/stem → its planks (species-exact, as in vanilla) and the planks yield.
+/// Drives the fallback planks recipes plus the `is_planks`/`is_log` families.
+const LOG_TO_PLANKS: &[(ItemKind, ItemKind, u32)] = &[
+    (I::OakLog, I::OakPlanks, 4),
+    (I::SpruceLog, I::SprucePlanks, 4),
+    (I::BirchLog, I::BirchPlanks, 4),
+    (I::JungleLog, I::JunglePlanks, 4),
+    (I::AcaciaLog, I::AcaciaPlanks, 4),
+    (I::DarkOakLog, I::DarkOakPlanks, 4),
+    (I::MangroveLog, I::MangrovePlanks, 4),
+    (I::CherryLog, I::CherryPlanks, 4),
+    (I::PaleOakLog, I::PaleOakPlanks, 4),
+    (I::CrimsonStem, I::CrimsonPlanks, 4),
+    (I::WarpedStem, I::WarpedPlanks, 4),
+    (I::BambooBlock, I::BambooPlanks, 2),
 ];
 
-/// Look up a recipe by output item. Linear scan — the table is ~30 entries.
-pub(crate) fn recipe_for(item: ItemKind) -> Option<&'static Recipe> {
-    RECIPES.iter().find(|r| r.output == item)
-}
-
-/// Any plank species. Pattern cells that name `OakPlanks` accept all of these
-/// (vanilla: plank species are interchangeable in downstream recipes).
+/// Any plank species (the `#minecraft:planks` family).
 pub(crate) fn is_planks(k: ItemKind) -> bool {
-    matches!(k,
-        I::OakPlanks | I::SprucePlanks | I::BirchPlanks | I::JunglePlanks
-        | I::AcaciaPlanks | I::DarkOakPlanks | I::MangrovePlanks | I::CherryPlanks
-        | I::PaleOakPlanks | I::CrimsonPlanks | I::WarpedPlanks | I::BambooPlanks)
+    LOG_TO_PLANKS.iter().any(|&(_, p, _)| p == k)
 }
 
-/// Any log/stem species (fuel equivalence; NOT ingredient equivalence — a
-/// planks recipe is species-exact, so an OakLog must never fill a
-/// BirchPlanks grid).
+/// Any log/stem species.
 pub(crate) fn is_log(k: ItemKind) -> bool {
-    matches!(k,
-        I::OakLog | I::SpruceLog | I::BirchLog | I::JungleLog | I::AcaciaLog
-        | I::DarkOakLog | I::MangroveLog | I::CherryLog | I::PaleOakLog
-        | I::CrimsonStem | I::WarpedStem | I::BambooBlock)
+    LOG_TO_PLANKS.iter().any(|&(l, _, _)| l == k)
 }
 
-/// Whether inventory item `have` satisfies pattern cell `want`: exact kind, or
-/// any planks where the pattern names planks. The wood family is the only
-/// equivalence class in the curated table.
-pub(crate) fn ingredient_matches(want: ItemKind, have: ItemKind) -> bool {
-    want == have || (is_planks(want) && is_planks(have))
-}
-
-/// Whether inventory item `have` satisfies fuel-priority entry `want`: like
-/// `ingredient_matches`, plus any log for the log entry — every wood burns.
+/// Whether inventory item `have` satisfies fuel-priority entry `want`: the
+/// planks/log entries stand for their whole family — minus the nether woods,
+/// which are fireproof and don't burn in a furnace.
 pub(crate) fn fuel_matches(want: ItemKind, have: ItemKind) -> bool {
-    ingredient_matches(want, have) || (is_log(want) && is_log(have))
+    let fireproof = matches!(
+        have,
+        I::CrimsonStem | I::WarpedStem | I::CrimsonPlanks | I::WarpedPlanks
+    );
+    want == have
+        || (!fireproof
+            && ((is_planks(want) && is_planks(have)) || (is_log(want) && is_log(have))))
 }
 
 /// Fuel priority for smelting, best-first: Coal > Charcoal > planks/logs >
@@ -465,6 +394,124 @@ pub(crate) const FUEL_PRIORITY: &[ItemKind] = &[
     ItemKind::OakLog,
     ItemKind::LavaBucket,
 ];
+
+/// The recipe table. Installed once at startup from the server's datapack dump
+/// (`recipes::init`); anything running without an install — tests, or a
+/// missing dump — sees the curated fallback.
+static TABLE: std::sync::OnceLock<Vec<Recipe>> = std::sync::OnceLock::new();
+
+/// Install the startup-loaded table. First call wins; returns false if a table
+/// was already in place (the fallback got queried first — should not happen in
+/// the bot, which installs before the brain starts).
+pub(crate) fn install_recipes(recipes: Vec<Recipe>) -> bool {
+    TABLE.set(recipes).is_ok()
+}
+
+fn table() -> &'static [Recipe] {
+    TABLE.get_or_init(fallback_recipes)
+}
+
+/// First recipe producing `item` (existence check / primary shortage report).
+pub(crate) fn recipe_for(item: ItemKind) -> Option<&'static Recipe> {
+    table().iter().find(|r| r.output == item)
+}
+
+/// Every recipe producing `item`, grid recipes before smelts — the craft
+/// planner takes the first satisfiable grid recipe and falls back to the
+/// furnace path (an output like IronIngot has both nugget-craft and smelt).
+pub(crate) fn recipes_for(item: ItemKind) -> Vec<&'static Recipe> {
+    let mut v: Vec<&'static Recipe> = table().iter().filter(|r| r.output == item).collect();
+    v.sort_by_key(|r| r.station == Station::Furnace);
+    v
+}
+
+/// Curated emergency fallback — the load-bearing beat-the-game set, used ONLY
+/// when `data/mc/recipes.json` is missing (the loader logs a warning). The
+/// real table comes from the server's own data; keep this list short.
+pub(crate) fn fallback_recipes() -> Vec<Recipe> {
+    use Station::{Furnace as F, Inventory2x2 as S2, Table3x3 as S3};
+    let o = |k: ItemKind| Some(Ingredient::one(k));
+    let p = || {
+        Some(Ingredient::tagged(
+            "planks",
+            LOG_TO_PLANKS.iter().map(|&(_, p, _)| p).collect(),
+        ))
+    };
+    let n = || None;
+    let r = |output, yield_, station, pattern| Recipe { output, yield_, station, pattern };
+    let mut v = vec![
+        // --- 2×2 (player inventory grid, no station) ---
+        r(I::Stick, 4, S2, vec![p(), n(), p(), n()]),
+        r(I::CraftingTable, 1, S2, vec![p(), p(), p(), p()]),
+        r(I::Torch, 4, S2, vec![o(I::Coal), n(), o(I::Stick), n()]),
+        // --- 3×3 (crafting table) ---
+        r(I::Furnace, 1, S3, vec![
+            o(I::Cobblestone), o(I::Cobblestone), o(I::Cobblestone),
+            o(I::Cobblestone), n(),               o(I::Cobblestone),
+            o(I::Cobblestone), o(I::Cobblestone), o(I::Cobblestone)]),
+        r(I::Chest, 1, S3, vec![
+            p(), p(), p(),
+            p(), n(), p(),
+            p(), p(), p()]),
+        r(I::Bread, 1, S3, vec![
+            n(), n(), n(),
+            o(I::Wheat), o(I::Wheat), o(I::Wheat),
+            n(), n(), n()]),
+        r(I::Shield, 1, S3, vec![
+            p(), o(I::IronIngot), p(),
+            p(), p(),             p(),
+            n(), p(),             n()]),
+        // pickaxes: 3 heads across the top, 2 sticks down the middle
+        r(I::WoodenPickaxe, 1, S3, vec![
+            p(), p(), p(),
+            n(), o(I::Stick), n(),
+            n(), o(I::Stick), n()]),
+        r(I::StonePickaxe, 1, S3, vec![
+            o(I::Cobblestone), o(I::Cobblestone), o(I::Cobblestone),
+            n(), o(I::Stick), n(),
+            n(), o(I::Stick), n()]),
+        r(I::IronPickaxe, 1, S3, vec![
+            o(I::IronIngot), o(I::IronIngot), o(I::IronIngot),
+            n(), o(I::Stick), n(),
+            n(), o(I::Stick), n()]),
+        // axes: 2×2 head block (top-left) + 2 sticks down the middle
+        r(I::WoodenAxe, 1, S3, vec![
+            p(), p(), n(),
+            p(), o(I::Stick), n(),
+            n(), o(I::Stick), n()]),
+        r(I::StoneAxe, 1, S3, vec![
+            o(I::Cobblestone), o(I::Cobblestone), n(),
+            o(I::Cobblestone), o(I::Stick), n(),
+            n(), o(I::Stick), n()]),
+        r(I::IronAxe, 1, S3, vec![
+            o(I::IronIngot), o(I::IronIngot), n(),
+            o(I::IronIngot), o(I::Stick), n(),
+            n(), o(I::Stick), n()]),
+        // swords: 2 heads stacked over a stick, middle column
+        r(I::WoodenSword, 1, S3, vec![
+            n(), p(), n(),
+            n(), p(), n(),
+            n(), o(I::Stick), n()]),
+        r(I::StoneSword, 1, S3, vec![
+            n(), o(I::Cobblestone), n(),
+            n(), o(I::Cobblestone), n(),
+            n(), o(I::Stick), n()]),
+        r(I::IronSword, 1, S3, vec![
+            n(), o(I::IronIngot), n(),
+            n(), o(I::IronIngot), n(),
+            n(), o(I::Stick), n()]),
+        // --- smelting (furnace) ---
+        r(I::IronIngot, 1, F, vec![o(I::RawIron)]),
+        r(I::CookedBeef, 1, F, vec![o(I::Beef)]),
+        r(I::CookedPorkchop, 1, F, vec![o(I::Porkchop)]),
+    ];
+    // Planks: one entry per wood species (species-exact — a birch log makes
+    // birch planks, live regression 2026-07-21).
+    for &(log, planks, yield_) in LOG_TO_PLANKS {
+        v.push(r(planks, yield_, S2, vec![o(log), n(), n(), n()]));
+    }
+    v
+}
 
 impl SkillCx {
     /// Resolve a model-typed item/block name through `resolve_name`, logging
@@ -990,13 +1037,15 @@ impl Tool for Craft {
                 ));
             }
         };
-        let Some(recipe) = recipe_for(kind) else {
+        let recipes = recipes_for(kind);
+        let Some(recipe) = recipes.first() else {
             return ToolResult::err(format!("no recipe known for {kind:?}"));
         };
         let wanted = input["count"].as_i64().unwrap_or(1).clamp(1, 64) as u32;
         let res = self.0
             .run_action(Activity::Craft {
                 output: kind,
+                recipe_i: None,
                 // Canonical name so downstream display/logging stays consistent
                 // even when the model typed a singular/misspelled variant.
                 output_display: format!("{kind:?}"),
@@ -1348,7 +1397,7 @@ mod tests {
     use super::goto_timeout_s;
     use super::fold_name;
     use super::{canon, resolve_name, NameHit, RepairKind};
-    use super::{recipe_for, RECIPES};
+    use super::{fallback_recipes, recipe_for, Ingredient};
     use crate::types::Station;
     use azalea::registry::builtin::{BlockKind, ItemKind};
     use std::str::FromStr;
@@ -1537,22 +1586,26 @@ mod tests {
             (ItemKind::BambooBlock, ItemKind::BambooPlanks),
         ] {
             let r = recipe_for(planks).unwrap_or_else(|| panic!("no recipe for {planks:?}"));
-            assert_eq!(r.ingredients(), vec![(log, 1)], "{planks:?} crafts from its own log");
+            assert_eq!(
+                r.ingredients(),
+                vec![(Ingredient::one(log), 1)],
+                "{planks:?} crafts from its own log"
+            );
             assert!(is_log(log) && is_planks(planks));
         }
     }
 
     #[test]
     fn planks_are_interchangeable_as_ingredients_but_logs_are_not() {
-        use super::ingredient_matches;
-        // Any species fills a cell that names OakPlanks (sticks, table, tools).
-        assert!(ingredient_matches(ItemKind::OakPlanks, ItemKind::BirchPlanks));
-        assert!(ingredient_matches(ItemKind::OakPlanks, ItemKind::BambooPlanks));
+        // Any species fills a planks-family cell (sticks, table, tools).
+        let stick = recipe_for(ItemKind::Stick).unwrap();
+        let cell = stick.pattern[0].as_ref().unwrap();
+        assert!(cell.matches(ItemKind::BirchPlanks) && cell.matches(ItemKind::BambooPlanks));
         // But a planks recipe is species-exact: an OakLog must never fill a
         // BirchPlanks grid (the crafted result would be OakPlanks).
-        assert!(!ingredient_matches(ItemKind::BirchLog, ItemKind::OakLog));
-        // Non-wood ingredients stay exact.
-        assert!(!ingredient_matches(ItemKind::Cobblestone, ItemKind::OakPlanks));
+        let birch = recipe_for(ItemKind::BirchPlanks).unwrap();
+        let cell = birch.pattern[0].as_ref().unwrap();
+        assert!(cell.matches(ItemKind::BirchLog) && !cell.matches(ItemKind::OakLog));
     }
 
     #[test]
@@ -1561,7 +1614,7 @@ mod tests {
         assert_eq!(r.station, Station::Inventory2x2);
         assert_eq!(r.yield_, 4);
         // one log in, four planks out
-        assert_eq!(r.ingredients(), vec![(ItemKind::OakLog, 1)]);
+        assert_eq!(r.ingredients(), vec![(Ingredient::one(ItemKind::OakLog), 1)]);
     }
 
     #[test]
@@ -1569,14 +1622,23 @@ mod tests {
         let r = recipe_for(ItemKind::Stick).unwrap();
         assert_eq!(r.station, Station::Inventory2x2);
         assert_eq!(r.yield_, 4);
-        assert_eq!(r.ingredients(), vec![(ItemKind::OakPlanks, 2)]);
+        let ings = r.ingredients();
+        assert_eq!(ings.len(), 1);
+        assert_eq!(ings[0].1, 2, "two planks per batch");
+        assert_eq!(ings[0].0.label, "planks");
     }
 
     #[test]
     fn pickaxe_ingredients_fold_from_pattern() {
         let r = recipe_for(ItemKind::StonePickaxe).unwrap();
         // 3 cobblestone across the top + 2 sticks down the middle
-        assert_eq!(r.ingredients(), vec![(ItemKind::Cobblestone, 3), (ItemKind::Stick, 2)]);
+        assert_eq!(
+            r.ingredients(),
+            vec![
+                (Ingredient::one(ItemKind::Cobblestone), 3),
+                (Ingredient::one(ItemKind::Stick), 2)
+            ]
+        );
         assert_eq!(r.pattern.len(), 9);
     }
 
@@ -1589,7 +1651,7 @@ mod tests {
         ] {
             let r = recipe_for(out).unwrap();
             assert_eq!(r.station, Station::Furnace);
-            assert_eq!(r.ingredients(), vec![(inp, 1)]);
+            assert_eq!(r.ingredients(), vec![(Ingredient::one(inp), 1)]);
         }
     }
 
@@ -1601,7 +1663,7 @@ mod tests {
     /// Grid patterns must be exactly 2×2 or 3×3; smelts are a single input cell.
     #[test]
     fn recipe_patterns_are_well_formed() {
-        for r in RECIPES {
+        for r in fallback_recipes() {
             match r.station {
                 Station::Inventory2x2 => assert_eq!(r.pattern.len(), 4, "{:?}", r.output),
                 Station::Table3x3 => assert_eq!(r.pattern.len(), 9, "{:?}", r.output),
@@ -1614,11 +1676,14 @@ mod tests {
         }
     }
 
-    /// No two recipes share an output — `recipe_for`'s first match must be unique.
+    /// No two fallback recipes share an output — the fallback keeps the old
+    /// one-recipe-per-output shape (the loaded table may have several; the
+    /// craft planner selects by inventory).
     #[test]
-    fn recipe_outputs_are_unique() {
-        for (i, a) in RECIPES.iter().enumerate() {
-            for b in &RECIPES[i + 1..] {
+    fn fallback_recipe_outputs_are_unique() {
+        let all = fallback_recipes();
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
                 assert_ne!(a.output, b.output, "duplicate recipe for {:?}", a.output);
             }
         }
