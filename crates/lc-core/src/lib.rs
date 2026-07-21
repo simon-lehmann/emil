@@ -131,9 +131,16 @@ pub struct SamplingParams {
     pub stop: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
+    /// Per-request reasoning toggle for models with a switchable think block
+    /// (vLLM `chat_template_kwargs.enable_thinking`). `None` leaves the
+    /// serve-side default in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
 }
 impl Default for SamplingParams {
-    fn default() -> Self { Self { temperature: 0.2, max_tokens: 4096, stop: None, seed: None } }
+    fn default() -> Self {
+        Self { temperature: 0.2, max_tokens: 4096, stop: None, seed: None, thinking: None }
+    }
 }
 
 #[derive(Debug, Clone)]

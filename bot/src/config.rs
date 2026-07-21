@@ -55,6 +55,19 @@ pub struct Config {
     /// exits so live.sh's restart loop and LLM preflight gate on it coming
     /// back.
     pub transport_fail_threshold: u32,
+    /// Two-speed cognition (default on): act turns run with the model's think
+    /// block disabled and a small output cap so the body reacts in seconds;
+    /// full-reasoning plan turns only happen when it's safe and due. Turn off
+    /// to restore uniform full-reasoning turns (models without a switchable
+    /// think block should also turn this off).
+    pub two_speed: bool,
+    /// Output cap for no-think act turns. Tool calls with brief speech fit in
+    /// a few hundred tokens; 1024 leaves slack without re-opening the
+    /// minutes-long-turn failure mode.
+    pub act_max_tokens: u32,
+    /// A full-reasoning plan turn becomes due every this many turns (sooner if
+    /// the standing plan is empty). Only fires when the situation is safe.
+    pub plan_every: u64,
 }
 
 impl Config {
@@ -106,6 +119,9 @@ impl Config {
             transport_fail_threshold: env_or("EMIL_TRANSPORT_FAIL_THRESHOLD", "10")
                 .parse()
                 .unwrap_or(10),
+            two_speed: env_or("EMIL_TWO_SPEED", "1") != "0",
+            act_max_tokens: env_or("EMIL_ACT_MAX_TOKENS", "1024").parse().unwrap_or(1024),
+            plan_every: env_or("EMIL_PLAN_EVERY", "12").parse().unwrap_or(12),
         }
     }
 }

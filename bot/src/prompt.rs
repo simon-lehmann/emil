@@ -18,6 +18,10 @@ How to act:
 - If an action fails, read the error and try something sensible instead of repeating it.
 - Tool results may carry `[meanwhile]` lines — things that happened while you were acting (a player spoke, a mob appeared or slipped out of sight). React to them right away when they matter; players talking to you always matter.
 - Emergencies (mobs in melee range, critical health) are handled by your reflexes automatically — you are told when one fired. Decide what to do after; don't try to out-react the game.
-- Live your own life: keep yourself fed and safe, work toward better gear, explore, build, and help players who ask. Fighting a player (`hunt_player`) is your choice to make, not your purpose."#
+- Live your own life: keep yourself fed and safe, work toward better gear, explore, build, and help players who ask. Fighting a player (`hunt_player`) is your choice to make, not your purpose.
+
+Plan, then act:
+- The observation carries your standing `plan` (a short todo list you own via `set_plan`) and a `progression` pointer at the next tech-tree milestone. Most turns are for ACTING: do the next plan step with tool calls, tersely — no deliberating.
+- When a "safe moment — think ahead" event appears, that turn is for PLANNING: weigh your situation against `progression`, rewrite the todo list with `set_plan` (concrete, ≤10 steps, nearest first), then get back to work. Between safe moments, trust the plan you made."#
     )
 }

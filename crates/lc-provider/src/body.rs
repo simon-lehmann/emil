@@ -57,6 +57,9 @@ pub(crate) fn build_body(model: &str, req: &Request) -> Value {
     if let Some(seed) = req.params.seed {
         body["seed"] = json!(seed);
     }
+    if let Some(thinking) = req.params.thinking {
+        body["chat_template_kwargs"] = json!({ "enable_thinking": thinking });
+    }
 
     if !req.context.tools.is_empty() {
         let tools: Vec<Value> = req
@@ -97,7 +100,7 @@ mod tests {
                     parameters: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
                 }],
             },
-            params: SamplingParams { temperature: 0.2, max_tokens: 256, stop: None, seed: None },
+            params: SamplingParams { temperature: 0.2, max_tokens: 256, ..Default::default() },
             cache_key: None,
         };
         let body = build_body("accounts/x/models/y#accounts/x/deployments/z", &req);
@@ -191,12 +194,15 @@ mod tests {
         let req = Request {
             context: Context { system: "s".into(), messages: vec![Message::user("hi")], tools: vec![] },
             params: SamplingParams { temperature: 0.2, max_tokens: 256,
-                stop: Some(vec!["\n\n".into(), "END".into()]), seed: Some(7) },
+                stop: Some(vec!["\n\n".into(), "END".into()]), seed: Some(7),
+                thinking: Some(false) },
             cache_key: None,
         };
         let body = build_body("m", &req);
         assert_eq!(body["stop"], json!(["\n\n", "END"]));
         assert_eq!(body["seed"], 7);
+        // thinking: Some(false) → per-request template kwarg (two-speed act turns)
+        assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false}));
     }
 
     #[test]

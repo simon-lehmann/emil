@@ -119,6 +119,37 @@ enum Slot {
 /// weight); players stay social-first. Membership is unchanged from Phase 1 —
 /// only the order within each list moves — so the ranking can be validated in
 /// eval before it is allowed to trim what the model sees.
+/// Coarse tech-tree pointer from inventory alone: the earliest milestone not
+/// yet reached, phrased as "have X — next: Y". Deliberately dumb and
+/// deterministic (substring checks on the aggregated inventory) — it is a
+/// compass for the planner, not a quest system, and it must never block
+/// anything. Item names include enchant/durability suffixes, hence
+/// starts-with/contains matching on the base name.
+fn progression_hint(inventory: &[(String, i32)]) -> String {
+    let has = |name: &str| inventory.iter().any(|(item, n)| *n > 0 && item.starts_with(name));
+    let any = |suffix: &str| inventory.iter().any(|(item, n)| *n > 0 && item.contains(suffix));
+    // (milestone reached?, what to do next if not)
+    let ladder: [(bool, &str); 10] = [
+        (any("Planks") || has("CraftingTable"), "punch trees, craft planks + a crafting table"),
+        (any("Pickaxe"), "craft a wooden pickaxe (planks + sticks)"),
+        (has("StonePickaxe") || has("IronPickaxe") || has("DiamondPickaxe") || has("NetheritePickaxe"),
+            "mine stone, craft stone tools + a furnace"),
+        (has("IronIngot") || has("IronPickaxe"), "mine iron ore (stone pick), smelt it in the furnace"),
+        (has("IronPickaxe"), "craft an iron pickaxe (and armor/bucket while at it)"),
+        (has("Diamond") || has("DiamondPickaxe"), "dig deep (y≈-58) and mine diamonds with the iron pick"),
+        (has("DiamondPickaxe"), "craft a diamond pickaxe"),
+        (has("Obsidian"), "get obsidian (bucket water on lava, or mine it) for a nether portal"),
+        (has("BlazeRod") || has("BlazePowder"), "build + light the portal, find a fortress, hunt blazes for rods"),
+        (has("EnderPearl") || has("EnderEye"), "hunt endermen for pearls, craft eyes of ender"),
+    ];
+    for (reached, next) in ladder {
+        if !reached {
+            return format!("next: {next}");
+        }
+    }
+    "next: follow eyes of ender to the stronghold and take on the End".into()
+}
+
 pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Value {
     let snap = shared.snapshot.lock().clone();
 
@@ -176,6 +207,17 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         "recent_chat": &*shared.recent_chat.lock(),
         "events": events,
     });
+    // The standing plan (set_plan tool): the through-line that lets cheap
+    // no-think act turns execute the next step instead of re-deriving goals.
+    {
+        let plan = shared.plan();
+        if !plan.is_empty() {
+            obs["plan"] = json!(plan);
+        }
+        // Deterministic tech-tree pointer: keeps the plan aimed at game
+        // progression instead of orbiting the current biome forever.
+        obs["progression"] = json!(progression_hint(&snap.inventory));
+    }
     // Body state (Phase 6): what the queued-body plan is doing right now. The
     // model must never have to guess whether it's mid-plan — issuing new body
     // actions replaces what's shown here; just talking leaves it running.

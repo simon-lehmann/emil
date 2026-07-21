@@ -46,6 +46,17 @@ pub struct Brain {
     /// the window backstop hard-resets the conversation, so future recalls know
     /// a gap exists instead of confabulating continuity.
     pub diary: lc_rag::DiaryStore,
+    /// Two-speed cognition: act turns run no-think with a small output cap so
+    /// the body reacts in seconds; a full-reasoning plan turn fires only when
+    /// the situation is safe and one is due. Off = every turn uses plan_params
+    /// (the pre-two-speed behavior, and the right mode for models without a
+    /// switchable think block).
+    pub two_speed: bool,
+    /// A plan turn becomes due every this many turns (sooner when the standing
+    /// plan is empty); it still waits for a safe moment.
+    pub plan_every: u64,
+    pub act_params: lc_core::SamplingParams,
+    pub plan_params: lc_core::SamplingParams,
     /// The LLM's OpenAI-compatible base URL — reused for the `/models`
     /// liveness probe after sustained transport failures.
     pub llm_base_url: String,
@@ -119,6 +130,39 @@ impl Brain {
                 events.push(
                     "nothing has happened for a while (idle wake) — check on your goals".into(),
                 );
+            }
+            // Two-speed mode pick. Safety comes from the same snapshot the
+            // observation renders: any visible hostile, low vitals, or damage
+            // in this burst means act-now — reasoning is a luxury for safe
+            // moments. Plan turns come due on a cadence (immediately while the
+            // plan is empty) and get an explicit nudge event so the model knows
+            // this turn is FOR planning.
+            if self.two_speed {
+                let (safe, planning) = {
+                    let snap = self.shared.snapshot.lock();
+                    let hurt = raw.iter().any(|e| {
+                        matches!(e, GameEvent::Damaged { .. } | GameEvent::Died { .. })
+                    });
+                    let safe = snap.monsters.is_empty()
+                        && snap.health >= 14.0
+                        && snap.hunger >= 8
+                        && !hurt;
+                    let due = self.shared.plan().is_empty()
+                        || self.shared.current_turn_seq() % self.plan_every.max(1) == 0;
+                    (safe, safe && due)
+                };
+                if planning {
+                    self.agent.set_params(self.plan_params.clone());
+                    self.log.event("turn_mode", "plan");
+                    events.push(
+                        "safe moment — think ahead: review the plan against your progression, \
+                         update it with set_plan, then keep acting on it"
+                            .into(),
+                    );
+                } else {
+                    self.agent.set_params(self.act_params.clone());
+                    self.log.event("turn_mode", if safe { "act" } else { "act (unsafe)" });
+                }
             }
             let obs = observation(&self.shared, &events, &self.log).to_string();
             self.log.turn(&obs);

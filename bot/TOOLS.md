@@ -806,3 +806,28 @@ index to buy); `trade_index` given executes that trade.
   filtering (any villager, nearest); trading through anything other than the direct
   cost-item-in-inventory path (no "buy N times in one call" — call again per purchase, matching
   `craft`'s "call again to collect" convention).
+
+### `set_plan` + two-speed cognition — NEW (amendment 2026-07-21 #2, IMPLEMENTED)
+
+The minutes-long-statue fix: reasoning is a luxury for safe moments, not a per-block tax.
+
+- **`set_plan {plan}`** — replaces the standing plan (short numbered todo, capped at 1200 chars).
+  Persisted write-through to `{diary_dir}/{npc}.plan.txt` and reloaded at startup, so restarts
+  keep the day-plan. Rendered into every observation as `plan`; a deterministic `progression`
+  hint (coarse inventory-only tech-tree ladder, wood → stone → iron → diamond → obsidian →
+  blaze rods → pearls → stronghold) sits beside it as the planner's compass.
+- **Two-speed turns** (`EMIL_TWO_SPEED=1` default): per-turn sampling swap via vLLM's
+  per-request `chat_template_kwargs.enable_thinking` (SamplingParams.thinking, lc-provider
+  passthrough — probed live: no-think tool call = 37 completion tokens, ~1 s decode).
+  - **Act turns** (default): thinking OFF, `EMIL_ACT_MAX_TOKENS=1024` — execute the next plan
+    step in seconds.
+  - **Plan turns**: full reasoning at `LLM_MAX_TOKENS`, only when SAFE (no visible hostiles,
+    health ≥ 14, hunger ≥ 8, no damage/death in the drained burst) AND due (plan empty, or
+    every `EMIL_PLAN_EVERY=12` turns). The turn gets a "safe moment — think ahead" event; the
+    prompt tells the model that turn is for rewriting the todo via `set_plan`.
+  - Mode is logged per turn as a `turn_mode` episode event (`plan` / `act` / `act (unsafe)`),
+    and the config header stamps `two_speed`/`act_max_tokens`/`plan_every` for provenance.
+- Known limits: safety is snapshot-visible danger only (an unseen creeper still lands in an
+  act turn — reflexes remain the real emergency path); progression ladder is inventory-only
+  (a placed-down furnace doesn't count); models without a switchable think block must run
+  `EMIL_TWO_SPEED=0`.

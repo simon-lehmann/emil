@@ -787,7 +787,37 @@ pub fn all(cx: &SkillCx, writer: Arc<dyn MemoryWriter>) -> Vec<Box<dyn Tool>> {
         Box::new(UseItem(cx.clone())),
         Box::new(InteractEntity(cx.clone())),
         Box::new(Remember(writer)),
+        Box::new(SetPlan(cx.clone())),
     ]
+}
+
+struct SetPlan(SkillCx);
+
+#[async_trait]
+impl Tool for SetPlan {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "set_plan",
+            "Replace your standing plan: a short numbered todo list (≤10 lines) of concrete next \
+             steps toward your current goal. It appears in every observation — keep it current: \
+             rewrite when a step completes, priorities shift, or the plan runs dry.",
+            json!({"type":"object","properties":{
+                "plan":{"type":"string","description":"the full new plan, numbered lines"}
+            },"required":["plan"]}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        let plan = input["plan"].as_str().unwrap_or_default().trim();
+        if plan.is_empty() {
+            return ToolResult::err("give the new plan text");
+        }
+        // A plan longer than ~1200 chars stops being a todo list and starts
+        // being a context tax on every future turn.
+        let plan: String = plan.chars().take(1200).collect();
+        self.0.shared.set_plan(&plan);
+        ToolResult::ok("plan updated")
+    }
 }
 
 fn spec(name: &str, description: &str, parameters: Value) -> ToolSpec {

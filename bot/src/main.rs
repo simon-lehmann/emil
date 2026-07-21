@@ -210,6 +210,15 @@ fn parse_death(line: &str) -> Option<String> {
 fn start_brain(bot: Client, shared: Shared) {
     let cfg = Config::from_env();
     shared.set_move_config(cfg.goto_timeout_cap_s);
+    // Standing plan: reload across restarts (same live/sandbox split as the
+    // diary it lives beside) so a supervisor bounce doesn't wipe the day-plan.
+    {
+        let plan_path = PathBuf::from(&cfg.diary_dir).join(format!("{}.plan.txt", cfg.mc_username));
+        if let Ok(plan) = std::fs::read_to_string(&plan_path) {
+            *shared.current_plan.lock() = plan.trim().to_string();
+        }
+        *shared.plan_file.lock() = Some(plan_path);
+    }
     let system = prompt::system_prompt(&cfg.mc_username);
 
     let model = Box::new(FireworksModel::new(ProviderConfig {
@@ -244,6 +253,9 @@ fn start_brain(bot: Client, shared: Shared) {
                 "stream_dispatch": cfg.stream_dispatch,
                 "speculate": cfg.speculate,
                 "turn_round_cap": cfg.turn_round_cap,
+                "two_speed": cfg.two_speed,
+                "act_max_tokens": cfg.act_max_tokens,
+                "plan_every": cfg.plan_every,
                 "bot_built": bot_built,
             }),
         )
@@ -288,12 +300,21 @@ fn start_brain(bot: Client, shared: Shared) {
     );
     agent.set_max_rounds(Some(cfg.turn_round_cap));
     agent.set_stream_dispatch(cfg.stream_dispatch);
-    agent.set_params(SamplingParams {
+    // Full-reasoning params — the plan-turn (and single-speed) profile. The
+    // brain swaps act/plan profiles per turn when two-speed is on.
+    let plan_params = SamplingParams {
         temperature: 0.7,
         max_tokens: cfg.llm_max_tokens,
         stop: None,
         seed: None,
-    });
+        thinking: None,
+    };
+    let act_params = SamplingParams {
+        max_tokens: cfg.act_max_tokens,
+        thinking: Some(false),
+        ..plan_params.clone()
+    };
+    agent.set_params(plan_params.clone());
     agent.set_cache_key(Some(format!("emil-{}", cfg.mc_username)));
     agent.set_context_window(Some(cfg.llm_context_window));
 
@@ -309,6 +330,10 @@ fn start_brain(bot: Client, shared: Shared) {
         diary,
         llm_base_url: cfg.llm_base_url.clone(),
         transport_fail_threshold: cfg.transport_fail_threshold,
+        two_speed: cfg.two_speed,
+        plan_every: cfg.plan_every,
+        act_params,
+        plan_params,
     };
     let handle = tokio::spawn(brain.run(rx));
     tokio::spawn(async move {

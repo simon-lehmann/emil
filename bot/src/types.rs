@@ -48,6 +48,14 @@ pub struct Shared {
     /// (the observation's events list) and between tool rounds (mid-turn
     /// injection); each event is seen exactly once.
     pub event_buf: Arc<Mutex<Vec<GameEvent>>>,
+    /// The standing plan (short todo list) the model maintains via `set_plan`.
+    /// Rendered into every observation so cheap no-think act turns execute the
+    /// next step instead of re-deriving goals from scratch; rewritten during
+    /// full-reasoning plan turns. Write-through to `plan_file` so a restart
+    /// resumes the same day-plan instead of waking up amnesiac.
+    pub current_plan: Arc<Mutex<String>>,
+    /// Persistence path for `current_plan` (set at startup; None in tests).
+    pub plan_file: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// Set by reflexes to preempt the currently running skill.
     pub interrupt: Arc<AtomicBool>,
     /// Health at the previous tick, for damage detection.
@@ -879,6 +887,24 @@ impl Shared {
         if len > 12 {
             chat.drain(..len - 12);
         }
+    }
+
+    /// Replace the standing plan and write it through to disk (best-effort —
+    /// a failed write keeps the in-memory plan authoritative for this run).
+    pub fn set_plan(&self, plan: &str) {
+        *self.current_plan.lock() = plan.to_string();
+        if let Some(path) = self.plan_file.lock().as_ref() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Err(e) = std::fs::write(path, plan) {
+                tracing::warn!("plan write failed ({}): {e}", path.display());
+            }
+        }
+    }
+
+    pub fn plan(&self) -> String {
+        self.current_plan.lock().clone()
     }
 
     /// True when `msg` is a near-duplicate of something we ourselves said
