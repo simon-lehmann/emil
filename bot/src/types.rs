@@ -142,14 +142,17 @@ pub struct Snapshot {
     pub players: Vec<PlayerSnap>,
     pub monsters: Vec<MonsterSnap>,
     /// Notable blocks near the bot (ores, logs, water/lava, functional blocks),
-    /// nearest-first, cap 6. Carries the absolute `BlockPos` (not a pre-rendered
+    /// priority-ordered (ores/stations first) then nearest-first, cap
+    /// `NEARBY_CAP`. Carries the absolute `BlockPos` (not a pre-rendered
     /// string) so the salience ledger can key a block by position — a stationary
     /// ore must not look "new" every turn just because the bot moved and its
     /// rendered `DIR dist` shifted. Rendered to `"Kind DIR dist"` in `observe`.
     /// Recomputed on a throttle (see `Shared::nearby_scan_at`), not every tick.
     pub nearby_blocks: Vec<BlockSnap>,
-    /// Worn armor as `[head, chest, legs, feet]`, `"-"` for an empty slot.
-    /// Rebuilt every tick from the player menu's armor slots. Feeds `equip`.
+    /// Worn armor as `[head, chest, legs, feet]`, `"-"` for an empty slot,
+    /// with a durability/enchantment suffix when notable (see
+    /// `activity::item_nbt_suffix`). Rebuilt every tick from the player menu's
+    /// armor slots. Feeds `equip`.
     pub armor: Vec<String>,
     /// Finished furnace output the model can collect, e.g. `"IronIngot x5"`.
     /// Present only when a `craft` furnace interaction last read a non-empty
@@ -170,6 +173,25 @@ pub struct Snapshot {
     pub items: Vec<ItemSnap>,
     /// In-range dropped items dropped past the cap (identity-preserving tail).
     pub items_more: u32,
+    /// Villagers, wandering traders, and iron golems near the bot, nearest-first,
+    /// hard-capped (VILLAGER_CAP). Slow-cadence capture — visible targets for a
+    /// trading tool (built by a parallel track).
+    pub villagers: Vec<AnimalSnap>,
+    /// In-range villagers dropped past the cap (identity-preserving tail).
+    pub villagers_more: u32,
+    /// Boats and minecarts near the bot, nearest-first, hard-capped (VEHICLE_CAP).
+    /// Slow-cadence capture — visible targets for a riding tool.
+    pub vehicles: Vec<AnimalSnap>,
+    /// In-range vehicles dropped past the cap (identity-preserving tail).
+    pub vehicles_more: u32,
+    /// Dimension the bot is currently in (`"overworld"`, `"the_nether"`,
+    /// `"the_end"`), read from the `WorldName` entity component. `None` only
+    /// when the bot has no world yet (spawning/disconnected).
+    pub dimension: Option<String>,
+    /// Biome at the bot's feet (e.g. `"Plains"`, `"Desert"`), resolved from the
+    /// server's data-driven biome registry. `None` before the registry sync
+    /// resolves or with no position.
+    pub biome: Option<String>,
     /// Self-hazard / homeostatic tags (e.g. `"poison"`, `"on_fire"`, `"low_air"`,
     /// `"inventory_full"`). Empty = none. Read from the bot's own entity on the
     /// fast path (self-state, no entity scan).
@@ -261,6 +283,12 @@ pub struct EntityScan {
     pub animals_more: u32,
     pub items: Vec<ItemSnap>,
     pub items_more: u32,
+    /// Villagers, wandering traders, iron golems (see `Snapshot::villagers`).
+    pub villagers: Vec<AnimalSnap>,
+    pub villagers_more: u32,
+    /// Boats, minecarts (see `Snapshot::vehicles`).
+    pub vehicles: Vec<AnimalSnap>,
+    pub vehicles_more: u32,
     /// Per-player intent keyed by entity, attached to `PlayerSnap` each tick.
     pub player_intent: Vec<(Entity, PlayerIntent)>,
 }
