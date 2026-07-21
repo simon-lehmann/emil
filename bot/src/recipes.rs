@@ -43,6 +43,11 @@ pub struct LoadStats {
     pub planks: Vec<ItemKind>,
     /// `#minecraft:wooden_slabs` members (every species).
     pub slabs: Vec<ItemKind>,
+    /// `#minecraft:non_flammable_wood` members — the fireproof nether woods
+    /// (stems/hyphae/stripped forms, planks, slabs, …) that `fuel_matches`
+    /// must exclude from every fuel family. Sourced from the same dump that
+    /// widens `is_log`, so family and exclusion can't drift apart.
+    pub fireproof: Vec<ItemKind>,
 }
 
 impl LoadStats {
@@ -59,16 +64,26 @@ pub fn init(path: &str) -> Result<LoadStats, String> {
     if !install_recipes(recipes) {
         return Err("recipe table already installed".into());
     }
-    if stats.logs.is_empty() || stats.planks.is_empty() || stats.slabs.is_empty() {
+    if stats.logs.is_empty()
+        || stats.planks.is_empty()
+        || stats.slabs.is_empty()
+        || stats.fireproof.is_empty()
+    {
+        // install_wood_tags substitutes the hand-authored static for each
+        // empty family, so this warning is accurate: the fallback really does
+        // serve for the missing families (an empty list must never be
+        // installed — it would make the matching is_* predicate false for
+        // every item while this line claims the opposite).
         tracing::warn!(
-            "recipe dump has no logs/planks/wooden_slabs tag data — is_log/is_planks fall \
-             back to the hand-authored species table"
+            "recipe dump is missing logs/planks/wooden_slabs/non_flammable_wood tag data — \
+             the empty families fall back to the hand-authored species table"
         );
     }
     if !install_wood_tags(WoodTags {
         logs: stats.logs.clone(),
         planks: stats.planks.clone(),
         slabs: stats.slabs.clone(),
+        fireproof: stats.fireproof.clone(),
     }) {
         tracing::warn!("wood tag families already installed — ignoring this dump's copy");
     }
@@ -120,6 +135,7 @@ fn parse(raw: &str) -> Result<(Vec<Recipe>, LoadStats), String> {
     stats.logs = tags.get("logs").cloned().unwrap_or_default();
     stats.planks = tags.get("planks").cloned().unwrap_or_default();
     stats.slabs = tags.get("wooden_slabs").cloned().unwrap_or_default();
+    stats.fireproof = tags.get("non_flammable_wood").cloned().unwrap_or_default();
 
     let mut out = vec![];
     for (name, r) in recipes_in {
@@ -348,5 +364,37 @@ mod tests {
         let pick = recipes.iter().find(|r| r.output == I::WoodenPickaxe).unwrap();
         let head = pick.pattern[0].as_ref().unwrap();
         assert!(head.matches(I::BirchPlanks) && head.matches(I::CherryPlanks));
+    }
+
+    #[test]
+    fn dump_fireproof_tag_covers_every_nether_member_of_the_fuel_families() {
+        // M-9 regression pin (2026-07-21): the tag-driven `is_log` includes
+        // stripped/hyphae nether forms, so the fireproof exclusion must be at
+        // least as wide — otherwise `fuel_matches(OakLog, StrippedCrimsonStem)`
+        // returns true and the furnace loader stuffs a non-burnable item into
+        // the fuel slot.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../data/mc/recipes.json");
+        let raw = std::fs::read_to_string(path).expect("data/mc/recipes.json missing");
+        let (_, stats) = parse(&raw).unwrap();
+        assert!(!stats.fireproof.is_empty(), "non_flammable_wood tag missing from dump");
+        for k in stats.logs.iter().chain(&stats.planks).chain(&stats.slabs) {
+            let name = format!("{k:?}").to_lowercase();
+            if name.contains("crimson") || name.contains("warped") {
+                assert!(
+                    stats.fireproof.contains(k),
+                    "{k:?} is nether wood but not in the dump's non_flammable_wood tag"
+                );
+            }
+        }
+        // The static fallback must stay as wide as the dump for every member
+        // that can actually appear in a fuel family.
+        for k in &stats.fireproof {
+            if stats.logs.contains(k) || stats.planks.contains(k) || stats.slabs.contains(k) {
+                assert!(
+                    crate::skills::FIREPROOF_FALLBACK.contains(k),
+                    "{k:?} missing from skills::FIREPROOF_FALLBACK — keep it in sync"
+                );
+            }
+        }
     }
 }

@@ -21,6 +21,16 @@ pub struct ProviderConfig {
 
 pub struct FireworksModel { cfg: ProviderConfig, http: reqwest::Client }
 
+/// Per-read socket timeout. This is an IDLE timeout, not a total-request
+/// timeout: it fires only when no bytes arrive for this long, so an
+/// arbitrarily long streamed generation is fine as long as chunks keep
+/// coming. It is the hang guard the outage watchdog (emil's brain) depends
+/// on — a server that accepts TCP and never responds, or stalls mid-SSE
+/// (the vLLM GPU-wedge failure mode), would otherwise pend `send()` /
+/// `bytes_stream()` forever with no error to count. Generous enough to sit
+/// out a slow multi-10k-token prefill before the first byte.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 impl FireworksModel {
     pub fn new(cfg: ProviderConfig) -> Self {
         let mut headers = reqwest::header::HeaderMap::new();
@@ -32,6 +42,7 @@ impl FireworksModel {
         }
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(READ_TIMEOUT)
             .default_headers(headers)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());

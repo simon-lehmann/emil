@@ -418,7 +418,9 @@ def get_emil_system_prompt(episodes_dir: str) -> str:
     for path in sorted(bd._episode_glob(episodes_dir, "ep-*-Emil.jsonl")):
         try:
             records = bd._read_jsonl(path)
-        except OSError:
+        # bd._read_jsonl swallows truncated-gz errors itself now; this catch
+        # stays as a belt for direct IO failures (EOFError is NOT an OSError).
+        except (OSError, EOFError):
             continue
         for rec in records:
             if rec.get("kind") == "session" and rec.get("system_prompt"):

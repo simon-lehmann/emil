@@ -131,6 +131,11 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             "inventory": snap.inventory.iter().map(|(item, n)| format!("{item} x{n}")).collect::<Vec<_>>(),
             "dimension": snap.dimension,
             "biome": snap.biome,
+            // Day/night is load-bearing for a survival NPC (mob spawns,
+            // sleeping, hazard framing). Real server time from SetTime
+            // packets (H-6); absent until the first packet — never faked
+            // from wall clock.
+            "time": snap.day_time.map(time_of_day),
         },
         "players_nearby": snap.players.iter().map(|p| {
             // Build mutable so intent keys (facing/approach) are inserted only
@@ -384,12 +389,39 @@ fn approach(from: Vec3, to: Vec3, vel: Vec3) -> &'static str {
     }
 }
 
+/// Render the day-time tick (0..24000) as a model-facing phase string, e.g.
+/// `"night (tick 14200/24000 — hostile mobs spawn in the dark, beds work)"`.
+/// Vanilla boundaries: day 0–11999, dusk 12000–12999, night 13000–22999,
+/// dawn 23000–23999 (beds are usable ~12542–23459; "night" is the actionable
+/// approximation the model needs, not a bed-tick table).
+fn time_of_day(t: u64) -> String {
+    let t = t % 24000;
+    match t {
+        0..=11999 => format!("day (tick {t}/24000)"),
+        12000..=12999 => format!("dusk (tick {t}/24000 — night is coming; beds work soon)"),
+        13000..=22999 => {
+            format!("night (tick {t}/24000 — hostile mobs spawn in the dark, beds work)")
+        }
+        _ => format!("dawn (tick {t}/24000 — sunrise soon)"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3 { x, y, z }
+    }
+
+    #[test]
+    fn time_of_day_phases() {
+        assert!(time_of_day(6000).starts_with("day"));
+        assert!(time_of_day(12500).starts_with("dusk"));
+        assert!(time_of_day(18000).starts_with("night"));
+        assert!(time_of_day(23500).starts_with("dawn"));
+        // Total world ticks wrap into the day.
+        assert!(time_of_day(24000 + 100).starts_with("day"));
     }
 
     fn fp(band: u8) -> PerceptFingerprint {

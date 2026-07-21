@@ -23,7 +23,11 @@ use azalea::packet::game::SendGamePacketEvent;
 use azalea::pathfinder::goals::{RadiusGoal, ReachBlockPosGoal};
 use azalea::pathfinder::{ExecutingPath, PathfinderClientExt, PathfinderOpts};
 use azalea::player::GameProfileComponent;
-use azalea::protocol::packets::game::{s_player_action, ServerboundPlayerAction, ServerboundSelectTrade};
+use azalea::interact::BlockStatePredictionHandler;
+use azalea::protocol::packets::game::s_interact::InteractionHand;
+use azalea::protocol::packets::game::{
+    s_player_action, ServerboundPlayerAction, ServerboundSelectTrade, ServerboundUseItem,
+};
 use azalea::registry::builtin::{Attribute, BlockKind, EntityKind, ItemKind, MobEffect};
 use azalea::registry::tags::blocks;
 use azalea::registry::DataRegistry;
@@ -1046,27 +1050,13 @@ fn use_block_step(
                 .unwrap_or(false);
             if opened_menu {
                 close_container(bot);
-                // Enchanting/brewing/anvil/smithing screens aren't item-move
-                // containers — use_chest can't drive them (no enchant/brew/
-                // repair/upgrade tool exists yet). Say so instead of pointing
-                // at a tool that will just fail again.
+                // Station screens get an accurate, station-specific teach line
+                // (see `station_screen_message`) instead of the blanket
+                // use_chest redirect that sent the model in circles on screens
+                // shift-clicks can't drive.
                 let kind = block_at(bot, pos).as_block_kind();
-                if matches!(
-                    kind,
-                    BlockKind::EnchantingTable
-                        | BlockKind::BrewingStand
-                        | BlockKind::Anvil
-                        | BlockKind::ChippedAnvil
-                        | BlockKind::DamagedAnvil
-                        | BlockKind::SmithingTable
-                ) {
-                    return Some((
-                        format!(
-                            "{display} opened, but operating a {display} isn't supported yet — \
-                             no tool drives that screen"
-                        ),
-                        false,
-                    ));
+                if let Some(msg) = station_screen_message(kind, display) {
+                    return Some((msg, false));
                 }
                 return Some((
                     format!("{display} opened a container screen — use use_chest to move items"),
@@ -1078,6 +1068,45 @@ fn use_block_step(
                 false,
             ))
         }
+    }
+}
+
+/// Station-screen teach line for a block whose right-click opened a menu, or
+/// `None` for plain item-move containers (chest/barrel/shulker/hopper/…),
+/// which keep the generic use_chest redirect.
+///
+/// Two honest classes (H-8 follow-up, 2026-07-21):
+///  * CLICK-DRIVEN screens need a menu-button/recipe/pattern click no tool
+///    sends (enchant option, stonecutter recipe, loom pattern, beacon power)
+///    — redirecting those to use_chest taught a dead-end loop, so say so.
+///  * SLOT-DRIVEN stations do their work purely from slot contents (a brewing
+///    stand brews the moment bottles/ingredient/blaze powder are in place; an
+///    anvil/smithing table/grindstone/cartography table produce their result
+///    from the input slots); the server's own `quickMoveStack` routes
+///    shift-clicked stacks to the right slots, so use_chest genuinely CAN
+///    drive them — teach that path instead of the old false
+///    "no tool drives that screen" (a wrong game fact).
+fn station_screen_message(kind: BlockKind, display: &str) -> Option<String> {
+    match kind {
+        BlockKind::EnchantingTable
+        | BlockKind::Stonecutter
+        | BlockKind::Loom
+        | BlockKind::Beacon => Some(format!(
+            "{display} opened, but operating a {display} isn't supported yet — its screen \
+             needs a menu click (choosing an option/recipe/pattern) that no tool sends"
+        )),
+        BlockKind::BrewingStand
+        | BlockKind::Anvil
+        | BlockKind::ChippedAnvil
+        | BlockKind::DamagedAnvil
+        | BlockKind::SmithingTable
+        | BlockKind::Grindstone
+        | BlockKind::CartographyTable => Some(format!(
+            "{display} opened — it works purely from its slots: use use_chest on this block \
+             to put the inputs in (shift-clicks route them to the right slots) and, once the \
+             result appears, take it out"
+        )),
+        _ => None,
     }
 }
 
@@ -1153,17 +1182,33 @@ fn use_item_step(
         UseItemPhase::Use => {
             if !*acted {
                 match target {
-                    Some(t) => bot.block_interact(t),
-                    None => bot.start_use_item(),
+                    // useOn-type items (flint & steel, bone meal, shears, hoes,
+                    // block placement, …) act on the clicked block face — the
+                    // real `UseItemOn` path.
+                    Some(t) if !uses_bare_use(item) => bot.block_interact(t),
+                    // Everything else — bare use, or a use()-type item (bucket,
+                    // boat, bow, pearl, rod, …) aimed at a block/entity — needs
+                    // the real `ServerboundUseItem` packet: the server runs
+                    // `Item::use` with its own (fluid-aware, for buckets/boats)
+                    // raytrace along our look direction. See `send_use_item`
+                    // for why azalea's `start_use_item` can't be used here.
+                    _ => send_use_item(bot),
                 }
                 *acted = true;
                 *phase_start = Instant::now();
                 return None;
             }
-            if hold_ms > 0 && phase_start.elapsed() < Duration::from_millis(hold_ms) {
+            // Chargeable items (bow/crossbow/trident) fire only on the release
+            // packet, and vanilla discards a sub-0.1 charge — so an unset
+            // hold_ms is floored to a full draw instead of silently releasing
+            // nothing (the old code sent no release at all: the bow stayed
+            // drawn forever and "used Bow" was a false success).
+            let hold =
+                if is_chargeable(item) && hold_ms == 0 { DEFAULT_DRAW_MS } else { hold_ms };
+            if hold > 0 && phase_start.elapsed() < Duration::from_millis(hold) {
                 return None;
             }
-            if hold_ms > 0 {
+            if hold > 0 {
                 release_use_item(bot);
             }
             *phase = UseItemPhase::Settle;
@@ -1176,10 +1221,17 @@ fn use_item_step(
             }
             // Same auto-close/redirect as use_block: a bucket-on-a-shulker-box
             // or similar edge case that opens a screen must not wedge later
-            // activities.
+            // activities. Station screens get the same honest per-station
+            // teach line as use_block (using an item on an enchanting table
+            // opens its screen exactly like a plain right-click would).
             let opened_menu = bot.component::<Inventory>().map(|inv| inv.id != 0).unwrap_or(false);
             if opened_menu {
                 close_container(bot);
+                if let Some(kind) = target.map(|t| block_at(bot, t).as_block_kind()) {
+                    if let Some(msg) = station_screen_message(kind, &format!("{kind:?}")) {
+                        return Some((msg, false));
+                    }
+                }
                 return Some((
                     format!("using {display} opened a container screen — use use_chest to move items"),
                     false,
@@ -1192,6 +1244,76 @@ fn use_item_step(
             Some((format!("used {display}{where_}"), false))
         }
     }
+}
+
+/// Whether `kind` is a vanilla `Item::use` item — one the server only
+/// processes from a bare `ServerboundUseItem` (right-click into the air):
+/// buckets (fill/empty resolve by a server-side fluid-aware raytrace), boats/
+/// rafts (placed by the same raytrace), and the projectile/chargeable family.
+/// A `UseItemOn` at a block position reaches only `Item::useOn`, which these
+/// items don't implement — the server silently PASSes and nothing happens.
+fn uses_bare_use(kind: ItemKind) -> bool {
+    let name = crate::skills::fold_name(&format!("{kind:?}"));
+    name == "bucket"
+        || name.ends_with("_bucket")
+        || name.ends_with("_boat")
+        || name.ends_with("_raft")
+        || matches!(
+            kind,
+            ItemKind::Bow
+                | ItemKind::Crossbow
+                | ItemKind::Trident
+                | ItemKind::FishingRod
+                | ItemKind::EnderPearl
+                | ItemKind::Snowball
+                | ItemKind::Egg
+                | ItemKind::ExperienceBottle
+                | ItemKind::SplashPotion
+                | ItemKind::LingeringPotion
+        )
+}
+
+/// Items that charge while held and only act on `ReleaseUseItem`.
+fn is_chargeable(kind: ItemKind) -> bool {
+    matches!(kind, ItemKind::Bow | ItemKind::Crossbow | ItemKind::Trident)
+}
+
+/// Minimum draw for a chargeable item when the model didn't ask for one:
+/// a bow reaches full charge at ~1s; vanilla discards releases under 0.1
+/// charge entirely, so hold_ms:0 must not mean "release instantly".
+const DEFAULT_DRAW_MS: u64 = 1100;
+
+/// Send the bare "use held item" packet (`ServerboundUseItem`) directly.
+///
+/// azalea's `start_use_item` dispatches on the current crosshair pick: an
+/// entity in pick range (~3 blocks) becomes a right-click INTERACT (no item
+/// use at all), a block in range (~4.5) becomes `UseItemOn` (which
+/// use()-type items ignore), and only a miss sends the actual
+/// `ServerboundUseItem` — so a bow drawn at a nearby mob right-clicked it
+/// instead, and a bucket aimed at water did nothing. Vanilla's client sends
+/// this exact packet (current look rotation + next prediction sequence
+/// number) whenever the pick misses OR the picked interaction PASSes; we
+/// send it deliberately for use()-type items, same primitive as
+/// `release_use_item`.
+fn send_use_item(bot: &Client) {
+    let mut ecs = bot.ecs.write();
+    let look = ecs
+        .get::<LookDirection>(bot.entity)
+        .map(|l| (l.y_rot(), l.x_rot()))
+        .unwrap_or((0.0, 0.0));
+    let seq = ecs
+        .get_mut::<BlockStatePredictionHandler>(bot.entity)
+        .map(|mut h| h.start_predicting())
+        .unwrap_or(0);
+    ecs.trigger(SendGamePacketEvent::new(
+        bot.entity,
+        ServerboundUseItem {
+            hand: InteractionHand::MainHand,
+            seq,
+            y_rot: look.0,
+            x_rot: look.1,
+        },
+    ));
 }
 
 /// Send the "release right-click" packet (`ReleaseUseItem`) — vanilla's signal
@@ -1237,6 +1359,29 @@ fn find_nearest_entity_by_kind(
         }
     }
     best.map(|(e, _)| e)
+}
+
+/// Nearest boat/raft of any species within `radius` — the registry has no
+/// generic `Boat` EntityKind, so the family resolves via the `AbstractBoat`
+/// marker component (the same filter the snapshot's vehicle scan uses).
+/// Returns the entity plus its concrete kind (e.g. `OakBoat`) for display.
+fn find_nearest_boat(bot: &Client, origin: Vec3, radius: f64) -> Option<(Entity, EntityKind)> {
+    let mut ecs = bot.ecs.write();
+    let mut q = ecs.query_filtered::<(Entity, &Position, &EntityKindComponent), (
+        With<AbstractBoat>,
+        Without<LocalEntity>,
+    )>();
+    let mut best: Option<(Entity, EntityKind, f64)> = None;
+    for (e, pos, k) in q.iter(&ecs) {
+        let d = origin.distance_to(**pos);
+        if d > radius {
+            continue;
+        }
+        if best.map(|(_, _, bd)| d < bd).unwrap_or(true) {
+            best = Some((e, k.0, d));
+        }
+    }
+    best.map(|(e, k, _)| (e, k))
 }
 
 /// The trade offer at `index`, if `offers` is populated and the index is in
@@ -1318,19 +1463,35 @@ fn interact_entity_step(
                 (p.entity, p.name.clone())
             } else {
                 let folded = fold_name(query);
-                let Ok(kind) = EntityKind::from_str(&folded) else {
-                    return Some((
-                        format!("don't recognize '{query}' as a player or entity kind"),
-                        true,
-                    ));
+                let found = match EntityKind::from_str(&folded) {
+                    Ok(kind) => find_nearest_entity_by_kind(bot, origin, kind, radius)
+                        .map(|e| (e, format!("{kind:?}")))
+                        .ok_or_else(|| {
+                            format!(
+                                "no {kind:?} in sight within {radius:.0} blocks — move or look around"
+                            )
+                        }),
+                    // The registry has no generic `Boat` kind (only per-species
+                    // OakBoat/BambooRaft/…), but the tool docs and the goto
+                    // water-blocked advice both say `interact_entity{name:"Boat"}`
+                    // — resolve the family via the same AbstractBoat component
+                    // scan the snapshot's vehicle list uses, and report the
+                    // concrete species that was found.
+                    Err(_) if matches!(folded.as_str(), "boat" | "raft" | "chest_boat" | "chest_raft") => {
+                        find_nearest_boat(bot, origin, radius)
+                            .map(|(e, k)| (e, format!("{k:?}")))
+                            .ok_or_else(|| {
+                                format!(
+                                    "no boat in sight within {radius:.0} blocks — move or look around"
+                                )
+                            })
+                    }
+                    Err(_) => Err(format!("don't recognize '{query}' as a player or entity kind")),
                 };
-                let Some(e) = find_nearest_entity_by_kind(bot, origin, kind, radius) else {
-                    return Some((
-                        format!("no {kind:?} in sight within {radius:.0} blocks — move or look around"),
-                        true,
-                    ));
-                };
-                (e, format!("{kind:?}"))
+                match found {
+                    Ok(v) => v,
+                    Err(msg) => return Some((msg, true)),
+                }
             };
             let tpos = {
                 let ecs = bot.ecs.write();
@@ -3176,6 +3337,7 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         vehicles_more: escan.vehicles_more,
         dimension,
         biome,
+        day_time: *shared.day_time.lock(),
         hazards,
     }
 }

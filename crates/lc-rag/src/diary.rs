@@ -11,9 +11,19 @@
 //! see [`DiaryStore::open_with_cap`] / `EMIL_DIARY_LIVE_WINDOW`): once the
 //! diary grows past the cap, the oldest entries are moved out to a
 //! `<path>.archive.jsonl` sidecar and dropped from the on-disk main file and
-//! the in-memory index. That keeps both the per-query BM25 scan (run up to
-//! 6x/turn via lc-agent) and the main file bounded no matter how long a
-//! session runs. Nothing is deleted — it's just no longer indexed or recalled.
+//! the in-memory index (in slack batches — see [`compact_slack`] — so a full
+//! diary doesn't rewrite the whole file on every single append). That keeps
+//! both the per-query BM25 scan (run up to 6x/turn via lc-agent) and the main
+//! file bounded no matter how long a session runs.
+//!
+//! Nothing is deleted, and that is enforced, not just intended: compaction
+//! only drops entries from the live window AFTER the archive append verifiably
+//! succeeded (a failed archive write postpones compaction instead of losing
+//! the rows), and archived memories remain reachable — [`DiaryStore::recall`]
+//! falls back to a lazily-built index over the archive whenever the live
+//! window has no match for a query, so an old base location or promise is
+//! still findable months later (snippets from there are labeled
+//! `diary-archive:`).
 //!
 //! [`DiaryStore`] implements both [`lc_core::Memory`] (recall) and
 //! [`lc_core::MemoryWriter`] (the permission-gated `remember` tool), so it can
@@ -78,10 +88,21 @@ struct State {
     index: Bm25,
 }
 
+/// Lazily-built BM25 index over the archive sidecar, cached between recalls
+/// and invalidated by file length (the archive is append-only, so length is a
+/// sufficient fingerprint). Built only when a live-window recall comes up
+/// empty — the common case never touches it.
+struct ArchiveIndex {
+    entries: Vec<DiaryEntry>,
+    index: Bm25,
+    file_len: u64,
+}
+
 struct Inner {
     path: PathBuf,
     archive_path: PathBuf,
     state: Mutex<State>,
+    archive_cache: Mutex<Option<ArchiveIndex>>,
     top_k: usize,
     recall_budget: usize,
     cap: usize,
@@ -159,34 +180,100 @@ fn rebuild_index(entries: &[DiaryEntry]) -> Bm25 {
     index
 }
 
+/// Compaction hysteresis: when the live window overflows `cap`, trim down to
+/// `cap - compact_slack(cap)` instead of exactly `cap`, so the next
+/// `slack`-many appends compact nothing. Without it, a full diary — the
+/// steady state of a forever run — rewrote the entire main file and rebuilt
+/// the whole BM25 index on EVERY append (each `remember` call, each
+/// context-reset note), all under the state mutex recall also takes. `cap/10`
+/// keeps the window within 10% of the configured cap and degrades to exact
+/// trimming (slack 0) for tiny caps, so bounded-window semantics are
+/// unchanged where they're tightest.
+fn compact_slack(cap: usize) -> usize {
+    cap / 10
+}
+
+/// Does the file at `path` already end with exactly `block`? Reads only the
+/// last `block.len()` bytes. Used to make re-compaction after a crash
+/// idempotent (see `compact_if_needed`).
+fn file_ends_with(path: &Path, block: &[u8]) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    if block.is_empty() {
+        return true;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let Ok(meta) = f.metadata() else { return false };
+    if (meta.len() as usize) < block.len() {
+        return false;
+    }
+    if f.seek(SeekFrom::End(-(block.len() as i64))).is_err() {
+        return false;
+    }
+    let mut tail = vec![0u8; block.len()];
+    if f.read_exact(&mut tail).is_err() {
+        return false;
+    }
+    tail == block
+}
+
 /// If `entries` (oldest first) holds more than `cap`, move the oldest excess
-/// out to the archive sidecar (append-only, durable) and rewrite the main
-/// file to hold only the retained live window (write-to-temp + rename, so a
-/// crash mid-rewrite never leaves a half-written main file). Returns `true`
-/// if it trimmed anything, in which case the caller must rebuild its BM25
-/// index — [`Bm25`] has no removal, so a trim always needs a fresh index over
-/// what's left. A no-op (and `false`) when already within the cap.
+/// (down to `cap - compact_slack(cap)`, see above) out to the archive sidecar
+/// (append-only, durable) and rewrite the main file to hold only the retained
+/// live window (write-to-temp + rename, so a crash mid-rewrite never leaves a
+/// half-written main file). Returns `true` if it trimmed anything, in which
+/// case the caller must rebuild its BM25 index — [`Bm25`] has no removal, so
+/// a trim always needs a fresh index over what's left. A no-op (and `false`)
+/// when already within the cap.
+///
+/// Durability ordering ("nothing is deleted"): the overflow is dropped from
+/// the live window ONLY after the archive append succeeded and was flushed to
+/// the device. If the archive open/write/sync fails (disk full, permissions —
+/// exactly the long-horizon conditions compaction exists to survive), the
+/// rows stay in memory and in the main file and compaction is retried on a
+/// later append, rather than the rows silently ceasing to exist anywhere.
+///
+/// Crash idempotence: a crash after the archive append but before the main
+/// rewrite would re-archive the same rows on reopen forever (the archive is
+/// append-only and never deduplicated after the fact) — so if the archive
+/// already ends with exactly this block, the append is skipped and only the
+/// main rewrite is redone.
 fn compact_if_needed(path: &Path, archive_path: &Path, cap: usize, entries: &mut Vec<DiaryEntry>) -> bool {
     if entries.len() <= cap {
         return false;
     }
-    let overflow = entries.len() - cap;
-    let archived: Vec<DiaryEntry> = entries.drain(0..overflow).collect();
+    let keep = cap - compact_slack(cap);
+    let overflow = entries.len() - keep;
 
-    let mut archive_line = String::new();
-    for e in &archived {
+    let mut archive_block = String::new();
+    for e in &entries[..overflow] {
         if let Ok(line) = serde_json::to_string(e) {
-            archive_line.push_str(&line);
-            archive_line.push('\n');
+            archive_block.push_str(&line);
+            archive_block.push('\n');
         }
     }
     if let Some(parent) = archive_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(archive_path) {
-        let _ = f.write_all(archive_line.as_bytes());
+    if !file_ends_with(archive_path, archive_block.as_bytes()) {
+        let appended = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(archive_path)
+            .and_then(|mut f| {
+                f.write_all(archive_block.as_bytes())?;
+                f.sync_data()
+            });
+        if let Err(e) = appended {
+            eprintln!(
+                "[diary: archive append to {} failed ({e}) — postponing compaction so no \
+                 memory is lost]",
+                archive_path.display()
+            );
+            return false;
+        }
     }
 
+    entries.drain(0..overflow);
     let tmp = tmp_path_for(path);
     if write_jsonl(&tmp, entries).is_ok() {
         let _ = std::fs::rename(&tmp, path);
@@ -235,6 +322,7 @@ impl DiaryStore {
             path,
             archive_path,
             state: Mutex::new(State { entries, index }),
+            archive_cache: Mutex::new(None),
             top_k,
             recall_budget,
             cap,
@@ -296,6 +384,72 @@ impl DiaryStore {
     pub fn archive_path(&self) -> PathBuf {
         self.0.archive_path.clone()
     }
+
+    /// Recall over the archive sidecar — the fallback when the live window has
+    /// no match, so memories evicted by the FIFO window (a base location or
+    /// promise from months back) stay reachable instead of silently vanishing
+    /// from recall. The archive index is built lazily on first miss and cached
+    /// by file length (append-only, so length is a sufficient fingerprint);
+    /// the common all-hits-live path never pays for it. Same zero-match floor
+    /// as the live path — an unrelated query still recalls nothing.
+    fn archive_recall(&self, qt: &[String], budget: TokenBudget) -> Vec<Snippet> {
+        let file_len = match std::fs::metadata(&self.0.archive_path) {
+            Ok(m) if m.len() > 0 => m.len(),
+            _ => return vec![],
+        };
+        let mut cache = self.0.archive_cache.lock().unwrap();
+        let stale = cache.as_ref().map(|c| c.file_len != file_len).unwrap_or(true);
+        if stale {
+            let mut entries = Vec::new();
+            if let Ok(content) = std::fs::read_to_string(&self.0.archive_path) {
+                for line in content.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    // Malformed lines (e.g. a torn write at a crash boundary)
+                    // are skipped, never fatal — same policy as the main file.
+                    if let Ok(entry) = serde_json::from_str::<DiaryEntry>(line) {
+                        entries.push(entry);
+                    }
+                }
+            }
+            let index = rebuild_index(&entries);
+            *cache = Some(ArchiveIndex { entries, index, file_len });
+        }
+        let Some(arch) = cache.as_ref() else { return vec![] };
+
+        let scores = arch.index.scores(qt);
+        let now = now_millis();
+        let mut ranked: Vec<(f32, usize)> = scores
+            .into_iter()
+            .enumerate()
+            .filter(|(_, s)| *s > 0.0)
+            .map(|(i, s)| (s + RECENCY_WEIGHT * recency(arch.entries[i].ts, now), i))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal).then(b.1.cmp(&a.1))
+        });
+
+        let cap = budget.0.min(self.0.recall_budget);
+        let mut used = 0usize;
+        let mut out = Vec::new();
+        for (_score, i) in ranked.into_iter().take(self.0.top_k) {
+            let e = &arch.entries[i];
+            let est = e.text.chars().count() / 4;
+            if used + est > cap && !out.is_empty() {
+                break;
+            }
+            used += est;
+            out.push(Snippet {
+                // Distinct label so the model (and the rag_recall log line)
+                // can tell an old archived memory from a live-window one.
+                source: format!("diary-archive:{}", e.ts),
+                text: e.text.clone(),
+            });
+        }
+        out
+    }
 }
 
 impl Memory for DiaryStore {
@@ -305,10 +459,6 @@ impl Memory for DiaryStore {
             return vec![];
         }
         let st = self.0.state.lock().unwrap();
-        let n = st.entries.len();
-        if n == 0 {
-            return vec![];
-        }
         let scores = st.index.scores(&qt);
         let now = now_millis();
 
@@ -322,6 +472,12 @@ impl Memory for DiaryStore {
             .filter(|(_, s)| *s > 0.0)
             .map(|(i, s)| (s + RECENCY_WEIGHT * recency(st.entries[i].ts, now), i))
             .collect();
+        // Nothing in the live window matches — fall back to the archived
+        // (FIFO-evicted) memories before giving up (see `archive_recall`).
+        if ranked.is_empty() {
+            drop(st);
+            return self.archive_recall(&qt, budget);
+        }
         // Higher combined score first; ties broken toward the more recent entry.
         ranked.sort_by(|a, b| {
             b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal).then(b.1.cmp(&a.1))
@@ -565,7 +721,13 @@ mod tests {
             diary.append(&format!("routine day {i} chopping wood near spawn"), vec![]).unwrap();
         }
         diary.append("found a stronghold portal under the swamp", vec![]).unwrap();
-        assert_eq!(diary.len(), 10, "window stays capped after many overflows");
+        // Compaction hysteresis: the window may sit up to `compact_slack(cap)`
+        // below the cap right after a trim, but never above it.
+        assert!(
+            diary.len() <= 10 && diary.len() >= 10 - compact_slack(10),
+            "window stays capped (within slack) after many overflows, got {}",
+            diary.len()
+        );
 
         let snips = diary.recall("stronghold portal swamp", TokenBudget(2000));
         assert_eq!(snips.len(), 1);
@@ -574,5 +736,107 @@ mod tests {
         let generic = diary.recall("chopping wood spawn", TokenBudget(2000));
         assert!(!generic.is_empty(), "the retained window still answers a generic query");
         assert!(generic.len() <= 5, "top_k is still respected");
+    }
+
+    #[test]
+    fn slack_amortizes_compaction_instead_of_trimming_every_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diary.jsonl");
+        // cap 100 → slack 10: one overflow trims to 90, and the next 10
+        // appends must not rewrite the main file again.
+        let diary = DiaryStore::open_with_cap(&path, 5, 2000, 100);
+        for i in 0..101 {
+            diary.append(&format!("memory number {i} of the village"), vec![]).unwrap();
+        }
+        assert_eq!(diary.len(), 90, "overflow trims to cap - slack");
+        let archived = std::fs::read_to_string(diary.archive_path()).unwrap();
+        assert_eq!(archived.lines().count(), 11, "the whole overflow batch archived at once");
+        for i in 0..9 {
+            diary.append(&format!("later memory {i}"), vec![]).unwrap();
+        }
+        assert_eq!(diary.len(), 99, "slack absorbs appends without re-compacting");
+        assert_eq!(
+            std::fs::read_to_string(diary.archive_path()).unwrap().lines().count(),
+            11,
+            "no further archival until the cap is crossed again"
+        );
+    }
+
+    #[test]
+    fn evicted_memories_stay_recallable_via_the_archive_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diary.jsonl");
+        let diary = DiaryStore::open_with_cap(&path, 5, 2000, 3);
+        diary.append("buried the ruby amulet under the ancient obelisk", vec![]).unwrap();
+        diary.append("entry two about a creeper", vec![]).unwrap();
+        diary.append("entry three about a creeper", vec![]).unwrap();
+        diary.append("entry four about a creeper", vec![]).unwrap();
+        // The amulet memory is out of the live window now…
+        assert!(diary
+            .recall("creeper", TokenBudget(2000))
+            .iter()
+            .all(|s| !s.text.contains("ruby amulet")));
+        // …but a query only IT answers falls through to the archive.
+        let snips = diary.recall("where is the ruby amulet obelisk", TokenBudget(2000));
+        assert_eq!(snips.len(), 1, "archive fallback finds the evicted memory");
+        assert!(snips[0].text.contains("ruby amulet"));
+        assert!(
+            snips[0].source.starts_with("diary-archive:"),
+            "archived recalls are labeled as such, got {}",
+            snips[0].source
+        );
+        // The zero-match floor still holds across both stores.
+        assert!(diary.recall("photosynthesis quarterly earnings", TokenBudget(2000)).is_empty());
+    }
+
+    #[test]
+    fn archive_failure_postpones_compaction_instead_of_losing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diary.jsonl");
+        let diary = DiaryStore::open_with_cap(&path, 5, 2000, 3);
+        // Make the archive path unwritable by parking a DIRECTORY on it.
+        std::fs::create_dir_all(diary.archive_path()).unwrap();
+        for i in 1..=4 {
+            diary.append(&format!("precious memory {i} of the village"), vec![]).unwrap();
+        }
+        // Overflowed, but the archive append failed — nothing may be dropped.
+        assert_eq!(diary.len(), 4, "live window keeps the overflow when archival fails");
+        let main = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(main.lines().count(), 4, "main file keeps every entry");
+        let snips = diary.recall("precious memory village", TokenBudget(2000));
+        assert!(
+            snips.iter().any(|s| s.text.contains("memory 1")),
+            "the oldest entry is still recallable"
+        );
+    }
+
+    #[test]
+    fn recompaction_after_a_crash_does_not_duplicate_archive_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diary.jsonl");
+        // Simulate a crash BETWEEN the archive append and the main rewrite:
+        // the main file still holds all four rows, while the archive already
+        // ends with the row compaction is about to evict again.
+        let rows: Vec<String> = (1..=4)
+            .map(|i| {
+                serde_json::to_string(&DiaryEntry {
+                    ts: i,
+                    text: format!("entry {i} about a creeper"),
+                    tags: vec![],
+                })
+                .unwrap()
+            })
+            .collect();
+        std::fs::write(&path, format!("{}\n", rows.join("\n"))).unwrap();
+        std::fs::write(archive_path_for(&path), format!("{}\n", rows[0])).unwrap();
+
+        let diary = DiaryStore::open_with_cap(&path, 5, 2000, 3);
+        assert_eq!(diary.len(), 3, "reopen re-compacts the still-full main file");
+        let archived = std::fs::read_to_string(diary.archive_path()).unwrap();
+        assert_eq!(
+            archived.lines().count(),
+            1,
+            "the already-archived row is not appended a second time"
+        );
     }
 }

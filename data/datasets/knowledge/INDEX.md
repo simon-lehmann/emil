@@ -38,8 +38,10 @@ Generated: 2026-07-21
   theoretically could. Re-run `scripts/extract_mc_data.py` then
   `data/ingest/fetch_minecraft_data.py` after any server upgrade;
   `scripts/check_data_version.py` asserts `data/mc/VERSION` still matches
-  `server/compose.yml`'s `VERSION` and that both dumps exist (not yet wired into
-  `run/live.sh` as a startup check — left for whoever owns that integration next).
+  `server/compose.yml`'s `VERSION`, that both dumps exist, and that these two generated
+  sheets were rebuilt for that same version (each embeds it in its version note). Wired
+  into `run/live.sh`'s startup preflight since 2026-07-21 — a failure prints a loud
+  warning there but does not block the run.
 
 ## Sheets
 

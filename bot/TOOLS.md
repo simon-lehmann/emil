@@ -572,11 +572,18 @@ writing is a stub upstream — both deferred until azalea grows support.)
 - **`use_block`** `{x,y,z}` — right-click a block in sight: doors, gates, levers, buttons,
   beds. Walks into reach (movement budget). Success: `used {Kind} at (x,y,z)`. A click that
   opens a container screen is auto-closed and redirects: `"{Kind} opened a container screen
-  — use use_chest to move items"` — except enchanting table / brewing stand / anvil /
-  smithing table screens, which aren't item-move containers: those return the honest
-  `"{Kind} opened, but operating a {Kind} isn't supported yet — no tool drives that screen"`
-  (2026-07-21, data-tables track). Errors teach: `"you can't see (x,y,z) from here — move
-  until you can"`, `"nothing to use at (x,y,z) — it's air"`, `"couldn't get within reach"`.
+  — use use_chest to move items"` — except station screens, which get an accurate
+  per-station line (2026-07-21, data-tables track + integration hardening):
+  **click-driven** screens (enchanting table, stonecutter, loom, beacon) need a menu click
+  no tool sends and return the honest `"operating a {Kind} isn't supported yet — its screen
+  needs a menu click … that no tool sends"`, while **slot-driven** stations (brewing stand,
+  anvil, smithing table, grindstone, cartography table) do their work purely from slot
+  contents — vanilla's own `quickMoveStack` routes shift-clicked stacks to the right slots,
+  so those teach `"use use_chest on this block to put the inputs in … and take the result
+  out"` (the old blanket "no tool drives that screen" for a brewing stand was a wrong game
+  fact that foreclosed a workable path). Errors teach: `"you can't see (x,y,z) from here —
+  move until you can"`, `"nothing to use at (x,y,z) — it's air"`, `"couldn't get within
+  reach"`.
 - **`use_chest`** `{x,y,z, put?:[{item,count?}], take?:[{item,count?}]}` — open a chest or
   barrel in sight, shift-click whole stacks in/out (paced per tick), report the diff and
   contents: `took 12 Coal, stored 32 Cobblestone. Chest now holds: 26 Coal, ...` (contents
@@ -680,17 +687,29 @@ plain block right-click — buckets, flint & steel, bone meal, shears, fishing r
 pearls, bows — nor any way to right-click an *entity* (mount a boat, trade with a villager,
 feed/tame an animal). Surveyed azalea rev c35b57eb for what's actually wired:
 
-- **Use-item/interact packets — supported, and already partly used.** `Client::block_interact`
-  (existing), `Client::start_use_item` (existing), and **`Client::entity_interact`** (new to
-  this batch) all funnel through `StartUseItemEvent`/`EntityInteractEvent` into
-  `ServerboundUseItem`/`ServerboundUseItemOn`/`ServerboundInteract` — clean, no gaps.
+- **Use-item/interact packets — supported, with one big caveat azalea's dispatcher hides.**
+  `Client::block_interact` (existing) and **`Client::entity_interact`** (new to this batch)
+  cover `UseItemOn`/`Interact` cleanly. But `Client::start_use_item` dispatches on the current
+  crosshair pick: an entity in pick range becomes a right-click INTERACT, a block in range
+  becomes `UseItemOn`, and only a miss sends the actual `ServerboundUseItem` — while vanilla
+  runs `Item::use` items (buckets, boats, bows, pearls, rods…) ONLY from `ServerboundUseItem`,
+  with a server-side fluid-aware raytrace along the look direction (`Item::useOn` for them is a
+  silent PASS). So `use_item` sends `ServerboundUseItem` itself (`send_use_item` in
+  activity.rs — look rotation + next prediction sequence number, the same
+  `SendGamePacketEvent` primitive as the release below) for bare use and for use()-type items
+  aimed at a block; only useOn-type items (flint & steel, bone meal, shears, …) go through
+  `block_interact`. Without this, a bucket "filled" at water and a boat "placed" on it were
+  silent server-side no-ops reported as success (integration hardening, 2026-07-21).
 - **Bow/crossbow release — supported at the packet level, not through a `Client` method.**
   Vanilla's "let go of right-click" is `ServerboundPlayerAction{action: ReleaseUseItem}`; azalea
   has the packet type but no wrapper, so `use_item`'s `hold_ms` path sends it directly via
   `bot.ecs.write().trigger(SendGamePacketEvent::new(...))` (the same primitive azalea's own
   `block_interact`/`entity_interact` use internally). This **reverses** the 2026-07-19 note that
   bows need a release packet azalea doesn't send — it exists, it was just unused.
-  Un-drawn/`hold_ms:0` still fires (a weak instant shot); no draw-strength feedback in the obs.
+  Chargeable items (bow/crossbow/trident) ALWAYS get a release, and an unset/0 `hold_ms` is
+  floored to a full ~1.1s draw for them — vanilla discards a sub-0.1-charge release entirely,
+  so "hold_ms:0 fires a weak instant shot" (the earlier claim here) was wrong: it fired
+  nothing and left the bow drawn. No draw-strength feedback in the obs.
 - **Villager trading — supported, but azalea's own packet handler is a no-op stub.**
   `ClientboundMerchantOffers` is fully defined (offers, costs, uses, restock) and IS delivered to
   the client, but `azalea_client`'s `merchant_offers()` handler does nothing with it — no
@@ -733,26 +752,37 @@ feed/tame an animal). Surveyed azalea rev c35b57eb for what's actually wired:
   tool to name.
 
 **`use_item`** `{item, x?,y?,z?, entity?, hold_ms?}` — use a held item (must already be in the
-hotbar — hold-first, same model as `place_block`). Block-target mode (`x,y,z` given): bucket
-fill/empty, flint & steel (including lighting a nether portal frame — the target is any air
-cell inside the obsidian frame), bone meal, shears, or anything else the server resolves from a
-plain use-on-block. Bare mode (no coords): fishing rod cast/reel (toggle), ender pearl throw,
-bow/crossbow draw — `entity` aims at a named player/mob first, `hold_ms` (0..1200, default 0)
-charges the shot before `ReleaseUseItem` fires it. `x/y/z` and `entity` are mutually exclusive.
+hotbar — hold-first, same model as `place_block`). Block-target mode (`x,y,z` given): the bot
+aims at that cell and fires the right packet for the item — useOn-type items (flint & steel,
+bone meal, shears) click the block itself, while use()-type items (bucket fill/empty, boat
+placement) send the bare use packet after aiming, because the server resolves those by its own
+raytrace along the look direction (see the survey note above). For lighting a nether portal:
+target an interior air cell **in the bottom two rows** — the fire appears one block ABOVE the
+cell you target (azalea's forced-block face is Up), so targeting the top interior row would put
+it inside the obsidian cap and nothing lights. Bare mode (no coords): fishing rod cast/reel
+(toggle), ender pearl throw, bow/crossbow draw — `entity` aims at a named player/mob first,
+`hold_ms` (0..1200) charges the shot before `ReleaseUseItem` fires it; for bow/crossbow/trident
+an unset/0 `hold_ms` is floored to a full ~1.1s draw (an uncharged release fires nothing),
+everything else defaults to 0. `x/y/z` and `entity` are mutually exclusive; a PARTIAL x/y/z set
+is an error, never a silent bare use (a truncated call must not empty a bucket wherever the bot
+happens to be looking).
 - **Success**: `used FlintAndSteel at (100,64,-32)` (block mode) · `used Bow` (bare mode,
   reports what was used, not what happened downrange — no hit-confirmation exists to report).
-  A click that opens a container screen auto-closes and redirects, same convention as
-  `use_block`.
+  A click that opens a container screen auto-closes and redirects, same convention (and same
+  per-station honesty) as `use_block`.
 - **Errors**: `"don't have {Item} in your hotbar — equip it first"` ·
   `"too far to use {Item} there ({d}m, reach ~4.5m) — goto closer first"` ·
   `"the entity to aim at is gone"` · `"can't see any '{name}' to aim at"` (bare-use aim
   resolution, at the tool layer) · `"give either a block target (x/y/z) or an entity to aim
-  at, not both"`.
+  at, not both"` · `"a block target needs all three of x/y/z — got a partial set …"`.
 - **Budget**: action (never walks; errors instead — same convention as `craft`/`equip`).
 
 **`interact_entity`** `{name?, radius?, trade_index?, dismount?}` — right-click a named
 (exact player username) or nearest-of-kind (e.g. `Villager`, `Boat`, `Cow`, `Minecart`) entity
-within `radius` (default 8, cap 32) and interaction reach (~4 blocks). `dismount:true` ignores
+within `radius` (default 8, cap 32) and interaction reach (~4 blocks). `Boat`/`Raft` are
+family names — the registry only has per-species kinds (OakBoat, BambooRaft, …), so the tool
+resolves the family via the `AbstractBoat` component scan and reports the concrete species it
+boarded (a doc'd example must never be a guaranteed error). `dismount:true` ignores
 `name`/targeting and crouch-taps to leave whatever vehicle we're riding. Villager without
 `trade_index` lists offers (`[i] costA (+ costB) -> result (uses left)`, call again with an
 index to buy); `trade_index` given executes that trade.

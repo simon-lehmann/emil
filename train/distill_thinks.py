@@ -90,16 +90,31 @@ def main():
 
     n_new = n_skip = 0
     with open(args.out, "a") as out_f:
+        plain = glob.glob(os.path.join(args.episodes_dir, "ep-*.jsonl"))
+        # Skip a .gz whose uncompressed twin survives (interrupted rotation —
+        # the .gz may be truncated; the original is complete and processing
+        # both would double-count the episode id).
+        plain_set = set(plain)
         episode_paths = sorted(
-            glob.glob(os.path.join(args.episodes_dir, "ep-*.jsonl"))
-            + glob.glob(os.path.join(args.episodes_dir, "ep-*.jsonl.gz"))
+            plain
+            + [g for g in glob.glob(os.path.join(args.episodes_dir, "ep-*.jsonl.gz"))
+               if g[:-len(".gz")] not in plain_set]
         )
         for path in episode_paths:
             base = os.path.basename(path)
             ep_id = base[:-len(".jsonl.gz")] if base.endswith(".jsonl.gz") else os.path.splitext(base)[0]
             turn_idx = -1
             got_reasoning = False
-            for line in _open_episode(path):
+            lines = []
+            try:
+                with _open_episode(path) as fh:
+                    for line in fh:
+                        lines.append(line)
+            except (EOFError, gzip.BadGzipFile, OSError) as exc:
+                # Truncated .gz raises mid-iteration — keep the readable prefix.
+                print(f"WARN: {path}: unreadable/truncated ({exc}) — using the "
+                      f"readable prefix only", file=sys.stderr)
+            for line in lines:
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError:

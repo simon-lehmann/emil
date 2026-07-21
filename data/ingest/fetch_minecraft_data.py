@@ -478,15 +478,19 @@ def _loot_condition(conditions) -> tuple[float | None, bool]:
 
 
 def _flatten_loot_entries(entries) -> list[dict]:
+    """All weight-carrying leaves: 'minecraft:item' AND 'minecraft:empty'. Empty entries
+    roll nothing but their weight (default 1) is part of the pool's denominator — dropping
+    them inflated every gated chance (ancient_city Ward printed 80% vs the real 5%) and made
+    single-item-plus-empty pools render as guaranteed (bastion NetheriteUpgrade template,
+    real 1/10). The rare 'minecraft:loot_table'/'tag'/'dynamic' entry types stay out of
+    scope for this summary."""
     out = []
     for e in entries or []:
         ty = e.get("type", "")
-        if ty == "minecraft:item":
+        if ty in ("minecraft:item", "minecraft:empty"):
             out.append(e)
         elif ty in ("minecraft:alternatives", "minecraft:group", "minecraft:sequence"):
             out.extend(_flatten_loot_entries(e.get("entries", [])))
-        # 'minecraft:empty' (nothing rolled) and the rare 'minecraft:loot_table'/'tag'/
-        # 'dynamic' entry types are out of scope for this summary.
     return out
 
 
@@ -502,12 +506,16 @@ def _summarize_loot_table(table: dict) -> str:
     parts = []
     for pool in pools:
         leaves = _flatten_loot_entries(pool.get("entries", []))
-        if not leaves:
+        # Weight denominator spans EVERY leaf (items + empties); only item
+        # leaves render. `len(leaves) > 1` (not item count) decides whether a
+        # sole item is truly guaranteed — an empty sibling gates it.
+        item_leaves = [e for e in leaves if e.get("type") == "minecraft:item"]
+        if not item_leaves:
             continue
         pool_prob, pool_situational = _loot_condition(pool.get("conditions"))
         total_w = sum(e.get("weight", 1) for e in leaves) or 1
         items: list[tuple[str, float | None]] = []
-        for e in leaves:
+        for e in item_leaves:
             name = _to_pascal(_bare_id(e["name"]))
             rng = _fmt_loot_range(*_loot_set_count(e))
             entry_prob, entry_situational = _loot_condition(e.get("conditions"))

@@ -84,6 +84,14 @@ impl Brain {
         // failures (connection refused/reset, 5xx, timeout) across turns.
         // Ordinary model-output errors (bad JSON, malformed tool args, 4xx)
         // never touch this counter, so a chatty-but-alive server can't trip it.
+        //
+        // A HUNG server (accepts TCP then goes silent, or stalls mid-stream —
+        // the realistic vLLM/GPU-wedge mode on this box) never returns Err on
+        // its own, so `agent.turn` alone could await forever and this counter
+        // would never move. lc-provider's per-read socket timeout
+        // (READ_TIMEOUT there) converts such hangs into transport errors that
+        // land in the Err arm below and feed this same counter — the hang
+        // path and the error path share one exit-42 watchdog.
         let mut consecutive_transport_failures: u32 = 0;
         loop {
             let mut idle = false;
@@ -197,13 +205,22 @@ fn is_transport_failure(e: &AgentError) -> bool {
 /// `reqwest::Error::to_string()`. 5xx and the transport markers below are
 /// outages; 4xx (bad request, auth, unknown model) is a config/content
 /// problem, not a dead server, so it's deliberately excluded.
+///
+/// BODY-PHASE failures count too: a server that dies MID-generation (vLLM
+/// OOM-killed while streaming — the documented failure mode on this box)
+/// surfaces from lc-provider's chunk loop as reqwest's decode error, whose
+/// `Display` in reqwest 0.12 is exactly "error decoding response body" with
+/// NO source chain — none of the connect-phase markers ever appear in it.
+/// Before 2026-07-21 that string fell into the else-branch and RESET the
+/// outage counter, so a flapping server that alternated connect-refused with
+/// mid-stream deaths never tripped the exit-42 watchdog.
 fn is_transport_message(msg: &str) -> bool {
     let status = msg.split_whitespace().next().and_then(|s| s.parse::<u16>().ok());
     if matches!(status, Some(500..=599)) {
         return true;
     }
     let lower = msg.to_lowercase();
-    const TRANSPORT_MARKERS: [&str; 8] = [
+    const TRANSPORT_MARKERS: [&str; 12] = [
         "error sending request",
         "error trying to connect",
         "connection refused",
@@ -212,6 +229,11 @@ fn is_transport_message(msg: &str) -> bool {
         "timed out",
         "dns error",
         "tcp connect error",
+        // Mid-stream / body-phase failures (see doc comment above).
+        "error decoding response body",
+        "request or response body error",
+        "connection closed before message completed",
+        "incomplete message",
     ];
     TRANSPORT_MARKERS.iter().any(|m| lower.contains(m))
 }
@@ -618,6 +640,25 @@ mod tests {
         )));
         assert!(is_transport_failure(&AgentError::Provider(
             "error sending request for url (...): operation timed out".into()
+        )));
+    }
+
+    #[test]
+    fn midstream_body_failures_count_as_transport() {
+        // reqwest 0.12's decode Display carries NO source chain — this exact
+        // string is everything the brain sees when the server dies (or the
+        // provider's read timeout fires) mid-generation. It must count, or a
+        // flapping vLLM resets the outage counter every other turn and the
+        // exit-42 watchdog never fires.
+        assert!(is_transport_failure(&AgentError::Provider(
+            "error decoding response body".into()
+        )));
+        assert!(is_transport_failure(&AgentError::Provider(
+            "error decoding response body for url (http://127.0.0.1:8000/v1/chat/completions)"
+                .into()
+        )));
+        assert!(is_transport_failure(&AgentError::Provider(
+            "request or response body error: connection closed before message completed".into()
         )));
     }
 

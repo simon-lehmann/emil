@@ -133,6 +133,11 @@ pub struct Shared {
     /// interaction can't leak in; one bot has at most one interaction in
     /// flight, so last-writer-wins is sufficient correlation.
     pub trade_offers: Arc<Mutex<Option<Vec<TradeOfferSnap>>>>,
+    /// Latest day-time tick (0..24000 within a day) from `ClientboundSetTime`,
+    /// written by the `main.rs` packet hook — azalea's own `set_time` handler
+    /// is a no-op stub at this rev, so this is the only way to know night from
+    /// day (H-6, 2026-07-21). `None` until the first time packet lands.
+    pub day_time: Arc<Mutex<Option<u64>>>,
 }
 
 /// One villager trade offer, flattened from `ClientboundMerchantOffers` into
@@ -211,6 +216,9 @@ pub struct Snapshot {
     /// server's data-driven biome registry. `None` before the registry sync
     /// resolves or with no position.
     pub biome: Option<String>,
+    /// Day-time tick within the 24000-tick Minecraft day (see
+    /// `Shared::day_time`); `None` until the first `SetTime` packet.
+    pub day_time: Option<u64>,
     /// Self-hazard / homeostatic tags (e.g. `"poison"`, `"on_fire"`, `"low_air"`,
     /// `"inventory_full"`). Empty = none. Read from the bot's own entity on the
     /// fast path (self-state, no entity scan).

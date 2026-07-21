@@ -389,14 +389,39 @@ const WOODEN_SLABS_FALLBACK: &[ItemKind] = &[
     I::BambooSlab,
 ];
 
+/// Fireproof nether-wood items (`#minecraft:non_flammable_wood`, restricted to
+/// the kinds that can appear in a fuel family): none of these burn in a
+/// furnace. Static fallback list, used only when the dump's own
+/// `non_flammable_wood` tag wasn't installed. Must cover EVERY nether member
+/// of the log/planks/slab families above — including stripped and hyphae
+/// forms, which the server's `#minecraft:logs` tag carries (the 2026-07-21
+/// tag-driven `is_log` widened the family; this exclusion list must stay as
+/// wide).
+pub(crate) const FIREPROOF_FALLBACK: &[ItemKind] = &[
+    I::CrimsonStem,
+    I::StrippedCrimsonStem,
+    I::CrimsonHyphae,
+    I::StrippedCrimsonHyphae,
+    I::WarpedStem,
+    I::StrippedWarpedStem,
+    I::WarpedHyphae,
+    I::StrippedWarpedHyphae,
+    I::CrimsonPlanks,
+    I::WarpedPlanks,
+    I::CrimsonSlab,
+    I::WarpedSlab,
+];
+
 /// Tag-derived wood families, installed once at startup from the server's own
-/// `#minecraft:logs`/`#minecraft:planks`/`#minecraft:wooden_slabs` dump
-/// (`recipes::init`). `is_planks`/`is_log`/`is_wooden_slab` fall back to the
+/// `#minecraft:logs`/`#minecraft:planks`/`#minecraft:wooden_slabs`/
+/// `#minecraft:non_flammable_wood` dump (`recipes::init`).
+/// `is_planks`/`is_log`/`is_wooden_slab`/`is_fireproof_wood` fall back to the
 /// hand-authored statics above when nothing was installed (dump missing).
 pub(crate) struct WoodTags {
     pub logs: Vec<ItemKind>,
     pub planks: Vec<ItemKind>,
     pub slabs: Vec<ItemKind>,
+    pub fireproof: Vec<ItemKind>,
 }
 
 static WOOD_TAGS: OnceLock<WoodTags> = OnceLock::new();
@@ -404,16 +429,43 @@ static WOOD_TAGS: OnceLock<WoodTags> = OnceLock::new();
 /// Install the tag-derived wood families. First call wins, mirroring
 /// `install_recipes`; returns false if something already installed (should
 /// not happen — `recipes::init` calls this once, before the brain starts).
-pub(crate) fn install_wood_tags(tags: WoodTags) -> bool {
+///
+/// Per-family fallback: any EMPTY family in the dump (truncated extraction,
+/// datapack-stripped tag) is replaced with the hand-authored static before
+/// installing. Installing an empty list wholesale would make the matching
+/// `is_*` predicate false for every item — silently killing wood-family fuel
+/// matching — while the startup log claims the fallback serves (it couldn't:
+/// `wood_tags()` is `get_or_init`, so a successful `set` forecloses the
+/// fallback closure forever).
+pub(crate) fn install_wood_tags(mut tags: WoodTags) -> bool {
+    let fb = fallback_wood_tags();
+    if tags.logs.is_empty() {
+        tags.logs = fb.logs;
+    }
+    if tags.planks.is_empty() {
+        tags.planks = fb.planks;
+    }
+    if tags.slabs.is_empty() {
+        tags.slabs = fb.slabs;
+    }
+    if tags.fireproof.is_empty() {
+        tags.fireproof = fb.fireproof;
+    }
     WOOD_TAGS.set(tags).is_ok()
 }
 
-fn wood_tags() -> &'static WoodTags {
-    WOOD_TAGS.get_or_init(|| WoodTags {
+/// The hand-authored emergency families (dump missing or a family empty).
+fn fallback_wood_tags() -> WoodTags {
+    WoodTags {
         logs: LOG_TO_PLANKS.iter().map(|&(l, _, _)| l).collect(),
         planks: LOG_TO_PLANKS.iter().map(|&(_, p, _)| p).collect(),
         slabs: WOODEN_SLABS_FALLBACK.to_vec(),
-    })
+        fireproof: FIREPROOF_FALLBACK.to_vec(),
+    }
+}
+
+fn wood_tags() -> &'static WoodTags {
+    WOOD_TAGS.get_or_init(fallback_wood_tags)
 }
 
 /// Any plank species (the `#minecraft:planks` family).
@@ -453,17 +505,13 @@ fn is_wooden_tool(k: ItemKind) -> bool {
 
 /// Whether inventory item `have` satisfies fuel-priority entry `want`: each
 /// priority entry stands for its whole family — minus the nether woods (logs,
-/// planks, *and* slabs), which are fireproof and don't burn in a furnace.
+/// planks, *and* slabs, in every stripped/hyphae form), which are fireproof
+/// and don't burn in a furnace. The exclusion comes from the server's own
+/// `#minecraft:non_flammable_wood` tag when the dump is installed (the same
+/// source that widens `is_log` to stripped/hyphae forms), or the static
+/// `FIREPROOF_FALLBACK` otherwise — the two sources can't drift apart.
 pub(crate) fn fuel_matches(want: ItemKind, have: ItemKind) -> bool {
-    let fireproof = matches!(
-        have,
-        I::CrimsonStem
-            | I::WarpedStem
-            | I::CrimsonPlanks
-            | I::WarpedPlanks
-            | I::CrimsonSlab
-            | I::WarpedSlab
-    );
+    let fireproof = wood_tags().fireproof.contains(&have);
     want == have
         || (!fireproof
             && ((is_planks(want) && is_planks(have))
@@ -485,6 +533,9 @@ pub(crate) const FUEL_PRIORITY: &[ItemKind] = &[
     ItemKind::Charcoal,
     ItemKind::DriedKelpBlock,
     ItemKind::BlazeRod,
+    // 80 smelts — the best common fuel, but bulkier than loose coal, so it
+    // ranks below the granular singletons and above burning wood stock.
+    ItemKind::CoalBlock,
     ItemKind::OakPlanks,
     ItemKind::OakLog,
     ItemKind::OakSlab,
@@ -1406,7 +1457,7 @@ impl Tool for UseChest {
     fn spec(&self) -> ToolSpec {
         spec(
             "use_chest",
-            "Open a chest (or barrel) you can see and move whole stacks: put stores items in, take pulls items out; either may be empty (just looking reports the contents). Reports what moved and what the chest holds.",
+            "Open a chest (or barrel, or a slot-driven station like a brewing stand/anvil/smithing table/grindstone) you can see and move whole stacks: put stores items in (they route to the right slots), take pulls items out; either may be empty (just looking reports the contents). Reports what moved and what the container holds.",
             json!({"type":"object","properties":{
                 "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
                 "put":{"type":"array","items":{"type":"object","properties":{
@@ -1507,7 +1558,7 @@ impl Tool for UseItem {
                 "item":{"type":"string"},
                 "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
                 "entity":{"type":"string","description":"bare use only: aim at this player/mob first (e.g. bow, ender pearl)"},
-                "hold_ms":{"type":"integer","minimum":0,"maximum":1200,"description":"bare use only: charge time before releasing (bow draw power), default 0"}
+                "hold_ms":{"type":"integer","minimum":0,"maximum":1200,"description":"bare use only: charge time before releasing (bow draw power). Bow/crossbow/trident default to a full ~1.1s draw (an uncharged release fires nothing); everything else defaults to 0"}
             },"required":["item"]}),
         )
     }
@@ -1528,19 +1579,35 @@ impl Tool for UseItem {
             }
         };
         let display = format!("{kind:?}");
-        let has_xyz = input.get("x").is_some() && input.get("y").is_some() && input.get("z").is_some();
+        // Coordinates change the ACTION here (targeted use vs bare use), so a
+        // partial set must error, never silently degrade: `{x,y} `(z dropped
+        // by a truncated call) would otherwise empty a bucket wherever the
+        // bot happens to be looking and report success. Sibling tools whose
+        // coords are mandatory (use_block/use_chest) already hard-error; this
+        // is the same convention for the optional-coords shape.
+        let coords_given = ["x", "y", "z"].iter().filter(|k| input.get(**k).is_some()).count();
         let aim_name = input["entity"].as_str().filter(|s| !s.is_empty());
-        if has_xyz && aim_name.is_some() {
+        if coords_given == 3 && aim_name.is_some() {
             return ToolResult::err("give either a block target (x/y/z) or an entity to aim at, not both");
         }
-        let target = if has_xyz {
-            Some(BlockPos::new(
-                input["x"].as_i64().unwrap_or(0) as i32,
-                input["y"].as_i64().unwrap_or(0) as i32,
-                input["z"].as_i64().unwrap_or(0) as i32,
-            ))
-        } else {
-            None
+        let target = match coords_given {
+            0 => None,
+            3 => {
+                let (Some(x), Some(y), Some(z)) =
+                    (input["x"].as_i64(), input["y"].as_i64(), input["z"].as_i64())
+                else {
+                    return ToolResult::err(
+                        "x/y/z must be whole block coordinates (integers)",
+                    );
+                };
+                Some(BlockPos::new(x as i32, y as i32, z as i32))
+            }
+            _ => {
+                return ToolResult::err(
+                    "a block target needs all three of x/y/z — got a partial set; give all \
+                     three, or omit them entirely for bare use",
+                );
+            }
         };
         let aim = match aim_name {
             Some(name) => {
@@ -1598,7 +1665,7 @@ impl Tool for InteractEntity {
              (lists offers; pass trade_index to buy one), or feed/tame an animal (equip the food \
              first, see equip). Set dismount:true (name not needed) to hop off whatever you're riding.",
             json!({"type":"object","properties":{
-                "name":{"type":"string","description":"exact player username, or an entity kind like Villager, Boat, Cow, Minecart"},
+                "name":{"type":"string","description":"exact player username, or an entity kind like Villager, Boat, Cow, Minecart (Boat matches the nearest boat/raft of any wood species)"},
                 "radius":{"type":"integer","minimum":1,"maximum":32,"description":"default 8"},
                 "trade_index":{"type":"integer","minimum":0,"description":"buy this villager trade offer (0-based, from a prior call's list)"},
                 "dismount":{"type":"boolean"}

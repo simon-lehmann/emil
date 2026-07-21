@@ -52,14 +52,43 @@ rotate_glob() {
   echo "[rotate_logs] ${*} -> ${#matches[@]} file(s) matching $pattern older than ${age_min}m in $dir"
 }
 
+safe_gzip() {
+  # Like `gzip -f <files...>`, with two hardenings the plain form lacks:
+  #   1. OPEN-FILE GUARD: skip any file a live process still holds open. gzip
+  #      unlinks the original on success, so an orphaned-but-alive bot (its
+  #      supervisor SIGKILLed; a wedge kept the file's mtime cold) would keep
+  #      appending to the deleted inode — silent episode loss. `fuser` exits 0
+  #      when any process has the file open; if fuser isn't installed we fall
+  #      through (old behavior) rather than blocking rotation.
+  #   2. ATOMIC COMPRESSION: compress to a .tmp and rename before removing the
+  #      original, so a SIGKILL/power loss mid-gzip can never leave a
+  #      truncated .gz next to (or instead of) the original — the half-file
+  #      crash mode that crashed dataset builds until the readers grew guards.
+  local f
+  for f in "$@"; do
+    # NB: psmisc fuser has no `--` end-of-options separator; our filenames
+    # (ep-*.jsonl, bot-*.log under repo dirs) can't start with a dash.
+    if command -v fuser >/dev/null 2>&1 && fuser -s "$f" 2>/dev/null; then
+      echo "[rotate_logs] skipping $f — a process still holds it open"
+      continue
+    fi
+    if gzip -c -- "$f" > "$f.gz.tmp" 2>/dev/null && mv -f -- "$f.gz.tmp" "$f.gz"; then
+      rm -f -- "$f"
+    else
+      rm -f -- "$f.gz.tmp"
+      echo "[rotate_logs] gzip failed for $f — original kept"
+    fi
+  done
+}
+
 if [[ -d "$LOG_DIR" ]]; then
-  rotate_glob "$LOG_DIR" '*.log' "$LOG_MAX_AGE_MIN" gzip -f
+  rotate_glob "$LOG_DIR" '*.log' "$LOG_MAX_AGE_MIN" safe_gzip
   rotate_glob "$LOG_DIR" '*.log.gz' "$GZ_MAX_AGE_MIN" rm -f
 fi
 
 if [[ -d "$EPISODE_DIR" ]]; then
   # NEVER rm here — gzip only. Episodes are permanent training data.
-  rotate_glob "$EPISODE_DIR" 'ep-*.jsonl' "$EPISODE_COLD_MIN" gzip -f
+  rotate_glob "$EPISODE_DIR" 'ep-*.jsonl' "$EPISODE_COLD_MIN" safe_gzip
 fi
 
 exit 0

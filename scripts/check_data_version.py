@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Guard against the P0-3 knowledge-gap regressing silently: assert data/mc/VERSION
-matches the server version pinned in server/compose.yml, and that the two jar-derived
-dumps (recipes.json, loot_tables.json) exist. Exits non-zero with a clear message on any
-mismatch or missing file; exits 0 (and prints the confirmed version) otherwise.
+matches the server version pinned in server/compose.yml, that the two jar-derived
+dumps (recipes.json, loot_tables.json) exist, AND that the RAG-served sheets generated
+from those dumps (data/datasets/knowledge/gen/recipes-reference.md, loot-reference.md)
+were regenerated for the same version — re-extracting the dumps but forgetting
+data/ingest/fetch_minecraft_data.py would leave stale sheets confidently claiming
+"exact ground truth" for the wrong version, undetectable by the dump-level check alone.
+Exits non-zero with a clear message on any mismatch or missing file; exits 0 (and
+prints the confirmed version) otherwise.
 
-Run after any server upgrade, right after re-running scripts/extract_mc_data.py:
+Run after any server upgrade, right after re-running scripts/extract_mc_data.py and
+data/ingest/fetch_minecraft_data.py:
 
     python3 scripts/check_data_version.py
 
@@ -19,6 +25,10 @@ import sys
 REPO = pathlib.Path(__file__).resolve().parent.parent
 COMPOSE = REPO / "server" / "compose.yml"
 MC_DIR = REPO / "data" / "mc"
+GEN_DIR = REPO / "data" / "datasets" / "knowledge" / "gen"
+# Sheets generated from the jar dumps by data/ingest/fetch_minecraft_data.py; each embeds
+# its source version in the version note this exact phrase comes from (_jar_version_note).
+JAR_SHEETS = ("recipes-reference.md", "loot-reference.md")
 
 
 def compose_version(text: str) -> str | None:
@@ -42,6 +52,24 @@ def main() -> int:
         path = MC_DIR / name
         if not path.exists():
             problems.append(f"{path} missing (run scripts/extract_mc_data.py)")
+
+    # The generated RAG sheets must have been rebuilt from the CURRENT dump: each
+    # embeds "Minecraft <version> server's own jar data" in its version note.
+    if data_ver:
+        marker = f"generated directly from the Minecraft {data_ver} server's own jar data"
+        for name in JAR_SHEETS:
+            sheet = GEN_DIR / name
+            if not sheet.exists():
+                problems.append(
+                    f"{sheet} missing (run data/ingest/fetch_minecraft_data.py)"
+                )
+            elif marker not in sheet.read_text(encoding="utf-8"):
+                problems.append(
+                    f"{sheet} was not regenerated from the {data_ver} dump (its version "
+                    f"note names a different version) — the sheet claims exact ground "
+                    f"truth while serving stale data; re-run "
+                    f"data/ingest/fetch_minecraft_data.py after extract_mc_data.py"
+                )
 
     if not COMPOSE.exists():
         problems.append(f"{COMPOSE} missing — cannot verify server version")

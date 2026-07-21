@@ -248,7 +248,9 @@ def get_system_prompt(episodes_dir: str) -> str:
                     rec = json.loads(line)
                     if rec.get("kind") == "session" and rec.get("system_prompt"):
                         return rec["system_prompt"]
-        except (OSError, json.JSONDecodeError):
+        # EOFError: truncated .gz from an interrupted rotation (BadGzipFile is
+        # already an OSError subclass) — skip the damaged file, keep looking.
+        except (OSError, EOFError, json.JSONDecodeError):
             continue
     print("WARN: no episode `session` record with system_prompt found; "
           "using FALLBACK_SYSTEM_PROMPT", file=sys.stderr)
@@ -1363,9 +1365,18 @@ def _open_episode(path: str):
 
 
 def _episode_glob(episodes_dir: str, pattern: str = "ep-*.jsonl") -> list[str]:
-    """Episode files matching `pattern`, plus their rotated `.gz` counterparts."""
-    return glob.glob(os.path.join(episodes_dir, pattern)) + \
-        glob.glob(os.path.join(episodes_dir, pattern + ".gz"))
+    """Episode files matching `pattern`, plus their rotated `.gz` counterparts.
+
+    A `.gz` whose uncompressed twin still exists is SKIPPED: rotate_logs.sh's
+    gzip removes the original only on success, so a surviving twin means the
+    compression was interrupted (SIGKILL/power loss) and the `.gz` may be
+    truncated — the uncompressed original is the complete copy, and keeping
+    both would double-process one episode id anyway."""
+    plain = glob.glob(os.path.join(episodes_dir, pattern))
+    plain_set = set(plain)
+    gz = [g for g in glob.glob(os.path.join(episodes_dir, pattern + ".gz"))
+          if g[:-len(".gz")] not in plain_set]
+    return plain + gz
 
 
 def _episode_id(path: str) -> str:
@@ -1376,15 +1387,22 @@ def _episode_id(path: str) -> str:
 
 def _read_jsonl(path: str) -> list[dict]:
     out = []
-    with _open_episode(path) as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError as exc:
-                print(f"WARN: {path}: bad json line skipped ({exc})", file=sys.stderr)
+    try:
+        with _open_episode(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError as exc:
+                    print(f"WARN: {path}: bad json line skipped ({exc})", file=sys.stderr)
+    except (EOFError, gzip.BadGzipFile, OSError) as exc:
+        # A truncated .gz (interrupted rotation) raises EOFError/BadGzipFile
+        # MID-iteration, not JSONDecodeError — one damaged file must degrade
+        # to a warning + partial read, never crash the whole dataset build.
+        print(f"WARN: {path}: unreadable/truncated ({exc}) — keeping the "
+              f"{len(out)} record(s) read before the error", file=sys.stderr)
     return out
 
 

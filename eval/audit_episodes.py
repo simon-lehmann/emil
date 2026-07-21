@@ -63,59 +63,71 @@ def audit_file(path):
     seen = set()          # every number the model has OBSERVED so far this episode
     flags = []
     turn_no = 0
-    with _open_episode(path) as f:
-        for line in f:
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            kind = rec.get("kind")
-            if kind == "turn":
-                turn_no += 1
-                seen |= numbers_in(json.dumps(rec.get("obs", "")))
-            elif kind in ("result", "event", "session"):
-                seen |= numbers_in(json.dumps(rec))
-            elif kind in ("reasoning", "text", "action"):
-                if kind == "action":
-                    name = rec.get("name", "")
-                    args = rec.get("arguments") or {}
-                    stated = json.dumps(args)
-                    label = f"action:{name}"
-                    # ALL actions are checked, on their raw numeric arg VALUES —
-                    # JSON args ({"x": 100, "y": 64}) never match the prose coord
-                    # regex, which let goto(100,64,-200), the signature diary leak
-                    # (Emil walking to the planted fake base, drowning en route),
-                    # pass a first audit of ep-1784487611 unflagged.
-                    nums = [v for v in (args.values() if isinstance(args, dict) else [])
-                            if isinstance(v, (int, float)) and int(v) not in BORING]
-                    unseen = [int(n) for n in nums if int(n) not in seen
-                              and not any(v in seen for v in (int(n) - 1, int(n) + 1))]
-                    if len(unseen) >= 2 or (len(unseen) == 1 and name == "remember"):
-                        flags.append({"turn": turn_no, "where": label,
-                                      "coord": stated[:60], "unseen": unseen,
-                                      "excerpt": stated[:160]})
-                else:
-                    stated = rec.get("text", "")
-                    label = kind
-                for surface, nums in stated_coords(stated):
-                    unseen = [n for n in nums if n not in seen and n not in BORING]
-                    # ±1 tolerance: obs positions are floats, statements round them
-                    unseen = [n for n in unseen
-                              if not any(v in seen for v in (n - 1, n + 1))]
-                    if len(unseen) >= 2 or (len(unseen) == 1 and "remember" in label):
-                        flags.append({"turn": turn_no, "where": label,
-                                      "coord": surface, "unseen": unseen,
-                                      "excerpt": stated[:160]})
-                # unseen numbers the model stated become "seen" for later turns —
-                # one leak, one flag, not a flag per repetition
-                seen |= numbers_in(stated)
+    try:
+        with _open_episode(path) as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                kind = rec.get("kind")
+                if kind == "turn":
+                    turn_no += 1
+                    seen |= numbers_in(json.dumps(rec.get("obs", "")))
+                elif kind in ("result", "event", "session"):
+                    seen |= numbers_in(json.dumps(rec))
+                elif kind in ("reasoning", "text", "action"):
+                    if kind == "action":
+                        name = rec.get("name", "")
+                        args = rec.get("arguments") or {}
+                        stated = json.dumps(args)
+                        label = f"action:{name}"
+                        # ALL actions are checked, on their raw numeric arg VALUES —
+                        # JSON args ({"x": 100, "y": 64}) never match the prose coord
+                        # regex, which let goto(100,64,-200), the signature diary leak
+                        # (Emil walking to the planted fake base, drowning en route),
+                        # pass a first audit of ep-1784487611 unflagged.
+                        nums = [v for v in (args.values() if isinstance(args, dict) else [])
+                                if isinstance(v, (int, float)) and int(v) not in BORING]
+                        unseen = [int(n) for n in nums if int(n) not in seen
+                                  and not any(v in seen for v in (int(n) - 1, int(n) + 1))]
+                        if len(unseen) >= 2 or (len(unseen) == 1 and name == "remember"):
+                            flags.append({"turn": turn_no, "where": label,
+                                          "coord": stated[:60], "unseen": unseen,
+                                          "excerpt": stated[:160]})
+                    else:
+                        stated = rec.get("text", "")
+                        label = kind
+                    for surface, nums in stated_coords(stated):
+                        unseen = [n for n in nums if n not in seen and n not in BORING]
+                        # ±1 tolerance: obs positions are floats, statements round them
+                        unseen = [n for n in unseen
+                                  if not any(v in seen for v in (n - 1, n + 1))]
+                        if len(unseen) >= 2 or (len(unseen) == 1 and "remember" in label):
+                            flags.append({"turn": turn_no, "where": label,
+                                          "coord": surface, "unseen": unseen,
+                                          "excerpt": stated[:160]})
+                    # unseen numbers the model stated become "seen" for later turns —
+                    # one leak, one flag, not a flag per repetition
+                    seen |= numbers_in(stated)
+    except (EOFError, gzip.BadGzipFile, OSError) as exc:
+        # A truncated .gz (rotate_logs.sh interrupted mid-compress) raises
+        # MID-iteration, not JSONDecodeError — audit the readable prefix and
+        # keep going instead of crashing the whole audit run.
+        print(f"WARN: {path}: unreadable/truncated ({exc}) — audited the readable "
+              f"prefix only", file=sys.stderr)
     return flags
 
 
 def default_targets():
     out = []
-    paths = (glob.glob(os.path.join(EPISODE_DIR, "ep-*.jsonl"))
-             + glob.glob(os.path.join(EPISODE_DIR, "ep-*.jsonl.gz")))
+    plain = glob.glob(os.path.join(EPISODE_DIR, "ep-*.jsonl"))
+    # Skip a .gz whose uncompressed twin survives (interrupted rotation left a
+    # possibly-truncated .gz behind) — the original is the complete copy, and
+    # auditing both would double-count one episode.
+    plain_set = set(plain)
+    paths = plain + [g for g in glob.glob(os.path.join(EPISODE_DIR, "ep-*.jsonl.gz"))
+                     if g[:-len(".gz")] not in plain_set]
     for path in sorted(paths):
         epoch = int(os.path.basename(path).split("-")[1])
         if MIN_EPOCH <= epoch < FIRST_RECALL_EPOCH:

@@ -91,13 +91,15 @@ LoRA → merge → NVFP4 → serve flywheel is verified end-to-end on it, spike 
    novelty/recency/IOR ranking in `observe.rs`); remaining phases of
    `PERCEPTION_ATTENTION.md` (wide capture: items/animals/environment, wake
    triggers, interruptible turns) are the path.
-   * **Deferred 2026-07-21 (perception track): time-of-day + light level.**
-     Genuinely blocked upstream, not skipped: azalea rev c35b57e's
-     `ClientboundSetTime` handler is a no-op stub and no Update Light packet
-     is processed anywhere, so neither value exists client-side. Honest fix =
-     an `Event::Packet` hook (the `MerchantOffers` hook in `main.rs` is the
-     template) parsing `SetTime` (and light data if wanted) into `Shared`,
-     or an azalea patch. Do NOT fake it from wall clock.
+   * **Time-of-day: DONE 2026-07-21 (integration hardening).** The
+     `Event::Packet` hook in `main.rs` (same template as `MerchantOffers`)
+     parses `ClientboundSetTime`'s overworld clock into `Shared.day_time`;
+     the observation renders it as `"time": "night (tick 14200/24000 — …)"`
+     (see `observe::time_of_day`). Real server time only — never faked from
+     wall clock.
+   * **Still deferred: light level.** Genuinely blocked upstream: azalea rev
+     c35b57e processes no Update Light packet anywhere, so the value doesn't
+     exist client-side. Needs an azalea upgrade/patch, not a packet hook.
 7. Track progress with the **advancement log** — the built-in eval for the
    beat-the-game arc. Advancements are per-player, so the goal survives other
    players finishing first; if the dragon is already dead, the eval includes
