@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 
 use crate::activity;
 use crate::types::{
-    Activity, ChestPhase, CraftPhase, EatPhase, EquipPhase, MinePhase, PlacePhase, Shared, Station,
-    UsePhase,
+    Activity, ChestPhase, CraftPhase, EatPhase, EquipPhase, InteractPhase, MinePhase, PlacePhase,
+    Shared, Station, UseItemPhase, UsePhase,
 };
 
 /// Everything a skill needs to act on the world. Instant skills (chat, wait)
@@ -510,6 +510,8 @@ pub fn all(cx: &SkillCx, writer: Arc<dyn MemoryWriter>) -> Vec<Box<dyn Tool>> {
         Box::new(UseBlock(cx.clone())),
         Box::new(UseChest(cx.clone())),
         Box::new(DropItem(cx.clone())),
+        Box::new(UseItem(cx.clone())),
+        Box::new(InteractEntity(cx.clone())),
         Box::new(Remember(writer)),
     ]
 }
@@ -1245,6 +1247,146 @@ impl Tool for DropItem {
             })
             .await;
         with_note(res, note)
+    }
+}
+
+struct UseItem(SkillCx);
+
+#[async_trait]
+impl Tool for UseItem {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "use_item",
+            "Use a held item — on a block (bucket fill/empty, flint & steel to light a nether \
+             portal, bone meal, shears), or bare (fishing rod cast/reel, ender pearl throw, bow \
+             draw — set entity to aim and hold_ms to charge power). Hold the item in your hotbar \
+             first (see equip).",
+            json!({"type":"object","properties":{
+                "item":{"type":"string"},
+                "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
+                "entity":{"type":"string","description":"bare use only: aim at this player/mob first (e.g. bow, ender pearl)"},
+                "hold_ms":{"type":"integer","minimum":0,"maximum":1200,"description":"bare use only: charge time before releasing (bow draw power), default 0"}
+            },"required":["item"]}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        let item = input["item"].as_str().filter(|s| !s.is_empty());
+        let Some(item) = item else {
+            return ToolResult::err("name the item to use — hold it in your hotbar first (see equip)");
+        };
+        let (hit, note) = self.0.resolve_logged::<ItemKind>("use_item", item);
+        let kind = match hit {
+            NameHit::Kind(k, _) => k,
+            NameHit::DidYouMean(n) => {
+                return ToolResult::err(format!("don't recognize '{item}' — did you mean {n}?"));
+            }
+            NameHit::Miss => {
+                return ToolResult::err(format!("don't have {item} in your hotbar — equip it first"));
+            }
+        };
+        let display = format!("{kind:?}");
+        let has_xyz = input.get("x").is_some() && input.get("y").is_some() && input.get("z").is_some();
+        let aim_name = input["entity"].as_str().filter(|s| !s.is_empty());
+        if has_xyz && aim_name.is_some() {
+            return ToolResult::err("give either a block target (x/y/z) or an entity to aim at, not both");
+        }
+        let target = if has_xyz {
+            Some(BlockPos::new(
+                input["x"].as_i64().unwrap_or(0) as i32,
+                input["y"].as_i64().unwrap_or(0) as i32,
+                input["z"].as_i64().unwrap_or(0) as i32,
+            ))
+        } else {
+            None
+        };
+        let aim = match aim_name {
+            Some(name) => {
+                let snap = self.0.shared.snapshot.lock();
+                let e = snap
+                    .players
+                    .iter()
+                    .find(|p| p.name == name)
+                    .map(|p| p.entity)
+                    .or_else(|| {
+                        let folded = fold_name(name);
+                        snap.monsters
+                            .iter()
+                            .find(|m| fold_name(&format!("{:?}", m.kind)) == folded)
+                            .map(|m| m.entity)
+                            .or_else(|| {
+                                snap.animals
+                                    .iter()
+                                    .find(|a| fold_name(&format!("{:?}", a.kind)) == folded)
+                                    .map(|a| a.entity)
+                            })
+                    });
+                match e {
+                    Some(e) => Some(e),
+                    None => return ToolResult::err(format!("can't see any '{name}' to aim at")),
+                }
+            }
+            None => None,
+        };
+        let hold_ms = input["hold_ms"].as_u64().unwrap_or(0).min(1200);
+        let res = self.0
+            .run_activity(Activity::UseItem {
+                item: kind,
+                display,
+                target,
+                aim,
+                hold_ms,
+                phase: UseItemPhase::Plan,
+                phase_start: Instant::now(),
+                acted: false,
+            })
+            .await;
+        with_note(res, note)
+    }
+}
+
+struct InteractEntity(SkillCx);
+
+#[async_trait]
+impl Tool for InteractEntity {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "interact_entity",
+            "Right-click a named/nearest entity: mount a boat or minecart, open villager trading \
+             (lists offers; pass trade_index to buy one), or feed/tame an animal (equip the food \
+             first, see equip). Set dismount:true (name not needed) to hop off whatever you're riding.",
+            json!({"type":"object","properties":{
+                "name":{"type":"string","description":"exact player username, or an entity kind like Villager, Boat, Cow, Minecart"},
+                "radius":{"type":"integer","minimum":1,"maximum":32,"description":"default 8"},
+                "trade_index":{"type":"integer","minimum":0,"description":"buy this villager trade offer (0-based, from a prior call's list)"},
+                "dismount":{"type":"boolean"}
+            }}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        let dismount = input["dismount"].as_bool().unwrap_or(false);
+        let name = input["name"].as_str().unwrap_or_default().to_string();
+        if !dismount && name.is_empty() {
+            return ToolResult::err("name a player or entity kind to interact with, or set dismount:true");
+        }
+        let radius = input["radius"].as_i64().unwrap_or(8).clamp(1, 32) as f64;
+        let trade_index = input["trade_index"].as_i64().map(|i| i.max(0) as u32);
+        self.0
+            .run_activity(Activity::InteractEntity {
+                query: name,
+                radius,
+                trade_index,
+                dismount,
+                target: None,
+                display: String::new(),
+                phase: InteractPhase::Plan,
+                phase_start: Instant::now(),
+                acted: false,
+                offers: None,
+                result_before: 0,
+            })
+            .await
     }
 }
 

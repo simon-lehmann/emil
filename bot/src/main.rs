@@ -15,14 +15,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use azalea::inventory::ItemStack;
 use azalea::prelude::*;
+use azalea::protocol::packets::game::ClientboundGamePacket;
+use azalea::registry::builtin::ItemKind;
 use lc_agent::Agent;
 use lc_core::{Memory, MemoryWriter, SamplingParams};
 use lc_provider::{FireworksModel, ProviderConfig};
 use tokio::sync::mpsc;
 
 use crate::config::Config;
-use crate::types::{GameEvent, Shared};
+use crate::types::{GameEvent, Shared, TradeOfferSnap};
 
 #[derive(Default, Clone, Component)]
 pub struct State {
@@ -109,6 +112,31 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
             };
             activity::tick(&bot, &state.shared);
             reflexes::tick(&bot, &state.shared);
+        }
+        azalea::Event::Packet(packet) => {
+            // Villager trading only: `interact_entity` needs the offers list,
+            // and azalea's own `merchant_offers` packet handler is a no-op
+            // stub, so this is the only way to read it. Flattened to plain
+            // owned data immediately (the raw packet carries an unsafe
+            // data-component union not worth storing across threads).
+            if let ClientboundGamePacket::MerchantOffers(p) = packet.as_ref() {
+                let offers = p
+                    .offers
+                    .iter()
+                    .map(|o| TradeOfferSnap {
+                        cost_a: (o.base_cost_a.item, o.base_cost_a.count),
+                        cost_b: o.cost_b.as_ref().map(|c| (c.item, c.count)),
+                        result: match &o.result {
+                            ItemStack::Present(d) => (d.kind, d.count),
+                            ItemStack::Empty => (ItemKind::Air, 0),
+                        },
+                        out_of_stock: o.out_of_stock,
+                        uses: o.uses,
+                        max_uses: o.max_uses,
+                    })
+                    .collect();
+                *state.shared.trade_offers.lock() = Some(offers);
+            }
         }
         _ => {}
     }

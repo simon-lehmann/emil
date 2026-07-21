@@ -126,6 +126,25 @@ pub struct Shared {
     /// contents until the container is opened, so this only refreshes when the
     /// bot actually opens a furnace during a craft (documented limitation).
     pub furnace_ready: Arc<Mutex<Option<String>>>,
+    /// Latest `ClientboundMerchantOffers` seen, flattened to plain owned data
+    /// by the `main.rs` packet hook (the raw packet carries an unsafe
+    /// data-component union not worth storing across threads). Cleared before
+    /// `interact_entity` opens a villager so a stale list from a previous
+    /// interaction can't leak in; one bot has at most one interaction in
+    /// flight, so last-writer-wins is sufficient correlation.
+    pub trade_offers: Arc<Mutex<Option<Vec<TradeOfferSnap>>>>,
+}
+
+/// One villager trade offer, flattened from `ClientboundMerchantOffers` into
+/// plain owned fields (see `Shared::trade_offers`).
+#[derive(Debug, Clone)]
+pub struct TradeOfferSnap {
+    pub cost_a: (ItemKind, i32),
+    pub cost_b: Option<(ItemKind, i32)>,
+    pub result: (ItemKind, i32),
+    pub out_of_stock: bool,
+    pub uses: i32,
+    pub max_uses: i32,
 }
 
 /// Cheap copy of everything the brain/skills need to know about the world.
@@ -438,6 +457,42 @@ pub enum UsePhase {
     Settle,
 }
 
+/// Sub-state for the `UseItem` activity. Block-target mode flows
+/// Plan→Look→Use→Settle; bare use is the same minus a real look target
+/// (`Look` just aims at `aim`, if any) and may add a `Use`-phase hold before
+/// releasing (bow draw).
+#[derive(Clone, Copy, PartialEq)]
+pub enum UseItemPhase {
+    /// Hold the item, validate the block target is in reach (if any).
+    Plan,
+    /// Look at the block target, or the bare-use aim entity if given.
+    Look,
+    /// Fire the use (block_interact or start_use_item); hold for `hold_ms`
+    /// then release before advancing.
+    Use,
+    /// Let the interaction land before reporting.
+    Settle,
+}
+
+/// Sub-state for the `InteractEntity` activity.
+#[derive(Clone, Copy, PartialEq)]
+pub enum InteractPhase {
+    /// Resolve the target entity (skipped for `dismount`).
+    Plan,
+    /// Fire the right-click (or crouch-toggle for dismount).
+    Act,
+    /// Let the interaction land (menu open / mount / sneak) before reading it.
+    Settle,
+    /// Waiting for the merchant's offers packet to arrive.
+    TradeList,
+    /// Move the offer's cost items into the payment slots.
+    TradeFill,
+    /// Wait for the result slot to populate, then take it.
+    TradeAwait,
+    /// Close whatever container we opened, before reporting.
+    Close,
+}
+
 /// Sub-state for the `Chest` activity. Flows Reach→Open→Transfer→Report.
 #[derive(Clone, Copy, PartialEq)]
 pub enum ChestPhase {
@@ -667,6 +722,51 @@ pub enum Activity {
         dropped: u32,
         /// Settle deadline after the last click, before the report.
         done_at: Option<Instant>,
+    },
+    /// Use a held item: on a block (bucket fill/empty, flint & steel — including
+    /// lighting a nether portal frame, bone meal, shears), or bare (fishing rod
+    /// cast/reel, ender pearl throw, bow draw+release). The item must already
+    /// be in the hotbar (see `equip`) — mirrors `PlaceBlock`'s hold-first model.
+    UseItem {
+        item: ItemKind,
+        /// PascalCase name for messages.
+        display: String,
+        /// Block-target mode (bucket/flint-and-steel/bone-meal/shears); `None`
+        /// is bare use (rod/pearl/bow).
+        target: Option<BlockPos>,
+        /// Bare-use only: look at this entity before using (aim a bow/pearl).
+        aim: Option<Entity>,
+        /// Bare-use only: hold before releasing (bow draw power), 0 = instant tap.
+        hold_ms: u64,
+        phase: UseItemPhase,
+        phase_start: Instant,
+        /// Whether the current sub-step's action has been fired yet.
+        acted: bool,
+    },
+    /// Right-click a named/nearest entity: mount a boat/minecart, open villager
+    /// trading (list offers, or buy one by `trade_index`), or feed/tame an
+    /// animal (equip the food first). `dismount` skips targeting entirely and
+    /// crouches to leave whatever we're riding.
+    InteractEntity {
+        /// Raw model-facing target: exact player username, or an entity kind
+        /// (e.g. Villager, Boat, Cow). Ignored when `dismount`.
+        query: String,
+        radius: f64,
+        /// Buy this villager trade offer (0-based, from a prior list call).
+        trade_index: Option<u32>,
+        dismount: bool,
+        /// Resolved at Plan: the entity actually clicked.
+        target: Option<Entity>,
+        /// PascalCase kind of the resolved target, for messages.
+        display: String,
+        phase: InteractPhase,
+        phase_start: Instant,
+        acted: bool,
+        /// Merchant offers snapshot taken once at Classify, so a slow-arriving
+        /// packet on a LATER interaction can't race this one's read.
+        offers: Option<Vec<TradeOfferSnap>>,
+        /// Held count of the traded result item at TradeFill, for the diff.
+        result_before: i32,
     },
 }
 
