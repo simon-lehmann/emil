@@ -151,9 +151,20 @@ impl Brain {
                         || self.shared.current_turn_seq() % self.plan_every.max(1) == 0;
                     (safe, safe && due)
                 };
-                if planning {
+                // Loop breaker: ≥3 identical tool failures force a reasoning
+                // turn at the next safe moment — a terse act loop can't
+                // reflect its way out of a prerequisite it keeps missing.
+                let stuck = if safe { self.shared.take_failure_escalation() } else { None };
+                if planning || stuck.is_some() {
                     self.agent.set_params(self.plan_params.clone());
                     self.log.event("turn_mode", "plan");
+                    if let Some(n) = stuck {
+                        events.push(format!(
+                            "you've repeated the same failing action {n} times — it will keep \
+                             failing. Stop, work out the missing prerequisite, fix your plan \
+                             with set_plan, then do the prerequisite first"
+                        ));
+                    }
                     events.push(
                         "safe moment — think ahead: review the plan against your progression, \
                          update it with set_plan, then keep acting on it"
@@ -169,6 +180,7 @@ impl Brain {
             let mut sink = NpcSink {
                 log: &self.log,
                 diary: &self.diary,
+                shared: &self.shared,
                 recog: crate::speculate::Recognizer::new(),
                 pending_specs: Vec::new(),
                 speculate: self.speculate,
@@ -505,6 +517,7 @@ impl Compressor for HorizonCompressor {
 struct NpcSink<'a> {
     log: &'a EpisodeLog,
     diary: &'a lc_rag::DiaryStore,
+    shared: &'a Shared,
     /// Live recognizer over the reasoning stream (speculation telemetry).
     recog: crate::speculate::Recognizer,
     /// Mentions from completed reasoning rounds, awaiting a matching tool call.
@@ -585,6 +598,10 @@ impl EventSink for NpcSink<'_> {
             result.content
         );
         self.log.result(name, &result.content, result.is_error);
+        let streak = self.shared.note_tool_result(name, &result.content, result.is_error);
+        if streak >= 3 {
+            tracing::warn!("identical failure ×{streak}: {name} — escalating to a plan turn");
+        }
     }
 
     fn notice(&mut self, msg: &str) {

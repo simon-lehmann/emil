@@ -1977,11 +1977,15 @@ fn craft_step(
                 recipes[choice]
             };
             *station = recipe.station;
-            // Grid recipes: fail early if the ingredients aren't there.
+            // Grid recipes: fail early if the ingredients aren't there. The
+            // shortage names its own prerequisite where one exists — a bare
+            // "have 0, need 3" left the no-think act loop retrying the same
+            // craft while the logs to fix it sat in inventory (2026-07-21).
             if recipe.station != Station::Furnace {
                 if let Some((ing, have, need)) = missing_ingredient(&menu, recipe, wanted) {
+                    let hint = craft_prereq_hint(&menu, &ing);
                     return Some((
-                        format!("not enough {} — have {have}, need {need}", ing.label),
+                        format!("not enough {} — have {have}, need {need}{hint}", ing.label),
                         true,
                     ));
                 }
@@ -2342,6 +2346,41 @@ fn container_ready(bot: &Client, station: Station) -> bool {
 
 /// The first ingredient the inventory is short of for `wanted` outputs, as
 /// `(kind, have, need)`. `None` if everything is covered.
+/// Actionable next step for a missing craft ingredient, appended to the
+/// shortage error. Covers the tech-tree chokepoints that stall a terse act
+/// loop: planks (craftable from carried logs), sticks (planks → sticks), and
+/// stone-tier materials (mined, never crafted). Empty when there's nothing
+/// smarter to say than the count.
+fn craft_prereq_hint(menu: &Menu, ing: &Ingredient) -> String {
+    let range = menu.player_slots_range();
+    let slots = menu.slots();
+    let carrying = |pred: fn(ItemKind) -> bool| -> bool {
+        range.clone().filter_map(|i| slots.get(i)).any(|s| match s {
+            ItemStack::Present(d) => d.count > 0 && pred(d.kind),
+            _ => false,
+        })
+    };
+    if ing.any.iter().any(|&k| crate::skills::is_planks(k)) {
+        return if carrying(crate::skills::is_log) {
+            " — first craft your logs into planks (craft BirchPlanks or similar)".into()
+        } else {
+            " — no wood at all: mine a tree for logs, then craft planks".into()
+        };
+    }
+    if ing.any.contains(&ItemKind::Stick) {
+        if carrying(crate::skills::is_planks) {
+            return " — first craft Stick from your planks".into();
+        }
+        if carrying(crate::skills::is_log) {
+            return " — first craft your logs into planks, then Stick".into();
+        }
+    }
+    if ing.any.contains(&ItemKind::Cobblestone) {
+        return " — cobblestone is mined, not crafted: mine Stone with a pickaxe first".into();
+    }
+    String::new()
+}
+
 fn missing_ingredient(menu: &Menu, recipe: &Recipe, wanted: u32) -> Option<(Ingredient, u32, u32)> {
     let batches = wanted.div_ceil(recipe.yield_);
     let range = menu.player_slots_range();

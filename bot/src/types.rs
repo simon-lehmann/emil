@@ -56,6 +56,12 @@ pub struct Shared {
     pub current_plan: Arc<Mutex<String>>,
     /// Persistence path for `current_plan` (set at startup; None in tests).
     pub plan_file: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// (failure-signature hash, consecutive count) of the last failed tool
+    /// result. A no-think act loop has no self-reflection: the same failing
+    /// call can repeat indefinitely (8× `craft StonePickaxe` → "have 0, need
+    /// 3", 2026-07-21). Three identical failures escalate the next safe turn
+    /// into a forced full-reasoning plan turn. Any success resets it.
+    pub failure_streak: Arc<Mutex<(u64, u32)>>,
     /// Set by reflexes to preempt the currently running skill.
     pub interrupt: Arc<AtomicBool>,
     /// Health at the previous tick, for damage detection.
@@ -886,6 +892,39 @@ impl Shared {
         let len = chat.len();
         if len > 12 {
             chat.drain(..len - 12);
+        }
+    }
+
+    /// Track a tool result for the identical-failure loop breaker. Returns the
+    /// updated consecutive count for this exact failure signature (0 on
+    /// success or first-seen change).
+    pub fn note_tool_result(&self, name: &str, content: &str, is_error: bool) -> u32 {
+        let mut streak = self.failure_streak.lock();
+        if !is_error {
+            *streak = (0, 0);
+            return 0;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (name, content).hash(&mut h);
+        let sig = h.finish();
+        if streak.0 == sig {
+            streak.1 += 1;
+        } else {
+            *streak = (sig, 1);
+        }
+        streak.1
+    }
+
+    /// Consume the failure streak if it warrants escalation (≥3 identical).
+    pub fn take_failure_escalation(&self) -> Option<u32> {
+        let mut streak = self.failure_streak.lock();
+        if streak.1 >= 3 {
+            let n = streak.1;
+            *streak = (0, 0);
+            Some(n)
+        } else {
+            None
         }
     }
 
