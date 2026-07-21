@@ -2,6 +2,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use azalea::block::{BlockState, BlockStates};
+use azalea::core::direction::Direction;
 use azalea::ecs::prelude::*;
 use azalea::entity::metadata::{
     AbstractAnimal, AbstractBoat, AbstractMinecart, AbstractMonster, AbstractVillager, AirSupply,
@@ -18,22 +19,24 @@ use azalea::inventory::default_components::get_default_component;
 use azalea::inventory::operations::{ClickOperation, PickupClick, QuickMoveClick, SwapClick, ThrowClick};
 use azalea::inventory::{ItemStack, ItemStackData, Menu};
 use azalea::mining::StopMiningBlockEvent;
+use azalea::packet::game::SendGamePacketEvent;
 use azalea::pathfinder::goals::{RadiusGoal, ReachBlockPosGoal};
 use azalea::pathfinder::{ExecutingPath, PathfinderClientExt, PathfinderOpts};
 use azalea::player::GameProfileComponent;
-use azalea::registry::builtin::{Attribute, BlockKind, ItemKind, MobEffect};
+use azalea::protocol::packets::game::{s_player_action, ServerboundPlayerAction, ServerboundSelectTrade};
+use azalea::registry::builtin::{Attribute, BlockKind, EntityKind, ItemKind, MobEffect};
 use azalea::registry::tags::blocks;
 use azalea::registry::DataRegistry;
 use azalea::world::WorldName;
-use azalea::{BlockPos, Client, EntityRef, Vec3};
+use azalea::{BlockPos, Client, ClientMovementState, EntityRef, Vec3};
 use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use crate::skills::{fold_name, fuel_matches, recipes_for, Ingredient, Recipe, FUEL_PRIORITY};
 use crate::types::{
     Activity, ActivityRun, AnimalSnap, BlockSnap, ChestPhase, CraftPhase, EatPhase, EntityScan,
-    EquipPhase, GameEvent, ItemSnap, MinePhase, MonsterSnap, PlacePhase, PlayerIntent, PlayerSnap,
-    Shared, Snapshot, Station, UsePhase,
+    EquipPhase, GameEvent, InteractPhase, ItemSnap, MinePhase, MonsterSnap, PlacePhase, PlayerIntent,
+    PlayerSnap, Shared, Snapshot, Station, TradeOfferSnap, UseItemPhase, UsePhase,
 };
 
 /// How close (blocks) to a target block counts as "in reach" once pathfinding
@@ -132,6 +135,25 @@ const MOB_DROP_SETTLE: Duration = Duration::from_millis(800);
 /// Per-target cooldown between LostSight events — a mob strafing a pillar edge
 /// re-appears and re-vanishes constantly; one orienting cue per spell is enough.
 const LOST_SIGHT_CD: Duration = Duration::from_secs(10);
+
+/// `interact_entity` reach — vanilla's entity interaction range is ~3 blocks;
+/// a touch of slack for float/ping (mirrors `REACH_DIST`'s block slack).
+const ENTITY_REACH: f64 = 4.0;
+/// Let a mount/dismount/menu-open right-click land before reading its result.
+const INTERACT_SETTLE: Duration = Duration::from_millis(500);
+/// How long to hold the crouch key for a dismount — a tap, not a hold.
+const CROUCH_TAP: Duration = Duration::from_millis(200);
+/// How long to wait for a villager's `MerchantOffers` packet after opening it.
+const TRADE_LIST_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long to wait for a selected trade's result slot to populate.
+const TRADE_RESULT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Settle time after closing the trade screen before reading the diff.
+const TRADE_CLOSE_SETTLE: Duration = Duration::from_millis(400);
+/// Distance under which a just-attempted mount is considered confirmed (our
+/// position now tracks the vehicle's). azalea (this rev) exposes no
+/// ride/passenger component for the local player, so proximity is the only
+/// local signal available — see TOOLS.md caveats.
+const MOUNT_CONFIRM_DIST: f64 = 0.6;
 
 /// LostSight events for hostile mobs / players that were in the previous
 /// snapshot but not the new one AND whose last position is now behind cover
@@ -899,6 +921,25 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
         Activity::DropItem { want, display, wanted, dropped, done_at } => {
             drop_step(bot, want, display, *wanted, dropped, done_at)
         }
+        Activity::UseItem { item, display, target, aim, hold_ms, phase, phase_start, acted } => {
+            use_item_step(bot, snap, *item, display, *target, *aim, *hold_ms, phase, phase_start, acted)
+        }
+        Activity::InteractEntity {
+            query,
+            radius,
+            trade_index,
+            dismount,
+            target,
+            display,
+            phase,
+            phase_start,
+            acted,
+            offers,
+            result_before,
+        } => interact_entity_step(
+            bot, shared, snap, query, *radius, *trade_index, *dismount, target, display, phase,
+            phase_start, acted, offers, result_before,
+        ),
     }
 }
 
@@ -1036,6 +1077,471 @@ fn use_block_step(
                 format!("used {display} at ({},{},{})", pos.x, pos.y, pos.z),
                 false,
             ))
+        }
+    }
+}
+
+/// One tick of a `use_item` activity: hold the named item, aim (a block target
+/// or a bare-use aim entity), fire the use — optionally holding for `hold_ms`
+/// before releasing (a bow draw) — then report. Block-target mode mirrors
+/// `use_block_step`'s reach/act/settle shape, but requires the NAMED item to
+/// already be in the hotbar (place_block's hold-first model) rather than using
+/// whatever happens to be held.
+#[allow(clippy::too_many_arguments)]
+fn use_item_step(
+    bot: &Client,
+    snap: &Snapshot,
+    item: ItemKind,
+    display: &str,
+    target: Option<BlockPos>,
+    aim: Option<Entity>,
+    hold_ms: u64,
+    phase: &mut UseItemPhase,
+    phase_start: &mut Instant,
+    acted: &mut bool,
+) -> Option<(String, bool)> {
+    match *phase {
+        UseItemPhase::Plan => {
+            let Some(slot) = hotbar_slot_of(bot, item) else {
+                return Some((format!("don't have {display} in your hotbar — equip it first"), true));
+            };
+            bot.set_selected_hotbar_slot(slot);
+            if let Some(t) = target {
+                if let Some(p) = snap.pos {
+                    let d = p.distance_to(t.center());
+                    if d > PLACE_REACH + 0.5 {
+                        return Some((
+                            format!(
+                                "too far to use {display} there ({d:.0}m, reach ~4.5m) — goto closer first"
+                            ),
+                            true,
+                        ));
+                    }
+                }
+            }
+            *phase = UseItemPhase::Look;
+            *phase_start = Instant::now();
+            *acted = false;
+            None
+        }
+        UseItemPhase::Look => {
+            if !*acted {
+                if let Some(t) = target {
+                    bot.look_at(t.center());
+                } else if let Some(e) = aim {
+                    let at = {
+                        let ecs = bot.ecs.write();
+                        ecs.get::<Position>(e).map(|p| **p)
+                    };
+                    match at {
+                        Some(p) => bot.look_at(p),
+                        None => return Some(("the entity to aim at is gone".to_string(), true)),
+                    }
+                }
+                *acted = true;
+                *phase_start = Instant::now();
+                return None;
+            }
+            if phase_start.elapsed() < PLACE_LOOK_SETTLE {
+                return None;
+            }
+            *phase = UseItemPhase::Use;
+            *phase_start = Instant::now();
+            *acted = false;
+            None
+        }
+        UseItemPhase::Use => {
+            if !*acted {
+                match target {
+                    Some(t) => bot.block_interact(t),
+                    None => bot.start_use_item(),
+                }
+                *acted = true;
+                *phase_start = Instant::now();
+                return None;
+            }
+            if hold_ms > 0 && phase_start.elapsed() < Duration::from_millis(hold_ms) {
+                return None;
+            }
+            if hold_ms > 0 {
+                release_use_item(bot);
+            }
+            *phase = UseItemPhase::Settle;
+            *phase_start = Instant::now();
+            None
+        }
+        UseItemPhase::Settle => {
+            if phase_start.elapsed() < USE_SETTLE {
+                return None;
+            }
+            // Same auto-close/redirect as use_block: a bucket-on-a-shulker-box
+            // or similar edge case that opens a screen must not wedge later
+            // activities.
+            let opened_menu = bot.component::<Inventory>().map(|inv| inv.id != 0).unwrap_or(false);
+            if opened_menu {
+                close_container(bot);
+                return Some((
+                    format!("using {display} opened a container screen — use use_chest to move items"),
+                    false,
+                ));
+            }
+            let where_ = match target {
+                Some(t) => format!(" at ({},{},{})", t.x, t.y, t.z),
+                None => String::new(),
+            };
+            Some((format!("used {display}{where_}"), false))
+        }
+    }
+}
+
+/// Send the "release right-click" packet (`ReleaseUseItem`) — vanilla's signal
+/// to stop charging a held item, firing a drawn bow/crossbow at its current
+/// power. `pos`/`direction` are unused by this action (mirrors vanilla's own
+/// dummy values).
+fn release_use_item(bot: &Client) {
+    bot.ecs.write().trigger(SendGamePacketEvent::new(
+        bot.entity,
+        ServerboundPlayerAction {
+            action: s_player_action::Action::ReleaseUseItem,
+            pos: BlockPos::default(),
+            direction: Direction::Down,
+            seq: 0,
+        },
+    ));
+}
+
+/// Nearest entity of `kind` within `radius` of `origin`, via a direct ECS scan.
+/// Vehicles and villagers aren't carried in the Snapshot (only monsters/
+/// animals/players are), so this mirrors `Mine`'s kind-mode block scan: a
+/// one-off, tick-thread-only query instead of a pre-built snapshot list.
+fn find_nearest_entity_by_kind(
+    bot: &Client,
+    origin: Vec3,
+    kind: EntityKind,
+    radius: f64,
+) -> Option<Entity> {
+    let mut ecs = bot.ecs.write();
+    let mut q =
+        ecs.query_filtered::<(Entity, &Position, &EntityKindComponent), Without<LocalEntity>>();
+    let mut best: Option<(Entity, f64)> = None;
+    for (e, pos, k) in q.iter(&ecs) {
+        if k.0 != kind {
+            continue;
+        }
+        let d = origin.distance_to(**pos);
+        if d > radius {
+            continue;
+        }
+        if best.map(|(_, bd)| d < bd).unwrap_or(true) {
+            best = Some((e, d));
+        }
+    }
+    best.map(|(e, _)| e)
+}
+
+/// The trade offer at `index`, if `offers` is populated and the index is in
+/// range. Cloned (offers stays owned by the activity for the whole trade).
+fn offer_at(offers: &Option<Vec<TradeOfferSnap>>, index: Option<u32>) -> Option<TradeOfferSnap> {
+    let list = offers.as_ref()?;
+    let i = index? as usize;
+    list.get(i).cloned()
+}
+
+/// Format a villager's trade offers into a model-facing list, one per line.
+fn format_offers(offers: &[TradeOfferSnap], display: &str) -> String {
+    if offers.is_empty() {
+        return format!("the {display} has no trades right now");
+    }
+    let lines: Vec<String> = offers
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let cost = match o.cost_b {
+                Some((k, c)) => format!("{}x {:?} + {c}x {k:?}", o.cost_a.1, o.cost_a.0),
+                None => format!("{}x {:?}", o.cost_a.1, o.cost_a.0),
+            };
+            let stock = if o.out_of_stock {
+                " (out of stock)".to_string()
+            } else {
+                format!(" ({}/{} uses left)", (o.max_uses - o.uses).max(0), o.max_uses)
+            };
+            format!("[{i}] {cost} -> {}x {:?}{stock}", o.result.1, o.result.0)
+        })
+        .collect();
+    format!(
+        "{display} trades — call again with trade_index to buy one:\n{}",
+        lines.join("\n")
+    )
+}
+
+/// One tick of an `interact_entity` activity: resolve the target (or handle
+/// `dismount`), right-click it, then classify what happened — a merchant
+/// screen (list offers, or fill+buy `trade_index`), a generic container (close
+/// + redirect, like `use_block`), a probable mount (proximity heuristic — see
+/// `MOUNT_CONFIRM_DIST`), or a plain feed/tame/interact.
+#[allow(clippy::too_many_arguments)]
+fn interact_entity_step(
+    bot: &Client,
+    shared: &Shared,
+    snap: &Snapshot,
+    query: &str,
+    radius: f64,
+    trade_index: Option<u32>,
+    dismount: bool,
+    target: &mut Option<Entity>,
+    display: &mut String,
+    phase: &mut InteractPhase,
+    phase_start: &mut Instant,
+    acted: &mut bool,
+    offers: &mut Option<Vec<TradeOfferSnap>>,
+    result_before: &mut i32,
+) -> Option<(String, bool)> {
+    match *phase {
+        InteractPhase::Plan => {
+            if dismount {
+                *display = "your vehicle".to_string();
+                *phase = InteractPhase::Act;
+                *phase_start = Instant::now();
+                *acted = false;
+                return None;
+            }
+            if query.is_empty() {
+                return Some((
+                    "name a player or entity kind to interact with, or set dismount:true".to_string(),
+                    true,
+                ));
+            }
+            let Some(origin) = snap.pos else {
+                return Some(("no position yet — try again".to_string(), true));
+            };
+            let (entity, disp) = if let Some(p) = snap.players.iter().find(|p| p.name == query) {
+                (p.entity, p.name.clone())
+            } else {
+                let folded = fold_name(query);
+                let Ok(kind) = EntityKind::from_str(&folded) else {
+                    return Some((
+                        format!("don't recognize '{query}' as a player or entity kind"),
+                        true,
+                    ));
+                };
+                let Some(e) = find_nearest_entity_by_kind(bot, origin, kind, radius) else {
+                    return Some((
+                        format!("no {kind:?} in sight within {radius:.0} blocks — move or look around"),
+                        true,
+                    ));
+                };
+                (e, format!("{kind:?}"))
+            };
+            let tpos = {
+                let ecs = bot.ecs.write();
+                ecs.get::<Position>(entity).map(|p| **p)
+            };
+            let Some(tpos) = tpos else {
+                return Some((format!("the {disp} is gone"), true));
+            };
+            if origin.distance_to(tpos) > ENTITY_REACH {
+                return Some((format!("too far from the {disp} — goto closer first"), true));
+            }
+            *target = Some(entity);
+            *display = disp;
+            *phase = InteractPhase::Act;
+            *phase_start = Instant::now();
+            *acted = false;
+            None
+        }
+        InteractPhase::Act => {
+            if !*acted {
+                if dismount {
+                    let mut ecs = bot.ecs.write();
+                    if let Some(mut state) = ecs.get_mut::<ClientMovementState>(bot.entity) {
+                        state.trying_to_crouch = true;
+                    }
+                } else if let Some(t) = *target {
+                    // Clear any stale offers from a previous interaction before
+                    // this one might open a fresh merchant screen.
+                    *shared.trade_offers.lock() = None;
+                    bot.entity_interact(t);
+                }
+                *acted = true;
+                *phase_start = Instant::now();
+                return None;
+            }
+            if dismount {
+                if phase_start.elapsed() < CROUCH_TAP {
+                    return None;
+                }
+                let mut ecs = bot.ecs.write();
+                if let Some(mut state) = ecs.get_mut::<ClientMovementState>(bot.entity) {
+                    state.trying_to_crouch = false;
+                }
+            }
+            *phase = InteractPhase::Settle;
+            *phase_start = Instant::now();
+            None
+        }
+        InteractPhase::Settle => {
+            if phase_start.elapsed() < INTERACT_SETTLE {
+                return None;
+            }
+            if dismount {
+                return Some((
+                    "crouched to dismount — check whether you're still riding".to_string(),
+                    false,
+                ));
+            }
+            let Some(t) = *target else {
+                return Some(("lost track of the target".to_string(), true));
+            };
+            let is_merchant = read_menu(bot).map(|m| matches!(m, Menu::Merchant { .. })).unwrap_or(false);
+            if is_merchant {
+                *phase = InteractPhase::TradeList;
+                *phase_start = Instant::now();
+                return None;
+            }
+            let opened_generic = bot.component::<Inventory>().map(|inv| inv.id != 0).unwrap_or(false);
+            if opened_generic {
+                close_container(bot);
+                return Some((
+                    format!(
+                        "interacting with the {display} opened a container screen — use use_chest to move items"
+                    ),
+                    false,
+                ));
+            }
+            // No menu: mount / feed-tame / plain interact. azalea (this rev)
+            // exposes no ride/passenger component for the local player (see
+            // TOOLS.md), so proximity to the target is the only local signal —
+            // an honest "probably" rather than a confirmed outcome either way.
+            let tpos = {
+                let ecs = bot.ecs.write();
+                ecs.get::<Position>(t).map(|p| **p)
+            };
+            let mounted = matches!(
+                (snap.pos, tpos),
+                (Some(me), Some(tp)) if me.distance_to(tp) < MOUNT_CONFIRM_DIST
+            );
+            if mounted {
+                Some((format!("mounted the {display}"), false))
+            } else {
+                Some((
+                    format!(
+                        "right-clicked the {display} — if it's a vehicle you may now be riding it \
+                         (unconfirmed); if it's an animal holding the right food, it may be fed/tamed/bred"
+                    ),
+                    false,
+                ))
+            }
+        }
+        InteractPhase::TradeList => {
+            if let Some(list) = shared.trade_offers.lock().clone() {
+                *offers = Some(list);
+            }
+            if let Some(list) = offers.clone() {
+                match trade_index {
+                    None => {
+                        close_container(bot);
+                        return Some((format_offers(&list, display), false));
+                    }
+                    Some(i) => {
+                        let Some(o) = list.get(i as usize) else {
+                            close_container(bot);
+                            return Some((
+                                format!(
+                                    "trade_index {i} out of range — the {display} has {} offer(s)",
+                                    list.len()
+                                ),
+                                true,
+                            ));
+                        };
+                        if o.out_of_stock {
+                            close_container(bot);
+                            return Some((format!("trade [{i}] is out of stock"), true));
+                        }
+                        let held_before = read_menu(bot)
+                            .map(|m| count_kind(&m, o.result.0, m.player_slots_range()))
+                            .unwrap_or(0);
+                        *result_before = held_before as i32;
+                        bot.ecs.write().trigger(SendGamePacketEvent::new(
+                            bot.entity,
+                            ServerboundSelectTrade { item: i },
+                        ));
+                        *phase = InteractPhase::TradeFill;
+                        *phase_start = Instant::now();
+                        return None;
+                    }
+                }
+            }
+            if phase_start.elapsed() > TRADE_LIST_TIMEOUT {
+                close_container(bot);
+                return Some((
+                    format!("opened the {display} but no trade offers arrived — try again"),
+                    true,
+                ));
+            }
+            None
+        }
+        InteractPhase::TradeFill => {
+            let Some(o) = offer_at(offers, trade_index) else {
+                close_container(bot);
+                return Some(("lost the trade offer — try again".to_string(), true));
+            };
+            let Some(menu) = read_menu(bot) else { return None };
+            let range = menu.player_slots_range();
+            move_stack_into(bot, o.cost_a.0, 0, range.clone());
+            if let Some(cost_b) = o.cost_b {
+                move_stack_into(bot, cost_b.0, 1, range);
+            }
+            *phase = InteractPhase::TradeAwait;
+            *phase_start = Instant::now();
+            None
+        }
+        InteractPhase::TradeAwait => {
+            let Some(menu) = read_menu(bot) else { return None };
+            const RESULT_SLOT: usize = 2; // Merchant: payments 0,1; result 2.
+            if present_at(&menu, RESULT_SLOT).is_some() {
+                click(bot, QuickMoveClick::Left { slot: RESULT_SLOT as u16 });
+                *phase = InteractPhase::Close;
+                *phase_start = Instant::now();
+                return None;
+            }
+            if phase_start.elapsed() > TRADE_RESULT_TIMEOUT {
+                *phase = InteractPhase::Close;
+                *phase_start = Instant::now();
+            }
+            None
+        }
+        InteractPhase::Close => {
+            close_container(bot);
+            if phase_start.elapsed() < TRADE_CLOSE_SETTLE {
+                return None;
+            }
+            let Some(o) = offer_at(offers, trade_index) else {
+                return Some(("closed the trade but lost track of the offer".to_string(), true));
+            };
+            let Some(menu) = read_menu(bot) else {
+                return Some((
+                    "closed the trade but couldn't confirm the result — check your inventory".to_string(),
+                    true,
+                ));
+            };
+            let after = count_kind(&menu, o.result.0, menu.player_slots_range());
+            let got = (after as i32 - *result_before).max(0);
+            if got > 0 {
+                let cost = match o.cost_b {
+                    Some((k, c)) => format!("{}x {:?} + {c}x {k:?}", o.cost_a.1, o.cost_a.0),
+                    None => format!("{}x {:?}", o.cost_a.1, o.cost_a.0),
+                };
+                Some((format!("traded {cost} for {got}x {:?}", o.result.0), false))
+            } else {
+                let need = match o.cost_b {
+                    Some((k, c)) => format!("{}x {:?} and {c}x {k:?}", o.cost_a.1, o.cost_a.0),
+                    None => format!("{}x {:?}", o.cost_a.1, o.cost_a.0),
+                };
+                Some((
+                    format!("trade didn't complete — check you had {need}"),
+                    true,
+                ))
+            }
         }
     }
 }
@@ -2056,7 +2562,9 @@ fn classify_goto_failure(
         || is_kind(block_at(bot, feet), BlockKind::Water)
     {
         return (
-            "blocked by water — breaking won't help, go around or bring a boat".to_string(),
+            "blocked by water — breaking won't help; go around, or place a boat on the water \
+             with use_item and board it with interact_entity"
+                .to_string(),
             true,
         );
     }

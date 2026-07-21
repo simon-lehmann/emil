@@ -8,11 +8,12 @@ keys, and value formats**, and (c) `prompt.rs`.
 Grounded against azalea rev `c35b57ebf82fa8b26ada77ab9eb795e3827d6c16` (0.16.0+mc26.2),
 checkout `~/.cargo/git/checkouts/azalea-55f499961895c5bc/c35b57e`.
 
-Total tools: **15** — the 10 of the original freeze (5 existing, 1 extended; 4 new; 1 new +
+Total tools: **17** — the 10 of the original freeze (5 existing, 1 extended; 4 new; 1 new +
 folded-in modes; nine input specs merged, see §Decisions), plus `hunt_mob` and `remember`
-(§7 amendments 2026-07-17) and `use_block`/`use_chest`/`drop_item` (§7 amendment
-2026-07-19). The 2026-07-19 honest-perception amendment (§7) added the line-of-sight gate
-across the observation and all block targeting.
+(§7 amendments 2026-07-17), `use_block`/`use_chest`/`drop_item` (§7 amendment
+2026-07-19), and `use_item`/`interact_entity` (§7 amendment 2026-07-21, finding H-8). The
+2026-07-19 honest-perception amendment (§7) added the line-of-sight gate across the
+observation and all block targeting.
 
 ---
 
@@ -665,3 +666,107 @@ per-turn movement budget above (`EMIL_TURN_MOVE_BUDGET_S`, `move_budget_*`,
   `--episode-min-epoch` to the first post-amendment episode for the next dataset build.
   Ack results are uninformative by definition, so the multi-call merge may merge across
   them freely.
+
+### `use_item` / `interact_entity` — NEW (amendment 2026-07-21, finding H-8, IMPLEMENTED)
+
+**Why amended**: the vocabulary had no way to use an item that isn't a block-placement or a
+plain block right-click — buckets, flint & steel, bone meal, shears, fishing rods, ender
+pearls, bows — nor any way to right-click an *entity* (mount a boat, trade with a villager,
+feed/tame an animal). Surveyed azalea rev c35b57eb for what's actually wired:
+
+- **Use-item/interact packets — supported, and already partly used.** `Client::block_interact`
+  (existing), `Client::start_use_item` (existing), and **`Client::entity_interact`** (new to
+  this batch) all funnel through `StartUseItemEvent`/`EntityInteractEvent` into
+  `ServerboundUseItem`/`ServerboundUseItemOn`/`ServerboundInteract` — clean, no gaps.
+- **Bow/crossbow release — supported at the packet level, not through a `Client` method.**
+  Vanilla's "let go of right-click" is `ServerboundPlayerAction{action: ReleaseUseItem}`; azalea
+  has the packet type but no wrapper, so `use_item`'s `hold_ms` path sends it directly via
+  `bot.ecs.write().trigger(SendGamePacketEvent::new(...))` (the same primitive azalea's own
+  `block_interact`/`entity_interact` use internally). This **reverses** the 2026-07-19 note that
+  bows need a release packet azalea doesn't send — it exists, it was just unused.
+  Un-drawn/`hold_ms:0` still fires (a weak instant shot); no draw-strength feedback in the obs.
+- **Villager trading — supported, but azalea's own packet handler is a no-op stub.**
+  `ClientboundMerchantOffers` is fully defined (offers, costs, uses, restock) and IS delivered to
+  the client, but `azalea_client`'s `merchant_offers()` handler does nothing with it — no
+  component, no event. The only way to read it is the generic `Event::Packet` (feature
+  `packet-event`, on by default) matched in `main.rs` and flattened into
+  `Shared.trade_offers` (owned data — the raw packet holds an unsafe data-component union not
+  worth storing across threads). Buying a trade is then implemented exactly like `craft`'s grid
+  fill: `ServerboundSelectTrade{item: index}` + `move_stack_into` the cost item(s) into the
+  Merchant menu's payment slots 0/1, wait for the result slot (2), shift-click it out, diff the
+  inventory. **Not verified against a live server** — reasoned from the packet/menu shapes and
+  the same click primitives `craft`/`use_chest` already exercise; smoke-test before relying on it.
+- **Mounting boats/minecarts — the interact half works; ride-state is not exposed.** A
+  right-click via `entity_interact` mounts (vanilla server behavior), and `ClientboundSetPassengers`
+  exists at the protocol level, but azalea (this rev) has no ECS component tracking "am I a
+  passenger" for the local player — an explicit `// TODO: when riding entities is implemented`
+  marks the gap in `azalea-entity`. `interact_entity` therefore reports mount success as a
+  **proximity heuristic** (`MOUNT_CONFIRM_DIST` — our position now tracks the vehicle's), worded
+  as unconfirmed when the heuristic doesn't fire. A future azalea upgrade that exposes real
+  passenger state should replace this.
+- **Dismounting — no dedicated packet in this rev; done via the vanilla crouch trick.**
+  `ServerboundPlayerCommand`'s `Action` enum has no `StopRiding`/`LeaveVehicle` variant (removed
+  upstream in favor of client-side sneak detection); the real vanilla client dismounts by
+  pressing shift while riding, sent as the `shift` flag on `ServerboundPlayerInput`. `dismount`
+  toggles `ClientMovementState.trying_to_crouch` true then false (a tap), which the existing
+  movement system picks up and sends on its own next input packet — no new packet plumbing
+  needed, but also no direct confirmation (same honest-unconfirmed wording as mount).
+- **Feeding/taming/breeding — supported, generic.** Vanilla resolves feed/tame/breed entirely
+  server-side from (entity kind, held item) on a plain `entity_interact`; `use_item`/`equip`
+  already put the right food in the mainhand, so no special-casing is needed. `interact_entity`
+  can't observe the outcome (no love-particle/tame signal surfaced anywhere in azalea), so it
+  reports the interaction honestly ("may be fed/tamed/bred") rather than claiming success.
+- **Water pathfinding — already partially supported, not something to "turn on".** azalea's
+  default move set (`basic_move`, always active — no flag) already lets the pathfinder swim
+  (water→water, cost `WALK_ONE_IN_WATER_COST`) and enter water by stepping/falling in up to 3
+  blocks (`descend_move`, `ENTER_WATER_PENALTY`). What it can't do is step onto water that's
+  flush with the surrounding ground (no downward move exists for that case) — the likely real
+  cause of the water-blocked failures seen live. Since there's no flag to flip, the fix here is
+  the message: it now points at the new tools (`use_item` to place a boat on the water,
+  `interact_entity` to board it) instead of the old dead-end "bring a boat" with no boat-bringing
+  tool to name.
+
+**`use_item`** `{item, x?,y?,z?, entity?, hold_ms?}` — use a held item (must already be in the
+hotbar — hold-first, same model as `place_block`). Block-target mode (`x,y,z` given): bucket
+fill/empty, flint & steel (including lighting a nether portal frame — the target is any air
+cell inside the obsidian frame), bone meal, shears, or anything else the server resolves from a
+plain use-on-block. Bare mode (no coords): fishing rod cast/reel (toggle), ender pearl throw,
+bow/crossbow draw — `entity` aims at a named player/mob first, `hold_ms` (0..1200, default 0)
+charges the shot before `ReleaseUseItem` fires it. `x/y/z` and `entity` are mutually exclusive.
+- **Success**: `used FlintAndSteel at (100,64,-32)` (block mode) · `used Bow` (bare mode,
+  reports what was used, not what happened downrange — no hit-confirmation exists to report).
+  A click that opens a container screen auto-closes and redirects, same convention as
+  `use_block`.
+- **Errors**: `"don't have {Item} in your hotbar — equip it first"` ·
+  `"too far to use {Item} there ({d}m, reach ~4.5m) — goto closer first"` ·
+  `"the entity to aim at is gone"` · `"can't see any '{name}' to aim at"` (bare-use aim
+  resolution, at the tool layer) · `"give either a block target (x/y/z) or an entity to aim
+  at, not both"`.
+- **Budget**: action (never walks; errors instead — same convention as `craft`/`equip`).
+
+**`interact_entity`** `{name?, radius?, trade_index?, dismount?}` — right-click a named
+(exact player username) or nearest-of-kind (e.g. `Villager`, `Boat`, `Cow`, `Minecart`) entity
+within `radius` (default 8, cap 32) and interaction reach (~4 blocks). `dismount:true` ignores
+`name`/targeting and crouch-taps to leave whatever vehicle we're riding. Villager without
+`trade_index` lists offers (`[i] costA (+ costB) -> result (uses left)`, call again with an
+index to buy); `trade_index` given executes that trade.
+- **Success**: `mounted the Boat` (heuristic-confirmed) · `right-clicked the {Kind} — if it's a
+  vehicle you may now be riding it (unconfirmed); if it's an animal holding the right food, it
+  may be fed/tamed/bred` (unconfirmable case, worded honestly rather than as a guess dressed up
+  as fact) · `{Villager} trades — call again with trade_index to buy one:\n[0] 3x Emerald ->
+  1x Bread (12/16 uses left)\n...` · `traded 3x Emerald for 1x Bread` · `crouched to dismount —
+  check whether you're still riding`.
+- **Errors**: `"don't recognize '{name}' as a player or entity kind"` ·
+  `"no {Kind} in sight within {radius} blocks — move or look around"` ·
+  `"too far from the {Kind} — goto closer first"` ·
+  `"trade_index {i} out of range — the {Kind} has {n} offer(s)"` ·
+  `"trade [{i}] is out of stock"` · `"trade didn't complete — check you had {cost}"` ·
+  `"opened the {Kind} but no trade offers arrived — try again"`.
+- **Budget**: action (never walks — errors and asks for a `goto` instead, same convention as
+  `craft`).
+- **Not implemented (return an honest error, or aren't reachable through this tool at all)**:
+  reading a mount/passenger confirmation (proximity heuristic instead, see above); a dedicated
+  dismount confirmation; horse/llama inventory or taming progress; villager profession/biome-type
+  filtering (any villager, nearest); trading through anything other than the direct
+  cost-item-in-inventory path (no "buy N times in one call" — call again per purchase, matching
+  `craft`'s "call again to collect" convention).
