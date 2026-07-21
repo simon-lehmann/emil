@@ -410,22 +410,19 @@ def _spoken_text(gpt_text: str, bot_name: str | None) -> tuple[str, str]:
 
 
 def get_emil_system_prompt(episodes_dir: str) -> str:
-    """Canonical system prompt, preferring an ep-*-Emil.jsonl session record: the Andy
-    persona is renamed to "Emil" in emitted text, so the prompt must name Emil too
-    (bd.get_system_prompt takes the alphabetically-first episode, a 'Hunter' one)."""
-    import glob
-    for path in sorted(glob.glob(os.path.join(episodes_dir, "ep-*-Emil.jsonl"))):
+    """Canonical system prompt, preferring an ep-*-Emil.jsonl(.gz) session record: the
+    Andy persona is renamed to "Emil" in emitted text, so the prompt must name Emil too
+    (bd.get_system_prompt takes the alphabetically-first episode, a 'Hunter' one).
+    Reuses bd's glob/open helpers so a rotate_logs.sh-gzipped episode is read the same
+    as a live one."""
+    for path in sorted(bd._episode_glob(episodes_dir, "ep-*-Emil.jsonl")):
         try:
-            with open(path, encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    rec = json.loads(line)
-                    if rec.get("kind") == "session" and rec.get("system_prompt"):
-                        return rec["system_prompt"]
-        except (OSError, json.JSONDecodeError):
+            records = bd._read_jsonl(path)
+        except OSError:
             continue
+        for rec in records:
+            if rec.get("kind") == "session" and rec.get("system_prompt"):
+                return rec["system_prompt"]
     return bd.get_system_prompt(episodes_dir)
 
 

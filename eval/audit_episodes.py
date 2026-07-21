@@ -18,6 +18,7 @@ a human-review list.
   python3 eval/audit_episodes.py data/episodes/ep-X.jsonl ...   # explicit files
 """
 import glob
+import gzip
 import json
 import os
 import re
@@ -33,6 +34,16 @@ COORD_RE = re.compile(r"(-?\d{1,6})\s*[,;]\s*(-?\d{1,6})(?:\s*[,;]\s*(-?\d{1,6})
 NUM_RE = re.compile(r"-?\d+")
 # Numbers too common to signal anything (counts, healths, small deltas).
 BORING = set(range(-8, 65))
+
+
+def _open_episode(path):
+    """Open a `.jsonl` episode, transparently decompressing a rotated
+    `.jsonl.gz` twin (scripts/rotate_logs.sh gzips episodes untouched 48h+ in
+    place; episodes are never deleted, so this audit's fixed epoch window
+    will eventually be all-gz)."""
+    if str(path).endswith(".gz"):
+        return gzip.open(path, "rt", encoding="utf-8")
+    return open(path, encoding="utf-8")
 
 
 def numbers_in(text):
@@ -52,7 +63,7 @@ def audit_file(path):
     seen = set()          # every number the model has OBSERVED so far this episode
     flags = []
     turn_no = 0
-    with open(path) as f:
+    with _open_episode(path) as f:
         for line in f:
             try:
                 rec = json.loads(line)
@@ -103,7 +114,9 @@ def audit_file(path):
 
 def default_targets():
     out = []
-    for path in sorted(glob.glob(os.path.join(EPISODE_DIR, "ep-*.jsonl"))):
+    paths = (glob.glob(os.path.join(EPISODE_DIR, "ep-*.jsonl"))
+             + glob.glob(os.path.join(EPISODE_DIR, "ep-*.jsonl.gz")))
+    for path in sorted(paths):
         epoch = int(os.path.basename(path).split("-")[1])
         if MIN_EPOCH <= epoch < FIRST_RECALL_EPOCH:
             out.append(path)

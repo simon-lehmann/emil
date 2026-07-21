@@ -4,7 +4,8 @@ use async_trait::async_trait;
 use azalea::Client;
 use lc_agent::Agent;
 use lc_core::{
-    Action, Compressor, Context, Decision, EventSink, PermissionChoice, Policy, ToolResult,
+    Action, Compressor, Context, Decision, Error as AgentError, EventSink, PermissionChoice,
+    Policy, ToolResult,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -23,6 +24,14 @@ const MAX_HISTORY_MESSAGES: usize = 48;
 /// Max event lines surfaced to the model per turn before the low-priority tail is
 /// collapsed into one overflow summary. Directed player speech is never truncated.
 const MAX_EVENTS: usize = 8;
+/// Timeout on the one-shot `/models` liveness probe used to confirm the LLM is
+/// actually down before the brain gives up and exits (not just slow).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Distinct process exit code for "gave up after sustained LLM-transport
+/// failures and confirmed the endpoint is unreachable" — lets live.sh's
+/// restart loop and its LLM preflight (curl .../models) gate a restart on the
+/// server actually coming back, instead of respawning into the same wall.
+pub const LLM_UNREACHABLE_EXIT_CODE: i32 = 42;
 
 /// Layer 3: the deliberation loop. Event-driven and perpetual; each wake is
 /// one lc-agent turn in which the model may chain several tool calls.
@@ -37,6 +46,12 @@ pub struct Brain {
     /// the window backstop hard-resets the conversation, so future recalls know
     /// a gap exists instead of confabulating continuity.
     pub diary: lc_rag::DiaryStore,
+    /// The LLM's OpenAI-compatible base URL — reused for the `/models`
+    /// liveness probe after sustained transport failures.
+    pub llm_base_url: String,
+    /// Consecutive transport-level failures before probing and, if the LLM
+    /// is confirmed unreachable, exiting (EMIL_TRANSPORT_FAIL_THRESHOLD).
+    pub transport_fail_threshold: u32,
 }
 
 impl Brain {
@@ -65,6 +80,11 @@ impl Brain {
                 Some(s)
             }));
         }
+        // Sustained-outage watchdog: counts consecutive transport-level
+        // failures (connection refused/reset, 5xx, timeout) across turns.
+        // Ordinary model-output errors (bad JSON, malformed tool args, 4xx)
+        // never touch this counter, so a chatty-but-alive server can't trip it.
+        let mut consecutive_transport_failures: u32 = 0;
         loop {
             let mut idle = false;
             match tokio::time::timeout(IDLE_WAKE, rx.recv()).await {
@@ -105,6 +125,7 @@ impl Brain {
             sink.flush_speculations();
             match turn_result {
                 Ok(outcome) => {
+                    consecutive_transport_failures = 0;
                     let text = outcome.text.trim();
                     if !text.is_empty() {
                         // Final turn text is the NPC talking — send it to chat
@@ -117,6 +138,40 @@ impl Brain {
                 Err(e) => {
                     tracing::warn!("model error: {e}");
                     self.log.event("model_error", &e.to_string());
+                    if is_transport_failure(&e) {
+                        consecutive_transport_failures += 1;
+                        tracing::warn!(
+                            "transport-level LLM failure ({consecutive_transport_failures}/{})",
+                            self.transport_fail_threshold
+                        );
+                        if consecutive_transport_failures >= self.transport_fail_threshold {
+                            if probe_llm_alive(&self.llm_base_url).await {
+                                tracing::warn!(
+                                    "LLM /models still reachable despite {consecutive_transport_failures} \
+                                     consecutive transport failures — not exiting, resetting counter"
+                                );
+                                consecutive_transport_failures = 0;
+                            } else {
+                                tracing::error!(
+                                    "LLM at {} unreachable after {consecutive_transport_failures} \
+                                     consecutive transport failures — exiting so live.sh restarts and \
+                                     gates on the server coming back",
+                                    self.llm_base_url
+                                );
+                                self.log.event(
+                                    "llm_unreachable_exit",
+                                    &format!(
+                                        "{consecutive_transport_failures} consecutive transport \
+                                         failures, base_url={}",
+                                        self.llm_base_url
+                                    ),
+                                );
+                                std::process::exit(LLM_UNREACHABLE_EXIT_CODE);
+                            }
+                        }
+                    } else {
+                        consecutive_transport_failures = 0;
+                    }
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
             }
@@ -124,6 +179,52 @@ impl Brain {
         tracing::info!("brain stopped (event channel closed)");
     }
 
+}
+
+/// True only for transport-level failures — connection refused/reset, DNS/
+/// connect errors, timeouts, or a 5xx response — never for ordinary
+/// model-output problems (bad JSON, malformed tool call, a 4xx from a
+/// malformed/oversized request). Those come back as `Error::Provider` from
+/// lc-provider (reqwest transport errors and non-2xx bodies alike); anything
+/// else (`Io`, `Serde`, `Cancelled`) is local/content and never counts.
+fn is_transport_failure(e: &AgentError) -> bool {
+    let AgentError::Provider(msg) = e else { return false };
+    is_transport_message(msg)
+}
+
+/// `lc-provider` formats an HTTP error response as `"<code> <reason>: <body>"`
+/// (reqwest's `StatusCode` `Display`) and a transport-layer error as
+/// `reqwest::Error::to_string()`. 5xx and the transport markers below are
+/// outages; 4xx (bad request, auth, unknown model) is a config/content
+/// problem, not a dead server, so it's deliberately excluded.
+fn is_transport_message(msg: &str) -> bool {
+    let status = msg.split_whitespace().next().and_then(|s| s.parse::<u16>().ok());
+    if matches!(status, Some(500..=599)) {
+        return true;
+    }
+    let lower = msg.to_lowercase();
+    const TRANSPORT_MARKERS: [&str; 8] = [
+        "error sending request",
+        "error trying to connect",
+        "connection refused",
+        "connection reset",
+        "operation timed out",
+        "timed out",
+        "dns error",
+        "tcp connect error",
+    ];
+    TRANSPORT_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// One-shot liveness probe: is the LLM's OpenAI-compatible `/models` endpoint
+/// reachable right now? Mirrors live.sh's own preflight check.
+async fn probe_llm_alive(base_url: &str) -> bool {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let client = match reqwest::Client::builder().timeout(PROBE_TIMEOUT).build() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    matches!(client.get(&url).send().await, Ok(resp) if resp.status().is_success())
 }
 
 /// Life-and-death events get a standalone row in the episode log (deaths are
@@ -502,5 +603,37 @@ mod tests {
         ];
         let out = summarize_events(&raw, "Emil");
         assert!(out[0].contains("died"), "death sorts first, got {:?}", out[0]);
+    }
+
+    #[test]
+    fn transport_failures_recognized() {
+        assert!(is_transport_failure(&AgentError::Provider(
+            "500 Internal Server Error: oops".into()
+        )));
+        assert!(is_transport_failure(&AgentError::Provider("503 Service Unavailable: ".into())));
+        assert!(is_transport_failure(&AgentError::Provider(
+            "error sending request for url (http://127.0.0.1:8000/v1/chat/completions): \
+             error trying to connect: tcp connect error: Connection refused (os error 111)"
+                .into()
+        )));
+        assert!(is_transport_failure(&AgentError::Provider(
+            "error sending request for url (...): operation timed out".into()
+        )));
+    }
+
+    #[test]
+    fn content_errors_never_count_as_transport() {
+        // 4xx: a bad/oversized request, not a dead server.
+        assert!(!is_transport_failure(&AgentError::Provider(
+            "400 Bad Request: context length exceeded".into()
+        )));
+        assert!(!is_transport_failure(&AgentError::Provider(
+            "404 Not Found: model not found".into()
+        )));
+        // Local/content errors never funnel through the transport counter.
+        assert!(!is_transport_failure(&AgentError::Cancelled));
+        assert!(!is_transport_failure(&AgentError::Serde(
+            serde_json::from_str::<()>("not json").unwrap_err()
+        )));
     }
 }

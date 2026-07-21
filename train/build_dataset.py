@@ -51,6 +51,7 @@ from __future__ import annotations
 import argparse
 import copy
 import glob
+import gzip
 import hashlib
 import json
 import os
@@ -235,12 +236,11 @@ def get_system_prompt(episodes_dir: str) -> str:
     2026-07-20. The newest episode carries the current era's persona and prompt.
     (Episode-sourced examples use their own episode's prompt — see PERSONA FIX.)"""
     def _epoch(p):
-        e = _episode_epoch(os.path.splitext(os.path.basename(p))[0])
+        e = _episode_epoch(_episode_id(p))
         return e if e is not None else 0
-    for path in sorted(glob.glob(os.path.join(episodes_dir, "ep-*.jsonl")),
-                       key=_epoch, reverse=True):
+    for path in sorted(_episode_glob(episodes_dir), key=_epoch, reverse=True):
         try:
-            with open(path, encoding="utf-8") as fh:
+            with _open_episode(path) as fh:
                 for line in fh:
                     line = line.strip()
                     if not line:
@@ -515,8 +515,8 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
              "short_thinks_attached": 0}
     # Speculation telemetry (reasoning-mention rows) — summarized, never rendered.
     spec = {"mentions": 0, "resolve_ok": 0, "matched": 0, "headstarts_ms": []}
-    for path in sorted(glob.glob(os.path.join(episodes_dir, "ep-*.jsonl"))):
-        ep_id = os.path.splitext(os.path.basename(path))[0]  # e.g. ep-1784283316-Emil
+    for path in sorted(_episode_glob(episodes_dir)):
+        ep_id = _episode_id(path)  # e.g. ep-1784283316-Emil
 
         # ERA CUTOFF: exclude the goto-only era (< min_epoch). Un-datable names are also
         # excluded while a cutoff is in force — we can't prove they're skill-body episodes.
@@ -1352,9 +1352,31 @@ def split_examples(examples: list[Example], val_frac: float,
 # --------------------------------------------------------------------------------------
 # IO helpers
 # --------------------------------------------------------------------------------------
+def _open_episode(path: str):
+    """Open a `.jsonl` episode file, transparently decompressing a rotated
+    `.jsonl.gz` twin (scripts/rotate_logs.sh gzips episodes untouched 48h+ in
+    place; episodes are never deleted, so a reader that ignores `.gz` silently
+    starves on old data instead of erroring loudly)."""
+    if str(path).endswith(".gz"):
+        return gzip.open(path, "rt", encoding="utf-8")
+    return open(path, encoding="utf-8")
+
+
+def _episode_glob(episodes_dir: str, pattern: str = "ep-*.jsonl") -> list[str]:
+    """Episode files matching `pattern`, plus their rotated `.gz` counterparts."""
+    return glob.glob(os.path.join(episodes_dir, pattern)) + \
+        glob.glob(os.path.join(episodes_dir, pattern + ".gz"))
+
+
+def _episode_id(path: str) -> str:
+    """`ep-<epoch>-<name>` id from a `.jsonl` or `.jsonl.gz` episode path."""
+    base = os.path.basename(str(path))
+    return base[:-len(".jsonl.gz")] if base.endswith(".jsonl.gz") else os.path.splitext(base)[0]
+
+
 def _read_jsonl(path: str) -> list[dict]:
     out = []
-    with open(path, encoding="utf-8") as fh:
+    with _open_episode(path) as fh:
         for line in fh:
             line = line.strip()
             if not line:

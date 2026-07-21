@@ -21,11 +21,22 @@ runs only pay for new episodes.
 """
 import argparse
 import glob
+import gzip
 import json
 import os
 import re
 import sys
 import urllib.request
+
+
+def _open_episode(path: str):
+    """Open a `.jsonl` episode, transparently decompressing a rotated
+    `.jsonl.gz` twin (scripts/rotate_logs.sh gzips episodes untouched 48h+ in
+    place; episodes are never deleted)."""
+    if path.endswith(".gz"):
+        return gzip.open(path, "rt", encoding="utf-8")
+    return open(path, encoding="utf-8")
+
 
 PROMPT = (
     "Compress this Minecraft-player reasoning into AT MOST two short first-person "
@@ -79,11 +90,16 @@ def main():
 
     n_new = n_skip = 0
     with open(args.out, "a") as out_f:
-        for path in sorted(glob.glob(os.path.join(args.episodes_dir, "ep-*.jsonl"))):
-            ep_id = os.path.splitext(os.path.basename(path))[0]
+        episode_paths = sorted(
+            glob.glob(os.path.join(args.episodes_dir, "ep-*.jsonl"))
+            + glob.glob(os.path.join(args.episodes_dir, "ep-*.jsonl.gz"))
+        )
+        for path in episode_paths:
+            base = os.path.basename(path)
+            ep_id = base[:-len(".jsonl.gz")] if base.endswith(".jsonl.gz") else os.path.splitext(base)[0]
             turn_idx = -1
             got_reasoning = False
-            for line in open(path):
+            for line in _open_episode(path):
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
