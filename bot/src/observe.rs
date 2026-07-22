@@ -237,8 +237,8 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             let log_known = shared
                 .block_sightings
                 .lock()
-                .keys()
-                .any(|k| format!("{k:?}").ends_with("Log"));
+                .iter()
+                .any(|(k, v)| !v.is_empty() && format!("{k:?}").ends_with("Log"));
             if !log_visible && !log_known {
                 prog.push_str(
                     " — no tree in sight or memory HERE: get to the surface/open ground and \

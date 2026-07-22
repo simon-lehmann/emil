@@ -2965,6 +2965,19 @@ fn classify_goto_failure(
     fallback
 }
 
+/// Accurate hotbar-miss message: owning zero of the item and having it in the
+/// backpack are different problems with different fixes — "equip it first"
+/// when you own none sends the model into an equip/craft error loop (the
+/// use_item 500-call night, and place_block's first pillar attempt).
+fn hotbar_miss_msg(snap: &Snapshot, display: &str) -> String {
+    let owned = snap.inventory.iter().any(|(n, c)| *c > 0 && n.starts_with(display));
+    if owned {
+        format!("{display} is in your backpack, not your hotbar — equip it first")
+    } else {
+        format!("you don't have any {display} — get some first")
+    }
+}
+
 /// Relative hotbar slot (0..=8) holding `kind`, if any. place_block is
 /// hotbar-only (equip is the backpack→hotbar mover), so backpack stacks don't count.
 fn hotbar_slot_of(bot: &Client, kind: ItemKind) -> Option<u8> {
@@ -3014,7 +3027,7 @@ fn place_targeted_step(
     match *phase {
         PlacePhase::Plan => {
             let Some(slot) = hotbar_slot_of(bot, item) else {
-                return Some((format!("don't have {display} in your hotbar — equip it first"), true));
+                return Some((hotbar_miss_msg(snap, display), true));
             };
             bot.set_selected_hotbar_slot(slot);
             let ts = block_at(bot, target);
@@ -3142,7 +3155,7 @@ fn pillar_step(
     // Out of the block? Zero placed ⇒ hard error; some placed ⇒ partial success.
     let Some(slot) = hotbar_slot_of(bot, item) else {
         if *placed == 0 {
-            return Some((format!("don't have {display} in your hotbar — equip it first"), true));
+            return Some((hotbar_miss_msg(snap, display), true));
         }
         return Some((format!("pillared up {placed} of {wanted} — out of {display}"), false));
     };

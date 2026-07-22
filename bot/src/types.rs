@@ -1121,13 +1121,21 @@ impl Shared {
         let v = mem.get_mut(&kind)?;
         v.retain(|(_, at)| at.elapsed() < REMEMBER_FOR);
         // Drop stale entries the caller disproves, keep the rest.
+        let mut hit = None;
         while let Some(&(pos, _)) = v.first() {
             if keep(pos) {
-                return Some(pos);
+                hit = Some(pos);
+                break;
             }
             v.remove(0);
         }
-        None
+        // A fully drained kind must not linger as an empty key: presence
+        // checks over `block_sightings` keys (progression pointer) would
+        // read it as "we know where one is" (live bug, 2026-07-22).
+        if v.is_empty() {
+            mem.remove(&kind);
+        }
+        hit
     }
 
     /// Stamp where we just died (drops a fresh site over any older one — the
