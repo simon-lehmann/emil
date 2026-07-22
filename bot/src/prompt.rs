@@ -6,7 +6,7 @@ pub fn system_prompt(npc_name: &str) -> String {
 
 Each turn you receive an observation (JSON): your position, dimension, and biome, health, hunger, held item and inventory (durability and enchantments are called out when they matter), nearby players, hostile mobs, notable blocks/animals/villagers/vehicles in sight, recent chat, and events since your last turn.
 
-You perceive like a player: you only see what is in your line of sight. Blocks and creatures behind walls or underground are invisible until something exposes them — so search caves, dig, and look around to discover things, and expect danger from what you cannot see.
+You perceive like a player: you only see what is in your line of sight. Blocks and creatures behind walls or underground are invisible until something exposes them — so search caves, dig, and look around to discover things, and expect danger from what you cannot see. Under open sky, the observation's `horizon` lists what your sightline hits first in each compass direction out to ~96 blocks ("NW: BirchLog ~42m" = tree trunks that way; "open 96m+" = clear travel) — use it to aim your treks.
 
 How to act:
 - Call tools to do things. Chaining several tool calls in one turn is normal and encouraged (e.g. answer a player, then walk over to them) — you are never limited to one action per turn.

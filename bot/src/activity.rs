@@ -3625,6 +3625,7 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
     // Notable-block sweep is far heavier than the reads above, so throttle it and
     // reuse the cached result between scans (this runs on every 20 Hz tick).
     let nearby_blocks = nearby_blocks(bot, shared, pos);
+    let horizon = horizon(bot, shared, pos);
     let craftable = craftable_now(bot, shared);
     // Interaction-updated hint (set by the craft furnace path); no passive scan
     // is possible because azalea doesn't sync furnace contents until opened.
@@ -3639,6 +3640,7 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         players,
         monsters,
         nearby_blocks,
+        horizon,
         craftable,
         armor,
         furnace_ready,
@@ -3722,6 +3724,74 @@ fn craftable_now(bot: &Client, shared: &Shared) -> Vec<String> {
         }
     }
     *shared.craftable_cache.lock() = out.clone();
+    out
+}
+
+/// How often the horizon scan may re-cast its rays.
+const HORIZON_THROTTLE: Duration = Duration::from_secs(2);
+/// How far each horizon ray reaches (blocks) — roughly what a player sees on
+/// default render distance across open ground.
+const HORIZON_RANGE: f64 = 96.0;
+
+/// Long-range sightline summary, 8 compass directions at eye height, only when
+/// the bot has sky access (a level ray means nothing inside a cave). For each
+/// direction: the first occluding block and its distance ("BirchLog ~42m",
+/// "Grass ~12m" = rising ground), or "open 96m+". Same occlusion rule as every
+/// other sight test — leaves are see-through, so a forest reads as its trunks.
+/// This is what makes "walk toward trees" aimable: NEARBY_RADIUS (24) bounds
+/// the notable list, but a player standing on the surface sees much farther.
+fn horizon(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Vec<String> {
+    {
+        let mut at = shared.horizon_scan_at.lock();
+        match *at {
+            Some(t) if t.elapsed() < HORIZON_THROTTLE => {
+                return shared.horizon_cache.lock().clone();
+            }
+            _ => *at = Some(Instant::now()),
+        }
+    }
+    let out = horizon_sweep(bot, pos);
+    *shared.horizon_cache.lock() = out.clone();
+    out
+}
+
+fn horizon_sweep(bot: &Client, pos: Option<Vec3>) -> Vec<String> {
+    let Some(p) = pos else { return Vec::new() };
+    let Ok(world) = bot.world() else { return Vec::new() };
+    let world = world.read();
+    let eye = crate::visibility::eye(p);
+    // Sky access: a mostly-clear column overhead. Cast slightly off-vertical
+    // so the ray leaves the eye's own voxel column cleanly.
+    if crate::visibility::first_occluder(&world, eye, eye + Vec3::new(0.01, 48.0, 0.01)).is_some()
+    {
+        return Vec::new();
+    }
+    // MC compass: +X = E, +Z = S (same sector order as `render_explored`).
+    const DIRS: [(&str, f64, f64); 8] = [
+        ("E", 1.0, 0.0),
+        ("SE", 0.7071, 0.7071),
+        ("S", 0.0, 1.0),
+        ("SW", -0.7071, 0.7071),
+        ("W", -1.0, 0.0),
+        ("NW", -0.7071, -0.7071),
+        ("N", 0.0, -1.0),
+        ("NE", 0.7071, -0.7071),
+    ];
+    let mut out = Vec::with_capacity(8);
+    for (name, dx, dz) in DIRS {
+        let to = eye + Vec3::new(dx * HORIZON_RANGE, 0.0, dz * HORIZON_RANGE);
+        match crate::visibility::first_occluder(&world, eye, to) {
+            Some(hit) => {
+                let kind = world
+                    .get_block_state(hit)
+                    .map(|s| format!("{:?}", s.as_block_kind()))
+                    .unwrap_or_else(|| "unloaded terrain".to_string());
+                let dist = p.distance_to(hit.center()).round() as i64;
+                out.push(format!("{name}: {kind} ~{dist}m"));
+            }
+            None => out.push(format!("{name}: open {}m+", HORIZON_RANGE as i64)),
+        }
+    }
     out
 }
 

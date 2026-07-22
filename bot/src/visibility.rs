@@ -118,6 +118,26 @@ fn ray_clear(world: &World, from: Vec3, to: Vec3) -> bool {
     )
 }
 
+/// First voxel that blocks sight along `from → to`, or `None` when the ray
+/// runs clear. Distinguishes "hit something at X" from "open that way" — the
+/// horizon scan's primitive. Same occlusion rule as every other sight test
+/// (unloaded chunks occlude), so it can never see farther than the eye could.
+pub fn first_occluder(world: &World, from: Vec3, to: Vec3) -> Option<BlockPos> {
+    let mut hit = None;
+    ray_clear_with(
+        |bp| {
+            let occ = world.get_block_state(bp).map_or(true, occludes);
+            if occ && hit.is_none() {
+                hit = Some(bp);
+            }
+            occ
+        },
+        from,
+        to,
+    );
+    hit
+}
+
 /// Can the eye see this block? Casts to the center, then to a point pulled
 /// 0.499 toward the eye along the dominant axis (the face we'd be looking at),
 /// so a block exposed only on one face still registers.

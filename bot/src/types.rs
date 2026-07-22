@@ -128,6 +128,11 @@ pub struct Shared {
     /// cached and reused between scans.
     pub nearby_cache: Arc<Mutex<Vec<BlockSnap>>>,
     pub nearby_scan_at: Arc<Mutex<Option<Instant>>>,
+    /// Cache + throttle for the long-range horizon scan (see
+    /// `activity::horizon`): per-compass-direction "what's the first thing
+    /// sight hits out to ~96 blocks". Empty = indoors/underground (no sky).
+    pub horizon_cache: Arc<Mutex<Vec<String>>>,
+    pub horizon_scan_at: Arc<Mutex<Option<Instant>>>,
     /// Cross-turn salience memory for the attention ranking (perception Phase 2).
     /// BRAIN-THREAD-ONLY: written and read exclusively inside `observe::observation`
     /// (once per decision). Deliberately NOT inside `Snapshot` — it is not a
@@ -316,6 +321,12 @@ pub struct Snapshot {
     /// rendered `DIR dist` shifted. Rendered to `"Kind DIR dist"` in `observe`.
     /// Recomputed on a throttle (see `Shared::nearby_scan_at`), not every tick.
     pub nearby_blocks: Vec<BlockSnap>,
+    /// Long-range per-direction sightlines ("NW: BirchLog ~42m", "E: open
+    /// 96m+"), only when the bot has sky access. NEARBY_RADIUS bounds what the
+    /// notable sweep lists, but a player on the surface sees a hundred blocks —
+    /// without this the model was told to "walk 30+ blocks toward trees" it
+    /// had no way to aim at (live 2026-07-22).
+    pub horizon: Vec<String>,
     /// What the bot could craft RIGHT NOW (grid recipes: materials in
     /// inventory, required station within reach). Restrictions shown as
     /// state, not discovered through `craft` errors. Entries like

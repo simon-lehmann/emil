@@ -141,7 +141,25 @@ impl Agent {
             if !self.enforce_window(&mut snippets, sink) { break; }
             rounds += 1;
             let specs: Vec<_> = self.tools.values().map(|t| t.spec()).collect();
-            let ctx = assemble::assemble(&self.system, &snippets, &self.history, &specs);
+            // Reasoning-only retry, part 2: the re-request also carries an
+            // ephemeral nudge (never written to history) telling the model its
+            // previous response was discarded for having no action — without
+            // it the retry is a blind temperature re-roll of the same prompt
+            // and tends to overrun the same way.
+            let nudged_history;
+            let history_for_ctx = if empty_streak > 0 {
+                let mut h = self.history.clone();
+                h.push(Message::user(
+                    "(your previous response was all reasoning and contained no tool call or \
+                     text — it was discarded. Answer NOW: keep any remaining thinking brief and \
+                     finish with your tool call(s) or a short final message.)",
+                ));
+                nudged_history = h;
+                &nudged_history
+            } else {
+                &self.history
+            };
+            let ctx = assemble::assemble(&self.system, &snippets, history_for_ctx, &specs);
             let before = ctx.token_estimate();
             let ctx = self.compressor.compress(ctx);
             self.session.compress_before_est += before as u64;

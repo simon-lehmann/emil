@@ -241,8 +241,9 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                 .any(|(k, v)| !v.is_empty() && format!("{k:?}").ends_with("Log"));
             if !log_visible && !log_known {
                 prog.push_str(
-                    " — no tree in sight or memory HERE: get to the surface/open ground and \
-                     walk 30+ blocks into an unexplored direction (see `explored`) until you \
+                    " — no tree in sight or memory HERE: get to the surface/open ground, check \
+                     `horizon` for a direction that shows logs (or failing that, pick an \
+                     unexplored one from `explored`) and walk 30+ blocks that way until you \
                      see trees. To climb out of a hole: place_block{item: Dirt, under_self: \
                      true} pillars you up (jump+place), or mine a diagonal staircase",
                 );
@@ -443,6 +444,13 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             obs["known_places"] = json!(places);
         }
         obs["explored"] = json!(render_explored(shared, bot_pos));
+    }
+    // Long-range sightlines (only present with sky access): what the eye hits
+    // first out to ~96 blocks per compass direction. This is how the model
+    // aims a trek — `nearby_blocks` stops at 24 blocks, a surfaced player
+    // sees much farther.
+    if !snap.horizon.is_empty() {
+        obs["horizon"] = json!(snap.horizon);
     }
 
     // Self-hazards live inside `you` (self-state), only when non-empty.
