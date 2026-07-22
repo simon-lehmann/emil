@@ -108,6 +108,12 @@ TOOL_SCHEMAS: dict[str, dict] = {
     # remember — TOOLS.md §7.2 amendment (implemented in batch 4)
     "remember":      {"required": ["name", "body"], "optional": [],
                       "types": {"name": str, "body": str}},
+    # set_plan / plan_step_done — the standing-todo surface (2026-07-22:
+    # plan gained [done]/[next] markers and a cheap per-step check-off).
+    "set_plan":      {"required": ["plan"], "optional": [],
+                      "types": {"plan": str}},
+    "plan_step_done": {"required": ["step"], "optional": [],
+                       "types": {"step": int}, "ranges": {"step": (1, 10)}},
 }
 TOOL_NAMES = frozenset(TOOL_SCHEMAS)
 
@@ -773,7 +779,16 @@ def _render_item(kind: str, count) -> str:
 # that is NOT in this list (items_on_ground, world, dimension, weather, time_of_day, ...)
 # is scenario-authoring meta the live bot never serves and is DROPPED here, so a scenario
 # can never train the model on a field it will not see at serve time.
-_LIVE_OBS_EXTRAS = ("nearby_blocks", "armor", "furnace_ready")
+_LIVE_OBS_EXTRAS = (
+    "nearby_blocks", "armor", "furnace_ready",
+    # 2026-07-22 observation additions (bot/src/observe.rs): the standing plan
+    # with [done]/[next] markers + provenance stamp, long-range sightlines,
+    # the tech-tree pointer, spatial-memory summaries, craftable-now list, and
+    # background body status. Scenarios teaching the new affordances
+    # (plan_step_done, horizon-aimed treks) must be able to render them.
+    "plan", "horizon", "progression", "explored", "known_places",
+    "craftable_now", "body",
+)
 
 
 def render_situation_to_obs(situation: dict) -> str:
