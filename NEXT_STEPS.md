@@ -13,7 +13,34 @@ LoRA → merge → NVFP4 → serve flywheel is verified end-to-end on it, spike 
 `nemotron-spike`). The episode pool is sanitized and structurally guarded
 (sandbox stamps, eval episodes out of the pool, `eval/audit_episodes.py`).
 
-## P0 — npc-v6: first real checkpoint on the new base
+## P0 — npc-v7: clean start on the honest harness (RUNNING 2026-07-22)
+
+The live audit (FINDINGS.md §11) changed the v6.1 plan: the "day+ of real
+post-era episodes" it wanted to anchor on were recorded against a lying
+harness (frozen clock, phantom yields, stale inventory, dead mobility) and
+are now ALL quarantined. v7 flips to a clean start:
+
+1. ✅ **Harness made honest first** (TOOLS.md amendment 2026-07-22): live day
+   clock, drop-settle yields, result inventory deltas, plan
+   [done]/[next]/provenance + `plan_step_done`, memory refutation on
+   kind+coords mismatch, goto stuck classifier, `horizon` sightlines,
+   symmetric persistence (spatial + plan), SIGTERM handoff, rule-cited
+   errors, retry nudge + window-clamped boost.
+2. ✅ **Training data cleaned**: 39 poisoned episodes quarantined (MANIFEST),
+   episode source EMPTY this cycle by design; new
+   `honest-world-affordances.jsonl` scenario bank teaches the affordances no
+   recorded data could contain; builder knows the new obs fields + tools.
+   3,123 train / 339 val (qa 1785 / scenarios 879 / andy4 459).
+3. ⏳ **npc-v7 LoRA running** (`train/checkpoints/npc-v7.log`) — v6.1's
+   gentler-training lessons applied. Then: merge → NVFP4 (`NVFP4A16`) →
+   serve → **real-surface bench gate + eval A/B vs base** (same seed) before
+   it takes over live. NO_THINK serve config decision re-checked against the
+   distilled-thinks question below.
+4. **v8 returns to the real-episode anchor**: v7 on the honest harness
+   regenerates the episode stream (~40 turns/h at the new cadence); next
+   cycle trains on behavior worth imitating, per the original v6.1 design.
+
+## P0-was — npc-v6: first real checkpoint on the new base (postmortem kept)
 
 1. ☠️ **v6.0 POSTMORTEM (2026-07-21 morning).** The pipeline worked; the model
    didn't. Training completed (778 steps; two chain bugs fixed en route:

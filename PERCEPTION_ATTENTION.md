@@ -268,3 +268,24 @@ Consequences for this doc:
   (idle abort is no longer a silent no-op) and flushes the queue.
 - D4 is resolved: reflex floor + wake channel + short turns; no tiered
   interrupt semantics needed.
+
+## Status addendum 2026-07-22 — spatial memory + long-range sight shipped early
+
+Two items this design deferred to "Phase 6 (later)" landed ahead of schedule via the
+honest-world package (TOOLS.md amendment 2026-07-22), in a simpler form than the
+learned-policy version sketched above:
+
+- **Spatial landmark memory v1**: `known_places` (freshest LOS-verified sighting per
+  notable kind) + the `explored` sector ledger, both now PERSISTED across restarts
+  (`{npc}.spatial.json`, saved on SIGTERM, sightings resume with age; >1 h expire). The
+  model-invoked `recall_place` tool from the sketch is still unbuilt — `known_places`
+  renders into the obs instead, which covers the "I saw diamonds back there" case
+  passively.
+- **`horizon`**: 8-direction eye-height sightlines to 96 blocks, sky-gated, same
+  occlusion rule as all perception (leaves see-through → forests read as trunks). This
+  is the long-range half of "perceive everything, filter by salience" — cheap (8 rays /
+  2 s throttle) and honest (no x-ray: unloaded chunks occlude).
+- Related honesty fixes that perception consumers should know about: observation
+  `time` now advances within a session (SetTime rate-anchor extrapolation), and world
+  refutations of remembered facts flow back as teaching errors (mine kind+coords
+  mismatch), which keeps the sighting ledger and diary self-correcting.

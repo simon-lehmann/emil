@@ -295,11 +295,14 @@ def _action_score(name: str, is_error: bool) -> float:
 # recorded by the full 12-tool skill-body bot is ep-1784292620; everything below that
 # epoch is the goto-only era and must be excluded by default. The epoch is the unix-second
 # stamp in the `ep-<epoch>-<name>.jsonl` filename.
-# Era cutoff: first Phase-6 live episode (2026-07-20 ~17:23). Everything before
-# teaches await-semantics movement (goto returns "arrived" as a tool result) —
-# the contract that no longer exists (TOOLS.md amendment 2026-07-20). Previous
-# era boundary was 1784292620 (the goto-only era).
-DEFAULT_EPISODE_MIN_EPOCH = 1784568188
+# Era cutoff: first honest-harness episode (2026-07-22 ~14:07, TOOLS.md
+# amendment 2026-07-22). Everything before was recorded against a lying world
+# (frozen clock, phantom "got 0" yields, stale-inventory desync) and/or the
+# pre-amendment obs contract (no plan markers/provenance, no horizon, no
+# result deltas, no plan_step_done) — all quarantined 2026-07-22 anyway
+# (belt); this floor is the braces. Previous boundaries: 1784568188 (first
+# Phase-6 async-movement episode), 1784292620 (the goto-only era).
+DEFAULT_EPISODE_MIN_EPOCH = 1784722062
 
 
 def _episode_epoch(ep_id_or_path: str) -> int | None:

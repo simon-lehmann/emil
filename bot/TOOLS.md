@@ -831,3 +831,60 @@ The minutes-long-statue fix: reasoning is a luxury for safe moments, not a per-b
   act turn — reflexes remain the real emergency path); progression ladder is inventory-only
   (a placed-down furnace doesn't count); models without a switchable think block must run
   `EMIL_TWO_SPEED=0`.
+
+### Honest-world package — amendment 2026-07-22 (IMPLEMENTED)
+
+The live audit (memory: emil-live-audit-2026-07-22) found the harness lying to the model
+on four axes — frozen clock, phantom yields, stale inventory, invisible far terrain — and
+the model behaving rationally against the lies. This amendment makes the world honest and
+the plan checkable. Commits 3f0b678, cc5523c, ecec5ca, 8651203.
+
+- **`plan_step_done {step}` — NEW tool.** Marks one 1-based numbered step of the standing
+  plan done (~10 output tokens vs a full `set_plan` rewrite). Result names the next open
+  step. Reflective/verbal class: NOT wrapped in the failure circuit breaker.
+- **Plan rendering — CHANGED.** Numbered lines carry `[done]` / `[next]` markers; a
+  provenance stamp closes the block: `(plan set 26m ago, at (-16,53,22), you've
+  disconnected since — check it still applies)`. Persistence moved from plain text to JSON
+  (`{plan, meta}` in `{diary_dir}/{npc}.plan.txt`); legacy plain-text files still load.
+  `set_plan` clears per-step status and re-stamps provenance.
+- **`mine_block` kind+coords = a CLAIM — CHANGED.** Exact-coordinate mining with a `kind`
+  attached asserts "that kind is there". On mismatch the world refutes it before breaking
+  anything: `no BirchLog at (…) — there is Dirt. If a memory or your plan said … it's
+  wrong: note the correction with remember …`. Coords-alone remains the escape hatch.
+- **Result inventory deltas — CHANGED.** `place_block`/pillar/`drop_item` results append
+  `— <Item> left: N`. Results are the only channel fresher than the turn-start obs; the
+  desync loop (obs showed `Dirt x1` already consumed → 4 rational-but-failing places) is
+  closed by stating the balance at act time.
+- **Mine drop settle — FIXED.** Block drops spawn with a ~10-tick pickup delay; the
+  Collect phase settled at 300 ms and reported `got 0` for items that landed a beat later
+  (taught the model dirt is unobtainable). Settle is now 800 ms.
+- **`goto` stuck detector — CHANGED.** No net movement (< 1 block) for 20 s while the
+  pathfinder churns ("No best node found") ends the walk immediately with the classified
+  world-sampled reason; the outer timeout also classifies instead of a bare "goto timed
+  out". Guarded against pause/resume false trips (run clock restarts on resume).
+- **`horizon` — NEW observation field.** Under open sky only (48-block clear column):
+  8 compass rays at eye height, 96-block reach, first occluder + distance per direction
+  (`"NW: BirchLog ~42m"`, `"E: open 96m+"`). Same occlusion rule as every sight test;
+  leaves stay see-through so forests read as trunks. This is what makes "walk 30+ blocks
+  toward trees" aimable — `nearby_blocks` stops at 24. Throttled 2 s.
+- **Day clock — FIXED.** 26.x sends `SetTime` once with a `rate`; the client must advance
+  the clock locally. `Shared::day_time_now()` extrapolates from the anchor (base_ticks +
+  20·rate·elapsed). Before this, every obs in a session showed one frozen tick.
+- **Disconnect handoff — NEW.** On SIGTERM the bot writes what the body was doing/queued
+  to `{diary_dir}/{npc}.handoff.txt` and exits 143; the next login surfaces it as a
+  `Notice` event ("you just rejoined after a disconnect — it killed: …. Re-queue it if it
+  still matters") and deletes the file. `GameEvent::Notice(String)` — NEW variant,
+  verbatim harness notices, ranks at World.
+- **Spatial persistence — NEW.** `visited_cols` + `block_sightings` save to
+  `{diary_dir}/{npc}.spatial.json` on SIGTERM and load at startup (sightings resume with
+  age preserved; >1 h drop). `explored` no longer resets to "nowhere yet" per restart —
+  persistence is now symmetric with the plan.
+- **Rule-cited errors — CHANGED.** Unknown tool → lists the real tool surface. `hunt_mob`
+  miss → cites the obs ("your observation lists no hostile mobs, and it's day: hostiles
+  don't spawn in daylight").
+- **lc-agent retry — CHANGED.** Reasoning-only retries re-request with an ephemeral nudge
+  (never written to history) and a token boost clamped to
+  `(context_window + max_tokens) − prompt_estimate` (a blind ×2 overflowed the serve
+  window → 400s).
+- Prompt: multi-call turns stated as explicitly normal; `horizon` and the plan markers
+  documented in the system prompt.

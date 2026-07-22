@@ -41,7 +41,7 @@ responsible for fast things* — the split a nervous system uses.
 | Layer | Rate | Who | Job |
 |-------|------|-----|-----|
 | **Reflexes** (`reflexes.rs`) | 20 Hz | pure code | melee mobs in range, retreat at low health, damage→wake. Preempts skills. |
-| **Skills / activities** (`skills.rs`, `activity.rs`) | seconds | classical code | the 15-tool vocabulary (`bot/TOOLS.md`) as `lc_core::Tool`s — movement, combat, mining, crafting, containers, chat, memory. Pathfinding & combat timing are code. Movement ENQUEUES (Phase 6): the tool returns an ack, the body works the plan on the tick thread, completion arrives as a wake event — cognition and locomotion run concurrently. |
+| **Skills / activities** (`skills.rs`, `activity.rs`) | seconds | classical code | the 19-tool vocabulary (`bot/TOOLS.md`) as `lc_core::Tool`s — movement, combat, mining, crafting, containers, chat, memory. Pathfinding & combat timing are code. Movement ENQUEUES (Phase 6): the tool returns an ack, the body works the plan on the tick thread, completion arrives as a wake event — cognition and locomotion run concurrently. |
 | **Deliberation** (`brain.rs`) | ~1 s, event-driven | the model | each wake is one **lc-agent turn**: observation in, the model chains tool calls (quick ones resolve in-turn, movement queues), then yields. |
 
 The brain wakes on events (chat, damage, reflex fired, a queued body action
@@ -131,10 +131,12 @@ numbers incomparable across checkpoints.
    interacts, remembers across restarts, logs every turn (first live session
    2026-07-17: it died to slimes, was asked later what killed it, and answered
    "Slimes!" from reloaded memory).
-3. **The skill body for survival** ✅ — the frozen 12-tool vocabulary
-   (`bot/TOOLS.md`): chat, goto, follow_player, wait, hunt_player, hunt_mob,
-   mine_block, place_block, craft (crafting + smelting unified), equip, eat,
-   remember. Primitives only; ordering and goals stay in the model.
+3. **The skill body for survival** ✅ — the tool vocabulary (`bot/TOOLS.md`;
+   frozen core + logged amendments, 19 tools as of 2026-07-22): chat, goto,
+   follow_player, wait, hunt_player, hunt_mob, mine_block, place_block, craft
+   (crafting + smelting unified), equip, eat, remember, use_block, use_chest,
+   drop_item, use_item, interact_entity, set_plan, plan_step_done. Primitives
+   only; ordering and goals stay in the model.
 4. **The model program** (the actual research — see below, in progress):
    Minecraft knowledge, synthetic training data, RAG for knowledge + memories,
    SFT flywheel on the Spark. Base model is **Nemotron 3 Nano 30B-A3B**
@@ -186,19 +188,25 @@ The lanes and where they stand:
 - **Pathfinding in obstructed terrain**: proven in the open; gets stuck in
   caves/ravines/walls (target 2 blocks away, no path). Terrain-survival (fall
   damage) kills the unwary. Real worlds need path-recovery + fall avoidance.
+  Softened 2026-07-22: a 20 s no-progress detector ends stuck walks with a
+  classified world-sampled reason (wall/cliff/water) instead of a multi-minute
+  timeout — the model learns *why*, but true path-recovery remains unbuilt.
 - ~~Movement blocks the turn~~ **fixed 2026-07-20 (Phase 6, the body action
   queue)**: movement tools enqueue and return acks; the body executes the plan
   on the tick thread and completion arrives as a wake event; the movement
   budget is deleted. Eval confirms its error class is extinct (33% vs 78%
   tool-error rate on the untuned base). See TOOLS.md amendment 2026-07-20.
-- **Goal persistence**: the diary (`remember` tool) survives compaction, but
-  there is no explicit goal state — long-horizon plans still live in chat
-  history.
+- ~~Goal persistence~~ **fixed 2026-07-21/22**: the standing plan (`set_plan`)
+  persists across restarts with per-step `[done]`/`[next]` status
+  (`plan_step_done`) and a provenance stamp (age, where written, disconnects
+  since); spatial memory (explored ledger + block sightings) persists too.
+  See TOOLS.md amendment 2026-07-22.
 - **Turn cadence**: the base is a reasoning model; the output budget
-  (`LLM_MAX_TOKENS`, default 2048) must cover its thinking or turns truncate
-  into no-ops, and long thinks + slow hybrid-arch prefill stretch turns to
-  minutes. Fine-tuning on our short-deliberation data (empty `<think>` in the
-  rendered examples) is the lever; a server-side thinking budget is the backup.
+  (`LLM_MAX_TOKENS`, now 6144) must cover its thinking or turns truncate into
+  no-ops. Two-speed turns (thinking off on act turns) hold live cadence at
+  ~1.5 min/turn; reasoning-only plan-turn retries get a corrective nudge and a
+  window-clamped token boost. Fine-tuning on short-deliberation data remains
+  the lever.
 
 ## Box constraints (DGX Spark)
 vLLM: `cu130-nightly` only, pin `--max-model-len` + `--gpu-memory-utilization`
