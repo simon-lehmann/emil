@@ -544,6 +544,9 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
 
             match *phase {
                 MinePhase::Plan => {
+                    // Kind-of-interest exists within radius but every candidate
+                    // failed the LOS gate (set by the sweep below).
+                    let mut saw_occluded = false;
                     // Kind mode: resolve up to `wanted` nearest blocks of the kind.
                     if let Ok(kind) = BlockKind::from_str(&fold_name(kind_display)) {
                         let states: BlockStates = kind.into();
@@ -553,6 +556,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                             let eye = snap.pos.map(crate::visibility::eye);
                             let mut found: Vec<BlockPos> = Vec::new();
                             let mut examined = 0usize;
+                            let mut occluded = 0usize;
                             for bp in world.find_blocks(origin, &states) {
                                 // Bound the sweep: LOS rays aren't free, and
                                 // find_blocks iterates out to 32 chunks.
@@ -571,6 +575,12 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                                 // can see — kind-mode must not be an x-ray scan.
                                 if !eye.is_some_and(|e| crate::visibility::sees_block(&world, e, bp))
                                 {
+                                    // Existence within radius is kept as a
+                                    // BOOLEAN nudge only (never a position) —
+                                    // it steers "climb out and look around"
+                                    // vs "explore farther", the same call a
+                                    // player makes from biome knowledge.
+                                    occluded += 1;
                                     continue;
                                 }
                                 found.push(bp);
@@ -579,6 +589,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                                 }
                             }
                             *targets = found;
+                            saw_occluded = occluded > 0;
                         }
                     }
                     if targets.is_empty() {
@@ -613,9 +624,21 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                                 true,
                             ));
                         }
+                        if saw_occluded {
+                            return Some((
+                                format!(
+                                    "no {kind_display} in your line of sight, but there ARE some \
+                                     within {radius} blocks — you just can't see them from down \
+                                     here. Get to open ground: climb/goto higher (or pillar up \
+                                     with place_block), then look again"
+                                ),
+                                true,
+                            ));
+                        }
                         return Some((
                             format!(
-                                "no {kind_display} in sight within {radius} blocks — move, look around, or dig to expose some"
+                                "no {kind_display} within {radius} blocks at all — explore: pick a \
+                                 direction, walk 30+ blocks over open ground, and look around"
                             ),
                             true,
                         ));
