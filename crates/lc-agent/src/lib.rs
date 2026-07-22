@@ -537,6 +537,16 @@ impl Agent {
         names
     }
 
+    /// Error for a call to a tool that doesn't exist. Lists the real surface —
+    /// a bare "unknown tool" leaves a hallucinating model free to guess again
+    /// (live 2026-07-22: `exit`, `resource_gatherer`).
+    fn unknown_tool_err(&self, name: &str) -> ToolResult {
+        ToolResult::err(format!(
+            "unknown tool '{name}' — the only tools are: {}",
+            self.tool_names().join(", ")
+        ))
+    }
+
     /// Synchronous dispatch prologue for the stream-dispatch path: tool lookup,
     /// `tool_started`, policy check. Returns the run future without awaiting it
     /// so the turn loop can poll it alongside the response stream. `Ask` is
@@ -544,7 +554,7 @@ impl Agent {
     /// across an await, which the stream loop cannot do.
     fn start_dispatch<'a>(&'a self, call: &Call, sink: &mut dyn EventSink) -> Start<'a> {
         let Some(tool) = self.tools.get(&call.name) else {
-            return Start::Ready(Dispatch::Ran(ToolResult::err(format!("unknown tool '{}'", call.name))));
+            return Start::Ready(Dispatch::Ran(self.unknown_tool_err(&call.name)));
         };
         sink.tool_started(&call.name, &call.arguments);
         let action = tool.action(&call.arguments);
@@ -562,7 +572,7 @@ impl Agent {
     /// has already fired, so this only asks and runs.
     async fn finish_ask_dispatch(&self, call: &Call, sink: &mut dyn EventSink) -> Dispatch {
         let Some(tool) = self.tools.get(&call.name) else {
-            return Dispatch::Ran(ToolResult::err(format!("unknown tool '{}'", call.name)));
+            return Dispatch::Ran(self.unknown_tool_err(&call.name));
         };
         let action = tool.action(&call.arguments);
         match sink.ask_permission(&action).await {
@@ -579,7 +589,7 @@ impl Agent {
 
     async fn dispatch(&self, call: &Call, sink: &mut dyn EventSink) -> Dispatch {
         let Some(tool) = self.tools.get(&call.name) else {
-            return Dispatch::Ran(ToolResult::err(format!("unknown tool '{}'", call.name)));
+            return Dispatch::Ran(self.unknown_tool_err(&call.name));
         };
         sink.tool_started(&call.name, &call.arguments);
         let action = tool.action(&call.arguments);

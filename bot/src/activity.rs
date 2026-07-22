@@ -871,7 +871,13 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         return None;
                     }
                     let collected = inv_total(snap) > dig_base.unwrap_or(i32::MAX);
-                    let settled = phase_start.elapsed() > Duration::from_millis(300)
+                    // Block drops spawn with a ~10-tick (500ms) pickup delay:
+                    // when the bot already stands on the cell the goto no-ops
+                    // instantly, and a shorter settle reported "got 0" for
+                    // drops that landed in the inventory a beat later (live
+                    // 2026-07-22: "mined 1 Dirt (got 0)" taught the model that
+                    // dirt is unobtainable). Wait out the delay plus margin.
+                    let settled = phase_start.elapsed() > Duration::from_millis(800)
                         && !bot.is_calculating_path()
                         && !bot.is_executing_path();
                     if collected || settled || phase_start.elapsed() > MINE_COLLECT_TIMEOUT {
@@ -1018,7 +1024,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             inv_before,
         } => chest_step(bot, snap, *pos, put, take, phase, started_nav, opened, phase_start, inv_before),
         Activity::DropItem { want, display, wanted, dropped, done_at } => {
-            drop_step(bot, want, display, *wanted, dropped, done_at)
+            drop_step(bot, snap, want, display, *wanted, dropped, done_at)
         }
         Activity::UseItem { item, display, target, aim, hold_ms, phase, phase_start, acted } => {
             use_item_step(bot, snap, *item, display, *target, *aim, *hold_ms, phase, phase_start, acted)
@@ -2005,6 +2011,7 @@ fn chest_step(
 /// One tick of a `drop_item` activity: paced drop-clicks, then a settle wait.
 fn drop_step(
     bot: &Client,
+    snap: &Snapshot,
     want: &str,
     display: &str,
     wanted: u32,
@@ -2018,7 +2025,10 @@ fn drop_step(
         return Some(if *dropped == 0 {
             (format!("no {display} in your inventory"), true)
         } else {
-            (format!("dropped {dropped} {display} on the ground"), false)
+            (
+                format!("dropped {dropped} {display} on the ground{}", left_note(snap, display)),
+                false,
+            )
         });
     }
     let Ok(kind) = ItemKind::from_str(want) else {
@@ -2259,6 +2269,21 @@ fn craft_step(
 /// offhand) — the basis for a mine run's "got N" drop diff.
 fn inv_total(snap: &Snapshot) -> i32 {
     snap.inventory.iter().map(|(_, n)| *n).sum()
+}
+
+/// ` — <Display> left: N` suffix for results that consume an item. Results are
+/// the only channel guaranteed fresher than the turn-start observation: without
+/// this, the model acts on an inventory view that no longer holds (live
+/// 2026-07-22: obs still showed `Dirt x1` after a pillar consumed it, and
+/// place_block "failed" four times on rational calls).
+fn left_note(snap: &Snapshot, display: &str) -> String {
+    let n = snap
+        .inventory
+        .iter()
+        .find(|(i, _)| i == display)
+        .map(|(_, c)| *c)
+        .unwrap_or(0);
+    format!(" — {display} left: {n}")
 }
 
 /// Items whose count rose between two inventory snapshots, as `"N Kind"` strings
@@ -3113,7 +3138,13 @@ fn place_targeted_step(
         PlacePhase::Verify => {
             if !block_at(bot, target).is_air() {
                 Some((
-                    format!("placed {display} at ({},{},{})", target.x, target.y, target.z),
+                    format!(
+                        "placed {display} at ({},{},{}){}",
+                        target.x,
+                        target.y,
+                        target.z,
+                        left_note(snap, display)
+                    ),
                     false,
                 ))
             } else {
@@ -3148,7 +3179,13 @@ fn pillar_step(
     if *placed >= wanted {
         let now = snap.pos.map(BlockPos::from).unwrap_or_default();
         return Some((
-            format!("pillared up {placed} with {display}, now at ({},{},{})", now.x, now.y, now.z),
+            format!(
+                "pillared up {placed} with {display}, now at ({},{},{}){}",
+                now.x,
+                now.y,
+                now.z,
+                left_note(snap, display)
+            ),
             false,
         ));
     }
@@ -3157,7 +3194,10 @@ fn pillar_step(
         if *placed == 0 {
             return Some((hotbar_miss_msg(snap, display), true));
         }
-        return Some((format!("pillared up {placed} of {wanted} — out of {display}"), false));
+        return Some((
+            format!("pillared up {placed} of {wanted} — out of {display} (0 left)"),
+            false,
+        ));
     };
     if !*acted {
         bot.set_selected_hotbar_slot(slot);
@@ -3559,7 +3599,7 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         vehicles_more: escan.vehicles_more,
         dimension,
         biome,
-        day_time: *shared.day_time.lock(),
+        day_time: shared.day_time_now(),
         hazards,
     }
 }

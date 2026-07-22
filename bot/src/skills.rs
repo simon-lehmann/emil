@@ -810,6 +810,7 @@ pub fn all(cx: &SkillCx, writer: Arc<dyn MemoryWriter>) -> Vec<Box<dyn Tool>> {
         g(Box::new(InteractEntity(cx.clone()))),
         Box::new(Remember(writer)),
         Box::new(SetPlan(cx.clone())),
+        Box::new(PlanStepDone(cx.clone())),
     ]
 }
 
@@ -869,8 +870,48 @@ impl Tool for SetPlan {
                 "plan unchanged — it's already set; work on the next step instead",
             );
         }
-        self.0.shared.set_plan(&plan);
+        let pos = {
+            let snap = self.0.shared.snapshot.lock();
+            snap.pos.map(|p| {
+                let b = azalea::BlockPos::from(p);
+                (b.x, b.y, b.z)
+            })
+        };
+        self.0.shared.set_plan(&plan, pos);
         ToolResult::ok("plan updated")
+    }
+}
+
+/// Check off one numbered plan step — progress without the token cost of a
+/// full `set_plan` rewrite (at multi-minute turn latency the model rationally
+/// skipped rewrites, so the plan drifted and finished steps were re-executed).
+struct PlanStepDone(SkillCx);
+
+#[async_trait]
+impl Tool for PlanStepDone {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "plan_step_done",
+            "Mark ONE numbered step of your standing plan as done. Much cheaper than rewriting \
+             the whole plan with set_plan — use it the moment a step completes. The next open \
+             step shows as [next] in your observation.",
+            json!({"type":"object","properties":{
+                "step":{"type":"integer","description":"the step number to check off"}
+            },"required":["step"]}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        let Some(step) = input["step"].as_u64().and_then(|s| u32::try_from(s).ok()) else {
+            return ToolResult::err("give the step number to check off, e.g. {\"step\": 2}");
+        };
+        match self.0.shared.mark_plan_step_done(step) {
+            Ok(Some(next)) => ToolResult::ok(format!("step {step} done — next: {next}")),
+            Ok(None) => ToolResult::ok(format!(
+                "step {step} done — that was the last one; set a new plan with set_plan"
+            )),
+            Err(e) => ToolResult::err(e),
+        }
     }
 }
 
@@ -988,8 +1029,25 @@ impl Tool for HuntMob {
             let kind_label = EntityKind::from_str(&folded)
                 .map(|k| format!("{k:?}"))
                 .unwrap_or_else(|_| kind.to_string());
+            // Cite the observation's own evidence: a model hunting phantom
+            // threats (hunt_mob Zombie ×3 in broad daylight, live 2026-07-22)
+            // needs the rule, not just the miss.
+            let (no_hostiles, is_day) = {
+                let snap = self.0.shared.snapshot.lock();
+                (
+                    snap.monsters.is_empty(),
+                    snap.day_time.is_some_and(|t| (t % 24000) < 12000),
+                )
+            };
+            let cite = if no_hostiles && is_day {
+                " — your observation lists no hostile mobs, and it's day: hostiles don't spawn in daylight"
+            } else if no_hostiles {
+                " — your observation lists no hostile mobs at all right now"
+            } else {
+                ""
+            };
             return ToolResult::err(format!(
-                "no {kind_label} in sight within {radius} blocks — move or look around"
+                "no {kind_label} in sight within {radius} blocks{cite} — move or look around"
             ));
         };
         let label = format!("hunting the {kind_display}");

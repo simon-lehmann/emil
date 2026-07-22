@@ -56,6 +56,8 @@ pub struct Shared {
     pub current_plan: Arc<Mutex<String>>,
     /// Persistence path for `current_plan` (set at startup; None in tests).
     pub plan_file: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// Provenance + per-step status for `current_plan` (see `PlanMeta`).
+    pub plan_meta: Arc<Mutex<PlanMeta>>,
     /// Per-signature failure counts since the last plan turn. A no-think act
     /// loop has no self-reflection: the same failing call can repeat
     /// indefinitely (8× `craft StonePickaxe` → "have 0, need 3", 2026-07-21).
@@ -150,11 +152,16 @@ pub struct Shared {
     /// interaction can't leak in; one bot has at most one interaction in
     /// flight, so last-writer-wins is sufficient correlation.
     pub trade_offers: Arc<Mutex<Option<Vec<TradeOfferSnap>>>>,
-    /// Latest day-time tick (0..24000 within a day) from `ClientboundSetTime`,
-    /// written by the `main.rs` packet hook — azalea's own `set_time` handler
-    /// is a no-op stub at this rev, so this is the only way to know night from
-    /// day (H-6, 2026-07-21). `None` until the first time packet lands.
-    pub day_time: Arc<Mutex<Option<u64>>>,
+    /// Day clock anchor from `ClientboundSetTime`, written by the `main.rs`
+    /// packet hook — azalea's own `set_time` handler is a no-op stub at this
+    /// rev, so this is the only way to know night from day (H-6, 2026-07-21).
+    /// The 26.x protocol sends SetTime ONCE (plus on rate changes) and expects
+    /// the client to advance the clock locally at `rate` ticks/tick — storing
+    /// the raw value froze the observed time for entire sessions ("wait until
+    /// sunrise" against a clock that never moved, live 2026-07-22). Read via
+    /// `Shared::day_time_now()`, which extrapolates. `None` until the first
+    /// time packet lands.
+    pub day_time: Arc<Mutex<Option<DayClock>>>,
     /// Where we last died, surfaced in every observation until recovered or
     /// expired — dropped items despawn, and without this pointer the model
     /// treats "cut another tree" as progress while its whole inventory rots at
@@ -191,6 +198,64 @@ pub struct Shared {
 #[derive(Debug, Clone)]
 pub struct DeathSite {
     pub pos: Vec3,
+    pub at: Instant,
+}
+
+/// Provenance and per-step status for the standing plan. A bare free-text plan
+/// has no "next" pointer (the model re-executed finished steps for whole
+/// sessions, live 2026-07-22) and no visible age (a plan written two lives ago
+/// about coordinates that no longer exist read as current). Persisted as JSON
+/// alongside the plan text; legacy plain-text plan files load with default
+/// meta and `from_previous_session` set.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct PlanMeta {
+    /// Unix seconds when the plan was set (0 = unknown/legacy file).
+    pub set_at_epoch: u64,
+    /// Block position of the bot when the plan was set.
+    pub set_pos: Option<(i32, i32, i32)>,
+    /// 1-based numbers of steps checked off via `plan_step_done`.
+    pub done: std::collections::BTreeSet<u32>,
+    /// True when the plan predates this session (reloaded from disk at
+    /// startup — the bot has disconnected since it was written).
+    #[serde(default)]
+    pub from_previous_session: bool,
+}
+
+/// On-disk shape of the persisted plan (`<name>.plan.txt`): text + meta.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PlanFile {
+    plan: String,
+    #[serde(default)]
+    meta: PlanMeta,
+}
+
+/// `"3. Craft a pickaxe"` / `"3) Craft"` → `Some(3)`; unnumbered lines → None.
+fn parse_step_no(line: &str) -> Option<u32> {
+    let t = line.trim_start();
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || !matches!(t.as_bytes().get(digits.len()), Some(b'.') | Some(b')')) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The numbered steps of a plan, in file order, as `(number, full line)`.
+fn plan_steps(plan: &str) -> Vec<(u32, String)> {
+    plan.lines()
+        .filter_map(|l| parse_step_no(l).map(|n| (n, l.trim().to_string())))
+        .collect()
+}
+
+/// Day-clock anchor (see `Shared::day_time`): the last `SetTime` state plus
+/// when it arrived, so the current tick can be extrapolated client-side.
+#[derive(Debug, Clone)]
+pub struct DayClock {
+    /// Clock ticks at the moment the packet arrived.
+    pub base_ticks: u64,
+    /// Clock ticks advanced per game tick (1.0 normally; 0.0 when the day
+    /// cycle is frozen, e.g. `doDaylightCycle false`).
+    pub rate: f32,
+    /// Wall-clock arrival of the anchor.
     pub at: Instant,
 }
 
@@ -1160,22 +1225,134 @@ impl Shared {
         Some((site.pos, age_s))
     }
 
-    /// Replace the standing plan and write it through to disk (best-effort —
-    /// a failed write keeps the in-memory plan authoritative for this run).
-    pub fn set_plan(&self, plan: &str) {
+    /// Replace the standing plan (clearing per-step status, stamping fresh
+    /// provenance) and write it through to disk (best-effort — a failed write
+    /// keeps the in-memory plan authoritative for this run).
+    pub fn set_plan(&self, plan: &str, pos: Option<(i32, i32, i32)>) {
         *self.current_plan.lock() = plan.to_string();
-        if let Some(path) = self.plan_file.lock().as_ref() {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Err(e) = std::fs::write(path, plan) {
-                tracing::warn!("plan write failed ({}): {e}", path.display());
-            }
-        }
+        *self.plan_meta.lock() = PlanMeta {
+            set_at_epoch: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            set_pos: pos,
+            done: Default::default(),
+            from_previous_session: false,
+        };
+        self.persist_plan();
     }
 
     pub fn plan(&self) -> String {
         self.current_plan.lock().clone()
+    }
+
+    /// Mark one 1-based numbered step done. Returns the next open step's text
+    /// (`Ok(None)` = every numbered step is done), or an error naming the
+    /// valid step numbers.
+    pub fn mark_plan_step_done(&self, step: u32) -> Result<Option<String>, String> {
+        let plan = self.plan();
+        let steps = plan_steps(&plan);
+        if steps.is_empty() {
+            return Err("you have no standing plan — set one with set_plan".to_string());
+        }
+        if !steps.iter().any(|(n, _)| *n == step) {
+            let nums: Vec<String> = steps.iter().map(|(n, _)| n.to_string()).collect();
+            return Err(format!("no step {step} in the plan — steps are {}", nums.join(", ")));
+        }
+        let next = {
+            let mut meta = self.plan_meta.lock();
+            meta.done.insert(step);
+            steps.iter().find(|(n, _)| !meta.done.contains(n)).map(|(_, t)| t.clone())
+        };
+        self.persist_plan();
+        Ok(next)
+    }
+
+    /// The plan as the model sees it: each numbered line prefixed with its
+    /// status (`[done]` / `[next]`), plus a provenance line — how old the plan
+    /// is, where it was written, and whether a disconnect happened since.
+    pub fn plan_rendered(&self) -> String {
+        let plan = self.plan();
+        if plan.is_empty() {
+            return plan;
+        }
+        let meta = self.plan_meta.lock().clone();
+        let steps = plan_steps(&plan);
+        let next = steps.iter().map(|(n, _)| *n).find(|n| !meta.done.contains(n));
+        let mut out: Vec<String> = Vec::new();
+        for line in plan.lines() {
+            match parse_step_no(line) {
+                Some(n) if meta.done.contains(&n) => out.push(format!("[done] {line}")),
+                Some(n) if Some(n) == next => out.push(format!("[next] {line}")),
+                _ => out.push(line.to_string()),
+            }
+        }
+        let mut stamp: Vec<String> = Vec::new();
+        if meta.set_at_epoch > 0 {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(meta.set_at_epoch);
+            let mins = now.saturating_sub(meta.set_at_epoch) / 60;
+            stamp.push(if mins < 60 {
+                format!("set {mins}m ago")
+            } else {
+                format!("set {}h{}m ago", mins / 60, mins % 60)
+            });
+        }
+        if let Some((x, y, z)) = meta.set_pos {
+            stamp.push(format!("at ({x},{y},{z})"));
+        }
+        if meta.from_previous_session {
+            stamp.push("you've disconnected since — check it still applies".to_string());
+        }
+        if !stamp.is_empty() {
+            out.push(format!("(plan {})", stamp.join(", ")));
+        }
+        out.join("\n")
+    }
+
+    /// Load the persisted plan + meta at startup. Accepts the JSON format and,
+    /// for files written before meta existed, plain text. Anything loaded here
+    /// predates this session, so `from_previous_session` is always set.
+    pub fn load_plan(&self, path: &std::path::Path) {
+        let Ok(raw) = std::fs::read_to_string(path) else { return };
+        let (plan, mut meta) = match serde_json::from_str::<PlanFile>(&raw) {
+            Ok(f) => (f.plan, f.meta),
+            Err(_) => (raw.trim().to_string(), PlanMeta::default()),
+        };
+        meta.from_previous_session = true;
+        *self.current_plan.lock() = plan;
+        *self.plan_meta.lock() = meta;
+    }
+
+    fn persist_plan(&self) {
+        if let Some(path) = self.plan_file.lock().as_ref() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let file = PlanFile {
+                plan: self.plan(),
+                meta: self.plan_meta.lock().clone(),
+            };
+            match serde_json::to_string_pretty(&file) {
+                Ok(json) => {
+                    if let Err(e) = std::fs::write(path, json) {
+                        tracing::warn!("plan write failed ({}): {e}", path.display());
+                    }
+                }
+                Err(e) => tracing::warn!("plan serialize failed: {e}"),
+            }
+        }
+    }
+
+    /// Current day-time tick (0..24000), extrapolated from the last `SetTime`
+    /// anchor at 20 game ticks per wall-clock second times the server's rate.
+    /// `None` until the first time packet lands.
+    pub fn day_time_now(&self) -> Option<u64> {
+        let clock = self.day_time.lock().clone()?;
+        let advanced = (clock.at.elapsed().as_secs_f64() * 20.0 * clock.rate as f64) as u64;
+        Some((clock.base_ticks + advanced) % 24000)
     }
 
     /// True when `msg` is a near-duplicate of something we ourselves said
@@ -1325,5 +1502,64 @@ mod tests {
         assert_eq!(s.bump_turn_seq(), 1);
         assert_eq!(s.bump_turn_seq(), 2);
         assert_eq!(s.current_turn_seq(), 2);
+    }
+
+    #[test]
+    fn step_numbers_parse_from_numbered_lines_only() {
+        assert_eq!(parse_step_no("1. Mine dirt"), Some(1));
+        assert_eq!(parse_step_no("  12) Craft planks"), Some(12));
+        assert_eq!(parse_step_no("Mine dirt"), None);
+        assert_eq!(parse_step_no("1 Mine dirt"), None);
+        assert_eq!(parse_step_no(""), None);
+    }
+
+    #[test]
+    fn plan_render_marks_done_and_next_and_stamps_provenance() {
+        let s = Shared::default();
+        s.set_plan("1. Get logs\n2. Craft planks\n3. Craft table", Some((-15, 56, 23)));
+        s.mark_plan_step_done(1).unwrap();
+        let r = s.plan_rendered();
+        assert!(r.contains("[done] 1. Get logs"), "{r}");
+        assert!(r.contains("[next] 2. Craft planks"), "{r}");
+        assert!(!r.contains("[next] 3."), "{r}");
+        assert!(r.contains("set 0m ago"), "{r}");
+        assert!(r.contains("at (-15,56,23)"), "{r}");
+        assert!(!r.contains("disconnected"), "{r}");
+    }
+
+    #[test]
+    fn plan_step_done_validates_and_reports_next() {
+        let s = Shared::default();
+        assert!(s.mark_plan_step_done(1).is_err()); // no plan yet
+        s.set_plan("1. A\n2. B", None);
+        assert!(s.mark_plan_step_done(9).unwrap_err().contains("steps are 1, 2"));
+        assert_eq!(s.mark_plan_step_done(1).unwrap().as_deref(), Some("2. B"));
+        assert_eq!(s.mark_plan_step_done(2).unwrap(), None);
+        // set_plan clears the done set.
+        s.set_plan("1. C", None);
+        assert!(s.plan_rendered().contains("[next] 1. C"));
+    }
+
+    #[test]
+    fn plan_file_roundtrips_and_legacy_text_loads() {
+        let dir = std::env::temp_dir().join(format!("emil-plan-test-{}", std::process::id()));
+        let path = dir.join("Emil.plan.txt");
+        let s = Shared::default();
+        *s.plan_file.lock() = Some(path.clone());
+        s.set_plan("1. A\n2. B", Some((1, 2, 3)));
+        s.mark_plan_step_done(1).unwrap();
+
+        let fresh = Shared::default();
+        fresh.load_plan(&path);
+        let r = fresh.plan_rendered();
+        assert!(r.contains("[done] 1. A"), "{r}");
+        assert!(r.contains("disconnected"), "{r}");
+
+        // Pre-meta plain-text file still loads as the plan body.
+        std::fs::write(&path, "1. Old style\n").unwrap();
+        let legacy = Shared::default();
+        legacy.load_plan(&path);
+        assert!(legacy.plan_rendered().contains("[next] 1. Old style"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

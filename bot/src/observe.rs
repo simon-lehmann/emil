@@ -215,7 +215,7 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
     // The standing plan (set_plan tool): the through-line that lets cheap
     // no-think act turns execute the next step instead of re-deriving goals.
     {
-        let plan = shared.plan();
+        let plan = shared.plan_rendered();
         if !plan.is_empty() {
             obs["plan"] = json!(plan);
         }

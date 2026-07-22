@@ -181,7 +181,15 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
                     });
                     let picked = overworld.or_else(|| p.clock_updates.iter().next());
                     if let Some((_, clock_state)) = picked {
-                        *state.shared.day_time.lock() = Some(clock_state.total_ticks % 24000);
+                        // 26.x sends SetTime once (plus on rate changes); the
+                        // client advances the clock locally. Store an anchor
+                        // and extrapolate in `Shared::day_time_now()` — storing
+                        // the raw tick froze observed time for whole sessions.
+                        *state.shared.day_time.lock() = Some(crate::types::DayClock {
+                            base_ticks: clock_state.total_ticks,
+                            rate: clock_state.rate,
+                            at: std::time::Instant::now(),
+                        });
                     }
                 }
                 _ => {}
@@ -214,9 +222,7 @@ fn start_brain(bot: Client, shared: Shared) {
     // diary it lives beside) so a supervisor bounce doesn't wipe the day-plan.
     {
         let plan_path = PathBuf::from(&cfg.diary_dir).join(format!("{}.plan.txt", cfg.mc_username));
-        if let Ok(plan) = std::fs::read_to_string(&plan_path) {
-            *shared.current_plan.lock() = plan.trim().to_string();
-        }
+        shared.load_plan(&plan_path);
         *shared.plan_file.lock() = Some(plan_path);
     }
     let system = prompt::system_prompt(&cfg.mc_username);
