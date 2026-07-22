@@ -404,6 +404,20 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
     }
     drop(ledger);
 
+    // --- Cognitive map (research digest 2026-07-22: landmark graph + frontier) ---
+    // `known_places`: freshest remembered sighting per notable kind, with
+    // direction and distance PRE-COMPUTED by the harness (verbalized geometry
+    // degrades LLM spatial reasoning — VSI-Bench finding). `explored`: per-
+    // sector coverage from visited columns, so exploring has a frontier to aim
+    // at instead of a random walk.
+    if let Some(bot_pos) = snap.pos {
+        let places = render_known_places(shared, bot_pos, &snap.nearby_blocks);
+        if !places.is_empty() {
+            obs["known_places"] = json!(places);
+        }
+        obs["explored"] = json!(render_explored(shared, bot_pos));
+    }
+
     // Self-hazards live inside `you` (self-state), only when non-empty.
     if !snap.hazards.is_empty() {
         if let Some(you) = obs.get_mut("you").and_then(|v| v.as_object_mut()) {
@@ -411,6 +425,82 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         }
     }
     obs
+}
+
+/// Remembered landmarks: freshest sighting per kind from the block-sighting
+/// ledger, skipping anything currently visible in `nearby_blocks` (no
+/// duplication with live perception), rendered `"Kind DIR dist (x,y,z)"`,
+/// nearest first, capped. Coordinates are included because these are exactly
+/// the places the model may want to `goto`/`mine_block` at.
+fn render_known_places(
+    shared: &Shared,
+    bot_pos: azalea::Vec3,
+    visible: &[crate::types::BlockSnap],
+) -> Vec<String> {
+    const CAP: usize = 8;
+    let mem = shared.block_sightings.lock();
+    let mut rows: Vec<(f64, String)> = Vec::new();
+    for (kind, sightings) in mem.iter() {
+        let Some(&(pos, _)) = sightings.first() else { continue };
+        if visible.iter().any(|b| b.kind == *kind) {
+            continue; // live perception already covers this kind
+        }
+        let d = bot_pos.distance_to(pos.center());
+        let dx = pos.x - bot_pos.x.floor() as i32;
+        let dy = pos.y - bot_pos.y.floor() as i32;
+        let dz = pos.z - bot_pos.z.floor() as i32;
+        rows.push((
+            d,
+            format!(
+                "{kind:?} {}{} ({},{},{})",
+                compass(dx, dy, dz),
+                d.round() as i32,
+                pos.x, pos.y, pos.z
+            ),
+        ));
+    }
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.truncate(CAP);
+    rows.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Coverage summary over visited columns, per 8 compass sectors around the
+/// bot: how far each direction has been walked, and which directions are
+/// still frontier. One compact line, e.g.
+/// `"been: W~120m S~40m — unexplored: N NE E SE"`.
+fn render_explored(shared: &Shared, bot_pos: azalea::Vec3) -> String {
+    const DIRS: [&str; 8] = ["E", "SE", "S", "SW", "W", "NW", "N", "NE"];
+    let mut max_d = [0f64; 8];
+    for &(cx, cz) in shared.visited_cols.lock().iter() {
+        // Chunk center in block coords.
+        let (wx, wz) = ((cx * 16 + 8) as f64, (cz * 16 + 8) as f64);
+        let (dx, dz) = (wx - bot_pos.x, wz - bot_pos.z);
+        let d = (dx * dx + dz * dz).sqrt();
+        if d < 12.0 {
+            continue; // own/adjacent chunk says nothing about a direction
+        }
+        // atan2 in MC's XZ plane; 8 sectors of 45° with E at angle 0.
+        let sector = (((dz.atan2(dx).to_degrees() + 382.5) / 45.0) as usize) % 8;
+        if d > max_d[sector] {
+            max_d[sector] = d;
+        }
+    }
+    let mut been: Vec<String> = Vec::new();
+    let mut frontier: Vec<&str> = Vec::new();
+    for (i, dir) in DIRS.iter().enumerate() {
+        if max_d[i] > 0.0 {
+            been.push(format!("{dir}~{}m", (max_d[i] / 10.0).round() as i64 * 10));
+        } else {
+            frontier.push(dir);
+        }
+    }
+    match (been.is_empty(), frontier.is_empty()) {
+        (true, _) => "nowhere yet — every direction is unexplored".into(),
+        (false, true) => format!("been: {}", been.join(" ")),
+        (false, false) => {
+            format!("been: {} — unexplored: {}", been.join(" "), frontier.join(" "))
+        }
+    }
 }
 
 /// One compact per-decision provenance row (the top few percepts by priority).
@@ -487,6 +577,44 @@ mod tests {
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3 { x, y, z }
+    }
+
+    #[test]
+    fn explored_sectors_render_been_and_frontier() {
+        let shared = Shared::default();
+        // Walk a line of chunks due west and one to the south.
+        for cx in -8..=0 {
+            shared.note_visit(v(cx as f64 * 16.0 + 8.0, 64.0, 8.0));
+        }
+        shared.note_visit(v(8.0, 64.0, 40.0));
+        let s = render_explored(&shared, v(8.0, 64.0, 8.0));
+        assert!(s.contains("W~"), "west distance rendered: {s}");
+        assert!(s.contains("S~"), "south visit rendered: {s}");
+        assert!(s.contains("unexplored:"), "frontier listed: {s}");
+        assert!(s.contains('N'), "north is frontier: {s}");
+        // Fresh agent: nothing visited beyond the own chunk.
+        let fresh = Shared::default();
+        fresh.note_visit(v(8.0, 64.0, 8.0));
+        assert!(render_explored(&fresh, v(8.0, 64.0, 8.0)).contains("every direction"));
+    }
+
+    #[test]
+    fn known_places_skip_visible_kinds_and_sort_by_distance() {
+        use azalea::registry::builtin::BlockKind;
+        let shared = Shared::default();
+        shared.note_block_sightings([
+            (BlockKind::CraftingTable, BlockPos::new(20, 64, 0)),
+            (BlockKind::BirchLog, BlockPos::new(-40, 64, 0)),
+            (BlockKind::Furnace, BlockPos::new(5, 64, 0)),
+        ]);
+        let visible = vec![crate::types::BlockSnap {
+            pos: BlockPos::new(5, 64, 0),
+            kind: BlockKind::Furnace,
+        }];
+        let rows = render_known_places(&shared, v(0.0, 64.0, 0.0), &visible);
+        assert_eq!(rows.len(), 2, "visible Furnace skipped: {rows:?}");
+        assert!(rows[0].starts_with("CraftingTable E21"), "nearest first: {rows:?}");
+        assert!(rows[1].contains("(-40,64,0)"), "coords included: {rows:?}");
     }
 
     #[test]

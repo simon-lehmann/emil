@@ -3176,6 +3176,9 @@ fn pillar_step(
 
 fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
     let pos = bot.position().ok();
+    if let Some(p) = pos {
+        shared.note_visit(p);
+    }
     let health = bot.health().unwrap_or(20.0);
     let mut hunger = 20u32;
     // Raw item data captured under the ecs lock below; formatted into the

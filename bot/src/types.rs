@@ -160,6 +160,12 @@ pub struct Shared {
     /// treats "cut another tree" as progress while its whole inventory rots at
     /// the death site (live, 2026-07-22: died to a Phantom, never went back).
     pub death_site: Arc<Mutex<Option<DeathSite>>>,
+    /// Coverage layer of the cognitive map: every 16×16 column (chunk) the bot
+    /// has ever stood in this session. Rendered per compass sector in the
+    /// observation (`explored`) so exploration is frontier-directed instead of
+    /// a random walk — the agent can see which directions are UNKNOWN.
+    /// (GraphEQA-style frontier+landmark memory; research digest 2026-07-22.)
+    pub visited_cols: Arc<Mutex<std::collections::HashSet<(i32, i32)>>>,
     /// Spatial memory of notable blocks the eye has actually seen (fed by the
     /// nearby_blocks sweep). A human remembers where the forest is after
     /// looking at it once; without this, "in sight right now" was Emil's
@@ -1066,6 +1072,13 @@ impl Shared {
         e.last_error = content.chars().take(160).collect();
         e.last_pos = pos;
         e.last_inv = inv;
+    }
+
+    /// Mark the bot's current column visited (cheap; called from the tick
+    /// snapshot build). The set grows by chunks actually walked, so it stays
+    /// small for any realistic session.
+    pub fn note_visit(&self, pos: Vec3) {
+        self.visited_cols.lock().insert(((pos.x.floor() as i32) >> 4, (pos.z.floor() as i32) >> 4));
     }
 
     /// Fold a batch of line-of-sight-verified block sightings into spatial
