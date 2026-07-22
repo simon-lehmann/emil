@@ -434,6 +434,40 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 return Some(("goto timed out".to_string(), true));
             }
             if !*started_nav {
+                // A target inside solid ground is unwalkable by definition — the
+                // pathfinder grinds until the timeout (minutes) and the model
+                // re-queues the walk forever (live, 2026-07-22: goto (-15,55,19),
+                // 7 blocks under the surface, oscillated all night). Fail fast
+                // and name the tool that can actually get there. Unloaded chunks
+                // read as air, so this can't false-positive on far targets.
+                let passable = |p: BlockPos| {
+                    let s = block_at(bot, p);
+                    s.is_air()
+                        || matches!(
+                            s.as_block_kind(),
+                            BlockKind::Water
+                                | BlockKind::ShortGrass
+                                | BlockKind::TallGrass
+                                | BlockKind::Fern
+                                | BlockKind::LargeFern
+                                | BlockKind::Seagrass
+                                | BlockKind::Snow
+                                | BlockKind::DeadBush
+                        )
+                };
+                let feet = BlockPos::new(pos.x.floor() as i32, pos.y.floor() as i32, pos.z.floor() as i32);
+                let head = BlockPos::new(feet.x, feet.y + 1, feet.z);
+                if !passable(feet) && !passable(head) {
+                    return Some((
+                        format!(
+                            "({},{},{}) is inside solid ground — walking can't reach it. To mine \
+                             there, use mine_block (it digs its way to the block); to just get \
+                             nearby, goto a spot on the surface above it",
+                            feet.x, feet.y, feet.z
+                        ),
+                        true,
+                    ));
+                }
                 // allow_break maps to azalea's allow_mining (default true, so the
                 // tool digs today); false lets the model route around a build.
                 bot.start_goto_with_opts(
@@ -1135,8 +1169,37 @@ fn use_item_step(
 ) -> Option<(String, bool)> {
     match *phase {
         UseItemPhase::Plan => {
+            // Mining-intent redirect: `use_item{item: BirchLog, x,y,z}` aimed at a
+            // solid block means "break/collect that block" — a 2-hour, 500+ call
+            // loop on exactly this misuse (live, 2026-07-22). Name the right tool
+            // in the error instead of only naming the missing prerequisite.
+            let mine_hint = |t: BlockPos| {
+                let b = block_at(bot, t);
+                if b.is_air() {
+                    String::new()
+                } else {
+                    format!(
+                        " If you're trying to break or collect the {:?} at ({},{},{}), that's \
+                         mine_block — it walks there and mines it. use_item only USES an item \
+                         you're holding (bucket, flint & steel, bone meal …)",
+                        b.as_block_kind(), t.x, t.y, t.z
+                    )
+                }
+            };
             let Some(slot) = hotbar_slot_of(bot, item) else {
-                return Some((format!("don't have {display} in your hotbar — equip it first"), true));
+                let in_backpack = snap
+                    .inventory
+                    .iter()
+                    .any(|(n, c)| *c > 0 && n.starts_with(display));
+                let msg = if in_backpack {
+                    format!("{display} is in your backpack, not your hotbar — equip it first")
+                } else {
+                    format!(
+                        "you don't have any {display}.{}",
+                        target.map(mine_hint).unwrap_or_default()
+                    )
+                };
+                return Some((msg, true));
             };
             bot.set_selected_hotbar_slot(slot);
             if let Some(t) = target {
@@ -1145,7 +1208,9 @@ fn use_item_step(
                     if d > PLACE_REACH + 0.5 {
                         return Some((
                             format!(
-                                "too far to use {display} there ({d:.0}m, reach ~4.5m) — goto closer first"
+                                "too far to use {display} there ({d:.0}m, reach ~4.5m) — goto \
+                                 closer first.{}",
+                                mine_hint(t)
                             ),
                             true,
                         ));

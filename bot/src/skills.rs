@@ -209,6 +209,13 @@ pub(crate) fn resolve_name<K: Named>(input: &str) -> NameHit<K> {
         if let Some(k) = K::parse(singular) {
             return NameHit::Kind(k, Some(RepairKind::Plural));
         }
+        // -es plurals ("torches" → "torch"): only after plain -s missed, and
+        // still parse-guarded so it can never invent a name.
+        if let Some(singular) = singular.strip_suffix('e') {
+            if let Some(k) = K::parse(singular) {
+                return NameHit::Kind(k, Some(RepairKind::Plural));
+            }
+        }
     }
     // Stale/wrong-word aliases fuzzy can't reach.
     for &(from, to) in ALIASES {
@@ -768,27 +775,59 @@ fn goto_timeout_s(dist: Option<f64>, cap_s: u64) -> u64 {
 
 /// The NPC's full action vocabulary, as lc-core tools for the agent loop.
 /// `writer` is the diary's write side, wired into the `remember` tool.
+/// World-acting tools are wrapped in the identical-failure circuit breaker
+/// (`Shared::check_call_blocked`); the reflective/verbal ones (chat, set_plan,
+/// remember, wait) stay unguarded — repeating those is cheap and sometimes
+/// exactly right.
 pub fn all(cx: &SkillCx, writer: Arc<dyn MemoryWriter>) -> Vec<Box<dyn Tool>> {
+    let g = |t: Box<dyn Tool>| -> Box<dyn Tool> { Box::new(Guarded { inner: t, shared: cx.shared.clone() }) };
     vec![
         Box::new(Chat(cx.clone())),
-        Box::new(HuntPlayer(cx.clone())),
-        Box::new(HuntMob(cx.clone())),
-        Box::new(Goto(cx.clone())),
-        Box::new(FollowPlayer(cx.clone())),
+        g(Box::new(HuntPlayer(cx.clone()))),
+        g(Box::new(HuntMob(cx.clone()))),
+        g(Box::new(Goto(cx.clone()))),
+        g(Box::new(FollowPlayer(cx.clone()))),
         Box::new(Wait(cx.clone())),
-        Box::new(MineBlock(cx.clone())),
-        Box::new(Eat(cx.clone())),
-        Box::new(Craft(cx.clone())),
-        Box::new(Equip(cx.clone())),
-        Box::new(PlaceBlock(cx.clone())),
-        Box::new(UseBlock(cx.clone())),
-        Box::new(UseChest(cx.clone())),
-        Box::new(DropItem(cx.clone())),
-        Box::new(UseItem(cx.clone())),
-        Box::new(InteractEntity(cx.clone())),
+        g(Box::new(MineBlock(cx.clone()))),
+        g(Box::new(Eat(cx.clone()))),
+        g(Box::new(Craft(cx.clone()))),
+        g(Box::new(Equip(cx.clone()))),
+        g(Box::new(PlaceBlock(cx.clone()))),
+        g(Box::new(UseBlock(cx.clone()))),
+        g(Box::new(UseChest(cx.clone()))),
+        g(Box::new(DropItem(cx.clone()))),
+        g(Box::new(UseItem(cx.clone()))),
+        g(Box::new(InteractEntity(cx.clone()))),
         Box::new(Remember(writer)),
         Box::new(SetPlan(cx.clone())),
     ]
+}
+
+/// Circuit-breaker wrapper: refuses an exact (tool, args) call that has
+/// already failed ≥3 times with the bot's position and inventory unchanged
+/// since the last failure, instead of executing it again. The safe-turn plan
+/// escalation can't fire during unsafe (night/combat) turns — this breaker is
+/// what stops a 485-call identical-failure loop at the source (live, 2026-07-22).
+struct Guarded {
+    inner: Box<dyn Tool>,
+    shared: Shared,
+}
+
+#[async_trait]
+impl Tool for Guarded {
+    fn spec(&self) -> ToolSpec {
+        self.inner.spec()
+    }
+
+    async fn run(&self, input: Value, cx: &ToolCx) -> ToolResult {
+        let name = self.inner.spec().name;
+        if let Some(msg) = self.shared.check_call_blocked(&name, &input) {
+            return ToolResult::err(msg);
+        }
+        let res = self.inner.run(input.clone(), cx).await;
+        self.shared.note_call_outcome(&name, &input, &res.content, res.is_error);
+        res
+    }
 }
 
 struct SetPlan(SkillCx);
@@ -969,7 +1008,11 @@ impl Tool for Goto {
     fn spec(&self) -> ToolSpec {
         spec(
             "goto",
-            "Walk to block coordinates (pathfinds around obstacles and cliffs).",
+            "Walk to block coordinates (pathfinds around obstacles and cliffs). One call is \
+             enough: the walk continues after your turn ends and you wake on arrival — do NOT \
+             re-issue it while body.doing already shows the walk (that restarts it from \
+             scratch). Only reaches places you could walk to; a spot inside the ground is \
+             mine_block territory.",
             json!({"type":"object","properties":{
                 "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
                 "allow_break":{"type":"boolean","description":"may break blocks in the way (default true)"}
@@ -990,6 +1033,36 @@ impl Tool for Goto {
         // Scale the timeout to the straight-line distance so short hops fail
         // fast and only long treks get the full headroom.
         let dist = self.0.shared.snapshot.lock().pos.map(|p| p.distance_to(pos));
+        // Already within arrival radius: a queued walk would report "arrived"
+        // seconds later having done nothing — say so now and save the turn.
+        if dist.is_some_and(|d| d <= 2.5) {
+            return ToolResult::ok(format!(
+                "you're already at ({}, {}, {}) — no walk needed (reach is ~4.5m; act directly)",
+                x as i64, y as i64, z as i64
+            ));
+        }
+        // Same destination already walking/queued: re-issuing restarts the
+        // pathfinder from scratch — the observed back-and-forth oscillation
+        // that never arrives (live, 2026-07-22). Acknowledge and keep walking.
+        let already_going = {
+            let same = |p: &Vec3| p.distance_to(pos) <= 1.5;
+            let slot = self.0.shared.activity.lock();
+            let running = slot.as_ref().is_some_and(|run| {
+                run.from_queue.is_some()
+                    && matches!(&run.kind, Activity::Goto { pos: p, .. } if same(p))
+            });
+            running
+                || self.0.shared.body_queue.lock().iter().any(
+                    |b| matches!(&b.kind, Activity::Goto { pos: p, .. } if same(p)),
+                )
+        };
+        if already_going {
+            return ToolResult::ok(format!(
+                "already walking to ({}, {}, {}) — the walk is in progress; end your turn \
+                 and you'll wake when it finishes",
+                x as i64, y as i64, z as i64
+            ));
+        }
         let timeout_s = goto_timeout_s(dist, self.0.shared.goto_cap_s());
         let label = format!("walking to ({}, {}, {})", x as i64, y as i64, z as i64);
         self.0.enqueue_body(
@@ -1848,6 +1921,12 @@ mod tests {
         assert!(matches!(
             resolve_name::<ItemKind>("SprucePlank"),
             NameHit::Kind(ItemKind::SprucePlanks, Some(RepairKind::Plural))
+        ));
+        // -es plural ("Torches" — 8 unknown-item craft errors in one night,
+        // live 2026-07-22).
+        assert!(matches!(
+            resolve_name::<ItemKind>("Torches"),
+            NameHit::Kind(ItemKind::Torch, Some(RepairKind::Plural))
         ));
     }
 

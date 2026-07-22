@@ -220,6 +220,22 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         // evening (Phantom, 2× Drowned) came from grinding the tech tree in
         // the open after dark (2026-07-21).
         let mut prog = progression_hint(&snap.inventory);
+        // An unrecovered death site outranks the tech tree: everything the NPC
+        // owned is lying on the ground there on a despawn clock. Without this,
+        // "cut another tree" scores as progress while the whole inventory rots
+        // (live, 2026-07-22). Cleared on arrival or after 15 min (types.rs).
+        if let Some((dpos, age_s)) = shared.active_death_site(snap.pos) {
+            let (x, y, z) = (dpos.x.round() as i64, dpos.y.round() as i64, dpos.z.round() as i64);
+            obs["death"] = json!(format!(
+                "you died at ({x},{y},{z}) about {} min ago — everything you were carrying \
+                 dropped there and despawns minutes after the spot is loaded",
+                (age_s / 60).max(1)
+            ));
+            prog = format!(
+                "FIRST recover your dropped items at ({x},{y},{z}) — goto there and pick them \
+                 up before they despawn; then {prog}"
+            );
+        }
         let is_night = snap.day_time.is_some_and(|t| (13000..23000).contains(&(t % 24000)));
         let has_bed = snap.inventory.iter().any(|(item, n)| *n > 0 && item.ends_with("Bed"));
         if is_night && !has_bed {

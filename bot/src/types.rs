@@ -155,6 +155,38 @@ pub struct Shared {
     /// is a no-op stub at this rev, so this is the only way to know night from
     /// day (H-6, 2026-07-21). `None` until the first time packet lands.
     pub day_time: Arc<Mutex<Option<u64>>>,
+    /// Where we last died, surfaced in every observation until recovered or
+    /// expired — dropped items despawn, and without this pointer the model
+    /// treats "cut another tree" as progress while its whole inventory rots at
+    /// the death site (live, 2026-07-22: died to a Phantom, never went back).
+    pub death_site: Arc<Mutex<Option<DeathSite>>>,
+    /// Pre-dispatch circuit breaker: exact repeated calls that keep failing
+    /// while nothing about the bot changed are refused instead of re-executed.
+    /// Keyed by (tool, args) hash. The safe-turn escalation above
+    /// (`failure_counts`) waits for a safe moment; this one works mid-loop —
+    /// the 485× identical `use_item` night loop (live, 2026-07-22) ran
+    /// entirely in unsafe turns where escalation never fired.
+    pub call_breaker: Arc<Mutex<std::collections::HashMap<u64, CallFailure>>>,
+}
+
+/// A death we haven't dealt with yet (see `Shared::death_site`).
+#[derive(Debug, Clone)]
+pub struct DeathSite {
+    pub pos: Vec3,
+    pub at: Instant,
+}
+
+/// Failure record for one exact (tool, args) call signature.
+#[derive(Debug, Clone)]
+pub struct CallFailure {
+    pub count: u32,
+    pub last_error: String,
+    /// Bot position at the last failure — moving invalidates reach/visibility
+    /// premises ("too far", "can't see"), so a moved bot gets a fresh attempt.
+    pub last_pos: Option<Vec3>,
+    /// Inventory hash at the last failure — a changed inventory invalidates
+    /// prerequisite premises ("don't have X", "not enough Y").
+    pub last_inv: u64,
 }
 
 /// One villager trade offer, flattened from `ClientboundMerchantOffers` into
@@ -932,9 +964,17 @@ impl Shared {
 
     /// Consume the failure record if any signature warrants escalation (≥3).
     pub fn take_failure_escalation(&self) -> Option<u32> {
+        self.take_failure_escalation_at(3)
+    }
+
+    /// Consume the failure record if any signature has failed `threshold`+
+    /// times. Unsafe turns use a higher threshold than safe ones: reasoning
+    /// with a mob nearby is a risk, but a night-long identical-failure loop is
+    /// how the bot dies to a Phantom mid-loop (live, 2026-07-22).
+    pub fn take_failure_escalation_at(&self, threshold: u32) -> Option<u32> {
         let mut counts = self.failure_counts.lock();
         let max = counts.values().copied().max().unwrap_or(0);
-        if max >= 3 {
+        if max >= threshold {
             counts.clear();
             Some(max)
         } else {
@@ -945,6 +985,102 @@ impl Shared {
     /// Plan turns start with a clean slate — the whole point of forcing one.
     pub fn clear_failure_counts(&self) {
         self.failure_counts.lock().clear();
+        self.call_breaker.lock().clear();
+    }
+
+    fn call_sig(name: &str, args: &serde_json::Value) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (name, args.to_string()).hash(&mut h);
+        h.finish()
+    }
+
+    fn inv_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (item, n) in &self.snapshot.lock().inventory {
+            (item, n).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Circuit breaker, checked BEFORE dispatching a tool call: if this exact
+    /// (tool, args) call has already failed ≥3 times and neither the bot's
+    /// position (>2 blocks) nor its inventory changed since the last failure,
+    /// the call is refused — same premises, same result. Returns the refusal
+    /// message; `None` means run it.
+    pub fn check_call_blocked(&self, name: &str, args: &serde_json::Value) -> Option<String> {
+        let sig = Self::call_sig(name, args);
+        let breaker = self.call_breaker.lock();
+        let f = breaker.get(&sig)?;
+        if f.count < 3 {
+            return None;
+        }
+        let pos = self.snapshot.lock().pos;
+        let moved = match (pos, f.last_pos) {
+            (Some(a), Some(b)) => a.distance_to(b) > 2.0,
+            _ => false,
+        };
+        if moved || self.inv_hash() != f.last_inv {
+            return None; // premises changed — let it try again
+        }
+        Some(format!(
+            "not executed — you've made this exact call {} times and it failed the same way \
+             every time: \"{}\". Nothing about you has changed, so it WILL fail again. Do \
+             something different: fix the missing prerequisite first, pick a different \
+             target, or update your plan with set_plan",
+            f.count, f.last_error
+        ))
+    }
+
+    /// Record a dispatched call's outcome for the circuit breaker. A success
+    /// clears its own signature; a failure bumps the count and re-stamps the
+    /// premises (position + inventory) it failed under.
+    pub fn note_call_outcome(&self, name: &str, args: &serde_json::Value, content: &str, is_error: bool) {
+        let sig = Self::call_sig(name, args);
+        let mut breaker = self.call_breaker.lock();
+        if !is_error {
+            breaker.remove(&sig);
+            return;
+        }
+        // Bound the map — a chaotic session can't grow it without limit.
+        if breaker.len() > 64 {
+            breaker.clear();
+        }
+        let pos = self.snapshot.lock().pos;
+        let inv = self.inv_hash();
+        let e = breaker.entry(sig).or_insert(CallFailure {
+            count: 0,
+            last_error: String::new(),
+            last_pos: pos,
+            last_inv: inv,
+        });
+        e.count += 1;
+        e.last_error = content.chars().take(160).collect();
+        e.last_pos = pos;
+        e.last_inv = inv;
+    }
+
+    /// Stamp where we just died (drops a fresh site over any older one — the
+    /// newest death is the one with recoverable items).
+    pub fn set_death_site(&self, pos: Vec3) {
+        *self.death_site.lock() = Some(DeathSite { pos, at: Instant::now() });
+    }
+
+    /// The unresolved death site, if it is still worth acting on. Clears
+    /// itself once the bot has reached it (within 3 blocks — the reminder's
+    /// job is done; the `items` percepts take over from there) or after 15
+    /// minutes (the drops are gone; stop steering at a ghost).
+    pub fn active_death_site(&self, bot_pos: Option<Vec3>) -> Option<(Vec3, u64)> {
+        let mut slot = self.death_site.lock();
+        let site = slot.as_ref()?;
+        let age_s = site.at.elapsed().as_secs();
+        let arrived = bot_pos.is_some_and(|p| p.distance_to(site.pos) <= 3.0);
+        if arrived || age_s > 15 * 60 {
+            *slot = None;
+            return None;
+        }
+        Some((site.pos, age_s))
     }
 
     /// Replace the standing plan and write it through to disk (best-effort —
@@ -1000,6 +1136,72 @@ fn chat_tokens(s: &str) -> std::collections::HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_breaker_blocks_third_identical_failure_until_premises_change() {
+        let s = Shared::default();
+        let args = serde_json::json!({"item": "BirchLog", "x": -16, "y": 53, "z": 21});
+        let err = "don't have BirchLog in your hotbar — equip it first";
+        for _ in 0..2 {
+            assert!(s.check_call_blocked("use_item", &args).is_none());
+            s.note_call_outcome("use_item", &args, err, true);
+        }
+        assert!(s.check_call_blocked("use_item", &args).is_none(), "2 failures: still allowed");
+        s.note_call_outcome("use_item", &args, err, true);
+        let msg = s.check_call_blocked("use_item", &args).expect("3rd identical failure blocks");
+        assert!(msg.contains("3 times"), "{msg}");
+        assert!(msg.contains(err), "refusal quotes the underlying error: {msg}");
+        // Different args are a different signature — never blocked.
+        let other = serde_json::json!({"item": "Cobblestone"});
+        assert!(s.check_call_blocked("use_item", &other).is_none());
+        // Inventory change invalidates the premises — allowed again.
+        s.snapshot.lock().inventory.push(("BirchLog".into(), 1));
+        assert!(s.check_call_blocked("use_item", &args).is_none(), "inventory changed: retry ok");
+        // A success clears the signature entirely.
+        s.note_call_outcome("use_item", &args, "used", false);
+        s.snapshot.lock().inventory.clear();
+        assert!(s.check_call_blocked("use_item", &args).is_none());
+    }
+
+    #[test]
+    fn call_breaker_unblocks_after_moving() {
+        let s = Shared::default();
+        s.snapshot.lock().pos = Some(Vec3 { x: 0.0, y: 64.0, z: 0.0 });
+        let args = serde_json::json!({"x": -11, "y": 62, "z": 23});
+        for _ in 0..3 {
+            s.note_call_outcome("use_chest", &args, "you can't see (-11,62,23) from here", true);
+        }
+        assert!(s.check_call_blocked("use_chest", &args).is_some());
+        // Moving >2 blocks invalidates reach/visibility premises.
+        s.snapshot.lock().pos = Some(Vec3 { x: 5.0, y: 64.0, z: 0.0 });
+        assert!(s.check_call_blocked("use_chest", &args).is_none());
+    }
+
+    #[test]
+    fn death_site_surfaces_then_clears_on_arrival() {
+        let s = Shared::default();
+        let site = Vec3 { x: -15.0, y: 66.0, z: 9.0 };
+        s.set_death_site(site);
+        let far = Some(Vec3 { x: 30.0, y: 64.0, z: 0.0 });
+        let (pos, _age) = s.active_death_site(far).expect("fresh death site is active");
+        assert_eq!(pos.x, -15.0);
+        // Reaching the site (within 3 blocks) resolves it — and it stays gone.
+        let near = Some(Vec3 { x: -14.0, y: 66.0, z: 8.0 });
+        assert!(s.active_death_site(near).is_none(), "arrival clears the site");
+        assert!(s.active_death_site(far).is_none(), "cleared for good");
+    }
+
+    #[test]
+    fn escalation_thresholds_scale_with_safety() {
+        let s = Shared::default();
+        for _ in 0..4 {
+            s.note_tool_result("craft", "not enough Stick — have 0, need 2", true);
+        }
+        // 4 identical failures: below the unsafe bar, above the safe one.
+        assert!(s.take_failure_escalation_at(6).is_none(), "unsafe bar (6) not met");
+        assert_eq!(s.take_failure_escalation_at(3), Some(4), "safe bar (3) met");
+        assert!(s.take_failure_escalation_at(3).is_none(), "consumed");
+    }
 
     #[test]
     fn repeat_chat_catches_acknowledge_loop_but_not_fresh_lines() {

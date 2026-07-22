@@ -81,7 +81,7 @@ impl Brain {
                 if raw.is_empty() {
                     return None;
                 }
-                log_life_events(&log, &raw);
+                log_life_events(&log, &shared, &raw);
                 let lines = summarize_events(&raw, &me);
                 let mut s = String::new();
                 for l in &lines {
@@ -114,7 +114,7 @@ impl Brain {
             // Collapse queued wakes; the buffer holds the actual events.
             while rx.try_recv().is_ok() {}
             let raw = self.shared.drain_events();
-            log_life_events(&self.log, &raw);
+            log_life_events(&self.log, &self.shared, &raw);
             self.shared.event_pending.store(false, std::sync::atomic::Ordering::Relaxed);
             // A new turn starts with a clean interrupt flag and a fresh turn
             // sequence — body actions enqueued this turn carry the new seq, so
@@ -154,7 +154,14 @@ impl Brain {
                 // Loop breaker: ≥3 identical tool failures force a reasoning
                 // turn at the next safe moment — a terse act loop can't
                 // reflect its way out of a prerequisite it keeps missing.
-                let stuck = if safe { self.shared.take_failure_escalation() } else { None };
+                // Unsafe turns escalate too, at a higher bar: the all-night
+                // identical-failure loop ran entirely in unsafe turns and the
+                // safe-only rule meant it never escalated (live, 2026-07-22).
+                let stuck = if safe {
+                    self.shared.take_failure_escalation()
+                } else {
+                    self.shared.take_failure_escalation_at(6)
+                };
                 if planning || stuck.is_some() {
                     self.agent.set_params(self.plan_params.clone());
                     self.shared.clear_failure_counts();
@@ -319,11 +326,18 @@ async fn probe_llm_alive(base_url: &str) -> bool {
 /// Life-and-death events get a standalone row in the episode log (deaths are
 /// the most important thing that happens to the NPC — worth an explicit
 /// record, not just a line buried in an observation or tool result). Runs on
-/// both drain paths: turn start and mid-turn injection.
-fn log_life_events(log: &EpisodeLog, raw: &[GameEvent]) {
+/// both drain paths: turn start and mid-turn injection. Also stamps the
+/// death site into `Shared` so every observation until recovery/expiry
+/// carries a "get your stuff back" pointer (observe.rs).
+fn log_life_events(log: &EpisodeLog, shared: &Shared, raw: &[GameEvent]) {
     for ev in raw {
         match ev {
-            GameEvent::Died { .. } => log.event("died", &describe(ev)),
+            GameEvent::Died { pos, .. } => {
+                log.event("died", &describe(ev));
+                if let Some(p) = pos {
+                    shared.set_death_site(*p);
+                }
+            }
             GameEvent::Respawned { .. } => log.event("respawned", &describe(ev)),
             _ => {}
         }

@@ -358,7 +358,15 @@ impl DiaryStore {
                 }
             }
         }
-        let entry = DiaryEntry { ts: now_millis(), text: text.to_string(), tags };
+        // The ts doubles as the entry's id (recall cites "diary:<ts>") — two
+        // appends in the same millisecond must not collide, so bump past the
+        // newest existing entry when the clock hasn't advanced.
+        let ts = {
+            let st = self.0.state.lock().unwrap();
+            let last = st.entries.last().map(|e| e.ts).unwrap_or(0);
+            now_millis().max(last + 1)
+        };
+        let entry = DiaryEntry { ts, text: text.to_string(), tags };
         let mut line = serde_json::to_string(&entry).ok()?;
         // Include the trailing newline in the same buffer and issue a single
         // write_all: writeln! would split this into multiple write_all
