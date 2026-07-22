@@ -15,6 +15,57 @@ use crate::episode::EpisodeLog;
 use lc_core::{Memory, Snippet, TokenBudget};
 use std::sync::Arc;
 
+/// Rewrites the raw observation-JSON recall query into a focused one before it
+/// hits BM25. The agent passes the whole observation as the query; scored as a
+/// bag of words that is dominated by JSON keys and inventory nouns, which is
+/// why recall surfaced the same checklist snippets every turn regardless of
+/// what the NPC was actually doing (live, 2026-07-22). The focused query keeps
+/// only the signal fields: plan, progression pointer, events, death site,
+/// hostiles, biome/time, held item and inventory names. A query that isn't
+/// observation JSON (tests, future callers) passes through untouched.
+pub struct FocusedQuery<M: Memory>(pub M);
+
+impl<M: Memory> Memory for FocusedQuery<M> {
+    fn recall(&self, query: &str, budget: TokenBudget) -> Vec<Snippet> {
+        match focus_query(query) {
+            Some(q) => self.0.recall(&q, budget),
+            None => self.0.recall(query, budget),
+        }
+    }
+}
+
+fn focus_query(obs: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(obs.trim()).ok()?;
+    let you = v.get("you")?; // not an observation — pass through
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["plan", "progression", "death"] {
+        if let Some(s) = v[key].as_str() {
+            parts.push(s.to_string());
+        }
+    }
+    for key in ["events", "hostile_mobs"] {
+        if let Some(a) = v[key].as_array() {
+            parts.extend(a.iter().filter_map(|e| e.as_str().map(str::to_string)));
+        }
+    }
+    for key in ["biome", "time", "holding"] {
+        if let Some(s) = you[key].as_str() {
+            parts.push(s.to_string());
+        }
+    }
+    if let Some(inv) = you["inventory"].as_array() {
+        let names: Vec<&str> =
+            inv.iter().filter_map(|e| e.as_str()).collect();
+        if !names.is_empty() {
+            parts.push(names.join(" "));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("\n"))
+}
+
 /// Wraps a [`Memory`] and logs each recall (query preview, hit count, sources,
 /// total recalled size) before handing the snippets back untouched. When given
 /// an [`EpisodeLog`], each non-empty recall is also recorded there so

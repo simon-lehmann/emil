@@ -129,11 +129,16 @@ fn progression_hint(inventory: &[(String, i32)]) -> String {
     let has = |name: &str| inventory.iter().any(|(item, n)| *n > 0 && item.starts_with(name));
     let any = |suffix: &str| inventory.iter().any(|(item, n)| *n > 0 && item.contains(suffix));
     // (milestone reached?, what to do next if not)
-    let ladder: [(bool, &str); 10] = [
+    let ladder: [(bool, &str); 12] = [
         (any("Planks") || has("CraftingTable"), "punch trees, craft planks + a crafting table"),
         (any("Pickaxe"), "craft a wooden pickaxe (planks + sticks)"),
         (has("StonePickaxe") || has("IronPickaxe") || has("DiamondPickaxe") || has("NetheritePickaxe"),
             "mine stone, craft stone tools + a furnace"),
+        // Homestead rungs: a bed and a farm are what turn a spawn point into a
+        // base — a real player settles before grinding the tech tree deeper.
+        (any("Bed"), "get 3 wool from sheep and craft a bed — sleeping skips the night and sets your respawn"),
+        (any("Hoe") || any("Seeds") || has("Wheat") || has("Bread"),
+            "craft a hoe and start a farm: till dirt next to water, plant seeds"),
         (has("IronIngot") || has("IronPickaxe"), "mine iron ore (stone pick), smelt it in the furnace"),
         (has("IronPickaxe"), "craft an iron pickaxe (and armor/bucket while at it)"),
         (has("Diamond") || has("DiamondPickaxe"), "dig deep (y≈-58) and mine diamonds with the iron pick"),

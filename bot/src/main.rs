@@ -283,10 +283,12 @@ fn start_brain(bot: Client, shared: Shared) {
     // `rag_recall:` line (query preview, hit count, sources, size) — proof in
     // bot.log that the knowledge corpus and diary actually reach the model.
     // Pure observability: the snippets handed to the agent are unchanged.
-    let memory: Box<dyn Memory> = Box::new(
+    // FocusedQuery outermost so the logging shim sees (and logs) the focused
+    // query the stores actually score, not the raw observation JSON.
+    let memory: Box<dyn Memory> = Box::new(memory_log::FocusedQuery(
         memory_log::LoggingMemory::new(lc_rag::CombinedMemory::new(knowledge, diary.clone()))
             .with_episode_log(log.clone()),
-    );
+    ));
     let writer: Arc<dyn MemoryWriter> = Arc::new(diary.clone());
 
     let mut agent = Agent::new(
