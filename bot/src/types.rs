@@ -160,6 +160,11 @@ pub struct Shared {
     /// treats "cut another tree" as progress while its whole inventory rots at
     /// the death site (live, 2026-07-22: died to a Phantom, never went back).
     pub death_site: Arc<Mutex<Option<DeathSite>>>,
+    /// Throttle + cache for the craftable-now sweep (tick thread; the menu and
+    /// station lookup live there). Restrictions-as-visible-state: the model
+    /// sees what is currently craftable instead of probing `craft` for errors.
+    pub craftable_at: Arc<Mutex<Option<Instant>>>,
+    pub craftable_cache: Arc<Mutex<Vec<String>>>,
     /// Coverage layer of the cognitive map: every 16×16 column (chunk) the bot
     /// has ever stood in this session. Rendered per compass sector in the
     /// observation (`explored`) so exploration is frontier-directed instead of
@@ -235,6 +240,12 @@ pub struct Snapshot {
     /// rendered `DIR dist` shifted. Rendered to `"Kind DIR dist"` in `observe`.
     /// Recomputed on a throttle (see `Shared::nearby_scan_at`), not every tick.
     pub nearby_blocks: Vec<BlockSnap>,
+    /// What the bot could craft RIGHT NOW (grid recipes: materials in
+    /// inventory, required station within reach). Restrictions shown as
+    /// state, not discovered through `craft` errors. Entries like
+    /// `"StonePickaxe"`; a `"… (needs a crafting table nearby)"` suffix marks
+    /// material-complete outputs whose station is missing. Throttled sweep.
+    pub craftable: Vec<String>,
     /// Worn armor as `[head, chest, legs, feet]`, `"-"` for an empty slot,
     /// with a durability/enchantment suffix when notable (see
     /// `activity::item_nbt_suffix`). Rebuilt every tick from the player menu's

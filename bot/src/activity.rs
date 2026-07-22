@@ -1235,11 +1235,13 @@ fn use_item_step(
                 if b.is_air() {
                     String::new()
                 } else {
+                    // Rule citation, not intent-guessing: state what each tool
+                    // does and the observed fact (block kind at the target).
                     format!(
-                        " If you're trying to break or collect the {:?} at ({},{},{}), that's \
-                         mine_block — it walks there and mines it. use_item only USES an item \
-                         you're holding (bucket, flint & steel, bone meal …)",
-                        b.as_block_kind(), t.x, t.y, t.z
+                        " Rule: use_item USES a held item (bucket, flint & steel, bone meal …); \
+                         breaking or collecting a block is mine_block. The block at ({},{},{}) \
+                         is {:?}",
+                        t.x, t.y, t.z, b.as_block_kind()
                     )
                 }
             };
@@ -3516,6 +3518,7 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
     // Notable-block sweep is far heavier than the reads above, so throttle it and
     // reuse the cached result between scans (this runs on every 20 Hz tick).
     let nearby_blocks = nearby_blocks(bot, shared, pos);
+    let craftable = craftable_now(bot, shared);
     // Interaction-updated hint (set by the craft furnace path); no passive scan
     // is possible because azalea doesn't sync furnace contents until opened.
     let furnace_ready = shared.furnace_ready.lock().clone();
@@ -3529,6 +3532,7 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         players,
         monsters,
         nearby_blocks,
+        craftable,
         armor,
         furnace_ready,
         dead,
@@ -3545,6 +3549,73 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         day_time: *shared.day_time.lock(),
         hazards,
     }
+}
+
+/// Progression-relevant outputs probed by the craftable-now sweep. Rendered
+/// only when actually craftable, so a long probe list costs nothing in the
+/// prompt. Grid recipes only (smelting is stateful — fuel, time — and stays
+/// interaction-discovered).
+const CRAFT_PROBE: [ItemKind; 24] = [
+    ItemKind::OakPlanks,
+    ItemKind::BirchPlanks,
+    ItemKind::SprucePlanks,
+    ItemKind::Stick,
+    ItemKind::CraftingTable,
+    ItemKind::WoodenPickaxe,
+    ItemKind::WoodenAxe,
+    ItemKind::WoodenSword,
+    ItemKind::WoodenShovel,
+    ItemKind::WoodenHoe,
+    ItemKind::StonePickaxe,
+    ItemKind::StoneAxe,
+    ItemKind::StoneSword,
+    ItemKind::StoneShovel,
+    ItemKind::StoneHoe,
+    ItemKind::Furnace,
+    ItemKind::Torch,
+    ItemKind::Chest,
+    ItemKind::Bread,
+    ItemKind::WhiteBed,
+    ItemKind::Shield,
+    ItemKind::IronPickaxe,
+    ItemKind::IronSword,
+    ItemKind::Bucket,
+];
+
+/// What could be crafted right now: for each probe output, first grid recipe
+/// whose ingredients are all present; station-gated outputs get a
+/// "(needs a crafting table nearby)" suffix when materials are complete but no
+/// table is in reach. Restrictions as visible state — the model reads this
+/// instead of probing `craft` and learning from errors. Throttled (2 s).
+fn craftable_now(bot: &Client, shared: &Shared) -> Vec<String> {
+    {
+        let mut at = shared.craftable_at.lock();
+        match *at {
+            Some(t) if t.elapsed() < Duration::from_secs(2) => {
+                return shared.craftable_cache.lock().clone();
+            }
+            _ => *at = Some(Instant::now()),
+        }
+    }
+    let Some(menu) = read_menu(bot) else { return shared.craftable_cache.lock().clone() };
+    let table_near = find_station(bot, BlockKind::CraftingTable).is_some();
+    let mut out: Vec<String> = Vec::new();
+    for output in CRAFT_PROBE {
+        let recipes = crate::skills::recipes_for(output);
+        let ok = recipes.iter().find(|r| {
+            r.station != Station::Furnace && missing_ingredient(&menu, r, 1).is_none()
+        });
+        if let Some(r) = ok {
+            let name = format!("{output:?}");
+            if r.station == Station::Table3x3 && !table_near {
+                out.push(format!("{name} (needs a crafting table nearby)"));
+            } else {
+                out.push(name);
+            }
+        }
+    }
+    *shared.craftable_cache.lock() = out.clone();
+    out
 }
 
 /// Notable blocks (ores, logs, water/lava, functional stations) near the bot,

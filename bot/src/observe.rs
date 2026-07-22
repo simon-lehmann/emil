@@ -297,6 +297,10 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             obs["body"] = Value::Object(body);
         }
     }
+    // Restrictions as visible state: what `craft` would succeed at right now.
+    if !snap.craftable.is_empty() {
+        obs["craftable_now"] = json!(snap.craftable);
+    }
     // Only surface `furnace_ready` when a furnace has finished output to collect;
     // omit the key entirely otherwise (per TOOLS.md §3 — no null noise).
     if let Some(ready) = &snap.furnace_ready {
