@@ -339,6 +339,15 @@ fn log_life_events(log: &EpisodeLog, shared: &Shared, raw: &[GameEvent]) {
                 }
             }
             GameEvent::Respawned { .. } => log.event("respawned", &describe(ev)),
+            // Queued-body failures land here, not in tool_finished — without
+            // this they evade the identical-failure escalation entirely (a
+            // mine that keeps failing "no X in sight" would loop forever).
+            GameEvent::BodyDone { tool, msg, is_error: true } => {
+                let streak = shared.note_tool_result(tool, msg, true);
+                if streak >= 3 {
+                    tracing::warn!("identical body failure ×{streak}: {tool} — escalating");
+                }
+            }
             _ => {}
         }
     }
