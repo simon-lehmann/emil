@@ -152,9 +152,12 @@ impl Agent {
             // answer. Re-requesting with identical params is a temperature
             // re-roll that tends to overrun the same way — give the retry more
             // headroom instead so the same reasoning depth can complete.
+            // Capped at ×2: prompt (≤ ~18k window est) + completion must stay
+            // inside the serve-side total context (32k here) — a ×3 boost of a
+            // 6144 budget blew it and turned retries into 400s (live, 2026-07-22).
             let mut params = self.params.clone();
             if empty_streak > 0 {
-                params.max_tokens = params.max_tokens.saturating_mul(1 + empty_streak as u32);
+                params.max_tokens = params.max_tokens.saturating_mul(2);
             }
             let mut stream = self
                 .model
