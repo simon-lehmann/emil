@@ -487,9 +487,12 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 && !bot.is_calculating_path()
                 && !bot.is_executing_path()
             {
+                // Precise hops (sub-block radius = repositioning) get a tight
+                // arrival band; loose treks keep the generous slack.
+                let slack = if *radius < 1.0 { 0.9 } else { 1.5 };
                 let arrived = snap
                     .pos
-                    .map(|bp| bp.distance_to(*pos) <= *radius + 1.5)
+                    .map(|bp| bp.distance_to(*pos) <= *radius + slack)
                     .unwrap_or(false);
                 if arrived {
                     return Some(("arrived".to_string(), false));

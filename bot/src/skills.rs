@@ -1043,9 +1043,11 @@ impl Tool for Goto {
         // Scale the timeout to the straight-line distance so short hops fail
         // fast and only long treks get the full headroom.
         let dist = self.0.shared.snapshot.lock().pos.map(|p| p.distance_to(pos));
-        // Already within arrival radius: a queued walk would report "arrived"
-        // seconds later having done nothing — say so now and save the turn.
-        if dist.is_some_and(|d| d <= 2.5) {
+        // Already standing on/next to the target block: a queued walk would
+        // report "arrived" having done nothing — say so now and save the turn.
+        // Threshold is ~one block: a 2-block sidestep is a legitimate
+        // repositioning move (line of sight past an edge), not a no-op.
+        if dist.is_some_and(|d| d <= 1.2) {
             return ToolResult::ok(format!(
                 "you're already at ({}, {}, {}) — no walk needed (reach is ~4.5m; act directly)",
                 x as i64, y as i64, z as i64
@@ -1075,10 +1077,15 @@ impl Tool for Goto {
         }
         let timeout_s = goto_timeout_s(dist, self.0.shared.goto_cap_s());
         let label = format!("walking to ({}, {}, {})", x as i64, y as i64, z as i64);
+        // Short hops are precise repositioning (sidestep for line of sight, a
+        // one-block ledge): path to the exact block. Long treks keep the loose
+        // radius — "near there" is the intent and exact-block goals make the
+        // pathfinder grind on cluttered terrain.
+        let radius = if dist.is_some_and(|d| d < 6.0) { 0.5 } else { 2.0 };
         self.0.enqueue_body(
             Activity::Goto {
                 pos,
-                radius: 2.0,
+                radius,
                 started_nav: false,
                 timeout_s,
                 allow_break,
