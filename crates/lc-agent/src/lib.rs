@@ -170,12 +170,21 @@ impl Agent {
             // answer. Re-requesting with identical params is a temperature
             // re-roll that tends to overrun the same way — give the retry more
             // headroom instead so the same reasoning depth can complete.
-            // Capped at ×2: prompt (≤ ~18k window est) + completion must stay
-            // inside the serve-side total context (32k here) — a ×3 boost of a
-            // 6144 budget blew it and turned retries into 400s (live, 2026-07-22).
+            // The boost is clamped to the operator's total budget
+            // (context_window + configured max_tokens ≈ the serve window):
+            // a blind ×2 with a full prompt overflowed the serve context and
+            // turned retries into 400s (live 2026-07-22, 20.5k prompt + 12288).
             let mut params = self.params.clone();
             if empty_streak > 0 {
-                params.max_tokens = params.max_tokens.saturating_mul(2);
+                let boosted = params.max_tokens.saturating_mul(2);
+                params.max_tokens = match self.context_window {
+                    Some(w) => {
+                        let total = w.saturating_add(self.params.max_tokens);
+                        let room = total.saturating_sub(ctx.token_estimate() as u32);
+                        boosted.min(room).max(self.params.max_tokens)
+                    }
+                    None => boosted,
+                };
             }
             let mut stream = self
                 .model
