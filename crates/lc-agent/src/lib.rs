@@ -147,9 +147,18 @@ impl Agent {
             self.session.compress_before_est += before as u64;
             self.session.compress_after_est += ctx.token_estimate() as u64;
 
+            // Reasoning-only retry (see the empty-response arm below): the model
+            // spent the whole completion budget thinking and never reached its
+            // answer. Re-requesting with identical params is a temperature
+            // re-roll that tends to overrun the same way — give the retry more
+            // headroom instead so the same reasoning depth can complete.
+            let mut params = self.params.clone();
+            if empty_streak > 0 {
+                params.max_tokens = params.max_tokens.saturating_mul(1 + empty_streak as u32);
+            }
             let mut stream = self
                 .model
-                .complete(Request { context: ctx, params: self.params.clone(), cache_key: self.cache_key.clone() })
+                .complete(Request { context: ctx, params, cache_key: self.cache_key.clone() })
                 .await?;
 
             let mut text = String::new();
