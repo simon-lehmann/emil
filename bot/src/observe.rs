@@ -225,6 +225,28 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         // evening (Phantom, 2× Drowned) came from grinding the tech tree in
         // the open after dark (2026-07-21).
         let mut prog = progression_hint(&snap.inventory);
+        // The wood rung with no tree in sight OR memory is the one milestone
+        // that needs explicit exploration pressure: the model otherwise grinds
+        // stone/dirt plans in place for hours (live, 2026-07-22 — deforested
+        // spawn area, nearest logs 26 blocks west and occluded).
+        if prog.contains("punch trees") {
+            let log_visible = snap
+                .nearby_blocks
+                .iter()
+                .any(|b| format!("{:?}", b.kind).ends_with("Log"));
+            let log_known = shared
+                .block_sightings
+                .lock()
+                .keys()
+                .any(|k| format!("{k:?}").ends_with("Log"));
+            if !log_visible && !log_known {
+                prog.push_str(
+                    " — no tree in sight or memory HERE: get to the surface/open ground and \
+                     walk 30+ blocks into an unexplored direction (see `explored`) until you \
+                     see trees",
+                );
+            }
+        }
         // An unrecovered death site outranks the tech tree: everything the NPC
         // owned is lying on the ground there on a despawn clock. Without this,
         // "cut another tree" scores as progress while the whole inventory rots
