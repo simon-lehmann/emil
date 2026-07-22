@@ -100,6 +100,12 @@ impl EpisodeLog {
     /// followed this turn, and how much earlier the mention was (the latency
     /// acting-from-reasoning could have saved). Telemetry only — nothing
     /// executes from reasoning.
+    ///
+    /// Caveat when reading `headstart_ms`: mentions survive discarded
+    /// (reasoning-only) rounds and can match a call issued minutes later, so
+    /// values spanning retries measure mention→dispatch across the whole turn,
+    /// retry delays included (387s/679s observed live 2026-07-22) — not the
+    /// single-response saving.
     pub fn speculation(
         &self,
         tool: &str,
