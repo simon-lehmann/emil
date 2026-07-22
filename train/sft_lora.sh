@@ -109,6 +109,7 @@ docker run --rm --name "emil-train-${RUN_NAME}" \
   ${BATCH_SIZE:+-e BATCH_SIZE="${BATCH_SIZE}"} \
   ${GRAD_ACCUM:+-e GRAD_ACCUM="${GRAD_ACCUM}"} \
   ${LOAD_BEST:+-e LOAD_BEST="${LOAD_BEST}"} \
+  ${RESUME:+-e RESUME="${RESUME}"} \
   -v "${REPO_ROOT}:/workspace/emil" \
   -v "${HF_CACHE_HOST}:/root/.cache/huggingface" \
   --entrypoint bash \

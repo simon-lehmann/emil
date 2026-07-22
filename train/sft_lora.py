@@ -70,6 +70,13 @@ def parse_args() -> argparse.Namespace:
                     default=int(os.environ.get("GRAD_ACCUM", 4)))
     ap.add_argument("--grad-checkpoint", type=int,
                     default=int(os.environ.get("GRAD_CHECKPOINT", 1)))
+    # Resume from the newest checkpoint-* in --output-dir (transformers'
+    # native resume: optimizer/scheduler/RNG/step all restored). The box's
+    # earlyoom can SIGTERM a run mid-flight (npc-v7 died at step 137,
+    # 2026-07-22, even WITH grad checkpointing — two MC JVMs shared the pool);
+    # without this, every kill costs the whole run so far.
+    ap.add_argument("--resume", type=int,
+                    default=int(os.environ.get("RESUME", 0)))
     ap.add_argument("--warmup-ratio", type=float, default=0.03)
     ap.add_argument("--save-steps", type=int, default=50)
     # Early stop after N evals without eval_loss improvement; 0 disables. Only active
@@ -480,7 +487,7 @@ def main() -> int:
         data_collator=collator,
         callbacks=callbacks,
     )
-    trainer.train()
+    trainer.train(resume_from_checkpoint=bool(args.resume) or None)
 
     # Save the LoRA adapter twice:
     #  1) into the run checkpoint dir (audit / resume),
