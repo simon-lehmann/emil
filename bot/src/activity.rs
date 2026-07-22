@@ -3742,15 +3742,41 @@ pub const QUEUE_CAP: usize = 8;
 /// replaced (one summary `BodyDone` so the model's episode shows the handoff;
 /// no ECS calls here — the tick pump's stale-mining guard and the next
 /// activity's nav override clean up the body, same as install_with always has).
+/// What `enqueue` did with the request (drives the model-facing ack text).
+pub enum Ack {
+    /// Queued at position `0` = starting now; `n` = step n+1 of the plan.
+    Queued(usize),
+    /// The body is ALREADY running exactly this work (same tool + label) —
+    /// nothing was restarted; carries seconds it has been running.
+    AlreadyRunning(u64),
+    /// An identical step is already queued this turn — no duplicate added.
+    AlreadyQueued,
+}
+
 pub fn enqueue(
     shared: &Shared,
     kind: Activity,
     tool: &'static str,
     label: String,
-) -> Result<usize, &'static str> {
+) -> Result<Ack, &'static str> {
     let seq = shared.current_turn_seq();
     let mut slot = shared.activity.lock();
     let mut q = shared.body_queue.lock();
+
+    // Re-issuing work the body is already doing must NOT restart it. The model
+    // re-queues its whole plan every turn while waiting for results (live,
+    // 2026-07-22: 143 mine_block calls, zero blocks completed — each turn's
+    // supersede flush killed the dig mid-swing forever). Same tool + label as
+    // the running activity: adopt it into this turn's seq (so later enqueues
+    // this turn don't count it stale and kill it) and acknowledge.
+    if let Some(r) = slot.as_mut() {
+        if let Some((t, _)) = r.from_queue {
+            if t == tool && r.queue_label.as_deref() == Some(label.as_str()) {
+                r.from_queue = Some((t, seq));
+                return Ok(Ack::AlreadyRunning(r.started.elapsed().as_secs()));
+            }
+        }
+    }
 
     let stale_head = q.front().is_some_and(|b| b.turn_seq < seq);
     let stale_run = matches!(&*slot, Some(r) if r.from_queue.is_some_and(|(_, s)| s < seq));
@@ -3768,11 +3794,17 @@ pub fn enqueue(
         });
     }
 
+    // Same step already queued this turn (the model repeats plan lines within
+    // a turn too): acknowledge without a duplicate row.
+    if q.iter().any(|b| b.turn_seq == seq && b.tool == tool && b.label == label) {
+        return Ok(Ack::AlreadyQueued);
+    }
+
     if q.len() >= QUEUE_CAP {
         return Err("plan is full — at most 8 queued actions; wait for some to finish");
     }
     q.push_back(crate::types::QueuedBody { kind, tool, label, turn_seq: seq });
-    Ok(q.len() - 1)
+    Ok(Ack::Queued(q.len() - 1))
 }
 
 /// Cancel any in-flight block-mining action. Mirrors how `Client::start_mining`

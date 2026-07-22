@@ -736,11 +736,21 @@ impl SkillCx {
     /// the model the plan is accepted, not that anything happened yet.
     fn enqueue_body(&self, kind: Activity, tool: &'static str, label: String) -> ToolResult {
         match activity::enqueue(&self.shared, kind, tool, label.clone()) {
-            Ok(0) => ToolResult::ok(format!(
+            Ok(activity::Ack::Queued(0)) => ToolResult::ok(format!(
                 "queued: {label} — starting now; you'll wake when the plan finishes \
-                 or something happens. You can keep talking or end the turn."
+                 or something happens. Queue it ONCE: re-issuing it next turn restarts \
+                 it from scratch. You can keep talking or end the turn."
             )),
-            Ok(n) => ToolResult::ok(format!("queued: {label} (step {} of the plan)", n + 1)),
+            Ok(activity::Ack::Queued(n)) => {
+                ToolResult::ok(format!("queued: {label} (step {} of the plan)", n + 1))
+            }
+            Ok(activity::Ack::AlreadyRunning(secs)) => ToolResult::ok(format!(
+                "already doing that: {label} ({secs}s in) — it continues; end your turn \
+                 and you'll wake when it finishes"
+            )),
+            Ok(activity::Ack::AlreadyQueued) => ToolResult::ok(format!(
+                "already queued: {label} — no need to repeat it; end your turn"
+            )),
             Err(e) => ToolResult::err(e),
         }
     }
@@ -1151,7 +1161,7 @@ impl Tool for MineBlock {
     fn spec(&self) -> ToolSpec {
         spec(
             "mine_block",
-            "Mine ONE block at exact x,y,z (best when you can see it in nearby_blocks), OR mine up to count blocks of a kind within radius (e.g. kind=OakLog, count=3). Give coordinates alone, or a kind with a count; count defaults to 1. Auto-picks the best tool in your hotbar and collects the drops. Reports what you actually got.",
+            "Mine ONE block at exact x,y,z (best when you can see it in nearby_blocks), OR mine up to count blocks of a kind within radius (e.g. kind=OakLog, count=3). Give coordinates alone, or a kind with a count; count defaults to 1. Auto-picks the best tool in your hotbar and collects the drops. Reports what you actually got. One call is enough — the mining continues after your turn ends; wait for the result instead of re-issuing it.",
             json!({"type":"object","properties":{
                 "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
                 "kind":{"type":"string","description":"block kind, e.g. OakLog, Stone, IronOre"},
