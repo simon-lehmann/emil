@@ -582,6 +582,37 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         }
                     }
                     if targets.is_empty() {
+                        // Spatial-memory fallback: nothing in sight, but maybe
+                        // we've SEEN one (block_sightings). Validated against
+                        // the world so a mined-out memory is forgotten instead
+                        // of looping the model at a ghost target — validation
+                        // only ever forgets; discovery still requires sight.
+                        // An unloaded chunk can't disprove a memory: keep it.
+                        let remembered = BlockKind::from_str(&fold_name(kind_display))
+                            .ok()
+                            .and_then(|kind| {
+                                let w = bot.world().ok()?;
+                                let w = w.read();
+                                shared.remembered_block(kind, |bp| {
+                                    w.get_block_state(bp)
+                                        .is_none_or(|s| s.as_block_kind() == kind)
+                                })
+                            });
+                        if let Some(bp) = remembered {
+                            let d = snap
+                                .pos
+                                .map(|p| p.distance_to(bp.center()))
+                                .unwrap_or(0.0);
+                            return Some((
+                                format!(
+                                    "no {kind_display} in sight within {radius} blocks from here — \
+                                     but you remember seeing one at ({},{},{}), {d:.0}m away: goto \
+                                     near it first, then mine it",
+                                    bp.x, bp.y, bp.z
+                                ),
+                                true,
+                            ));
+                        }
                         return Some((
                             format!(
                                 "no {kind_display} in sight within {radius} blocks — move, look around, or dig to expose some"
@@ -3537,6 +3568,10 @@ fn nearby_blocks(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Vec<BlockS
     found.sort_by(|a, b| notable_tier(a.1.kind).cmp(&notable_tier(b.1.kind)).then(a.0.total_cmp(&b.0)));
     found.truncate(NEARBY_CAP);
     let out: Vec<BlockSnap> = found.into_iter().map(|(_, b)| b).collect();
+    // Spatial memory: everything that passed the LOS gate is worth
+    // remembering — a player doesn't forget the forest when he climbs into
+    // a hole (feeds mine-by-kind's "you remember one at ..." fallback).
+    shared.note_block_sightings(out.iter().map(|b| (b.kind, b.pos)));
     *shared.nearby_cache.lock() = out.clone();
     out
 }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use azalea::ecs::entity::Entity;
 use azalea::registry::builtin::{BlockKind, EntityKind, ItemKind};
@@ -160,6 +160,13 @@ pub struct Shared {
     /// treats "cut another tree" as progress while its whole inventory rots at
     /// the death site (live, 2026-07-22: died to a Phantom, never went back).
     pub death_site: Arc<Mutex<Option<DeathSite>>>,
+    /// Spatial memory of notable blocks the eye has actually seen (fed by the
+    /// nearby_blocks sweep). A human remembers where the forest is after
+    /// looking at it once; without this, "in sight right now" was Emil's
+    /// entire world and standing in a pit made him forget every tree he
+    /// stared at all night (live, 2026-07-22). Honest: only ever written from
+    /// sightings that passed the line-of-sight gate.
+    pub block_sightings: Arc<Mutex<HashMap<BlockKind, Vec<(BlockPos, Instant)>>>>,
     /// Pre-dispatch circuit breaker: exact repeated calls that keep failing
     /// while nothing about the bot changed are refused instead of re-executed.
     /// Keyed by (tool, args) hash. The safe-turn escalation above
@@ -1061,6 +1068,44 @@ impl Shared {
         e.last_inv = inv;
     }
 
+    /// Fold a batch of line-of-sight-verified block sightings into spatial
+    /// memory. Per kind: dedupe by position, newest first, capped so the map
+    /// stays bounded.
+    pub fn note_block_sightings<I: IntoIterator<Item = (BlockKind, BlockPos)>>(&self, it: I) {
+        const PER_KIND_CAP: usize = 8;
+        let now = Instant::now();
+        let mut mem = self.block_sightings.lock();
+        for (kind, pos) in it {
+            let v = mem.entry(kind).or_default();
+            v.retain(|(p, _)| *p != pos);
+            v.insert(0, (pos, now));
+            v.truncate(PER_KIND_CAP);
+        }
+    }
+
+    /// The freshest remembered sighting of `kind`, if any recent one exists.
+    /// `keep` lets the caller drop entries it can prove stale (block gone) —
+    /// it is called under the sightings lock with each candidate, newest
+    /// first, and the first accepted candidate is returned.
+    pub fn remembered_block(
+        &self,
+        kind: BlockKind,
+        mut keep: impl FnMut(BlockPos) -> bool,
+    ) -> Option<BlockPos> {
+        const REMEMBER_FOR: Duration = Duration::from_secs(60 * 60);
+        let mut mem = self.block_sightings.lock();
+        let v = mem.get_mut(&kind)?;
+        v.retain(|(_, at)| at.elapsed() < REMEMBER_FOR);
+        // Drop stale entries the caller disproves, keep the rest.
+        while let Some(&(pos, _)) = v.first() {
+            if keep(pos) {
+                return Some(pos);
+            }
+            v.remove(0);
+        }
+        None
+    }
+
     /// Stamp where we just died (drops a fresh site over any older one — the
     /// newest death is the one with recoverable items).
     pub fn set_death_site(&self, pos: Vec3) {
@@ -1175,6 +1220,24 @@ mod tests {
         // Moving >2 blocks invalidates reach/visibility premises.
         s.snapshot.lock().pos = Some(Vec3 { x: 5.0, y: 64.0, z: 0.0 });
         assert!(s.check_call_blocked("use_chest", &args).is_none());
+    }
+
+    #[test]
+    fn block_sightings_remember_dedupe_and_forget_disproven() {
+        let s = Shared::default();
+        let a = BlockPos::new(-16, 62, 20);
+        let b = BlockPos::new(-10, 63, 25);
+        s.note_block_sightings([(BlockKind::BirchLog, a), (BlockKind::BirchLog, b)]);
+        // Re-seeing `a` moves it to freshest, no duplicate.
+        s.note_block_sightings([(BlockKind::BirchLog, a)]);
+        assert_eq!(s.block_sightings.lock()[&BlockKind::BirchLog].len(), 2);
+        // Freshest kept entry wins.
+        assert_eq!(s.remembered_block(BlockKind::BirchLog, |_| true), Some(a));
+        // Caller disproves `a` (mined out) — it is forgotten, `b` returned.
+        assert_eq!(s.remembered_block(BlockKind::BirchLog, |p| p != a), Some(b));
+        assert_eq!(s.block_sightings.lock()[&BlockKind::BirchLog].len(), 1);
+        // Unknown kind: nothing remembered.
+        assert_eq!(s.remembered_block(BlockKind::DiamondOre, |_| true), None);
     }
 
     #[test]
