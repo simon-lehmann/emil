@@ -243,7 +243,8 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                 prog.push_str(
                     " — no tree in sight or memory HERE: get to the surface/open ground and \
                      walk 30+ blocks into an unexplored direction (see `explored`) until you \
-                     see trees",
+                     see trees. To climb out of a hole: place_block{item: Dirt, under_self: \
+                     true} pillars you up (jump+place), or mine a diagonal staircase",
                 );
             }
         }
