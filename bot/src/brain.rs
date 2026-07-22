@@ -381,6 +381,7 @@ fn describe(ev: &GameEvent) -> String {
                 format!("{tool} done: {msg}")
             }
         }
+        GameEvent::Notice(msg) => msg.clone(),
     }
 }
 
@@ -456,6 +457,9 @@ fn summarize_events(raw: &[GameEvent], me: &str) -> Vec<String> {
                 let rank = if *is_error { Rank::DirectedChat } else { Rank::World };
                 rows.push((rank, describe(ev)));
             }
+            // Harness notices carry context the model can't reconstruct (what
+            // a disconnect interrupted) — keep them above ambient chatter.
+            GameEvent::Notice(_) => rows.push((Rank::World, describe(ev))),
         }
     }
 

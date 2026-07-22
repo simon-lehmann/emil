@@ -225,6 +225,49 @@ fn start_brain(bot: Client, shared: Shared) {
         shared.load_plan(&plan_path);
         *shared.plan_file.lock() = Some(plan_path);
     }
+    // Disconnect handoff: a SIGTERM (supervisor restart / dev-loop rebuild)
+    // kills queued body work silently — nothing ever told the model its jobs
+    // died, so it re-queued them forever (live 2026-07-22: ~110 queued mines,
+    // 4 reported completions). On TERM, write what was in flight; on the next
+    // login, surface it as an event and delete the note.
+    {
+        let handoff = PathBuf::from(&cfg.diary_dir).join(format!("{}.handoff.txt", cfg.mc_username));
+        let spatial = PathBuf::from(&cfg.diary_dir).join(format!("{}.spatial.json", cfg.mc_username));
+        // Spatial memory persists like the plan does — a restart must not
+        // reset "explored" to "nowhere yet" while stale plans survive.
+        shared.load_spatial(&spatial);
+        if let Ok(note) = std::fs::read_to_string(&handoff) {
+            let _ = std::fs::remove_file(&handoff);
+            let note = note.trim().to_string();
+            if !note.is_empty() {
+                shared.send(GameEvent::Notice(format!(
+                    "you just rejoined after a disconnect — it killed what your body was doing: \
+                     {note}. Re-queue it if it still matters"
+                )));
+            }
+        }
+        let shared_sig = shared.clone();
+        tokio::spawn(async move {
+            let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            else {
+                return;
+            };
+            sig.recv().await;
+            shared_sig.save_spatial(&spatial);
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(d) = shared_sig.activity.lock().as_ref().and_then(|r| r.queue_label.clone())
+            {
+                parts.push(d);
+            }
+            parts.extend(shared_sig.body_queue.lock().iter().map(|b| b.label.clone()));
+            if !parts.is_empty() {
+                let _ = std::fs::write(&handoff, parts.join("; "));
+            }
+            // 128+SIGTERM: what the default disposition would have reported.
+            std::process::exit(143);
+        });
+    }
     let system = prompt::system_prompt(&cfg.mc_username);
 
     let model = Box::new(FireworksModel::new(ProviderConfig {

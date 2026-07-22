@@ -1148,6 +1148,7 @@ impl Tool for Goto {
                 timeout_s,
                 allow_break,
                 saw_partial: false,
+                progress: None,
             },
             "goto",
             label,
@@ -1185,6 +1186,7 @@ impl Tool for FollowPlayer {
                 timeout_s: 30,
                 allow_break: true,
                 saw_partial: false,
+                progress: None,
             },
             "follow_player",
             label,
@@ -1261,7 +1263,16 @@ impl Tool for MineBlock {
                 input["z"].as_i64().unwrap_or(0) as i32,
             );
             label = format!("mining the block at ({x}, {y}, {z})");
+            // A kind riding along with exact coords is a claim about what's
+            // there (usually a remembered fact) — carry it so the world can
+            // confirm or refute it.
+            let expect = input["kind"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .and_then(|k| BlockKind::from_str(&fold_name(k)).ok())
+                .map(|k| format!("{k:?}"));
             Activity::Mine {
+                expect,
                 kind_display: String::new(),
                 exact: true,
                 targets: vec![BlockPos::new(x, y, z)],
@@ -1295,6 +1306,7 @@ impl Tool for MineBlock {
             let radius = input["radius"].as_i64().unwrap_or(16).clamp(1, 32) as i32;
             label = format!("mining {count} {k:?}");
             Activity::Mine {
+                expect: None,
                 // Canonical PascalCase: activity.rs re-resolves this via
                 // `fold_name` + `from_str`, so it must round-trip to `k`.
                 kind_display: format!("{k:?}"),

@@ -34,6 +34,9 @@ pub enum GameEvent {
     /// Movement tools return an immediate ack; the real outcome arrives as this
     /// wake event once the tick thread finishes (or fails) the queued action.
     BodyDone { tool: &'static str, msg: String, is_error: bool },
+    /// A harness-level notice surfaced to the model verbatim (e.g. the
+    /// disconnect handoff: "you were disconnected mid-task; interrupted: ...").
+    Notice(String),
 }
 
 /// Shared between the azalea event handler (sync-ish, per-tick) and the brain
@@ -219,6 +222,14 @@ pub struct PlanMeta {
     /// startup — the bot has disconnected since it was written).
     #[serde(default)]
     pub from_previous_session: bool,
+}
+
+/// On-disk shape of persisted spatial memory (`<name>.spatial.json`):
+/// explored chunk columns + block sightings as (KindDebugName, x, y, z, age_s).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SpatialFile {
+    visited: Vec<(i32, i32)>,
+    sightings: Vec<(String, i32, i32, i32, u64)>,
 }
 
 /// On-disk shape of the persisted plan (`<name>.plan.txt`): text + meta.
@@ -740,11 +751,23 @@ pub enum Activity {
         /// the goal. Sampled each tick while executing (the component is removed
         /// once the path ends), then used to classify the failure reason.
         saw_partial: bool,
+        /// Last position that counted as progress and when it was recorded —
+        /// the stuck detector. A pathfinder that finds no route ("No best node
+        /// found") can churn against a wall for the full multi-minute timeout;
+        /// no net movement for STUCK_WINDOW ends the walk with a classified
+        /// failure instead (live 2026-07-22: 4× "goto timed out", zero travel).
+        progress: Option<(Vec3, Instant)>,
     },
     /// Mine a single block by coord (`exact`) or up to `wanted` of a kind within
     /// `radius`. Walks to each block, auto-picks the best hotbar tool, breaks it,
     /// and reports the drops collected (inventory diff).
     Mine {
+        /// Exact mode only: the kind the model SAID is at the coords (it passed
+        /// kind + x/y/z together — usually a remembered fact). When the world
+        /// disagrees, the mismatch is reported as a memory refutation instead
+        /// of silently mining whatever is there (live 2026-07-22: a phantom
+        /// birch tree from a false diary fact was "mined" repeatedly).
+        expect: Option<String>,
         /// PascalCase kind for messages — given up front (count mode) or filled
         /// in from the block that was actually read (exact mode).
         kind_display: String,
@@ -1157,6 +1180,66 @@ impl Shared {
         self.visited_cols.lock().insert(((pos.x.floor() as i32) >> 4, (pos.z.floor() as i32) >> 4));
     }
 
+    /// Save spatial memory (explored chunk columns + block sightings) to
+    /// `path`. Called from the SIGTERM handoff: restarts used to wipe the
+    /// exploration ledger while the plan persisted — the inverted half of
+    /// persistence (every restart re-read "nowhere yet — every direction is
+    /// unexplored", live 2026-07-22). Sighting freshness is stored as age so
+    /// `Instant` survives the roundtrip.
+    pub fn save_spatial(&self, path: &std::path::Path) {
+        let visited: Vec<(i32, i32)> = self.visited_cols.lock().iter().copied().collect();
+        let sightings: Vec<(String, i32, i32, i32, u64)> = self
+            .block_sightings
+            .lock()
+            .iter()
+            .flat_map(|(kind, v)| {
+                let name = format!("{kind:?}");
+                v.iter()
+                    .map(move |(p, at)| (name.clone(), p.x, p.y, p.z, at.elapsed().as_secs()))
+            })
+            .collect();
+        let file = SpatialFile { visited, sightings };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match serde_json::to_string(&file) {
+            Ok(json) => {
+                if let Err(e) = std::fs::write(path, json) {
+                    tracing::warn!("spatial save failed ({}): {e}", path.display());
+                }
+            }
+            Err(e) => tracing::warn!("spatial serialize failed: {e}"),
+        }
+    }
+
+    /// Load spatial memory saved by `save_spatial`. Sightings that would
+    /// already have expired under `remembered_block`'s 1h window are dropped;
+    /// the rest resume with their age preserved.
+    pub fn load_spatial(&self, path: &std::path::Path) {
+        use std::str::FromStr;
+        let Ok(raw) = std::fs::read_to_string(path) else { return };
+        let Ok(file) = serde_json::from_str::<SpatialFile>(&raw) else {
+            tracing::warn!("spatial file unreadable ({}) — starting fresh", path.display());
+            return;
+        };
+        self.visited_cols.lock().extend(file.visited);
+        let now = Instant::now();
+        let mut mem = self.block_sightings.lock();
+        for (name, x, y, z, age_s) in file.sightings {
+            if age_s >= 60 * 60 {
+                continue;
+            }
+            let Ok(kind) = BlockKind::from_str(&crate::skills::fold_name(&name)) else { continue };
+            let at = now.checked_sub(Duration::from_secs(age_s)).unwrap_or(now);
+            mem.entry(kind).or_default().push((BlockPos::new(x, y, z), at));
+        }
+        // Restore newest-first order per kind (insertion above is unordered).
+        for v in mem.values_mut() {
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.truncate(8);
+        }
+    }
+
     /// Fold a batch of line-of-sight-verified block sightings into spatial
     /// memory. Per kind: dedupe by position, newest first, capped so the map
     /// stays bounded.
@@ -1538,6 +1621,25 @@ mod tests {
         // set_plan clears the done set.
         s.set_plan("1. C", None);
         assert!(s.plan_rendered().contains("[next] 1. C"));
+    }
+
+    #[test]
+    fn spatial_memory_roundtrips_through_disk() {
+        let dir = std::env::temp_dir().join(format!("emil-spatial-test-{}", std::process::id()));
+        let path = dir.join("Emil.spatial.json");
+        let s = Shared::default();
+        s.visited_cols.lock().extend([(0, 0), (3, -2)]);
+        s.note_block_sightings([(BlockKind::BirchLog, BlockPos::new(-17, 55, 22))]);
+        s.save_spatial(&path);
+
+        let fresh = Shared::default();
+        fresh.load_spatial(&path);
+        assert_eq!(fresh.visited_cols.lock().len(), 2);
+        let hit = fresh.remembered_block(BlockKind::BirchLog, |_| true);
+        assert_eq!(hit, Some(BlockPos::new(-17, 55, 22)));
+        // Missing file is a silent no-op.
+        Shared::default().load_spatial(&dir.join("nope.json"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -53,6 +53,11 @@ const MINE_DIG_TIMEOUT: Duration = Duration::from_secs(20);
 /// Hard bound on the one bounded step onto a mined block's cell to grab a drop
 /// that landed outside vanilla's auto-pickup radius. One attempt, never a loop.
 const MINE_COLLECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Displacement below this doesn't count as goto progress (jitter/head-bob).
+const GOTO_PROGRESS_EPS: f64 = 1.0;
+/// A goto with no net movement for this long has no real route — fail with a
+/// classified reason instead of grinding to the multi-minute timeout.
+const GOTO_STUCK_WINDOW: Duration = Duration::from_secs(20);
 /// Vanilla eat animation is ~1.6s; give it a little slack before re-reading hunger.
 const EAT_CHEW: Duration = Duration::from_millis(1800);
 /// How long to wait for a station container to open before giving up.
@@ -428,10 +433,31 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 }
             }
         }
-        Activity::Goto { pos, radius, started_nav, timeout_s, allow_break, saw_partial } => {
+        Activity::Goto { pos, radius, started_nav, timeout_s, allow_break, saw_partial, progress } => {
             if run.started.elapsed() > Duration::from_secs(*timeout_s) {
                 bot.stop_pathfinding();
-                return Some(("goto timed out".to_string(), true));
+                return Some(classify_goto_failure(bot, snap, *pos, *allow_break, *saw_partial));
+            }
+            // Stuck detector: no net movement for STUCK_WINDOW while the
+            // pathfinder is nominally at work means it has no real route
+            // (azalea logs "No best node found" and churns) — end the walk
+            // with a classified reason now instead of after the full timeout.
+            if let Some(p) = snap.pos {
+                match progress {
+                    Some((last, since)) => {
+                        if p.distance_to(*last) >= GOTO_PROGRESS_EPS {
+                            *progress = Some((p, Instant::now()));
+                        } else if since.elapsed() > GOTO_STUCK_WINDOW
+                            // Guard against a stale `since` right after a
+                            // pause/resume (the run clock restarts on resume).
+                            && run.started.elapsed() > GOTO_STUCK_WINDOW
+                        {
+                            bot.stop_pathfinding();
+                            return Some(classify_goto_failure(bot, snap, *pos, *allow_break, *saw_partial));
+                        }
+                    }
+                    None => *progress = Some((p, Instant::now())),
+                }
             }
             if !*started_nav {
                 // A target inside solid ground is unwalkable by definition — the
@@ -505,6 +531,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             None
         }
         Activity::Mine {
+            expect,
             kind_display,
             exact,
             targets,
@@ -708,6 +735,33 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         }
                     }
                     let state = block_at(bot, target);
+                    // Exact mode with a claimed kind: the world confirms or
+                    // refutes the claim BEFORE anything is broken. A false
+                    // remembered fact must come back as "your memory is wrong",
+                    // not as silently mining whatever sits there.
+                    if *exact {
+                        if let Some(exp) = expect.as_ref() {
+                            let actual = format!("{:?}", state.as_block_kind());
+                            if state.is_air() || actual != *exp {
+                                let there = if state.is_air() {
+                                    "only air".to_string()
+                                } else {
+                                    actual.clone()
+                                };
+                                targets.clear();
+                                return Some((
+                                    format!(
+                                        "no {exp} at ({},{},{}) — there is {there}. If a memory or \
+                                         your plan said {exp} is there, it's wrong: note the \
+                                         correction with remember and update the plan. (To mine \
+                                         the block anyway, call mine_block with the coords alone.)",
+                                        target.x, target.y, target.z
+                                    ),
+                                    true,
+                                ));
+                            }
+                        }
+                    }
                     // Exact mode learns the kind name from the block it was pointed at.
                     if *exact && kind_display.is_empty() {
                         *kind_display = format!("{:?}", state.as_block_kind());
