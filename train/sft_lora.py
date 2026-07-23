@@ -75,12 +75,14 @@ def parse_args() -> argparse.Namespace:
     # earlyoom can SIGTERM a run mid-flight (npc-v7 died at step 137,
     # 2026-07-22, even WITH grad checkpointing — two MC JVMs shared the pool);
     # without this, every kill costs the whole run so far.
-    # KNOWN BROKEN 2026-07-22 with latest-peft + the image's transformers:
-    # _load_from_checkpoint → peft convert_peft_adapter_state_dict crashes
-    # (TypeError: WeightConverter 'distributed_operation'). Plain training on
-    # the same version pair is fine. Before trusting RESUME=1 again, pin a
-    # peft/transformers pair whose resume path is verified — or accept that a
-    # kill costs the run and keep other GPU/JVM load off the box instead.
+    # BROKEN on the image's default pair (peft 0.19.1 + transformers 5.6.0):
+    # _load_from_checkpoint → peft transformers_weight_conversion crashes
+    # (TypeError: WeightConverter 'distributed_operation' — peft 0.19 expects
+    # a newer transformers). WORKAROUND, verified 2026-07-22 resuming npc-v7
+    # from checkpoint-150: peft 0.18.1 predates the conversion module and
+    # takes the legacy load path. Launch with
+    #   EXTRA_PIP='pip install --no-cache-dir peft==0.18.1' RESUME=1 ...
+    # (a 0.19-saved adapter loads fine under 0.18.1).
     ap.add_argument("--resume", type=int,
                     default=int(os.environ.get("RESUME", 0)))
     ap.add_argument("--warmup-ratio", type=float, default=0.03)

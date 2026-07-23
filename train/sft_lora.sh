@@ -100,6 +100,7 @@ echo "adapter:  ${HF_CACHE_HOST}/${ADAPTER_NAME}  (merge_lora.py input)"
 # ---------------------------------------------------------------------------------------
 docker run --rm --name "emil-train-${RUN_NAME}" \
   --gpus all --ipc=host \
+  -e PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}" \
   -e HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}" \
   -e PYTHONUNBUFFERED=1 \
   -e TRANSFORMERS_NO_ADVISORY_WARNINGS=1 \
