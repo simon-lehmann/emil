@@ -104,6 +104,10 @@ impl Brain {
         // land in the Err arm below and feed this same counter — the hang
         // path and the error path share one exit-42 watchdog.
         let mut consecutive_transport_failures: u32 = 0;
+        // First-turn perception gate below runs once: after any wake where the
+        // sightings populated (or the grace expired), an empty nearby_blocks is
+        // world truth (open ocean, plains), not a race — never wait again.
+        let mut perception_gated = false;
         loop {
             let mut idle = false;
             match tokio::time::timeout(IDLE_WAKE, rx.recv()).await {
@@ -113,15 +117,18 @@ impl Brain {
             }
             // Collapse queued wakes; the buffer holds the actual events.
             while rx.try_recv().is_ok() {}
-            // Never take a turn on an empty world snapshot. The first wake can
-            // beat the tick thread's first snapshot build: the model then sees
-            // pos=None and no blocks, confabulates a situation ("I'm underground
-            // in a Dripleaves Cave"), and — worse — `remember`s it, poisoning
-            // every later recall of the session (bench-20260723-150819: whole
-            // stage spent escaping a cave that never existed, with a SpruceLog
-            // 2 m away in the real obs from turn 2 on). Wait briefly for the
-            // snapshot; if it stays empty the world is genuinely not ready, so
-            // skip this wake — the next event or idle tick retries.
+            // Never take a turn on an empty or half-built world snapshot. The
+            // first wake can beat the tick thread: position arrives first, the
+            // perception layers (nearby_blocks, horizon) lag a few seconds
+            // behind. A turn taken in that gap grounds the model on "biome +
+            // see nothing + own nothing" — and on a surface spawn inside a 3D
+            // cave-biome region ("DripstoneCaves" at y=77 under open sky) it
+            // confabulated being trapped underground and `remember`ed it,
+            // poisoning every later recall while the real obs from turn 2 on
+            // showed a SpruceLog 2 m away (bench-20260723-150819/-155625).
+            // Wait for a position, then give the block sightings a bounded
+            // grace to populate; a genuinely barren area proceeds after the
+            // grace rather than never acting.
             {
                 let mut waited = 0u32;
                 while self.shared.snapshot.lock().pos.is_none() && waited < 100 {
@@ -131,6 +138,17 @@ impl Brain {
                 if self.shared.snapshot.lock().pos.is_none() {
                     tracing::warn!("skipping turn: world snapshot not ready (no position yet)");
                     continue;
+                }
+                if !perception_gated {
+                    let mut grace = 0u32;
+                    while self.shared.snapshot.lock().nearby_blocks.is_empty() && grace < 80 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        grace += 1;
+                    }
+                    if grace > 0 {
+                        tracing::info!("first-perception grace: waited {}ms for block sightings", grace * 100);
+                    }
+                    perception_gated = true;
                 }
             }
             let raw = self.shared.drain_events();
