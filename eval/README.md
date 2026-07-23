@@ -111,3 +111,31 @@ the original superflat-arena value, so a plain `docker compose up` is unchanged.
   start, each respawn, and run end.
 - **session** — final size / line count of `data/sessions/<Name>.jsonl` and its
   growth over the run (the runner snapshots a baseline before launch).
+
+## bench.sh — the staged capability ladder
+
+`run_eval.sh` free-plays and counts; **`bench.sh` measures capability**: a
+ladder of scoped early-game scenarios (`bench_scenarios.json`), each started
+with a fresh session + diary and a stage kit (over rcon), scored by
+world-truth objectives — crafted-stat scoreboard criteria or live inventory
+counts, never episode self-reports. Stage N's kit contains stage N-1's
+outputs, so one broken capability can't cascade into every later score.
+
+```bash
+./eval/bench.sh                                # full ladder, fresh world
+BENCH_ONLY=s2_wooden_pickaxe ./eval/bench.sh   # one scenario
+BENCH_SEED=emil-bench-2 ./eval/bench.sh
+```
+
+Artifacts land in `results/bench-<ts>/`: per-scenario `bot.log` + episodes +
+`bench.json` / `bench.md`. The headline is **stages passed** plus
+seconds-to-objective per stage; episode telemetry (turns, calls, error rate,
+digit-stripped top errors) explains the result but is never the score.
+`meta.json` pins the conditions (model, bot rev, seed, tool_choice,
+suite_version) — **scores are only comparable when seed and suite_version
+match**. Peaceful difficulty by default: the ladder measures tool-use and
+progression, not combat.
+
+Checkpoint gate: run the ladder before promoting any adapter; a candidate
+that passes fewer stages than the incumbent (same seed, same suite) does not
+ship.

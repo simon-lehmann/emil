@@ -1,0 +1,53 @@
+{
+  "comment": "Staged early-game capability ladder. Each stage GIVES the outputs of the previous stages as a kit, so one broken capability can't cascade into every later score. Objectives are world-truth: crafted-stat scoreboard criteria or live inventory counts — never episode self-reports. Edit timeouts/kits freely, but bump `suite_version` when you do: scores are only comparable within one suite_version.",
+  "suite_version": 1,
+  "scenarios": [
+    {
+      "id": "s1_wood",
+      "title": "Find a tree, collect 3 logs",
+      "kit": [],
+      "objective": { "type": "inventory", "item": "#minecraft:logs", "target": 3 },
+      "timeout_s": 360
+    },
+    {
+      "id": "s2_wooden_pickaxe",
+      "title": "Logs -> planks -> table -> wooden pickaxe",
+      "kit": ["give {player} minecraft:birch_log 8"],
+      "objective": { "type": "stat", "criterion": "minecraft.crafted:minecraft.wooden_pickaxe", "target": 1 },
+      "timeout_s": 480
+    },
+    {
+      "id": "s3_stone_pickaxe",
+      "title": "Dig to stone, craft a stone pickaxe",
+      "kit": [
+        "give {player} minecraft:crafting_table 1",
+        "give {player} minecraft:wooden_pickaxe 1",
+        "give {player} minecraft:stick 4"
+      ],
+      "objective": { "type": "stat", "criterion": "minecraft.crafted:minecraft.stone_pickaxe", "target": 1 },
+      "timeout_s": 600
+    },
+    {
+      "id": "s4_furnace",
+      "title": "Mine 8 cobblestone, craft a furnace",
+      "kit": [
+        "give {player} minecraft:crafting_table 1",
+        "give {player} minecraft:wooden_pickaxe 1"
+      ],
+      "objective": { "type": "stat", "criterion": "minecraft.crafted:minecraft.furnace", "target": 1 },
+      "timeout_s": 600
+    },
+    {
+      "id": "s5_torches",
+      "title": "Smelt charcoal, craft 4 torches",
+      "kit": [
+        "give {player} minecraft:crafting_table 1",
+        "give {player} minecraft:furnace 1",
+        "give {player} minecraft:stone_pickaxe 1",
+        "give {player} minecraft:birch_log 8"
+      ],
+      "objective": { "type": "stat", "criterion": "minecraft.crafted:minecraft.torch", "target": 4 },
+      "timeout_s": 720
+    }
+  ]
+}
