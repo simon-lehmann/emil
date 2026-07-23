@@ -305,6 +305,7 @@ fn start_brain(bot: Client, shared: Shared) {
                 "two_speed": cfg.two_speed,
                 "act_max_tokens": cfg.act_max_tokens,
                 "plan_every": cfg.plan_every,
+                "tool_choice": cfg.tool_choice.as_deref().unwrap_or("auto"),
                 "bot_built": bot_built,
             }),
         )
@@ -359,12 +360,17 @@ fn start_brain(bot: Client, shared: Shared) {
         stop: None,
         seed: None,
         thinking: None,
+        tool_choice: cfg.tool_choice.clone(),
     };
     let act_params = SamplingParams {
         max_tokens: cfg.act_max_tokens,
         thinking: Some(false),
         ..plan_params.clone()
     };
+    // end_turn is the model's explicit stop. Mandatory under tool_choice
+    // "required" (a tool-free response is unsamplable there), and honored in
+    // auto mode too — calling it should always mean the turn is over.
+    agent.set_terminal_tool(Some("end_turn".into()));
     agent.set_params(plan_params.clone());
     agent.set_cache_key(Some(format!("emil-{}", cfg.mc_username)));
     agent.set_context_window(Some(cfg.llm_context_window));

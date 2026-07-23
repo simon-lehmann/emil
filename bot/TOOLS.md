@@ -888,3 +888,56 @@ the plan checkable. Commits 3f0b678, cc5523c, ecec5ca, 8651203.
   window → 400s).
 - Prompt: multi-call turns stated as explicitly normal; `horizon` and the plan markers
   documented in the system prompt.
+
+---
+
+## §8 amendment 2026-07-23 — one shape per verb + grammar-constrained calls
+
+Era-2 error audit (320 tool errors over ~5 h live): 12% were *argument-shape*
+failures — the model slot-filling mutually-exclusive optional args (`use_item`
+with `entity:"none"` **and** x/y/z; `place_block` with `under_self` **and**
+x/y/z) — plus an unknown-tool `smelt` cluster and a set_plan backslash
+snowball. Root cause is design, not model: XOR arg pairs cannot be expressed in
+JSON Schema, so they can neither be prompted nor grammar-enforced, and a small
+model fills every slot it sees. Amendment: **every tool has exactly one calling
+shape**, and the serve constrains decoding to the schemas.
+
+Total tools: **21**. Changes:
+
+- **`place_block` — CHANGED.** `{item, x, y, z}` all required; placement only.
+  `under_self`/`count` removed.
+- **`pillar_up` — NEW.** `{item, count?1..4}` — the old under_self pillar mode
+  as its own verb. Same `Activity::PlaceBlock{pillar:true}` body.
+- **`use_item` — CHANGED.** Bare use only: `{item, hold_ms?}`. No coords, no
+  entity.
+- **`use_item_on_block` — NEW.** `{item, x, y, z}` all required (bucket, flint
+  & steel, bone meal, shears). Same `Activity::UseItem` body, `target` set.
+- **`use_item_on_entity` — NEW.** `{item, entity, hold_ms?}`, item+entity
+  required (bow/crossbow draw, pearl/potion at a target). Same body, `aim` set.
+- **`smelt` — NEW (alias verb).** `{item, count?}` — identical planner to
+  `craft` (the recipe table routes by station); exists because the model
+  reaches for the verb (`unknown tool 'smelt'` ×3 + 7 "must be smelted" craft
+  errors in one night). `craft` still forwards furnace recipes; its description
+  now points furnace outputs at `smelt`.
+- **`end_turn` — NEW.** `{}` — explicit turn terminator, wired as lc-agent's
+  `terminal_tool`. Required by constrained mode (below), honored always.
+- **`set_plan` — FIXED.** Literal backslash-escape runs in the plan string are
+  collapsed on store (`\\n`→newline; the live 2026-07-23 plan was 16
+  backslashes deep and tripping "arguments truncated" errors).
+
+**Constrained decoding — NEW serving contract.** `SamplingParams.tool_choice`
+(lc-core) → request `tool_choice` (lc-provider, only when tools are present).
+`EMIL_TOOL_CHOICE=required` (the default) makes vLLM grammar-enforce the tool
+schemas via xgrammar: a call violating any schema — wrong field combination,
+missing required arg — is **unsamplable**. Under `required` the model cannot
+emit a tool-free response, so turns end via `end_turn` (or by exhausting the
+round cap); the empty/reasoning-only-response retry dance disappears with it.
+`EMIL_TOOL_CHOICE=auto` restores unconstrained calls as the A/B arm; all
+runtime arg guards were kept for that mode. Verified against vLLM
+0.19.2rc-cu130: qwen3_coder parser reports `supports_required_and_named`, so
+`required` takes the guided-JSON path, streamed tool-call deltas unchanged.
+
+**SFT note:** synthetic traces and future golden data must emit the new
+21-tool surface. Era-2 episodes before this amendment contain the old
+`use_item`/`place_block` shapes — the ingest filter should drop or rewrite
+those calls rather than train on them.

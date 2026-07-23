@@ -68,6 +68,12 @@ pub struct Config {
     /// A full-reasoning plan turn becomes due every this many turns (sooner if
     /// the standing plan is empty). Only fires when the situation is safe.
     pub plan_every: u64,
+    /// OpenAI tool_choice sent with every request. "required" (default) turns
+    /// on vLLM's grammar-constrained tool-call decoding: a call that violates a
+    /// tool's JSON Schema is unsamplable, and the model must end its turn with
+    /// the explicit end_turn tool instead of a tool-free response.
+    /// EMIL_TOOL_CHOICE=auto restores unconstrained calls (A/B knob).
+    pub tool_choice: Option<String>,
 }
 
 impl Config {
@@ -122,6 +128,10 @@ impl Config {
             two_speed: env_or("EMIL_TWO_SPEED", "1") != "0",
             act_max_tokens: env_or("EMIL_ACT_MAX_TOKENS", "1024").parse().unwrap_or(1024),
             plan_every: env_or("EMIL_PLAN_EVERY", "12").parse().unwrap_or(12),
+            tool_choice: match env_or("EMIL_TOOL_CHOICE", "required").as_str() {
+                "auto" | "" => None,
+                other => Some(other.to_string()),
+            },
         }
     }
 }

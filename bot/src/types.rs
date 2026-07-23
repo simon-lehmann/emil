@@ -200,6 +200,12 @@ pub struct Shared {
     /// the 485× identical `use_item` night loop (live, 2026-07-22) ran
     /// entirely in unsafe turns where escalation never fired.
     pub call_breaker: Arc<Mutex<std::collections::HashMap<u64, CallFailure>>>,
+    /// Second breaker stage, keyed by (tool, item-ish arg, digit-stripped
+    /// error) instead of exact args: coordinate-varying spam evades the exact
+    /// breaker entirely (247× `place_block Torch` at climbing y — "you don't
+    /// have any Torch" — live 2026-07-23, zero exact repeats). Same premises
+    /// rule (position/inventory unchanged), higher threshold.
+    pub error_breaker: Arc<Mutex<std::collections::HashMap<(String, String), CallFailure>>>,
 }
 
 /// A death we haven't dealt with yet (see `Shared::death_site`).
@@ -1109,6 +1115,24 @@ impl Shared {
     pub fn clear_failure_counts(&self) {
         self.failure_counts.lock().clear();
         self.call_breaker.lock().clear();
+        self.error_breaker.lock().clear();
+    }
+
+    /// Key for the error breaker: the tool plus whatever names its subject
+    /// (item/kind/entity/name arg). Coordinates deliberately excluded — they
+    /// are the axis the spam varies on.
+    fn subject_sig(name: &str, args: &serde_json::Value) -> (String, String) {
+        let subject = ["item", "kind", "entity", "name"]
+            .iter()
+            .find_map(|k| args.get(*k).and_then(serde_json::Value::as_str))
+            .unwrap_or_default();
+        (name.to_string(), subject.to_string())
+    }
+
+    /// Digit-stripped error text: "too far (14m)" and "too far (9m)" must
+    /// collapse into one signature or per-attempt numbers defeat the breaker.
+    fn err_sig(content: &str) -> String {
+        content.chars().filter(|c| !c.is_ascii_digit()).take(120).collect()
     }
 
     fn call_sig(name: &str, args: &serde_json::Value) -> u64 {
@@ -1156,19 +1180,55 @@ impl Shared {
         ))
     }
 
+    /// Error-signature stage of the breaker: the same tool, on the same
+    /// subject item, failing with the same (digit-stripped) error ≥4 times
+    /// with position and inventory unchanged — regardless of the other args.
+    /// Catches coordinate-varying spam the exact breaker can't (each call
+    /// hashes differently). Checked from the same Guarded wrapper.
+    pub fn check_error_blocked(&self, name: &str, args: &serde_json::Value) -> Option<String> {
+        let key = Self::subject_sig(name, args);
+        let breaker = self.error_breaker.lock();
+        let f = breaker.get(&key)?;
+        if f.count < 4 {
+            return None;
+        }
+        let pos = self.snapshot.lock().pos;
+        let moved = match (pos, f.last_pos) {
+            (Some(a), Some(b)) => a.distance_to(b) > 2.0,
+            _ => false,
+        };
+        if moved || self.inv_hash() != f.last_inv {
+            return None;
+        }
+        let subject = if key.1.is_empty() { String::new() } else { format!(" with {}", key.1) };
+        Some(format!(
+            "not executed — {name}{subject} has now failed {} times with the same error no \
+             matter the target: \"{}\". Changing the coordinates does not change the error — \
+             the missing prerequisite does. Do that first (get the item, reach the station), \
+             or update your plan with set_plan",
+            f.count, f.last_error
+        ))
+    }
+
     /// Record a dispatched call's outcome for the circuit breaker. A success
     /// clears its own signature; a failure bumps the count and re-stamps the
     /// premises (position + inventory) it failed under.
     pub fn note_call_outcome(&self, name: &str, args: &serde_json::Value, content: &str, is_error: bool) {
         let sig = Self::call_sig(name, args);
+        let key = Self::subject_sig(name, args);
         let mut breaker = self.call_breaker.lock();
+        let mut err_breaker = self.error_breaker.lock();
         if !is_error {
             breaker.remove(&sig);
+            err_breaker.remove(&key);
             return;
         }
-        // Bound the map — a chaotic session can't grow it without limit.
+        // Bound the maps — a chaotic session can't grow them without limit.
         if breaker.len() > 64 {
             breaker.clear();
+        }
+        if err_breaker.len() > 64 {
+            err_breaker.clear();
         }
         let pos = self.snapshot.lock().pos;
         let inv = self.inv_hash();
@@ -1178,6 +1238,23 @@ impl Shared {
             last_pos: pos,
             last_inv: inv,
         });
+        e.count += 1;
+        e.last_error = content.chars().take(160).collect();
+        e.last_pos = pos;
+        e.last_inv = inv;
+        // Error-signature stage: count same-tool/same-subject/same-error
+        // failures across DIFFERENT args. A changed error text resets the
+        // streak (progress of a sort — a new failure mode is new information).
+        let sig_now = Self::err_sig(content);
+        let e = err_breaker.entry(key).or_insert(CallFailure {
+            count: 0,
+            last_error: String::new(),
+            last_pos: pos,
+            last_inv: inv,
+        });
+        if Self::err_sig(&e.last_error) != sig_now {
+            e.count = 0;
+        }
         e.count += 1;
         e.last_error = content.chars().take(160).collect();
         e.last_pos = pos;
@@ -1509,6 +1586,50 @@ mod tests {
         s.note_call_outcome("use_item", &args, "used", false);
         s.snapshot.lock().inventory.clear();
         assert!(s.check_call_blocked("use_item", &args).is_none());
+    }
+
+    #[test]
+    fn error_breaker_blocks_coordinate_varying_spam() {
+        // The live 2026-07-23 shape: place_block Torch at y=57,58,59,… — every
+        // call a fresh exact-breaker signature, every result the same "you
+        // don't have any Torch". The error breaker must stop the streak.
+        let s = Shared::default();
+        s.snapshot.lock().pos = Some(Vec3 { x: 0.0, y: 64.0, z: 0.0 });
+        let err = "you don't have any Torch — get some first";
+        for y in 57..61 {
+            let args = serde_json::json!({"item": "Torch", "x": -16, "y": y, "z": 22});
+            assert!(s.check_call_blocked("place_block", &args).is_none(), "exact breaker can't see this");
+            assert!(s.check_error_blocked("place_block", &args).is_none(), "under threshold at y={y}");
+            s.note_call_outcome("place_block", &args, err, true);
+        }
+        let next = serde_json::json!({"item": "Torch", "x": -16, "y": 61, "z": 22});
+        let msg = s.check_error_blocked("place_block", &next).expect("4 same-error failures block");
+        assert!(msg.contains("Torch") && msg.contains("coordinates"), "{msg}");
+        // A different item is a different subject — allowed.
+        let dirt = serde_json::json!({"item": "Dirt", "x": -16, "y": 61, "z": 22});
+        assert!(s.check_error_blocked("place_block", &dirt).is_none());
+        // Numbers inside the error must not defeat the signature.
+        let s2 = Shared::default();
+        s2.snapshot.lock().pos = Some(Vec3 { x: 0.0, y: 64.0, z: 0.0 });
+        for (i, d) in [14, 9, 11, 7].iter().enumerate() {
+            let args = serde_json::json!({"item": "Bucket", "x": i, "y": 60, "z": 0});
+            s2.note_call_outcome("use_item_on_block", &args, &format!("too far to use Bucket there ({d}m, reach ~4.5m)"), true);
+        }
+        assert!(s2.check_error_blocked("use_item_on_block", &serde_json::json!({"item":"Bucket","x":9,"y":60,"z":0})).is_some());
+        // Inventory change lifts the block (he finally got torches).
+        s.snapshot.lock().inventory.push(("Torch".into(), 4));
+        assert!(s.check_error_blocked("place_block", &next).is_none());
+        // A changed error text resets the streak: new failure mode, new info.
+        let s3 = Shared::default();
+        s3.snapshot.lock().pos = Some(Vec3 { x: 0.0, y: 64.0, z: 0.0 });
+        for y in 0..3 {
+            let args = serde_json::json!({"item": "Torch", "y": y});
+            s3.note_call_outcome("place_block", &args, "you don't have any Torch — get some first", true);
+        }
+        s3.note_call_outcome("place_block", &serde_json::json!({"item":"Torch","y":9}),
+            "can't see (0,9,0) from here", true);
+        assert!(s3.check_error_blocked("place_block", &serde_json::json!({"item":"Torch","y":10})).is_none(),
+            "error changed → streak reset");
     }
 
     #[test]

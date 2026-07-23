@@ -801,16 +801,21 @@ pub fn all(cx: &SkillCx, writer: Arc<dyn MemoryWriter>) -> Vec<Box<dyn Tool>> {
         g(Box::new(MineBlock(cx.clone()))),
         g(Box::new(Eat(cx.clone()))),
         g(Box::new(Craft(cx.clone()))),
+        g(Box::new(Smelt(cx.clone()))),
         g(Box::new(Equip(cx.clone()))),
         g(Box::new(PlaceBlock(cx.clone()))),
+        g(Box::new(PillarUp(cx.clone()))),
         g(Box::new(UseBlock(cx.clone()))),
         g(Box::new(UseChest(cx.clone()))),
         g(Box::new(DropItem(cx.clone()))),
         g(Box::new(UseItem(cx.clone()))),
+        g(Box::new(UseItemOnBlock(cx.clone()))),
+        g(Box::new(UseItemOnEntity(cx.clone()))),
         g(Box::new(InteractEntity(cx.clone()))),
         Box::new(Remember(writer)),
         Box::new(SetPlan(cx.clone())),
         Box::new(PlanStepDone(cx.clone())),
+        Box::new(EndTurn),
     ]
 }
 
@@ -833,6 +838,9 @@ impl Tool for Guarded {
     async fn run(&self, input: Value, cx: &ToolCx) -> ToolResult {
         let name = self.inner.spec().name;
         if let Some(msg) = self.shared.check_call_blocked(&name, &input) {
+            return ToolResult::err(msg);
+        }
+        if let Some(msg) = self.shared.check_error_blocked(&name, &input) {
             return ToolResult::err(msg);
         }
         let res = self.inner.run(input.clone(), cx).await;
@@ -862,6 +870,7 @@ impl Tool for SetPlan {
         if plan.is_empty() {
             return ToolResult::err("give the new plan text");
         }
+        let plan = unescape_plan(plan);
         // A plan longer than ~1200 chars stops being a todo list and starts
         // being a context tax on every future turn.
         let plan: String = plan.chars().take(1200).collect();
@@ -912,6 +921,61 @@ impl Tool for PlanStepDone {
             )),
             Err(e) => ToolResult::err(e),
         }
+    }
+}
+
+/// Collapse literal backslash-escape runs into the characters they mean.
+/// The model sometimes writes "\n" as literal backslash-n inside the plan
+/// string; the stored plan then shows the backslashes in the observation, the
+/// next rewrite re-escapes them, and the plan snowballs (16 backslashes deep
+/// by live 2026-07-23, blowing the arg budget → "set_plan truncated" errors).
+/// Any run of backslashes followed by 'n' becomes one newline; runs before
+/// '"' or '\\' collapse to the bare character.
+fn unescape_plan(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        while chars.peek() == Some(&'\\') {
+            chars.next();
+        }
+        match chars.peek() {
+            Some('n') => {
+                chars.next();
+                out.push('\n');
+            }
+            Some(&q @ ('"' | '\'')) => {
+                chars.next();
+                out.push(q);
+            }
+            // Lone backslash run before anything else: keep a single one.
+            _ => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Explicit turn terminator. Under tool_choice:"required" the model can never
+/// emit the tool-free response that used to end a turn — this is its named
+/// replacement (lc-agent's terminal_tool). Also ends the empty-response retry
+/// dance: "nothing to do" is now a samplable, first-class action.
+struct EndTurn;
+
+#[async_trait]
+impl Tool for EndTurn {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "end_turn",
+            "Nothing more to do right now — end your turn. Queued body work (walking, mining) keeps running; you wake on its result, on any event, or after ~45s anyway.",
+            json!({"type":"object","properties":{}}),
+        )
+    }
+
+    async fn run(&self, _input: Value, _cx: &ToolCx) -> ToolResult {
+        ToolResult::ok("turn ended")
     }
 }
 
@@ -1383,9 +1447,9 @@ impl Tool for Craft {
     fn spec(&self) -> ToolSpec {
         spec(
             "craft",
-            "Make N of an item. The body knows whether it's crafted on the grid or smelted in a furnace and uses whatever station is in reach. Call again to collect finished smelts.",
+            "Make N of an item on the crafting grid (tools, planks, sticks, a furnace...) — uses a crafting table in reach when the recipe needs one. Furnace recipes (charcoal, ingots, cooked food) belong to smelt, though this tool forwards them.",
             json!({"type":"object","properties":{
-                "item":{"type":"string","description":"output item, e.g. Stick, WoodenPickaxe, IronIngot"},
+                "item":{"type":"string","description":"output item, e.g. Stick, WoodenPickaxe, Furnace"},
                 "count":{"type":"integer","minimum":1,"maximum":64}
             },"required":["item"]}),
         )
@@ -1409,13 +1473,48 @@ impl Tool for Craft {
 
 impl Craft {
     async fn run_inner(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        craft_impl(&self.0, input, "craft").await
+    }
+}
+
+/// The furnace verb the model keeps reaching for (unknown-tool 'smelt' +
+/// "Charcoal must be smelted" errors, live 2026-07-23). Same planner as craft —
+/// the recipe table routes by station — under the name that matches the
+/// model's prior for the action.
+struct Smelt(SkillCx);
+
+#[async_trait]
+impl Tool for Smelt {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "smelt",
+            "Smelt or cook N of an item in a furnace within reach: Charcoal from logs, IronIngot from RawIron, CookedBeef from Beef. Needs the furnace placed nearby and fuel (planks/sticks/coal) in your inventory. Call again to collect finished output.",
+            json!({"type":"object","properties":{
+                "item":{"type":"string","description":"the OUTPUT you want, e.g. Charcoal, IronIngot, CookedBeef"},
+                "count":{"type":"integer","minimum":1,"maximum":64}
+            },"required":["item"]}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        let res = craft_impl(&self.0, input, "smelt").await;
+        if fallback_recipes_active() {
+            with_note(res, Some("(using minimal fallback recipe table — server dump missing)".into()))
+        } else {
+            res
+        }
+    }
+}
+
+async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
+    {
         let item = input["item"].as_str().unwrap_or_default();
         if item.is_empty() {
             return ToolResult::err("unknown item '' — check spelling/case (e.g. OakPlanks)");
         }
         // Resolve the model-facing name to an ItemKind through the shared
         // normalizer (the same path mine_block uses), then to a recipe.
-        let (hit, note) = self.0.resolve_logged::<ItemKind>("craft", item);
+        let (hit, note) = cx.resolve_logged::<ItemKind>(tool, item);
         let kind = match hit {
             NameHit::Kind(k, _) => k,
             NameHit::DidYouMean(n) => {
@@ -1432,7 +1531,7 @@ impl Craft {
             return ToolResult::err(format!("no recipe known for {kind:?}"));
         };
         let wanted = input["count"].as_i64().unwrap_or(1).clamp(1, 64) as u32;
-        let res = self.0
+        let res = cx
             .run_action(Activity::Craft {
                 output: kind,
                 recipe_i: None,
@@ -1509,80 +1608,105 @@ impl Tool for PlaceBlock {
     fn spec(&self) -> ToolSpec {
         spec(
             "place_block",
-            "Place a block from your hotbar at coordinates, or pillar straight up under yourself (fall-escape / height). Hold the block in your hotbar first (see equip).",
+            "Place a block from your hotbar at exact x,y,z (torches, dirt, crafting table, furnace — anything placeable). Hold the block in your hotbar first (see equip). To build a column under your own feet use pillar_up instead.",
             json!({"type":"object","properties":{
                 "item":{"type":"string"},
-                "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
-                "under_self":{"type":"boolean"},
-                "count":{"type":"integer","minimum":1,"maximum":4,"description":"pillar mode, default 1"}
+                "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}
+            },"required":["item","x","y","z"]}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        let (kind, note) = match resolve_place_item(&self.0, "place_block", &input) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let (Some(x), Some(y), Some(z)) =
+            (input["x"].as_i64(), input["y"].as_i64(), input["z"].as_i64())
+        else {
+            return ToolResult::err("give the x/y/z to place at (to pillar under yourself, use pillar_up)");
+        };
+        let activity = Activity::PlaceBlock {
+            item: kind,
+            display: format!("{kind:?}"),
+            pillar: false,
+            target: BlockPos::new(x as i32, y as i32, z as i32),
+            against: None,
+            wanted: 1,
+            placed: 0,
+            base_foot: None,
+            phase: PlacePhase::Plan,
+            phase_start: Instant::now(),
+            acted: false,
+        };
+        with_note(self.0.run_activity(activity).await, note)
+    }
+}
+
+/// Shared hotbar-item resolution for place_block/pillar_up: the model-facing
+/// name must land on an ItemKind, or it is by definition not a block in the
+/// hotbar.
+fn resolve_place_item(
+    cx: &SkillCx,
+    tool: &str,
+    input: &Value,
+) -> Result<(ItemKind, Option<String>), ToolResult> {
+    let item = input["item"].as_str().filter(|s| !s.is_empty());
+    let Some(item) = item else {
+        return Err(ToolResult::err(
+            "name a block to place — hold it in your hotbar first (see equip)",
+        ));
+    };
+    let (hit, note) = cx.resolve_logged::<ItemKind>(tool, item);
+    match hit {
+        NameHit::Kind(k, _) => Ok((k, note)),
+        NameHit::DidYouMean(n) => Err(ToolResult::err(format!(
+            "don't recognize '{item}' — did you mean {n}? Hold it in your hotbar first (see equip)"
+        ))),
+        NameHit::Miss => Err(ToolResult::err(format!(
+            "don't have {item} in your hotbar — equip it first"
+        ))),
+    }
+}
+
+/// The old `place_block under_self:true` pillar mode as its own verb. The
+/// combined tool's mutually-exclusive shape (under_self XOR x/y/z) was a
+/// standing slot-filling trap — the model kept sending both and erroring
+/// (live 2026-07-22/23); one calling shape per tool ends that, and lets
+/// tool_choice:"required" grammar-enforce each shape.
+struct PillarUp(SkillCx);
+
+#[async_trait]
+impl Tool for PillarUp {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "pillar_up",
+            "Jump and place blocks under your own feet to climb straight up `count` blocks (escape a pit, scout, reach height). Costs one block per meter — hold them in your hotbar first (see equip). The reverse (descending) is mining the block you stand on.",
+            json!({"type":"object","properties":{
+                "item":{"type":"string"},
+                "count":{"type":"integer","minimum":1,"maximum":4,"description":"blocks to climb, default 1"}
             },"required":["item"]}),
         )
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let item = input["item"].as_str().filter(|s| !s.is_empty());
-        let Some(item) = item else {
-            return ToolResult::err("name a block to place — hold it in your hotbar first (see equip)");
+        let (kind, note) = match resolve_place_item(&self.0, "pillar_up", &input) {
+            Ok(v) => v,
+            Err(e) => return e,
         };
-        // Resolve the model-facing name to an ItemKind; an unresolvable name is,
-        // by definition, not a block in your hotbar.
-        let (hit, note) = self.0.resolve_logged::<ItemKind>("place_block", item);
-        let kind = match hit {
-            NameHit::Kind(k, _) => k,
-            NameHit::DidYouMean(n) => {
-                return ToolResult::err(format!(
-                    "don't recognize '{item}' — did you mean {n}? Hold it in your hotbar first (see equip)"
-                ));
-            }
-            NameHit::Miss => {
-                return ToolResult::err(format!("don't have {item} in your hotbar — equip it first"));
-            }
-        };
-        let display = format!("{kind:?}");
-        let has_xyz =
-            input.get("x").is_some() && input.get("y").is_some() && input.get("z").is_some();
-        let under_self = input["under_self"].as_bool().unwrap_or(false);
-        if under_self && has_xyz {
-            return ToolResult::err("give either x/y/z or under_self, not both");
-        }
-        let activity = if under_self {
-            let wanted = input["count"].as_i64().unwrap_or(1).clamp(1, 4) as u32;
-            Activity::PlaceBlock {
-                item: kind,
-                display: display.clone(),
-                pillar: true,
-                target: BlockPos::default(),
-                against: None,
-                wanted,
-                placed: 0,
-                base_foot: None,
-                phase: PlacePhase::Pillar,
-                phase_start: Instant::now(),
-                acted: false,
-            }
-        } else if has_xyz {
-            let (x, y, z) = (
-                input["x"].as_i64().unwrap_or(0) as i32,
-                input["y"].as_i64().unwrap_or(0) as i32,
-                input["z"].as_i64().unwrap_or(0) as i32,
-            );
-            Activity::PlaceBlock {
-                item: kind,
-                display: display.clone(),
-                pillar: false,
-                target: BlockPos::new(x, y, z),
-                against: None,
-                wanted: 1,
-                placed: 0,
-                base_foot: None,
-                phase: PlacePhase::Plan,
-                phase_start: Instant::now(),
-                acted: false,
-            }
-        } else {
-            return ToolResult::err(
-                "give x/y/z to place at a spot, or under_self:true to pillar up",
-            );
+        let wanted = input["count"].as_i64().unwrap_or(1).clamp(1, 4) as u32;
+        let activity = Activity::PlaceBlock {
+            item: kind,
+            display: format!("{kind:?}"),
+            pillar: true,
+            target: BlockPos::default(),
+            against: None,
+            wanted,
+            placed: 0,
+            base_foot: None,
+            phase: PlacePhase::Pillar,
+            phase_start: Instant::now(),
+            acted: false,
         };
         with_note(self.0.run_activity(activity).await, note)
     }
@@ -1744,6 +1868,78 @@ impl Tool for DropItem {
     }
 }
 
+/// Shared core of the three use_item_* verbs. The old single `use_item` packed
+/// three actions behind mutually-exclusive optional args (bare XOR x/y/z XOR
+/// entity) — the single biggest malformed-call source in era-2 episodes (the
+/// model slot-filled `entity:"none"` next to coordinates, 29+ errors/night).
+/// One verb per calling shape, every field required, grammar-enforceable.
+async fn use_item_impl(
+    cx: &SkillCx,
+    tool: &str,
+    input: &Value,
+    target: Option<BlockPos>,
+    aim_name: Option<&str>,
+) -> ToolResult {
+    let item = input["item"].as_str().filter(|s| !s.is_empty());
+    let Some(item) = item else {
+        return ToolResult::err("name the item to use — hold it in your hotbar first (see equip)");
+    };
+    let (hit, note) = cx.resolve_logged::<ItemKind>(tool, item);
+    let kind = match hit {
+        NameHit::Kind(k, _) => k,
+        NameHit::DidYouMean(n) => {
+            return ToolResult::err(format!("don't recognize '{item}' — did you mean {n}?"));
+        }
+        NameHit::Miss => {
+            return ToolResult::err(format!("don't have {item} in your hotbar — equip it first"));
+        }
+    };
+    let display = format!("{kind:?}");
+    let aim = match aim_name {
+        Some(name) => {
+            let snap = cx.shared.snapshot.lock();
+            let e = snap
+                .players
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.entity)
+                .or_else(|| {
+                    let folded = fold_name(name);
+                    snap.monsters
+                        .iter()
+                        .find(|m| fold_name(&format!("{:?}", m.kind)) == folded)
+                        .map(|m| m.entity)
+                        .or_else(|| {
+                            snap.animals
+                                .iter()
+                                .find(|a| fold_name(&format!("{:?}", a.kind)) == folded)
+                                .map(|a| a.entity)
+                        })
+                });
+            match e {
+                Some(e) => Some(e),
+                None => return ToolResult::err(format!("can't see any '{name}' to aim at")),
+            }
+        }
+        None => None,
+    };
+    // Bow/crossbow/trident need a real draw; the per-verb schemas default to 0.
+    let hold_ms = input["hold_ms"].as_u64().unwrap_or(0).min(1200);
+    let res = cx
+        .run_activity(Activity::UseItem {
+            item: kind,
+            display,
+            target,
+            aim,
+            hold_ms,
+            phase: UseItemPhase::Plan,
+            phase_start: Instant::now(),
+            acted: false,
+        })
+        .await;
+    with_note(res, note)
+}
+
 struct UseItem(SkillCx);
 
 #[async_trait]
@@ -1751,107 +1947,78 @@ impl Tool for UseItem {
     fn spec(&self) -> ToolSpec {
         spec(
             "use_item",
-            "Use a held item — on a block (bucket fill/empty, flint & steel to light a nether \
-             portal, bone meal, shears), or bare (fishing rod cast/reel, ender pearl throw, bow \
-             draw — set entity to aim and hold_ms to charge power). Hold the item in your hotbar \
-             first (see equip).",
+            "Use a held item with NO target: fishing rod cast/reel, throw an ender pearl where \
+             you're looking, drink a potion. Hold the item in your hotbar first (see equip). \
+             To use it on a specific block see use_item_on_block; to aim at a player/mob see \
+             use_item_on_entity.",
             json!({"type":"object","properties":{
                 "item":{"type":"string"},
-                "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
-                "entity":{"type":"string","description":"bare use only: aim at this player/mob first (e.g. bow, ender pearl)"},
-                "hold_ms":{"type":"integer","minimum":0,"maximum":1200,"description":"bare use only: charge time before releasing (bow draw power). Bow/crossbow/trident default to a full ~1.1s draw (an uncharged release fires nothing); everything else defaults to 0"}
+                "hold_ms":{"type":"integer","minimum":0,"maximum":1200,"description":"charge time before releasing (bow draw power); bow/crossbow/trident need ~1100, default 0"}
             },"required":["item"]}),
         )
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let item = input["item"].as_str().filter(|s| !s.is_empty());
-        let Some(item) = item else {
-            return ToolResult::err("name the item to use — hold it in your hotbar first (see equip)");
+        use_item_impl(&self.0, "use_item", &input, None, None).await
+    }
+}
+
+struct UseItemOnBlock(SkillCx);
+
+#[async_trait]
+impl Tool for UseItemOnBlock {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "use_item_on_block",
+            "Use a held item ON the block at x,y,z: bucket fill/empty, flint & steel, bone meal \
+             a crop, shear a beehive. Hold the item in your hotbar first (see equip). NOT for \
+             placing blocks (place_block) or breaking them (mine_block).",
+            json!({"type":"object","properties":{
+                "item":{"type":"string"},
+                "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}
+            },"required":["item","x","y","z"]}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        // All three coords are in `required`; the guard survives for unconstrained
+        // (tool_choice:auto) serves, where a truncated call could drop one — a
+        // partial set must error, never silently degrade into a bare use ( `{x,y}`
+        // would otherwise empty a bucket wherever the bot happens to be looking).
+        let (Some(x), Some(y), Some(z)) =
+            (input["x"].as_i64(), input["y"].as_i64(), input["z"].as_i64())
+        else {
+            return ToolResult::err("give all three of x/y/z — the block to use the item on");
         };
-        let (hit, note) = self.0.resolve_logged::<ItemKind>("use_item", item);
-        let kind = match hit {
-            NameHit::Kind(k, _) => k,
-            NameHit::DidYouMean(n) => {
-                return ToolResult::err(format!("don't recognize '{item}' — did you mean {n}?"));
-            }
-            NameHit::Miss => {
-                return ToolResult::err(format!("don't have {item} in your hotbar — equip it first"));
-            }
+        let target = Some(BlockPos::new(x as i32, y as i32, z as i32));
+        use_item_impl(&self.0, "use_item_on_block", &input, target, None).await
+    }
+}
+
+struct UseItemOnEntity(SkillCx);
+
+#[async_trait]
+impl Tool for UseItemOnEntity {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "use_item_on_entity",
+            "Aim a held item at a player or mob and use it: draw and release a bow/crossbow \
+             (hold_ms = charge), throw an ender pearl or splash potion at them. Hold the item \
+             in your hotbar first (see equip). To feed/tame/trade, use interact_entity instead.",
+            json!({"type":"object","properties":{
+                "item":{"type":"string"},
+                "entity":{"type":"string","description":"exact player username, or a mob kind like Zombie, Cow"},
+                "hold_ms":{"type":"integer","minimum":0,"maximum":1200,"description":"charge time before releasing; bow/crossbow/trident need ~1100, default 0"}
+            },"required":["item","entity"]}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        let Some(name) = input["entity"].as_str().filter(|s| !s.is_empty()) else {
+            return ToolResult::err("say who to aim at — a player name or mob kind you can see");
         };
-        let display = format!("{kind:?}");
-        // Coordinates change the ACTION here (targeted use vs bare use), so a
-        // partial set must error, never silently degrade: `{x,y} `(z dropped
-        // by a truncated call) would otherwise empty a bucket wherever the
-        // bot happens to be looking and report success. Sibling tools whose
-        // coords are mandatory (use_block/use_chest) already hard-error; this
-        // is the same convention for the optional-coords shape.
-        let coords_given = ["x", "y", "z"].iter().filter(|k| input.get(**k).is_some()).count();
-        let aim_name = input["entity"].as_str().filter(|s| !s.is_empty());
-        if coords_given == 3 && aim_name.is_some() {
-            return ToolResult::err("give either a block target (x/y/z) or an entity to aim at, not both");
-        }
-        let target = match coords_given {
-            0 => None,
-            3 => {
-                let (Some(x), Some(y), Some(z)) =
-                    (input["x"].as_i64(), input["y"].as_i64(), input["z"].as_i64())
-                else {
-                    return ToolResult::err(
-                        "x/y/z must be whole block coordinates (integers)",
-                    );
-                };
-                Some(BlockPos::new(x as i32, y as i32, z as i32))
-            }
-            _ => {
-                return ToolResult::err(
-                    "a block target needs all three of x/y/z — got a partial set; give all \
-                     three, or omit them entirely for bare use",
-                );
-            }
-        };
-        let aim = match aim_name {
-            Some(name) => {
-                let snap = self.0.shared.snapshot.lock();
-                let e = snap
-                    .players
-                    .iter()
-                    .find(|p| p.name == name)
-                    .map(|p| p.entity)
-                    .or_else(|| {
-                        let folded = fold_name(name);
-                        snap.monsters
-                            .iter()
-                            .find(|m| fold_name(&format!("{:?}", m.kind)) == folded)
-                            .map(|m| m.entity)
-                            .or_else(|| {
-                                snap.animals
-                                    .iter()
-                                    .find(|a| fold_name(&format!("{:?}", a.kind)) == folded)
-                                    .map(|a| a.entity)
-                            })
-                    });
-                match e {
-                    Some(e) => Some(e),
-                    None => return ToolResult::err(format!("can't see any '{name}' to aim at")),
-                }
-            }
-            None => None,
-        };
-        let hold_ms = input["hold_ms"].as_u64().unwrap_or(0).min(1200);
-        let res = self.0
-            .run_activity(Activity::UseItem {
-                item: kind,
-                display,
-                target,
-                aim,
-                hold_ms,
-                phase: UseItemPhase::Plan,
-                phase_start: Instant::now(),
-                acted: false,
-            })
-            .await;
-        with_note(res, note)
+        let name = name.to_string();
+        use_item_impl(&self.0, "use_item_on_entity", &input, None, Some(&name)).await
     }
 }
 
@@ -1960,6 +2127,23 @@ mod tests {
         assert_eq!(goto_timeout_s(Some(100.0), 60), 60);
         // Unknown distance falls back to the cap.
         assert_eq!(goto_timeout_s(None, 120), 120);
+    }
+
+    #[test]
+    fn unescape_plan_collapses_backslash_runs() {
+        use super::unescape_plan;
+        // The live 2026-07-23 failure shape: each rewrite doubled the run.
+        assert_eq!(unescape_plan("1. mine\\n2. craft"), "1. mine\n2. craft");
+        assert_eq!(unescape_plan("1. mine\\\\\\\\n2. craft"), "1. mine\n2. craft");
+        // Escaped quotes collapse to the bare character.
+        assert_eq!(unescape_plan("say \\\"hi\\\""), "say \"hi\"");
+        // Real newlines and plain text pass through untouched.
+        assert_eq!(unescape_plan("a\nb"), "a\nb");
+        // A lone backslash before anything else survives as one.
+        assert_eq!(unescape_plan("a\\b"), "a\\b");
+        // Idempotent: a clean plan is a fixed point.
+        let clean = "1. mine\n2. craft";
+        assert_eq!(unescape_plan(&unescape_plan(clean)), clean);
     }
 
     #[test]

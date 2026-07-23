@@ -26,7 +26,9 @@ use crate::skills::{canon, resolve_name, NameHit, Named};
 const NAME_TOOLS: &[(&str, bool)] = &[
     ("mine_block", true),
     ("craft", false),
+    ("smelt", false),
     ("place_block", false),
+    ("pillar_up", false),
     ("drop_item", false),
     ("equip", false),
     ("eat", false),

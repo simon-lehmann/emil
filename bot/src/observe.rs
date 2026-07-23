@@ -244,8 +244,8 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                     " — no tree in sight or memory HERE: get to the surface/open ground, check \
                      `horizon` for a direction that shows logs (or failing that, pick an \
                      unexplored one from `explored`) and walk 30+ blocks that way until you \
-                     see trees. To climb out of a hole: place_block{item: Dirt, under_self: \
-                     true} pillars you up (jump+place), or mine a diagonal staircase",
+                     see trees. To climb out of a hole: pillar_up{item: Dirt} climbs you \
+                     straight up (jump+place), or mine a diagonal staircase",
                 );
             }
         }

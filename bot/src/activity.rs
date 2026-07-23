@@ -659,8 +659,8 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                                 format!(
                                     "no {kind_display} in your line of sight, but there ARE some \
                                      within {radius} blocks — you just can't see them from down \
-                                     here. Get to open ground: climb higher — place_block{{item: \
-                                     Dirt, under_self: true}} pillars you up — then look again"
+                                     here. Get to open ground: climb higher — pillar_up{{item: \
+                                     Dirt}} climbs you straight up — then look again"
                                 ),
                                 true,
                             ));
