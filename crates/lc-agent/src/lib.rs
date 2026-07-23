@@ -187,6 +187,15 @@ impl Agent {
             // operator's total budget: a blind ×2 with a full prompt overflowed
             // the serve context and turned retries into 400s (live 2026-07-22).
             let mut params = self.params.clone();
+            // One think per turn: reasoning is for the turn's first round —
+            // later rounds are follow-through on tool results, and re-thinking
+            // from scratch each round made a 6-round plan turn pay the full
+            // think-block latency six times (~40 s/round, bench-20260723-144338:
+            // 3 turns in a 6-minute stage even with the no-think retry). An
+            // explicit operator thinking=Some(true) is respected.
+            if rounds > 1 && self.params.thinking != Some(true) {
+                params.thinking = Some(false);
+            }
             if empty_streak > 0 {
                 params.thinking = Some(false);
                 let boosted = params.max_tokens.saturating_mul(2);
@@ -874,6 +883,31 @@ mod tests {
                 .unwrap_or_else(|| vec![Event::Done { usage: Usage::default() }]);
             Ok(Box::pin(futures::stream::iter(evs.into_iter().map(Ok))))
         }
+    }
+
+    #[tokio::test]
+    async fn rounds_after_the_first_run_no_think() {
+        // Round 1 may think (params untouched); every later round of the same
+        // turn is follow-through and must request thinking=false — re-thinking
+        // per round cost ~40 s/round on the bench. Explicit Some(true) wins.
+        let call = Call { id: "c1".into(), name: "echo".into(), arguments: json!({"msg":"hi"}) };
+        let seen = std::sync::Arc::new(Mutex::new(vec![]));
+        let model = RecordingModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                vec![Event::ToolCall(call), Event::Done { usage: Usage::default() }],
+                vec![Event::TextDelta("done".into()), Event::Done { usage: Usage::default() }],
+            ])),
+            params: seen.clone(),
+        };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(AllowAll), "sys".into(), None);
+        a.set_params(SamplingParams { thinking: None, ..Default::default() });
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].thinking, None, "round 1 keeps the turn's params");
+        assert_eq!(seen[1].thinking, Some(false), "round 2 is follow-through: no-think");
     }
 
     #[tokio::test]
