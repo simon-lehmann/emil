@@ -371,6 +371,10 @@ fn start_brain(bot: Client, shared: Shared) {
     // "required" (a tool-free response is unsamplable there), and honored in
     // auto mode too — calling it should always mean the turn is over.
     agent.set_terminal_tool(Some("end_turn".into()));
+    // Fixation costs one turn, not a stage: 4 repeats of the same
+    // (digit-stripped) tool result end the turn (EMIL_TURN_FUSE, 0 disables).
+    let fuse: u32 = std::env::var("EMIL_TURN_FUSE").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    agent.set_turn_fuse((fuse > 0).then_some(fuse));
     agent.set_params(plan_params.clone());
     agent.set_cache_key(Some(format!("emil-{}", cfg.mc_username)));
     agent.set_context_window(Some(cfg.llm_context_window));

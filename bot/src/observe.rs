@@ -254,9 +254,10 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                 // happens before wood; make step one a copy-paste.
                 let kind = format!("{:?}", b.kind);
                 let dist = snap.pos.map(|p| p.distance_to(b.pos.center()).round() as i32).unwrap_or(0);
+                let logs = crate::skills::logs_for_wood_stage();
                 prog.push_str(&format!(
                     " — a {kind} is {dist}m away, mineable RIGHT NOW by hand: \
-                     mine_block{{\"kind\":\"{kind}\",\"count\":3}}. Do this before \
+                     mine_block{{\"kind\":\"{kind}\",\"count\":{logs}}}. Do this before \
                      any crafting — every recipe starts from logs you don't have yet"
                 ));
             } else if !log_known {
@@ -276,11 +277,12 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             });
             let has_pick = snap.inventory.iter().any(|(i, n)| *n > 0 && i.contains("Pickaxe"));
             if stone_visible && has_pick {
-                prog.push_str(
+                let n = crate::skills::cobble_for_stone_stage();
+                prog.push_str(&format!(
                     " — Stone is in sight and you have a pickaxe: \
-                     mine_block{\"kind\":\"Stone\",\"count\":14} gets furnace + tool material \
-                     in one sweep (stone drops cobblestone)",
-                );
+                     mine_block{{\"kind\":\"Stone\",\"count\":{n}}} gets furnace + tool material \
+                     in one sweep (stone drops cobblestone)"
+                ));
             }
         }
         // An unrecovered death site outranks the tech tree: everything the NPC

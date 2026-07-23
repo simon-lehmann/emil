@@ -602,6 +602,130 @@ pub(crate) fn recipes_for(item: ItemKind) -> Vec<&'static Recipe> {
     v
 }
 
+/// Plan the sub-crafts that turn the current inventory into `wanted`×`target`,
+/// walking the loaded (dump-derived) recipe graph — the in-game recipe book's
+/// auto-fill, as a body skill. Judgment stays with the model: the chain only
+/// CONVERTS what is already held (logs→planks→sticks→…); it never gathers.
+///
+/// Post-order: `out` receives `(kind, count)` crafts to execute before the
+/// caller's own craft of `target`; `inv` is debited/credited as the virtual
+/// plan progresses. `Err` = no path (a base ingredient is truly missing) —
+/// callers fall back to the single-craft path and its teaching error.
+pub(crate) fn plan_craft_chain(
+    target: ItemKind,
+    wanted: u32,
+    inv: &mut std::collections::HashMap<ItemKind, u32>,
+    depth: usize,
+    out: &mut Vec<(ItemKind, u32)>,
+) -> Result<(), String> {
+    if depth > 4 {
+        return Err("recipe chain too deep".into());
+    }
+    let recipe = recipes_for(target)
+        .into_iter()
+        // The chain drives grid recipes only — a furnace sub-step (smelt time,
+        // fuel) is a real activity the model should own, not a silent detour.
+        .find(|r| r.station != Station::Furnace)
+        .ok_or_else(|| format!("no grid recipe for {target:?}"))?;
+    let batches = wanted.div_ceil(recipe.yield_);
+    for (ing, per) in recipe.ingredients() {
+        let mut need = per * batches;
+        // Consume what's already held (any member of a tag family counts).
+        for k in &ing.any {
+            if need == 0 {
+                break;
+            }
+            if let Some(have) = inv.get_mut(k) {
+                let take = need.min(*have);
+                *have -= take;
+                need -= take;
+            }
+        }
+        if need == 0 {
+            continue;
+        }
+        // Craft the deficit: first family member with a satisfiable chain wins
+        // (tried against clones so a dead end doesn't corrupt the real plan).
+        let mut made = false;
+        for k in &ing.any {
+            let mut inv2 = inv.clone();
+            let mut out2 = out.clone();
+            if plan_craft_chain(*k, need, &mut inv2, depth + 1, &mut out2).is_ok() {
+                // The recursion credited its full batch yield; this cell now
+                // CONSUMES `need` of it (without this debit, sub-craft output
+                // double-counts and the plan under-buys logs).
+                let have = inv2.entry(*k).or_insert(0);
+                *have = have.saturating_sub(need);
+                *inv = inv2;
+                *out = out2;
+                made = true;
+                break;
+            }
+        }
+        if !made {
+            return Err(format!("no way to make {} from what you hold", ing.label));
+        }
+    }
+    let produced = batches * recipe.yield_;
+    *inv.entry(target).or_insert(0) += produced;
+    out.push((target, wanted));
+    Ok(())
+}
+
+/// Logs needed to reach "crafting table + wooden pickaxe" from bare hands —
+/// derived by probing the chain planner against the loaded recipe table, so a
+/// server-version recipe change moves the number instead of rotting a literal.
+pub(crate) fn logs_for_wood_stage() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        for n in 1..=8u32 {
+            let mut inv = std::collections::HashMap::from([(ItemKind::OakLog, n)]);
+            let mut steps = vec![];
+            if plan_craft_chain(ItemKind::CraftingTable, 1, &mut inv, 0, &mut steps).is_ok()
+                && plan_craft_chain(ItemKind::WoodenPickaxe, 1, &mut inv, 0, &mut steps).is_ok()
+            {
+                return n;
+            }
+        }
+        3
+    })
+}
+
+/// Cobblestone needed for "furnace + stone pickaxe" (sticks assumed on hand) —
+/// same dump-derived probe as `logs_for_wood_stage`.
+pub(crate) fn cobble_for_stone_stage() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        for n in 1..=16u32 {
+            let mut inv = std::collections::HashMap::from([
+                (ItemKind::Cobblestone, n),
+                (ItemKind::Stick, 8),
+            ]);
+            let mut steps = vec![];
+            if plan_craft_chain(ItemKind::Furnace, 1, &mut inv, 0, &mut steps).is_ok()
+                && plan_craft_chain(ItemKind::StonePickaxe, 1, &mut inv, 0, &mut steps).is_ok()
+            {
+                return n;
+            }
+        }
+        11
+    })
+}
+
+/// Snapshot inventory (`Debug`-name strings) → kind-keyed counts for the chain
+/// planner. Unknown names (shouldn't happen) are skipped.
+pub(crate) fn inv_by_kind(inv: &[(String, i32)]) -> std::collections::HashMap<ItemKind, u32> {
+    let mut m = std::collections::HashMap::new();
+    for (name, n) in inv {
+        if *n > 0 {
+            if let Ok(k) = ItemKind::from_str(&fold_name(name)) {
+                *m.entry(k).or_insert(0) += *n as u32;
+            }
+        }
+    }
+    m
+}
+
 /// Curated emergency fallback — the load-bearing beat-the-game set, used ONLY
 /// when `data/mc/recipes.json` is missing (the loader logs a warning). The
 /// real table comes from the server's own data; keep this list short.
@@ -1538,6 +1662,76 @@ impl Tool for Smelt {
     }
 }
 
+/// One craft as an Activity, station taken from the item's first recipe.
+fn craft_activity(kind: ItemKind, wanted: u32, station: Station) -> Activity {
+    Activity::Craft {
+        output: kind,
+        recipe_i: None,
+        // Canonical name so downstream display/logging stays consistent
+        // even when the model typed a singular/misspelled variant.
+        output_display: format!("{kind:?}"),
+        wanted,
+        station,
+        station_pos: None,
+        made_before: None,
+        collected_msg: None,
+        phase: CraftPhase::Plan,
+        opened: false,
+        phase_start: Instant::now(),
+        fill_i: 0,
+        fill_b: 0,
+    }
+}
+
+/// Try to place `station` (CraftingTable / Furnace) from the inventory onto a
+/// free spot beside the bot's feet — chain-crafting it first if it's missing
+/// but derivable. Returns the "placed your …" note on success; `None` means
+/// the caller keeps its original teaching error.
+async fn place_station_nearby(cx: &SkillCx, station: ItemKind) -> Option<String> {
+    let inv = cx.shared.snapshot.lock().inventory.clone();
+    let mut have = inv_by_kind(&inv);
+    if have.get(&station).copied().unwrap_or(0) == 0 {
+        // Not held — derivable from inventory? (table from planks/logs,
+        // furnace from held cobblestone; the chain never gathers).
+        let mut steps = vec![];
+        plan_craft_chain(station, 1, &mut have.clone(), 0, &mut steps).ok()?;
+        for (k, n) in steps {
+            let st = recipes_for(k).into_iter().find(|r| r.station != Station::Furnace)?.station;
+            let res = cx.run_action(craft_activity(k, n, st)).await;
+            if res.is_error {
+                return None;
+            }
+        }
+    }
+    let pos = cx.shared.snapshot.lock().pos?;
+    let (bx, by, bz) = (pos.x.floor() as i32, pos.y.floor() as i32, pos.z.floor() as i32);
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1)] {
+        let target = BlockPos::new(bx + dx, by, bz + dz);
+        let res = cx
+            .run_activity(Activity::PlaceBlock {
+                item: station,
+                display: format!("{station:?}"),
+                pillar: false,
+                target,
+                against: None,
+                wanted: 1,
+                placed: 0,
+                base_foot: None,
+                phase: PlacePhase::Plan,
+                phase_start: Instant::now(),
+                acted: false,
+            })
+            .await;
+        if !res.is_error {
+            return Some(format!(
+                "(placed your {station:?} at ({},{},{}) first) ",
+                target.x, target.y, target.z
+            ));
+        }
+    }
+    None
+}
+
 async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
     {
         let item = input["item"].as_str().unwrap_or_default();
@@ -1563,25 +1757,65 @@ async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
             return ToolResult::err(format!("no recipe known for {kind:?}"));
         };
         let wanted = input["count"].as_i64().unwrap_or(1).clamp(1, 64) as u32;
-        let res = cx
-            .run_action(Activity::Craft {
-                output: kind,
-                recipe_i: None,
-                // Canonical name so downstream display/logging stays consistent
-                // even when the model typed a singular/misspelled variant.
-                output_display: format!("{kind:?}"),
-                wanted,
-                station: recipe.station,
-                station_pos: None,
-                made_before: None,
-                collected_msg: None,
-                phase: CraftPhase::Plan,
-                opened: false,
-                phase_start: Instant::now(),
-                fill_i: 0,
-                fill_b: 0,
-            })
-            .await;
+
+        // Prerequisite chain (dump-derived; EMIL_CRAFT_CHAIN=0 disables): the
+        // recipe book's auto-fill as a body skill. "craft WoodenPickaxe" with
+        // only logs held runs logs→planks→sticks first and says so. The chain
+        // only converts held items; a truly-missing base falls through to the
+        // single-craft path and its teaching error.
+        let mut chain_note = String::new();
+        if std::env::var("EMIL_CRAFT_CHAIN").map(|v| v != "0").unwrap_or(true) {
+            let inv = cx.shared.snapshot.lock().inventory.clone();
+            let mut have = inv_by_kind(&inv);
+            let mut steps = vec![];
+            if plan_craft_chain(kind, wanted, &mut have, 0, &mut steps).is_ok() && steps.len() > 1 {
+                let mut made: Vec<String> = vec![];
+                for &(k, n) in steps.iter().take(steps.len() - 1) {
+                    let Some(st) =
+                        recipes_for(k).into_iter().find(|r| r.station != Station::Furnace).map(|r| r.station)
+                    else {
+                        break;
+                    };
+                    let res = cx.run_action(craft_activity(k, n, st)).await;
+                    if res.is_error {
+                        return with_note(
+                            ToolResult::err(format!(
+                                "(while auto-crafting the {k:?} this needs) {}",
+                                res.content
+                            )),
+                            note,
+                        );
+                    }
+                    made.push(format!("{n}x {k:?}"));
+                }
+                if !made.is_empty() {
+                    chain_note = format!("(first crafted {}) ", made.join(", "));
+                }
+            }
+        }
+
+        let mut res = cx.run_action(craft_activity(kind, wanted, recipe.station)).await;
+        // Station bootstrap: the craft is blocked only on a station that the
+        // inventory (or the chain) can provide — place it beside us and retry
+        // once. Mirrors what any player does; the model still chose the craft.
+        if res.is_error {
+            let station_item = if res.content.contains("needs a crafting table") {
+                Some(ItemKind::CraftingTable)
+            } else if res.content.contains("no furnace within reach") {
+                Some(ItemKind::Furnace)
+            } else {
+                None
+            };
+            if let Some(si) = station_item {
+                if let Some(pnote) = place_station_nearby(cx, si).await {
+                    res = cx.run_action(craft_activity(kind, wanted, recipe.station)).await;
+                    res.content = format!("{pnote}{}", res.content);
+                }
+            }
+        }
+        if !chain_note.is_empty() {
+            res.content = format!("{chain_note}{}", res.content);
+        }
         with_note(res, note)
     }
 }
@@ -2159,6 +2393,40 @@ mod tests {
         assert_eq!(goto_timeout_s(Some(100.0), 60), 60);
         // Unknown distance falls back to the cap.
         assert_eq!(goto_timeout_s(None, 120), 120);
+    }
+
+    #[test]
+    fn craft_chain_plans_pickaxe_from_bare_logs() {
+        use super::plan_craft_chain;
+        use std::collections::HashMap;
+        // 3 logs → planks → sticks → pickaxe, in execution order, all from the
+        // recipe table (fallback here; the dump-loaded table drives the same
+        // code live). Judgment boundary: nothing is gathered, only converted.
+        let mut inv = HashMap::from([(ItemKind::BirchLog, 3u32)]);
+        let mut steps = vec![];
+        plan_craft_chain(ItemKind::WoodenPickaxe, 1, &mut inv, 0, &mut steps)
+            .expect("3 logs suffice for a wooden pickaxe");
+        let kinds: Vec<ItemKind> = steps.iter().map(|(k, _)| *k).collect();
+        let pos = |k| kinds.iter().position(|x| *x == k).unwrap_or_else(|| panic!("{k:?} missing in {kinds:?}"));
+        assert!(pos(ItemKind::BirchPlanks) < pos(ItemKind::Stick), "planks before sticks");
+        assert!(pos(ItemKind::Stick) < pos(ItemKind::WoodenPickaxe), "sticks before pickaxe");
+        // Nothing held at all → no path; the single-craft teaching error owns it.
+        let mut empty = HashMap::new();
+        let mut steps = vec![];
+        assert!(plan_craft_chain(ItemKind::WoodenPickaxe, 1, &mut empty, 0, &mut steps).is_err());
+        // A furnace-only output (Charcoal) is never silently chained.
+        let mut logs = HashMap::from([(ItemKind::BirchLog, 8u32)]);
+        let mut steps = vec![];
+        assert!(plan_craft_chain(ItemKind::Charcoal, 1, &mut logs, 0, &mut steps).is_err());
+    }
+
+    #[test]
+    fn stage_cost_probes_match_vanilla() {
+        // Dump-derived hint numbers: vanilla says 3 logs to table+pickaxe and
+        // 11 cobblestone to furnace+stone pickaxe. If a server version shifts
+        // a recipe these move WITH it — this test pins today's expectation.
+        assert_eq!(super::logs_for_wood_stage(), 3);
+        assert_eq!(super::cobble_for_stone_stage(), 11);
     }
 
     #[test]

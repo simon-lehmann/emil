@@ -72,6 +72,12 @@ pub struct Agent {
     /// never produce the no-tool-call response that normally ends a turn — an
     /// explicit `end_turn` tool takes that role.
     terminal_tool: Option<String>,
+    /// Turn fuse: when any single (digit-stripped) tool-result text repeats
+    /// this many times within one turn, the turn ends after the round. A
+    /// fixated model otherwise re-emits the same failing call all turn, every
+    /// turn — refusing each call is not enough, the fixation must cost the
+    /// turn (176× drop_item against a circuit breaker, bench 2026-07-23).
+    turn_fuse: Option<u32>,
 }
 
 impl Agent {
@@ -106,11 +112,15 @@ impl Agent {
             stream_dispatch: true,
             midturn_injector: None,
             terminal_tool: None,
+            turn_fuse: None,
         }
     }
 
     /// Designate a tool as turn-ending (see the field doc). `None` disables.
     pub fn set_terminal_tool(&mut self, name: Option<String>) { self.terminal_tool = name; }
+
+    /// Arm the turn fuse (see the field doc). `None` disables.
+    pub fn set_turn_fuse(&mut self, n: Option<u32>) { self.turn_fuse = n; }
 
     /// Toggle stream-dispatch (see the field doc). On by default; embedders can
     /// disable it for A/B comparison — behavior is then byte-identical to the
@@ -137,6 +147,11 @@ impl Agent {
         let mut rejected_stop = false;
         let mut rounds = 0usize;
         let mut empty_streak = 0usize;
+        // Turn-fuse bookkeeping: digit-stripped tool-result text → repeats this
+        // turn. Digits stripped so per-attempt numbers ("failed 4 times",
+        // "failed 5 times") count as one signature.
+        let mut fuse_counts: std::collections::HashMap<String, u32> = Default::default();
+        let mut fuse_blown = false;
         // Consecutive permission-denied tool calls. Reset on any allowed call; when
         // it reaches the configured cap, stop the turn so a denied action can't loop
         // up to max_rounds and silently burn budget.
@@ -233,6 +248,21 @@ impl Agent {
             while stream_open || in_flight.is_some() || !pending.is_empty() {
                 if in_flight.is_none() {
                     if let Some(idx) = pending.pop_front() {
+                        // Round dedupe: an identical (name, args) call earlier in
+                        // this same round already ran (or is queued to) — don't
+                        // execute the copy. Under tool_choice:"required" a fixated
+                        // model emits the same call a dozen times per round;
+                        // executing each copy restarts body work and floods the
+                        // breaker (bench 2026-07-23).
+                        if calls[..idx].iter().any(|c| c.name == calls[idx].name && c.arguments == calls[idx].arguments) {
+                            let r = ToolResult::err(
+                                "duplicate call — you already made this exact call this round; \
+                                 not executed (the first result stands)",
+                            );
+                            sink.tool_finished(&calls[idx].name, &r);
+                            results[idx] = Some(Dispatch::Ran(r));
+                            continue;
+                        }
                         match self.start_dispatch(&calls[idx], sink) {
                             Start::Run(fut) => in_flight = Some((idx, fut)),
                             Start::Ready(d) => {
@@ -351,6 +381,16 @@ impl Agent {
             // whole round when the flag is off (legacy path), or Ask-policy calls
             // (the permission prompt holds the sink across an await).
             for idx in deferred {
+                // Same round-dedupe as the streaming path (legacy/Ask calls).
+                if calls[..idx].iter().any(|c| c.name == calls[idx].name && c.arguments == calls[idx].arguments) {
+                    let r = ToolResult::err(
+                        "duplicate call — you already made this exact call this round; \
+                         not executed (the first result stands)",
+                    );
+                    sink.tool_finished(&calls[idx].name, &r);
+                    results[idx] = Some(Dispatch::Ran(r));
+                    continue;
+                }
                 let d = if self.stream_dispatch {
                     // prologue already ran (tool_started fired); continue from Ask
                     self.finish_ask_dispatch(&calls[idx], sink).await
@@ -364,6 +404,17 @@ impl Agent {
             // Replay buffered results into history in call order — identical
             // rows and bookkeeping to the historical dispatch-then-record loop.
             for (call, slot) in calls.iter().zip(results.iter_mut()) {
+                if let Some(fuse) = self.turn_fuse {
+                    if let Some(Dispatch::Ran(r) | Dispatch::Denied(r)) = slot.as_ref() {
+                        let key: String =
+                            r.content.chars().filter(|c| !c.is_ascii_digit()).take(120).collect();
+                        let n = fuse_counts.entry(key).or_insert(0);
+                        *n += 1;
+                        if *n >= fuse {
+                            fuse_blown = true;
+                        }
+                    }
+                }
                 match slot.take().expect("every call has a result") {
                     Dispatch::Denied(result) => {
                         // Surface the denial and pair the tool_call id, but don't grow
@@ -395,6 +446,20 @@ impl Agent {
                     completed = true;
                     break;
                 }
+            }
+            // Turn fuse (see the field doc): the same result text keeps coming
+            // back — the model is looping, and more rounds of the same turn
+            // will loop harder. End the turn; the embedder's failure counters
+            // (fed via the sink) escalate the NEXT turn into a re-plan.
+            if fuse_blown {
+                sink.notice(&format!(
+                    "turn fused: the same tool result repeated {}× this turn — ending the turn \
+                     so the next one can rethink instead of looping",
+                    self.turn_fuse.unwrap_or(0)
+                ));
+                final_text = text;
+                completed = true;
+                break;
             }
             // Mid-turn injection: everything that happened while the tools ran,
             // appended to the round's last tool result so the model reacts one
