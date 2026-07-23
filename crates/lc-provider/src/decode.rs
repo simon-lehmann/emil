@@ -77,7 +77,13 @@ impl StreamDecoder {
                 self.max_index = self.max_index.max(idx);
                 if let Some((id, name)) = self.emitted.get(&idx) {
                     if let Some(a) = c.pointer("/function/arguments").and_then(Value::as_str) {
-                        if !a.is_empty() { self.late.push((id.clone(), name.clone(), a.to_string())); }
+                        // Whitespace-only continuations are stream formatting, not
+                        // content: vLLM's tool_choice:"required" grammar path streams
+                        // the JSON array's inter-element whitespace as argument
+                        // fragments of the just-finished call (verified on this box's
+                        // 0.19-nightly). Only non-whitespace after completion is a
+                        // real double-emit worth surfacing.
+                        if !a.trim().is_empty() { self.late.push((id.clone(), name.clone(), a.to_string())); }
                     }
                     continue;
                 }
@@ -273,6 +279,44 @@ mod tests {
         let ev = d.push_line("data: [DONE]");
         assert_eq!(ev, vec![Event::Done { usage: Usage::default() }]);
         assert!(d.finish().is_empty());
+    }
+
+    #[test]
+    fn required_mode_interelement_whitespace_is_not_a_late_fragment() {
+        // vLLM tool_choice:"required" (guided-JSON path) streams the array's
+        // formatting — " }", "\n", "  " — as argument fragments of the call
+        // whose JSON just completed, then moves to the next index. Observed on
+        // 0.19-nightly (smoke 2026-07-23: two spurious "arguments continued
+        // after JSON completed" errors per multi-call turn). Whitespace-only
+        // continuations must be dropped; real content must still error.
+        let mut d = StreamDecoder::new();
+        let ev = d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"c0","function":{"name":"chat","arguments":"{\"message\": \"hi\" }"}}]}}]})));
+        assert_eq!(ev.len(), 1, "call 0 emitted eagerly");
+        // trailing whitespace fragments for the already-emitted index: ignored
+        for frag in ["   ", "\n", "  "] {
+            let ev = d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"function":{"arguments":frag}}]}}]})));
+            assert!(ev.is_empty());
+        }
+        let ev = d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+            {"index":1,"id":"c1","function":{"name":"end_turn","arguments":"   \n"}}]}}]})));
+        assert!(ev.is_empty());
+        // flush: end_turn's whitespace-only args are a no-arg call, and no
+        // ToolCallError appears for the dropped whitespace.
+        let ev = d.push_line("data: [DONE]");
+        assert_eq!(ev, vec![
+            Event::ToolCall(Call { id: "c1".into(), name: "end_turn".into(), arguments: json!({}) }),
+            Event::Done { usage: Usage::default() },
+        ]);
+        // Non-whitespace after completion still errors loudly.
+        let mut d = StreamDecoder::new();
+        d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"c0","function":{"name":"chat","arguments":"{}"}}]}}]})));
+        d.push_line(&data(json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"function":{"arguments":"{\"again\":1}"}}]}}]})));
+        let ev = d.push_line("data: [DONE]");
+        assert!(matches!(&ev[0], Event::ToolCallError { .. }), "real double-emit surfaces");
     }
 
     #[test]

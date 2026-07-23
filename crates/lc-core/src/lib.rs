@@ -136,10 +136,17 @@ pub struct SamplingParams {
     /// serve-side default in place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
+    /// OpenAI `tool_choice` ("auto" | "required"). On vLLM, "required" turns on
+    /// grammar-constrained decoding over the tool schemas (xgrammar): a call
+    /// that violates a schema — wrong field set, missing required arg — becomes
+    /// unsamplable instead of a runtime tool error. `None` omits the field
+    /// (provider default, i.e. "auto"). Ignored when the request has no tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<String>,
 }
 impl Default for SamplingParams {
     fn default() -> Self {
-        Self { temperature: 0.2, max_tokens: 4096, stop: None, seed: None, thinking: None }
+        Self { temperature: 0.2, max_tokens: 4096, stop: None, seed: None, thinking: None, tool_choice: None }
     }
 }
 

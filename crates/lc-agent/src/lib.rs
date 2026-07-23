@@ -67,6 +67,11 @@ pub struct Agent {
     /// message — inside the tool_result so call/result pairing stays valid —
     /// and the model sees it on the very next round instead of next turn.
     midturn_injector: Option<Box<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// Name of a tool whose successful dispatch ends the turn after its round
+    /// completes. Needed under `tool_choice: "required"`, where the model can
+    /// never produce the no-tool-call response that normally ends a turn — an
+    /// explicit `end_turn` tool takes that role.
+    terminal_tool: Option<String>,
 }
 
 impl Agent {
@@ -100,8 +105,12 @@ impl Agent {
             max_rounds: MAX_ROUNDS,
             stream_dispatch: true,
             midturn_injector: None,
+            terminal_tool: None,
         }
     }
+
+    /// Designate a tool as turn-ending (see the field doc). `None` disables.
+    pub fn set_terminal_tool(&mut self, name: Option<String>) { self.terminal_tool = name; }
 
     /// Toggle stream-dispatch (see the field doc). On by default; embedders can
     /// disable it for A/B comparison — behavior is then byte-identical to the
@@ -360,6 +369,18 @@ impl Agent {
                         } else { capped };
                         self.history.push(Message::tool_result(&call.id, stored));
                     }
+                }
+            }
+            // A dispatched terminal tool (end_turn) closes the turn as soon as
+            // its round's results are recorded — the model's explicit way to
+            // stop under tool_choice:"required", where a no-tool-call response
+            // can never be sampled. Breaking before the mid-turn injection lets
+            // whatever happened meanwhile arrive in the next observation instead.
+            if let Some(term) = &self.terminal_tool {
+                if calls.iter().any(|c| &c.name == term) {
+                    final_text = text;
+                    completed = true;
+                    break;
                 }
             }
             // Mid-turn injection: everything that happened while the tools ran,

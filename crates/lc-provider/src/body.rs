@@ -78,6 +78,10 @@ pub(crate) fn build_body(model: &str, req: &Request) -> Value {
             })
             .collect();
         body["tools"] = json!(tools);
+        // Only meaningful alongside tools: vLLM 400s on tool_choice without them.
+        if let Some(tc) = &req.params.tool_choice {
+            body["tool_choice"] = json!(tc);
+        }
     }
     body
 }
@@ -116,6 +120,29 @@ mod tests {
         assert_eq!(body["messages"][1]["content"], "hi");
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+    }
+
+    #[test]
+    fn tool_choice_rides_with_tools_only() {
+        let tools = vec![ToolSpec {
+            name: "t".into(),
+            description: "d".into(),
+            parameters: json!({"type":"object","properties":{}}),
+        }];
+        let params = SamplingParams { tool_choice: Some("required".into()), ..Default::default() };
+        let req = Request {
+            context: Context { system: "s".into(), messages: vec![], tools },
+            params: params.clone(),
+            cache_key: None,
+        };
+        assert_eq!(build_body("m", &req)["tool_choice"], "required");
+        // Without tools the field must be omitted — vLLM rejects it.
+        let req = Request {
+            context: Context { system: "s".into(), messages: vec![], tools: vec![] },
+            params,
+            cache_key: None,
+        };
+        assert!(build_body("m", &req).get("tool_choice").is_none());
     }
 
     #[test]
@@ -195,7 +222,7 @@ mod tests {
             context: Context { system: "s".into(), messages: vec![Message::user("hi")], tools: vec![] },
             params: SamplingParams { temperature: 0.2, max_tokens: 256,
                 stop: Some(vec!["\n\n".into(), "END".into()]), seed: Some(7),
-                thinking: Some(false) },
+                thinking: Some(false), ..Default::default() },
             cache_key: None,
         };
         let body = build_body("m", &req);
