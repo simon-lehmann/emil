@@ -269,6 +269,28 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                      straight up (jump+place), or mine a diagonal staircase",
                 );
             }
+        } else if prog.contains("craft a wooden pickaxe") {
+            // Same affordance rule as the wood rung: when the chain planner
+            // says the rung's target is derivable from the inventory RIGHT
+            // NOW, name the one call (s2 bench: 9 turns of stone/torch
+            // overshoot without ever asking for the pickaxe it could make).
+            let mut inv = crate::skills::inv_by_kind(&snap.inventory);
+            let mut steps = vec![];
+            if crate::skills::plan_craft_chain(
+                azalea::registry::builtin::ItemKind::WoodenPickaxe,
+                1,
+                &mut inv,
+                0,
+                &mut steps,
+            )
+            .is_ok()
+            {
+                prog.push_str(
+                    " — craft{\"item\":\"WoodenPickaxe\"} works RIGHT NOW: the body converts \
+                     your logs into planks and sticks by itself. Do this before anything \
+                     stone-related — stone needs the pickaxe",
+                );
+            }
         } else if prog.contains("mine stone") {
             // Same affordance for the stone rung: with a pickaxe in hand and
             // stone in sight, the next action is one concrete call.
