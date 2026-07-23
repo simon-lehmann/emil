@@ -160,8 +160,8 @@ impl Agent {
                 let mut h = self.history.clone();
                 h.push(Message::user(
                     "(your previous response was all reasoning and contained no tool call or \
-                     text — it was discarded. Answer NOW: keep any remaining thinking brief and \
-                     finish with your tool call(s) or a short final message.)",
+                     text — it was discarded. You have already thought enough: answer NOW with \
+                     your tool call(s) or a short final message, no further deliberation.)",
                 ));
                 nudged_history = h;
                 &nudged_history
@@ -176,15 +176,19 @@ impl Agent {
 
             // Reasoning-only retry (see the empty-response arm below): the model
             // spent the whole completion budget thinking and never reached its
-            // answer. Re-requesting with identical params is a temperature
-            // re-roll that tends to overrun the same way — give the retry more
-            // headroom instead so the same reasoning depth can complete.
-            // The boost is clamped to the operator's total budget
-            // (context_window + configured max_tokens ≈ the serve window):
-            // a blind ×2 with a full prompt overflowed the serve context and
-            // turned retries into 400s (live 2026-07-22, 20.5k prompt + 12288).
+            // answer. The retry's one job is to produce the action, bounded and
+            // fast — so it runs with the think block DISABLED. A boosted
+            // re-think was tried first (2026-07-22) and doubled down on the
+            // failure mode instead: benches showed 40–90 s retry spirals eating
+            // 2 of every 3 turns (bench-20260723-110027, 2–4 turns per 6-min
+            // stage) because the re-roll usually overran the same way. The
+            // token boost is kept for the no-think completion (some models
+            // need the headroom for long tool args) and stays clamped to the
+            // operator's total budget: a blind ×2 with a full prompt overflowed
+            // the serve context and turned retries into 400s (live 2026-07-22).
             let mut params = self.params.clone();
             if empty_streak > 0 {
+                params.thinking = Some(false);
                 let boosted = params.max_tokens.saturating_mul(2);
                 params.max_tokens = match self.context_window {
                     Some(w) => {
@@ -850,6 +854,53 @@ mod tests {
         let tool_msgs: Vec<_> = a.debug_history().iter().filter(|m| m.role == lc_core::Role::Tool).collect();
         assert!(tool_msgs.last().unwrap().content.contains("read this turn"),
             "second read should carry the nudge");
+    }
+
+    // Records each request's SamplingParams so retry-path adjustments are
+    // assertable, then plays the scripted events like ScriptModel.
+    struct RecordingModel {
+        scripts: Mutex<std::collections::VecDeque<Vec<Event>>>,
+        params: std::sync::Arc<Mutex<Vec<SamplingParams>>>,
+    }
+    #[async_trait]
+    impl Model for RecordingModel {
+        async fn complete(&self, req: Request) -> Result<EventStream, Error> {
+            self.params.lock().unwrap().push(req.params.clone());
+            let evs = self
+                .scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| vec![Event::Done { usage: Usage::default() }]);
+            Ok(Box::pin(futures::stream::iter(evs.into_iter().map(Ok))))
+        }
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_retry_disables_thinking() {
+        // First response: all reasoning, no call, no text — the overrun case.
+        // The retry request must carry thinking=false (produce the action NOW),
+        // regardless of what the turn's params say. bench-20260723-110027:
+        // boosted re-thinks spiraled 40–90 s and ate 2 of every 3 turns.
+        let seen = std::sync::Arc::new(Mutex::new(vec![]));
+        let model = RecordingModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                vec![Event::ReasoningDelta("hmm, let me think forever".into()),
+                     Event::Done { usage: Usage::default() }],
+                vec![Event::TextDelta("acting".into()), Event::Done { usage: Usage::default() }],
+            ])),
+            params: seen.clone(),
+        };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(AllowAll), "sys".into(), None);
+        a.set_params(SamplingParams { thinking: None, max_tokens: 100, ..Default::default() });
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one overrun + one retry");
+        assert_eq!(seen[0].thinking, None, "first attempt uses the turn's params");
+        assert_eq!(seen[1].thinking, Some(false), "retry must run no-think");
+        assert!(seen[1].max_tokens >= 100, "boost never shrinks the budget");
     }
 
     #[tokio::test]
