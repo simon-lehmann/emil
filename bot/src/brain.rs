@@ -113,6 +113,26 @@ impl Brain {
             }
             // Collapse queued wakes; the buffer holds the actual events.
             while rx.try_recv().is_ok() {}
+            // Never take a turn on an empty world snapshot. The first wake can
+            // beat the tick thread's first snapshot build: the model then sees
+            // pos=None and no blocks, confabulates a situation ("I'm underground
+            // in a Dripleaves Cave"), and — worse — `remember`s it, poisoning
+            // every later recall of the session (bench-20260723-150819: whole
+            // stage spent escaping a cave that never existed, with a SpruceLog
+            // 2 m away in the real obs from turn 2 on). Wait briefly for the
+            // snapshot; if it stays empty the world is genuinely not ready, so
+            // skip this wake — the next event or idle tick retries.
+            {
+                let mut waited = 0u32;
+                while self.shared.snapshot.lock().pos.is_none() && waited < 100 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    waited += 1;
+                }
+                if self.shared.snapshot.lock().pos.is_none() {
+                    tracing::warn!("skipping turn: world snapshot not ready (no position yet)");
+                    continue;
+                }
+            }
             let raw = self.shared.drain_events();
             log_life_events(&self.log, &self.shared, &raw);
             self.shared.event_pending.store(false, std::sync::atomic::Ordering::Relaxed);
