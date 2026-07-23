@@ -230,22 +230,56 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         // stone/dirt plans in place for hours (live, 2026-07-22 — deforested
         // spawn area, nearest logs 26 blocks west and occluded).
         if prog.contains("punch trees") {
-            let log_visible = snap
+            let nearest_log = snap
                 .nearby_blocks
                 .iter()
-                .any(|b| format!("{:?}", b.kind).ends_with("Log"));
+                .filter(|b| format!("{:?}", b.kind).ends_with("Log"))
+                .min_by(|a, b| {
+                    let (da, db) = match snap.pos {
+                        Some(p) => (p.distance_to(a.pos.center()), p.distance_to(b.pos.center())),
+                        None => (0.0, 0.0),
+                    };
+                    da.total_cmp(&db)
+                });
             let log_known = shared
                 .block_sightings
                 .lock()
                 .iter()
                 .any(|(k, v)| !v.is_empty() && format!("{k:?}").ends_with("Log"));
-            if !log_visible && !log_known {
+            if let Some(b) = nearest_log {
+                // The tree is RIGHT THERE — name the exact call. Recalled
+                // later-stage checklists kept out-voting the mineable log two
+                // meters away (bench-20260723-160952: correct plan, perfect
+                // obs, zero mine_block calls all stage). Nothing in this game
+                // happens before wood; make step one a copy-paste.
+                let kind = format!("{:?}", b.kind);
+                let dist = snap.pos.map(|p| p.distance_to(b.pos.center()).round() as i32).unwrap_or(0);
+                prog.push_str(&format!(
+                    " — a {kind} is {dist}m away, mineable RIGHT NOW by hand: \
+                     mine_block{{\"kind\":\"{kind}\",\"count\":3}}. Do this before \
+                     any crafting — every recipe starts from logs you don't have yet"
+                ));
+            } else if !log_known {
                 prog.push_str(
                     " — no tree in sight or memory HERE: get to the surface/open ground, check \
                      `horizon` for a direction that shows logs (or failing that, pick an \
                      unexplored one from `explored`) and walk 30+ blocks that way until you \
                      see trees. To climb out of a hole: pillar_up{item: Dirt} climbs you \
                      straight up (jump+place), or mine a diagonal staircase",
+                );
+            }
+        } else if prog.contains("mine stone") {
+            // Same affordance for the stone rung: with a pickaxe in hand and
+            // stone in sight, the next action is one concrete call.
+            let stone_visible = snap.nearby_blocks.iter().any(|b| {
+                matches!(format!("{:?}", b.kind).as_str(), "Stone" | "Cobblestone")
+            });
+            let has_pick = snap.inventory.iter().any(|(i, n)| *n > 0 && i.contains("Pickaxe"));
+            if stone_visible && has_pick {
+                prog.push_str(
+                    " — Stone is in sight and you have a pickaxe: \
+                     mine_block{\"kind\":\"Stone\",\"count\":14} gets furnace + tool material \
+                     in one sweep (stone drops cobblestone)",
                 );
             }
         }

@@ -871,6 +871,38 @@ impl Tool for SetPlan {
             return ToolResult::err("give the new plan text");
         }
         let plan = unescape_plan(plan);
+        // Executable-first-step lint: with a completely empty inventory, a
+        // plan whose step 1 is a possession verb (craft/smelt/place/equip)
+        // is guaranteed dead on arrival — and it then drives act turns into
+        // the missing-materials error loop AND pulls later-stage docs into
+        // recall. Bounce it with the concrete alternative instead of storing
+        // it (bench-20260723-160952: 'craft sticks' as step 1 while owning
+        // nothing, with a mineable SpruceLog 2 m away).
+        {
+            let inv_empty = {
+                let snap = self.0.shared.snapshot.lock();
+                snap.inventory.iter().all(|(_, n)| *n <= 0)
+            };
+            let step1 = plan
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .to_lowercase();
+            let possessive = ["craft", "smelt", "place", "equip"]
+                .iter()
+                .any(|v| step1.contains(v));
+            let gathers = ["mine", "punch", "chop", "gather", "collect", "goto", "walk", "find", "explore"]
+                .iter()
+                .any(|v| step1.contains(v));
+            if inv_empty && possessive && !gathers {
+                return ToolResult::err(
+                    "plan rejected: step 1 needs items and you own NOTHING yet. A plan must \
+                     start with something you can do right now — gather what you can see \
+                     (mine_block a visible block; check nearby_blocks and progression), \
+                     then build from it. Rewrite with the gathering step first",
+                );
+            }
+        }
         // A plan longer than ~1200 chars stops being a todo list and starts
         // being a context tax on every future turn.
         let plan: String = plan.chars().take(1200).collect();

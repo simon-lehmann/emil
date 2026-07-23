@@ -38,9 +38,22 @@ fn focus_query(obs: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(obs.trim()).ok()?;
     let you = v.get("you")?; // not an observation — pass through
     let mut parts: Vec<String> = Vec::new();
-    for key in ["plan", "progression", "death"] {
+    // Progression FIRST, and never the full plan. The plan is the model's own
+    // output: recalling by it is a self-reinforcing loop (plan mentions
+    // torches → recall surfaces the torch checklist → next plan doubles down
+    // on torches), which is how later-stage docs drowned out the mineable
+    // tree 2 m away all through bench-20260723-160952. The progression
+    // pointer is world-truth (derived from inventory), so it anchors recall
+    // to the stage he is actually IN; of the plan, only the [next] step —
+    // the one he should be executing — contributes.
+    for key in ["progression", "death"] {
         if let Some(s) = v[key].as_str() {
             parts.push(s.to_string());
+        }
+    }
+    if let Some(plan) = v["plan"].as_str() {
+        if let Some(next) = plan.lines().find(|l| l.contains("[next]")) {
+            parts.push(next.to_string());
         }
     }
     for key in ["events", "hostile_mobs"] {
