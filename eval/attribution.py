@@ -9,8 +9,10 @@ prints:
 
   1. the dataset roster — every dataset_id ever trained on, with its source mix and
      builder args (the ablation axis), and
-  2. the bench ledger — one row per bench run: stages passed, seconds-per-stage,
-     dataset_id + train_run of the served weights.
+  2. the bench ledger — one row per bench run: suite_score (the partial-credit
+     metric bench_score.py computes — pass counts stay as secondary detail, since
+     they cannot tell 'did nothing' from 'four of five milestones'), per-stage
+     scores, dataset_id + train_run of the served weights.
 
 Rows are only comparable within the same (seed, suite_version) — the script groups by
 that and says so. Runs with no lineage print as "-" rather than being hidden: an
@@ -39,13 +41,13 @@ def _load_json(path: str):
         return None
 
 
-def collect_datasets() -> dict[str, dict]:
+def collect_datasets(root: str = REPO) -> dict[str, dict]:
     """dataset_id -> {manifest, train_runs:[...]} from stamped checkpoint dirs and the
     current train/data build."""
     out: dict[str, dict] = {}
-    stamped = glob.glob(os.path.join(REPO, "train", "checkpoints", "*",
+    stamped = glob.glob(os.path.join(root, "train", "checkpoints", "*",
                                      "dataset_manifest.json"))
-    current = os.path.join(REPO, "train", "data", "MANIFEST.json")
+    current = os.path.join(root, "train", "data", "MANIFEST.json")
     for path in stamped + ([current] if os.path.isfile(current) else []):
         man = _load_json(path)
         if not man or "dataset_id" not in man:
@@ -56,15 +58,16 @@ def collect_datasets() -> dict[str, dict]:
     return out
 
 
-def collect_bench_runs() -> list[dict]:
+def collect_bench_runs(root: str = REPO) -> list[dict]:
     runs = []
-    for meta_path in sorted(glob.glob(os.path.join(REPO, "eval", "results",
+    for meta_path in sorted(glob.glob(os.path.join(root, "eval", "results",
                                                    "bench-*", "meta.json"))):
         meta = _load_json(meta_path)
         if not meta:
             continue
+        run_dir = os.path.dirname(meta_path)
         stages = []
-        results_path = os.path.join(os.path.dirname(meta_path), "results.jsonl")
+        results_path = os.path.join(run_dir, "results.jsonl")
         if os.path.isfile(results_path):
             with open(results_path, encoding="utf-8") as fh:
                 for line in fh:
@@ -74,7 +77,18 @@ def collect_bench_runs() -> list[dict]:
                             stages.append(json.loads(line))
                         except json.JSONDecodeError:
                             pass
-        runs.append({"meta": meta, "stages": stages})
+        # bench_score.py's verdict, when the run was scored. suite_score is
+        # the comparable metric (v2+ partial credit); an unscored run keeps
+        # None and renders as "-" — unscored is data too.
+        suite_score, stage_scores = None, {}
+        bench = _load_json(os.path.join(run_dir, "bench.json")) \
+            if os.path.isfile(os.path.join(run_dir, "bench.json")) else None
+        if bench:
+            suite_score = (bench.get("summary") or {}).get("suite_score")
+            stage_scores = {s["id"]: s.get("score")
+                            for s in bench.get("scenarios", []) if s.get("id")}
+        runs.append({"meta": meta, "stages": stages,
+                     "suite_score": suite_score, "stage_scores": stage_scores})
     return runs
 
 
@@ -86,10 +100,12 @@ def _mix_str(mix: dict[str, int]) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--json", action="store_true", help="machine-readable dump")
+    ap.add_argument("--root", default=REPO,
+                    help="repo root to scan (default: this checkout)")
     args = ap.parse_args()
 
-    datasets = collect_datasets()
-    runs = collect_bench_runs()
+    datasets = collect_datasets(args.root)
+    runs = collect_bench_runs(args.root)
 
     if args.json:
         json.dump({"datasets": datasets, "bench_runs": runs}, sys.stdout, indent=2)
@@ -125,17 +141,28 @@ def main() -> int:
                           []).append(run)
     for (seed, suite), grp in sorted(groups.items(), key=lambda kv: str(kv[0])):
         print(f"\n  seed={seed} suite_version={suite}")
-        hdr = (f"    {'run_id':<22} {'pass':>5} {'train_run':<14} "
+        hdr = (f"    {'run_id':<22} {'score':>6} {'pass':>5} {'train_run':<14} "
                f"{'dataset_id':<16} {'bot_rev':<9} stages")
         print(hdr)
         for run in grp:
             m, stages = run["meta"], run["stages"]
             passed = sum(1 for s in stages if s.get("pass"))
-            detail = " ".join(
-                f"{s.get('id', '?')}={'ok' if s.get('pass') else 'FAIL'}"
-                f"@{s.get('seconds', '?')}s" for s in stages) or "(no results)"
+            sc = run.get("suite_score")
+            score = f"{sc:.2f}" if sc is not None else "-"
+
+            # Per-stage scores when the run was scored; the pass/fail form
+            # only for unscored runs.
+            def _stage(s):
+                sid = s.get("id", "?")
+                v = run["stage_scores"].get(sid)
+                if v is not None:
+                    return f"{sid}={v:.2f}"
+                return (f"{sid}={'ok' if s.get('pass') else 'FAIL'}"
+                        f"@{s.get('seconds', '?')}s")
+
+            detail = " ".join(_stage(s) for s in stages) or "(no results)"
             rev = m.get("bot_rev", "?") + ("*" if m.get("bot_dirty") else "")
-            print(f"    {m.get('run_id', '?'):<22} {passed}/{len(stages):<3} "
+            print(f"    {m.get('run_id', '?'):<22} {score:>6} {passed}/{len(stages):<3} "
                   f"{str(m.get('train_run') or '-'):<14} "
                   f"{str(m.get('dataset_id') or '-'):<16} {rev:<9} {detail}")
     print()
