@@ -100,12 +100,69 @@ fn dist_band(dist: f64) -> u8 {
     (dist / DIST_BAND).min(255.0) as u8
 }
 
+/// Kind tag for a fingerprint: a stable hash of the percept's kind label
+/// (P5). `DefaultHasher::new()` is unkeyed, so the tag is stable for the
+/// ledger's in-memory lifetime — which is all a fingerprint ever compares
+/// across.
+fn kind_tag(label: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    label.hash(&mut h);
+    h.finish()
+}
+
 /// Which snapshot list a ranked percept came from, and its index there.
 #[derive(Clone, Copy)]
 enum Slot {
     Animal(usize),
     Item(usize),
     Block(usize),
+}
+
+/// Score one decision's opportunity percepts through the ledger, ranked by
+/// priority. `rank_blocks` is false under obs_v2: the flat block list is never
+/// rendered there, and a percept that is never shown must neither habituate
+/// nor leave provenance rows (P5) — the object layer is v2's block surface,
+/// and it is not ledger-ranked.
+fn ranked_percepts(
+    snap: &crate::types::Snapshot,
+    ledger: &mut SalienceLedger,
+    bot_pos: Vec3,
+    rank_blocks: bool,
+) -> Vec<(Slot, Provenance, String)> {
+    // (Slot, priority, provenance, kind-label for the log).
+    let mut ranked: Vec<(Slot, Provenance, String)> = Vec::new();
+
+    for (i, a) in snap.animals.iter().enumerate() {
+        let label = format!("{:?}", a.kind);
+        let d = bot_pos.distance_to(a.pos);
+        let fp = PerceptFingerprint { dist_band: dist_band(d), state: 0, kind: kind_tag(&label) };
+        let prov = ledger.score(PerceptId::Animal(a.entity), d, fp);
+        ranked.push((Slot::Animal(i), prov, label));
+    }
+    for (i, it) in snap.items.iter().enumerate() {
+        let label = format!("{:?}", it.kind);
+        let d = bot_pos.distance_to(it.pos);
+        // Count band is fingerprint state — a growing dropped stack is novel.
+        let state = it.count.clamp(0, 255) as u8;
+        let fp = PerceptFingerprint { dist_band: dist_band(d), state, kind: kind_tag(&label) };
+        let prov = ledger.score(PerceptId::Item(it.entity), d, fp);
+        ranked.push((Slot::Item(i), prov, label));
+    }
+    if rank_blocks {
+        for (i, b) in snap.nearby_blocks.iter().enumerate() {
+            let label = format!("{:?}", b.kind);
+            let dist = bot_pos.distance_to(b.pos.center());
+            let fp =
+                PerceptFingerprint { dist_band: dist_band(dist), state: 0, kind: kind_tag(&label) };
+            let prov = ledger.score(PerceptId::Block(b.pos), dist, fp);
+            ranked.push((Slot::Block(i), prov, label));
+        }
+    }
+
+    // Stable sort by priority desc — ties keep insertion (nearest-ish) order.
+    ranked.sort_by(|a, b| b.1.priority.total_cmp(&a.1.priority));
+    ranked
 }
 
 /// Compact JSON observation — the model's entire view of the world, built
@@ -444,30 +501,7 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
 
     if let Some(bot_pos) = snap.pos {
         let origin: BlockPos = bot_pos.into();
-        // (Slot, priority, provenance, kind-label for the log).
-        let mut ranked: Vec<(Slot, Provenance, String)> = Vec::new();
-
-        for (i, a) in snap.animals.iter().enumerate() {
-            let fp = PerceptFingerprint { dist_band: dist_band(a.dist), state: 0 };
-            let prov = ledger.score(PerceptId::Animal(a.entity), a.dist, fp);
-            ranked.push((Slot::Animal(i), prov, format!("{:?}", a.kind)));
-        }
-        for (i, it) in snap.items.iter().enumerate() {
-            // Count band is fingerprint state — a growing dropped stack is novel.
-            let state = it.count.clamp(0, 255) as u8;
-            let fp = PerceptFingerprint { dist_band: dist_band(it.dist), state };
-            let prov = ledger.score(PerceptId::Item(it.entity), it.dist, fp);
-            ranked.push((Slot::Item(i), prov, format!("{:?}", it.kind)));
-        }
-        for (i, b) in snap.nearby_blocks.iter().enumerate() {
-            let dist = bot_pos.distance_to(b.pos.center());
-            let fp = PerceptFingerprint { dist_band: dist_band(dist), state: 0 };
-            let prov = ledger.score(PerceptId::Block(b.pos), dist, fp);
-            ranked.push((Slot::Block(i), prov, format!("{:?}", b.kind)));
-        }
-
-        // Stable sort by priority desc — ties keep insertion (nearest-ish) order.
-        ranked.sort_by(|a, b| b.1.priority.total_cmp(&a.1.priority));
+        let ranked = ranked_percepts(&snap, &mut ledger, bot_pos, !shared.obs_v2());
 
         // Render each list in the ranked order, preserving the identity of the
         // "+N far" tails from Phase 1 (membership unchanged; only order moves).
@@ -1146,7 +1180,7 @@ mod tests {
     }
 
     fn fp(band: u8) -> PerceptFingerprint {
-        PerceptFingerprint { dist_band: band, state: 0 }
+        PerceptFingerprint { dist_band: band, ..Default::default() }
     }
 
     // A stand-in PerceptId::Block using an arbitrary position — the ledger is
@@ -1179,6 +1213,51 @@ mod tests {
         assert_eq!(approach(from, to, v(0.0, 0.0, 0.0)), "static");
         assert_eq!(approach(from, from, v(1.0, 0.0, 0.0)), "static");
         assert_eq!(approach(from, to, v(-0.02, 0.0, 0.0)), "static");
+    }
+
+    /// P5: the fingerprint carries WHAT the percept is, not only where and how
+    /// far. Digging dirt away to expose stone keeps the id (same position) and
+    /// the distance band — only the kind changes, and that must be surprise.
+    #[test]
+    fn a_kind_change_at_the_same_position_scores_surprise() {
+        let mut led = SalienceLedger::default();
+        let id = block(4);
+        let dirt = PerceptFingerprint { dist_band: 2, state: 0, kind: kind_tag("Dirt") };
+        for _ in 0..6 {
+            led.advance();
+            led.score(id, 9.0, dirt);
+        }
+        led.advance();
+        let p =
+            led.score(id, 9.0, PerceptFingerprint { dist_band: 2, state: 0, kind: kind_tag("Stone") });
+        assert_eq!(p.surprise, SURPRISE_CHANGED, "same place, different block = surprise");
+        assert_eq!(p.habituation, 1.0, "…and the stale streak resets");
+    }
+
+    /// P5: under obs_v2 the flat block list is never rendered, so the block
+    /// ranking arm is skipped whole — no scoring, no habituation, no
+    /// provenance rows for percepts the model was never shown.
+    #[test]
+    fn v2_never_scores_or_logs_the_unrendered_block_arm() {
+        use azalea::registry::builtin::BlockKind as K;
+        let snap = crate::types::Snapshot {
+            pos: Some(v(0.0, 64.0, 0.0)),
+            nearby_blocks: vec![crate::types::BlockSnap {
+                pos: BlockPos::new(3, 64, 0),
+                kind: K::IronOre,
+            }],
+            ..Default::default()
+        };
+        let mut ledger = SalienceLedger::default();
+        ledger.advance();
+        let ranked = ranked_percepts(&snap, &mut ledger, v(0.0, 64.0, 0.0), false);
+        assert!(ranked.is_empty(), "v2: nothing ranked, so nothing logged: {:?}", ranked.len());
+        assert!(ledger.records.is_empty(), "no habituation for a percept never rendered");
+        // v1 still ranks the same snapshot's blocks.
+        ledger.advance();
+        let ranked = ranked_percepts(&snap, &mut ledger, v(0.0, 64.0, 0.0), true);
+        assert_eq!(ranked.len(), 1);
+        assert!(ledger.records.contains_key(&PerceptId::Block(BlockPos::new(3, 64, 0))));
     }
 
     #[test]

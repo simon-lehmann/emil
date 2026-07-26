@@ -578,6 +578,10 @@ pub struct PerceptFingerprint {
     /// Category-specific state byte (e.g. dropped-stack count band). 0 when the
     /// category has no extra state worth tracking.
     pub state: u8,
+    /// What the percept IS (`observe::kind_tag` of its kind label). The id says
+    /// WHERE (position/entity); without the kind here, dirt dug away to expose
+    /// stone at the same position never registered as surprise (P5).
+    pub kind: u64,
 }
 
 /// Per-percept cross-turn memory. Feeds recency (turns since first seen) and
