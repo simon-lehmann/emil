@@ -203,7 +203,13 @@ impl<'w, W: WorldView + ?Sized> VisiblePass<'w, W> {
     fn column(&mut self, at: BlockPos) -> Cell {
         for dy in (-SURFACE_DOWN..=SURFACE_UP).rev() {
             let bp = BlockPos::new(at.x, at.y + dy, at.z);
-            let Some(kind) = self.world.kind_at(bp) else { continue };
+            let Some(kind) = self.world.kind_at(bp) else {
+                // Unloaded occludes (module rule, P9): the probe cannot see
+                // into or past terrain we do not have, so the column is
+                // unknown — not whatever loaded block happens to sit below
+                // the gap.
+                return Cell { kind: None, dy: 0, seen: false };
+            };
             if kind == BlockKind::Air {
                 continue;
             }
@@ -513,8 +519,8 @@ fn surface_disproves(surface: &Surface, kind: BlockKind, pos: BlockPos) -> bool 
     }
     // The probe walked down from the band top and found nothing above
     // `top_y`, so a remembered block strictly inside (top_y, band top] held
-    // air. (`column()` still skips unloaded voxels on the way down — P9; on a
-    // loaded re-visit, the case that matters, the inference is exact.)
+    // air. Exact: `column()` stops at unloaded voxels (P9), so a seen cell's
+    // walk really probed every voxel above its top.
     pos.y > top_y && pos.y <= surface.origin.y + SURFACE_UP
 }
 
@@ -1059,6 +1065,22 @@ mod tests {
                 assert!(!c.seen, "({dx},{dz}) is behind a wall but marked seen");
             }
         }
+    }
+
+    /// P9: the surface probe obeys the module's occlusion rule — an unloaded
+    /// voxel makes the column UNKNOWN instead of being skipped so the probe
+    /// could report the loaded block underneath it.
+    #[test]
+    fn a_column_with_an_unloaded_voxel_is_unknown_not_probed_through() {
+        let (mut w, feet) = forest();
+        // Ground at y=63 is loaded, but a voxel above it in this column is not.
+        w.unloaded.insert(BlockPos::new(3, 66, 2));
+        let surf = VisiblePass::new(&w, feet).surface(SURFACE_HALF);
+        let c = surf.get(3, 2).unwrap();
+        assert_eq!(c.kind, None, "unknown terrain, not the grass under the gap");
+        assert!(!c.seen, "an unprobed column is never 'seen'");
+        // A neighbouring fully-loaded column still probes normally.
+        assert_eq!(surf.get(2, 2).unwrap().kind, Some(BlockKind::GrassBlock));
     }
 
     #[test]
