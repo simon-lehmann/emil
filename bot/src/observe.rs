@@ -1567,11 +1567,11 @@ mod tests {
     }
 
     /// P-O5: the words the model reads describe what a player sees, never
-    /// engine state. Pins the phrases the review found (horizon's "unloaded
-    /// terrain", ping's "chunks are not loaded", the pre-spawn "no world
-    /// loaded") as gone from activity.rs's string literals for good.
+    /// engine state. Pins the three phrases the review found (horizon's
+    /// "unloaded terrain", ping's "chunks are not loaded", the pre-spawn "no
+    /// world loaded") as gone from activity.rs — the file that rendered them.
     #[test]
-    fn engine_speak_never_reaches_a_rendered_string() {
+    fn the_reviewed_engine_speak_is_gone_from_activity_rs() {
         let activity = include_str!("activity.rs");
         assert!(!activity.contains("\"unloaded terrain\""));
         assert!(!activity.contains("chunks are not loaded"));
