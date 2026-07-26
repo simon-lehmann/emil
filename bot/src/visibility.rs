@@ -170,12 +170,17 @@ pub fn sees_block_with(mut occ: impl FnMut(BlockPos) -> bool, eye: Vec3, target:
     // standing on a flat plain perceives nothing but his own feet, which is how
     // the first render of the surface map came out ~90% `?`.
     //
-    // This cannot x-ray anything: a buried block's top face is still covered by
-    // whatever is on top of it, and that is what the ray hits.
-    if d.y <= 0.0 {
+    // Mirrored downward (P3): with the eye BELOW the block — ore in a cave
+    // ceiling — the visible face is its BOTTOM, and the same horizontal
+    // dominant axis buries the side face in the neighbouring ceiling stone.
+    //
+    // Neither direction can x-ray anything: a buried block's top face is still
+    // covered by whatever sits on it and its bottom face by whatever hangs
+    // under it, and that cover is what the ray hits.
+    if d.y == 0.0 {
         return false;
     }
-    ray_clear_with(&mut occ, eye, Vec3::new(center.x, center.y + 0.499, center.z))
+    ray_clear_with(&mut occ, eye, Vec3::new(center.x, center.y + 0.499 * d.y.signum(), center.z))
 }
 
 /// Does this block state block sight? Public so a `WorldView` adapter over the
@@ -251,5 +256,26 @@ mod tests {
     fn diagonal_wall_blocks() {
         // Solid plane x=3 with no holes; diagonal ray must be caught crossing it.
         assert!(!ray_clear_with(wall_at_x(3), Vec3::new(0.5, 1.6, 0.5), Vec3::new(7.3, 4.2, 6.8)));
+    }
+
+    /// P3: a block in a solid ceiling plane, eye below it a few blocks away
+    /// horizontally. Center and side-face rays die in the neighbouring ceiling
+    /// voxels; only the bottom-face graze — the face a player in the cave is
+    /// actually looking at — reaches it, exactly mirroring the top-face case
+    /// for ground seen from above.
+    #[test]
+    fn bottom_face_grazing_mirrors_the_top_face_case() {
+        let target = BlockPos::new(5, 67, 0);
+        let ceiling = move |bp: BlockPos| bp.y == 67 && bp != target;
+        let eye = Vec3::new(0.5, 65.62, 0.5);
+        assert!(
+            sees_block_with(ceiling, eye, target),
+            "a ceiling block's bottom face is visible from below"
+        );
+        // The unmirrored halves still hold: the same geometry flipped (floor
+        // plane seen from above) was already visible via the top-face graze.
+        let floor_target = BlockPos::new(5, 63, 0);
+        let floor = move |bp: BlockPos| bp.y == 63 && bp != floor_target;
+        assert!(sees_block_with(floor, eye, floor_target));
     }
 }

@@ -830,6 +830,34 @@ mod tests {
         assert!(pass.notable(VIS_RADIUS).is_empty(), "a wall hides the trunk");
     }
 
+    /// P3 fixture: standing in a cave, ore embedded in the ceiling a few blocks
+    /// away. Its only exposed face is the BOTTOM one — before the downward
+    /// graze mirror, every ceiling block but the one overhead rendered unseen.
+    #[test]
+    fn ceiling_ore_is_perceived_from_below() {
+        let mut w = FakeWorld::new();
+        w.ground(63, 8, BlockKind::GrassBlock);
+        for x in -8..=8 {
+            for z in -8..=8 {
+                w.set(BlockPos::new(x, 67, z), BlockKind::Stone);
+            }
+        }
+        w.set(BlockPos::new(4, 67, 0), BlockKind::IronOre);
+        // One layer higher, covered from below by the ceiling itself: the
+        // mirror must not x-ray through it.
+        w.set(BlockPos::new(4, 68, 0), BlockKind::DiamondOre);
+        let mut pass = VisiblePass::new(&w, v(0.5, 64.0, 0.5));
+        let seen = pass.notable(VIS_RADIUS);
+        assert!(
+            seen.iter().any(|b| b.kind == BlockKind::IronOre),
+            "ceiling ore is exposed on its bottom face: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|b| b.kind == BlockKind::DiamondOre),
+            "ore buried above the ceiling stays unperceived"
+        );
+    }
+
     #[test]
     fn buried_ore_is_not_perceived() {
         let mut w = FakeWorld::new();
