@@ -951,6 +951,53 @@ pub(crate) fn as_result(msg: String, is_error: bool) -> ToolResult {
     if is_error { ToolResult::err(body) } else { ToolResult::ok(body) }
 }
 
+/// Where a body action's result comes from — the ONE movement policy (C10).
+/// Every distance-taking tool decides the same way: a target inside its reach
+/// envelope executes awaited (the real result comes back in-turn); beyond it
+/// the work queues (the ack says nothing happened yet; the result wakes you).
+/// Which envelope applies is the family's own reach, passed in — blocks and
+/// walks use `REACH_DIST`, an entity swing uses `HIT_ENTITY_BOUND`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Dispatch {
+    Awaited,
+    Queued,
+}
+
+pub(crate) fn dispatch_for(dist: Option<f64>, reach: f64) -> Dispatch {
+    match dist {
+        // Unknown distance never blocks the turn on a blind walk.
+        Some(d) if d <= reach => Dispatch::Awaited,
+        _ => Dispatch::Queued,
+    }
+}
+
+/// Whether a walk to (within ~1.5 m of) `pos` is already running or queued —
+/// the shared dedupe for `goto` AND `follow` (C10): re-issuing a walk restarts
+/// the pathfinder from scratch, the observed oscillation that never arrives.
+pub(crate) fn walk_already_going(shared: &Shared, pos: Vec3) -> bool {
+    let same = |p: &Vec3| p.distance_to(pos) <= 1.5;
+    let slot = shared.activity.lock();
+    let running = slot.as_ref().is_some_and(|run| {
+        run.from_queue.is_some()
+            && matches!(&run.kind, Activity::Goto { pos: p, .. } if same(p))
+    });
+    running
+        || shared
+            .body_queue
+            .lock()
+            .iter()
+            .any(|b| matches!(&b.kind, Activity::Goto { pos: p, .. } if same(p)))
+}
+
+/// The one shape a target-resolution miss takes, whichever tool it came from:
+/// the resolver's factual sentence (already shared by every tool) under the
+/// one `no_target` cause. `hit` used to return the bare prose while `use`
+/// wrapped it in a hint — two shapes for one failure (C6).
+fn no_target_err(e: String) -> ToolResult {
+    let (json, _) = controls::Outcome::fail(controls::Cause::NoTarget).note(e).render();
+    ToolResult::err(json)
+}
+
 /// Distance-scaled `goto` timeout: ~1.5 s/block plus 15 s slack, floored at
 /// 10 s and capped at `cap_s`. Unknown distance (no snapshot position yet)
 /// falls back to the cap so we never under-budget a blind walk.
@@ -1043,15 +1090,18 @@ impl Tool for Guarded {
     async fn run(&self, input: Value, cx: &ToolCx) -> ToolResult {
         let name = self.inner.spec().name;
         // The breaker refuses BEFORE any activity runs, so its results never
-        // pass through `as_result` — they get the shape here instead. `bad_call`
-        // is the right cause: the call is well-formed but has already been
-        // proven not to work from this exact state.
+        // pass through `as_result` — they get the shape here instead.
+        // `repeated_call` is its own cause (C6): the call is well-formed —
+        // `bad_call` was a lie — it has just been proven not to work from this
+        // exact state. The breaker's own message rides as the note.
         if let Some(msg) = self.shared.check_call_blocked(&name, &input) {
-            let (json, _) = controls::Outcome::fail(controls::Cause::BadCall).hint(msg).render();
+            let (json, _) =
+                controls::Outcome::fail(controls::Cause::RepeatedCall).note(msg).render();
             return ToolResult::err(json);
         }
         if let Some(msg) = self.shared.check_error_blocked(&name, &input) {
-            let (json, _) = controls::Outcome::fail(controls::Cause::BadCall).hint(msg).render();
+            let (json, _) =
+                controls::Outcome::fail(controls::Cause::RepeatedCall).note(msg).render();
             return ToolResult::err(json);
         }
         let res = self.inner.run(input.clone(), cx).await;
@@ -1381,6 +1431,8 @@ impl Tool for Hunt {
                         last_pos: None,
                         inv_before: None,
                         kill_at: None,
+                        // Pursuit-until-dead: no swing cap, no hit bound.
+                        max_swings: None,
                     },
                     "hunt",
                     label,
@@ -1389,7 +1441,7 @@ impl Tool for Hunt {
             Ok(Target::Blocks { label, .. }) => ToolResult::err(format!(
                 "{label} is a block, not something to hunt"
             )),
-            Err(e) => ToolResult::err(e),
+            Err(e) => no_target_err(e),
         }
     }
 }
@@ -1426,7 +1478,7 @@ impl Tool for Goto {
             Some(raw) => match resolve_hit_target(&self.0, raw, Some(1)) {
                 Ok(Target::Blocks { positions, .. }) => {
                     let Some(p) = positions.first().copied() else {
-                        return ToolResult::err(format!("nothing to walk to at {raw}"));
+                        return no_target_err(format!("nothing to walk to at {raw}"));
                     };
                     // Keep the object for the label/radius decision below.
                     referenced = self.0.shared.snapshot.lock().visible.object_by_ref(raw).cloned();
@@ -1456,11 +1508,11 @@ impl Tool for Goto {
                             })
                     };
                     let Some(at) = at else {
-                        return ToolResult::err(format!("lost sight of {display}"));
+                        return no_target_err(format!("lost sight of {display}"));
                     };
                     (at.x, at.y, at.z)
                 }
-                Err(e) => return ToolResult::err(e),
+                Err(e) => return no_target_err(e),
             },
             None => {
                 if !(input.get("x").is_some() && input.get("z").is_some()) {
@@ -1495,19 +1547,7 @@ impl Tool for Goto {
         // Same destination already walking/queued: re-issuing restarts the
         // pathfinder from scratch — the observed back-and-forth oscillation
         // that never arrives (live, 2026-07-22). Acknowledge and keep walking.
-        let already_going = {
-            let same = |p: &Vec3| p.distance_to(pos) <= 1.5;
-            let slot = self.0.shared.activity.lock();
-            let running = slot.as_ref().is_some_and(|run| {
-                run.from_queue.is_some()
-                    && matches!(&run.kind, Activity::Goto { pos: p, .. } if same(p))
-            });
-            running
-                || self.0.shared.body_queue.lock().iter().any(
-                    |b| matches!(&b.kind, Activity::Goto { pos: p, .. } if same(p)),
-                )
-        };
-        if already_going {
+        if walk_already_going(&self.0.shared, pos) {
             return ToolResult::ok(format!(
                 "already walking to ({}, {}, {}) — the walk is in progress; end your turn \
                  and you'll wake when it finishes",
@@ -1533,19 +1573,21 @@ impl Tool for Goto {
         } else {
             2.0
         };
-        self.0.enqueue_body(
-            Activity::Goto {
-                pos,
-                radius,
-                started_nav: false,
-                timeout_s,
-                allow_break,
-                saw_partial: false,
-                progress: None,
-            },
-            "goto",
-            label,
-        )
+        let act = Activity::Goto {
+            pos,
+            radius,
+            started_nav: false,
+            timeout_s,
+            allow_break,
+            saw_partial: false,
+            progress: None,
+        };
+        // The one movement policy (C10): a sidestep inside arm's reach settles
+        // within the turn; a real walk queues and wakes you on arrival.
+        match dispatch_for(dist, activity::REACH_DIST) {
+            Dispatch::Awaited => self.0.run_activity(act).await,
+            Dispatch::Queued => self.0.enqueue_body(act, "goto", label),
+        }
     }
 }
 
@@ -1556,34 +1598,55 @@ impl Tool for Follow {
     fn spec(&self) -> ToolSpec {
         spec(
             "follow",
-            "Walk to a player and stand near them (one-shot approach; call again to keep following).",
-            json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
+            "Walk to a player you can see and stand near them (one-shot approach; call again \
+             to keep following).",
+            json!({"type":"object","properties":{
+                "target":{"type":"string","description":"a player name you can see"}
+            },"required":["target"]}),
         )
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let name = input["name"].as_str().unwrap_or_default();
-        let target = {
+        // `follow` IS a walk to where the player stands, and it behaves like
+        // one (C10): the same `target` argument the rest of the surface takes,
+        // goto's distance-scaled timeout instead of a flat 30 s (a far player
+        // used to time the walk out by construction), goto's dedupe, and the
+        // same awaited/queued split.
+        let name = input["target"].as_str().unwrap_or_default().trim();
+        if name.is_empty() {
+            return no_target_err("no target given".into());
+        }
+        let (target, dist) = {
             let snap = self.0.shared.snapshot.lock();
-            snap.players.iter().find(|p| p.name == name).map(|p| p.pos)
+            let at = snap.players.iter().find(|p| p.name == name).map(|p| p.pos);
+            (at, at.and_then(|t| snap.pos.map(|me| me.distance_to(t))))
         };
         let Some(pos) = target else {
-            return ToolResult::err(format!("can't see any player named {name}"));
+            return no_target_err(format!("can't see any player named {name}"));
         };
-        let label = format!("walking to {name}");
-        self.0.enqueue_body(
-            Activity::Goto {
-                pos,
-                radius: 2.5,
-                started_nav: false,
-                timeout_s: 30,
-                allow_break: true,
-                saw_partial: false,
-                progress: None,
-            },
-            "follow",
-            label,
-        )
+        if dist.is_some_and(|d| d <= 2.5) {
+            return ToolResult::ok(format!("you're already next to {name}"));
+        }
+        if walk_already_going(&self.0.shared, pos) {
+            return ToolResult::ok(format!(
+                "already walking to {name} — the walk is in progress; end your turn and \
+                 you'll wake when it finishes"
+            ));
+        }
+        let timeout_s = goto_timeout_s(dist, self.0.shared.goto_cap_s());
+        let act = Activity::Goto {
+            pos,
+            radius: 2.5,
+            started_nav: false,
+            timeout_s,
+            allow_break: true,
+            saw_partial: false,
+            progress: None,
+        };
+        match dispatch_for(dist, activity::REACH_DIST) {
+            Dispatch::Awaited => self.0.run_activity(act).await,
+            Dispatch::Queued => self.0.enqueue_body(act, "follow", format!("walking to {name}")),
+        }
     }
 }
 
@@ -1819,12 +1882,14 @@ impl Tool for Hit {
              target=\"#3\" for a numbered object in your observation (best: it's the exact \
              thing you're looking at), target=\"underfoot\" with a count to dig straight down \
              through the column your `underfoot` line describes, target=\"12,68,-4\" for a \
-             remembered spot, or a name you can see like target=\"Zombie\". The body equips the \
-             best tool you are CARRYING (backpack included) before swinging and picks up what \
-             drops. One call is enough — it continues after your turn ends; wait for the result.",
+             remembered spot you can still see, or a name you can see like target=\"Zombie\". \
+             The body equips the best tool you are CARRYING (backpack included) before swinging \
+             and picks up what drops. On a mob or player it lands `count` swings (default 1) \
+             and only steps in from within ~6 m — farther is out_of_reach; chasing is hunt. \
+             One call is enough — it continues after your turn ends; wait for the result.",
             json!({"type":"object","properties":{
                 "target":{"type":"string","description":"\"#3\" | \"underfoot\" | \"x,y,z\" | a mob kind or player name you can see"},
-                "count":{"type":"integer","minimum":1,"maximum":16,"description":"how many blocks to break (or swings to land); default: the whole object, or 1"}
+                "count":{"type":"integer","minimum":1,"maximum":16,"description":"blocks to break, or swings to land on a mob/player; default: the whole object, or 1"}
             },"required":["target"]}),
         )
     }
@@ -1834,44 +1899,78 @@ impl Tool for Hit {
         let count = input["count"].as_i64().map(|n| n.clamp(1, 16) as usize);
         let target = match resolve_hit_target(&self.0, raw, count) {
             Ok(t) => t,
-            Err(e) => return ToolResult::err(e),
+            Err(e) => return no_target_err(e),
         };
         match target {
             Target::Blocks { positions, display, label } => {
                 if positions.is_empty() {
-                    return ToolResult::err(format!("nothing to break at {label}"));
+                    return no_target_err(format!("nothing to break at {label}"));
                 }
                 let wanted = positions.len();
                 let cap_ms = self.0.shared.goto_cap_s().saturating_mul(1000);
-                self.0.enqueue_body(
-                    Activity::Mine {
-                        kind_display: display,
-                        targets: positions,
-                        broke: vec![],
-                        wanted,
-                        mined: 0,
-                        tool: None,
-                        got_before: None,
-                        dig_base: None,
-                        // Straight to Reach: the targets came out of the same
-                        // visibility pass the model read, so re-planning them
-                        // would be re-deriving a fact already established.
-                        phase: MinePhase::Reach,
-                        started_nav: false,
-                        phase_start: Instant::now(),
-                        cap_ms,
-                    },
-                    "hit",
-                    format!("breaking {label}"),
-                )
+                // The farthest target decides the dispatch: a sweep whose every
+                // block is at arm's length (the single underfoot dig, the vein
+                // beside you) settles in-turn; one that has to walk queues.
+                let farthest = {
+                    let snap = self.0.shared.snapshot.lock();
+                    snap.pos.map(|p| {
+                        positions
+                            .iter()
+                            .map(|b| p.distance_to(b.center()))
+                            .fold(0.0f64, f64::max)
+                    })
+                };
+                let act = Activity::Mine {
+                    kind_display: display,
+                    targets: positions,
+                    broke: vec![],
+                    wanted,
+                    mined: 0,
+                    tool: None,
+                    got_before: None,
+                    dig_base: None,
+                    // Straight to Reach: the targets came out of the same
+                    // visibility pass the model read, so re-planning them
+                    // would be re-deriving a fact already established.
+                    phase: MinePhase::Reach,
+                    started_nav: false,
+                    phase_start: Instant::now(),
+                    cap_ms,
+                    // Bare coordinates are the one form that did NOT come
+                    // out of the visibility pass — they must pass the same
+                    // sight gate `use` runs (C9).
+                    require_los: matches!(target_syntax(raw), TargetSyntax::Coords(_)),
+                };
+                match dispatch_for(farthest, activity::REACH_DIST) {
+                    Dispatch::Awaited => self.0.run_activity(act).await,
+                    Dispatch::Queued => {
+                        self.0.enqueue_body(act, "hit", format!("breaking {label}"))
+                    }
+                }
             }
             Target::Entity { entity, display } => {
                 // A swing at something already in reach is a swing; chasing it
-                // across the map is `hunt`, a body macro. Keeping that boundary
-                // is what stops `hit` from quietly becoming a search.
-                let label = format!("hitting the {display}");
-                self.0.enqueue_body(
-                    Activity::HuntMob {
+                // across the map is `hunt`, a body macro. The boundary is real
+                // (D-hitent): beyond the short hit bound the call refuses, and
+                // within it the body lands exactly `count` swings.
+                let dist = {
+                    let snap = self.0.shared.snapshot.lock();
+                    activity::snap_entity_pos(&snap, entity).map(|(_, d)| d)
+                };
+                let Some(dist) = dist else {
+                    return no_target_err(format!("no {display} in sight"));
+                };
+                if dist > activity::HIT_ENTITY_BOUND {
+                    let (json, _) = activity::out_of_reach(dist, activity::ENTITY_REACH)
+                        .fact("target", display)
+                        .render();
+                    return ToolResult::err(json);
+                }
+                // In the bound = in reach for the entity family: the swings
+                // settle within the turn (C10) — a bounded hit is seconds, and
+                // its result is what the model plans the next move from.
+                self.0
+                    .run_activity(Activity::HuntMob {
                         target: entity,
                         kind_display: display,
                         last_seen: Instant::now(),
@@ -1881,10 +1980,9 @@ impl Tool for Hit {
                         last_pos: None,
                         inv_before: None,
                         kill_at: None,
-                    },
-                    "hit",
-                    label,
-                )
+                        max_swings: Some(count.unwrap_or(1) as u32),
+                    })
+                    .await
             }
         }
     }
@@ -2266,7 +2364,7 @@ impl Tool for Use {
                 Err(e) => {
                     let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
                         .intent(intent.as_str())
-                        .hint(e)
+                        .note(e)
                         .render();
                     return ToolResult::err(msg);
                 }
@@ -2333,15 +2431,25 @@ impl Use {
                         return ToolResult::err(msg);
                     }
                 }
-                self.0
-                    .run_activity(Activity::UseBlock {
-                        pos,
-                        display,
-                        phase: UsePhase::Reach,
-                        started_nav: false,
-                        phase_start: Instant::now(),
-                    })
-                    .await
+                let dist = {
+                    let snap = self.0.shared.snapshot.lock();
+                    snap.pos.map(|p| p.distance_to(pos.center()))
+                };
+                let label = format!("using the {display}");
+                let act = Activity::UseBlock {
+                    pos,
+                    display,
+                    phase: UsePhase::Reach,
+                    started_nav: false,
+                    phase_start: Instant::now(),
+                    state_before: None,
+                };
+                // Same movement policy as every other verb (C10): operate it
+                // now if it is at arm's length, queue the walk if not.
+                match dispatch_for(dist, activity::REACH_DIST) {
+                    Dispatch::Awaited => self.0.run_activity(act).await,
+                    Dispatch::Queued => self.0.enqueue_body(act, "use", label),
+                }
             }
             Target::Entity { display, .. } => {
                 // Mount / trade / talk to: the existing entity interaction,
@@ -2523,6 +2631,7 @@ impl Use {
                 phase: UseItemPhase::Plan,
                 phase_start: Instant::now(),
                 acted: false,
+                state_before: None,
             })
             .await;
         with_note(res, note)
@@ -2597,7 +2706,7 @@ impl Tool for Transfer {
                 }
                 Err(e) => {
                     let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
-                        .hint(e)
+                        .note(e)
                         .render();
                     return ToolResult::err(msg);
                 }
@@ -2621,19 +2730,29 @@ impl Tool for Transfer {
             Err(e) => return ToolResult::err(e),
         };
         let note = if notes.is_empty() { None } else { Some(notes.join(" ")) };
-        let res = self
-            .0
-            .run_activity(Activity::Chest {
-                pos,
-                put,
-                take,
-                phase: ChestPhase::Reach,
-                started_nav: false,
-                opened: false,
-                phase_start: Instant::now(),
-                inv_before: None,
-            })
-            .await;
+        let dist = {
+            let snap = self.0.shared.snapshot.lock();
+            snap.pos.map(|p| p.distance_to(pos.center()))
+        };
+        let act = Activity::Chest {
+            pos,
+            put,
+            take,
+            phase: ChestPhase::Reach,
+            started_nav: false,
+            opened: false,
+            phase_start: Instant::now(),
+            inv_before: None,
+        };
+        // Same movement policy as every other verb (C10).
+        let res = match dispatch_for(dist, activity::REACH_DIST) {
+            Dispatch::Awaited => self.0.run_activity(act).await,
+            Dispatch::Queued => self.0.enqueue_body(
+                act,
+                "transfer",
+                format!("moving stacks at ({},{},{})", pos.x, pos.y, pos.z),
+            ),
+        };
         with_note(res, note)
     }
 }
@@ -2709,6 +2828,7 @@ impl Tool for Drop {
                 display,
                 wanted,
                 dropped: 0,
+                count_before: None,
                 done_at: None,
             })
             .await;
@@ -3047,6 +3167,64 @@ mod tests {
         assert_eq!(resolve("Simon"), Ok((simon, "Simon".into())));
         // The miss is still the whole answer.
         assert_eq!(resolve("Creeper"), Err("no 'Creeper' in sight".into()));
+    }
+
+    /// C10: ONE movement policy across hit / use / transfer / goto / follow —
+    /// a target inside the family's reach envelope executes awaited (result
+    /// in-turn), beyond it the work queues; and `follow` dedupes through the
+    /// same helper `goto` uses, so a walk per destination exists at most once.
+    #[test]
+    fn movement_semantics_are_one_policy_across_the_surface() {
+        use super::{dispatch_for, walk_already_going, Dispatch};
+        use crate::activity::{ENTITY_REACH, HIT_ENTITY_BOUND, REACH_DIST};
+        use crate::types::{Activity, QueuedBody, Shared};
+
+        let rows: &[(&str, f64, f64, Dispatch)] = &[
+            ("hit: the underfoot dig", 1.5, REACH_DIST, Dispatch::Awaited),
+            ("hit: a tree across the clearing", 12.0, REACH_DIST, Dispatch::Queued),
+            ("use focus: the table beside you", 3.0, REACH_DIST, Dispatch::Awaited),
+            ("use focus: a door down the hall", 9.0, REACH_DIST, Dispatch::Queued),
+            ("transfer: the chest in front", 2.0, REACH_DIST, Dispatch::Awaited),
+            ("transfer: the chest at home", 20.0, REACH_DIST, Dispatch::Queued),
+            ("goto: a sidestep", 3.0, REACH_DIST, Dispatch::Awaited),
+            ("goto: a trek", 40.0, REACH_DIST, Dispatch::Queued),
+            ("follow: the player beside you", 4.0, REACH_DIST, Dispatch::Awaited),
+            ("follow: a player far off", 30.0, REACH_DIST, Dispatch::Queued),
+            ("hit: a mob inside the bound", 5.5, HIT_ENTITY_BOUND, Dispatch::Awaited),
+        ];
+        for (what, d, reach, want) in rows {
+            assert_eq!(dispatch_for(Some(*d), *reach), *want, "{what}");
+        }
+        // Unknown distance never blocks the turn on a blind walk.
+        assert_eq!(dispatch_for(None, REACH_DIST), Dispatch::Queued);
+        // The entity family's third row — beyond the bound is REFUSED, not
+        // queued — is pinned in activity's bound test; here only the envelope.
+        assert!(ENTITY_REACH < HIT_ENTITY_BOUND);
+
+        // follow dedupes exactly like goto: same helper, same 1.5 m identity.
+        let shared = Shared::default();
+        let dest = azalea::Vec3::new(10.5, 64.0, -3.5);
+        assert!(!walk_already_going(&shared, dest));
+        shared.body_queue.lock().push_back(QueuedBody {
+            kind: Activity::Goto {
+                pos: dest,
+                radius: 2.5,
+                started_nav: false,
+                timeout_s: 30,
+                allow_break: true,
+                saw_partial: false,
+                progress: None,
+            },
+            tool: "follow",
+            label: "walking to Simon".into(),
+            turn_seq: 1,
+        });
+        assert!(walk_already_going(&shared, dest));
+        assert!(
+            walk_already_going(&shared, azalea::Vec3::new(11.0, 64.0, -3.5)),
+            "within 1.5 m is the same walk"
+        );
+        assert!(!walk_already_going(&shared, azalea::Vec3::new(20.5, 64.0, -3.5)));
     }
 
     #[test]

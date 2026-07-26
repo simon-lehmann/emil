@@ -382,9 +382,32 @@ pub enum Cause {
     Timeout,
     /// The call itself is malformed — unknown intent, missing argument.
     BadCall,
+    /// This exact call (or this tool on this subject) has already failed with
+    /// the bot's premises unchanged — the circuit breaker refused to run it
+    /// again. Distinct from `BadCall`: the call is well-formed, it has just
+    /// been proven not to work from this exact state.
+    RepeatedCall,
 }
 
 impl Cause {
+    /// Every variant, for the table tests that pin the taxonomy — a variant
+    /// added without a row here fails `one_phrasing_per_cause_is_pinned`.
+    pub const ALL: [Cause; 13] = [
+        Cause::WrongToolTier,
+        Cause::Unreachable,
+        Cause::OutOfReach,
+        Cause::MissingItem,
+        Cause::MissingStation,
+        Cause::FocusMismatch,
+        Cause::ScreenClosed,
+        Cause::NoTarget,
+        Cause::NoEffect,
+        Cause::Interrupted,
+        Cause::Timeout,
+        Cause::BadCall,
+        Cause::RepeatedCall,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Cause::WrongToolTier => "wrong_tool_tier",
@@ -399,6 +422,31 @@ impl Cause {
             Cause::Interrupted => "interrupted",
             Cause::Timeout => "timeout",
             Cause::BadCall => "bad_call",
+            Cause::RepeatedCall => "repeated_call",
+        }
+    }
+
+    /// The ONE sentence a classified failure may carry as its `note` — per
+    /// cause, across every tool (HARNESS_FIXPLAN.md C6). Facts (positions,
+    /// counts, names) travel as fields, never interpolated into the sentence,
+    /// so the same failure reads the same however it was reached. Each phrase
+    /// states what is true and stops: no imperative, no named tool, no next
+    /// step (harness-not-oracle) — the table test scans for exactly that.
+    pub fn phrase(self) -> &'static str {
+        match self {
+            Cause::WrongToolTier => "nothing you carry unlocks this block's drop",
+            Cause::Unreachable => "no route reached it",
+            Cause::OutOfReach => "beyond arm's reach",
+            Cause::MissingItem => "not in your inventory",
+            Cause::MissingStation => "the station is not in reach",
+            Cause::FocusMismatch => "the intent does not apply to that target",
+            Cause::ScreenClosed => "no container screen opened",
+            Cause::NoTarget => "not in sight",
+            Cause::NoEffect => "nothing changed",
+            Cause::Interrupted => "something else took over",
+            Cause::Timeout => "ran out of time",
+            Cause::BadCall => "the call is malformed",
+            Cause::RepeatedCall => "this exact call already failed from this same state",
         }
     }
 }
@@ -447,6 +495,13 @@ impl Outcome {
 
     pub fn fail(cause: Cause) -> Self {
         Self { cause: Some(cause), ok: false, ..Self::ok() }
+    }
+
+    /// A classified failure carrying its cause's one sentence as `note`. The
+    /// sites that used to phrase each failure themselves go through this, so a
+    /// cause reads the same from every tool; pure-fact sites keep bare `fail`.
+    pub fn fail_phrased(cause: Cause) -> Self {
+        Self::fail(cause).note(cause.phrase())
     }
 
     /// A failure that has NOT classified itself. Used only where the outcome
@@ -522,6 +577,14 @@ impl Outcome {
 /// A `[x,y,z]` JSON position — the one shape coordinates take in a result.
 pub fn pos_json(p: azalea::BlockPos) -> serde_json::Value {
     serde_json::json!([p.x, p.y, p.z])
+}
+
+/// THE refusal for a block target the eye cannot see from here — one
+/// constructor, so `hit` on remembered coordinates and `use` on the same
+/// coordinates fail with byte-identical vocabulary (HARNESS_FIXPLAN.md C9:
+/// the LOS asymmetry was `hit` x-ray-mining what `use` refused).
+pub fn los_refusal(at: azalea::BlockPos) -> Outcome {
+    Outcome::fail_phrased(Cause::NoTarget).fact("at", pos_json(at))
 }
 
 /// Merge one more factual sentence into an already-rendered result, keeping it
@@ -739,6 +802,96 @@ mod tests {
         assert_eq!(f.object, None);
         // …and stone affords nothing, so the line carries no verb to obey.
         assert!(!f.render().contains("right-click"));
+    }
+
+    /// C6's phrasing table: one machine string and ONE sentence per cause,
+    /// fixed here so a new failure site cannot invent a sixth phrasing — it
+    /// either reuses the cause's row or it adds a variant and a row. The
+    /// phrases are facts: the scan below rejects imperative verbs and tool
+    /// names, the tells of the harness teaching (harness-not-oracle).
+    #[test]
+    fn one_phrasing_per_cause_is_pinned() {
+        let table: Vec<(&str, &str)> = Cause::ALL
+            .iter()
+            .map(|c| (c.as_str(), c.phrase()))
+            .collect();
+        assert_eq!(
+            table,
+            vec![
+                ("wrong_tool_tier", "nothing you carry unlocks this block's drop"),
+                ("unreachable", "no route reached it"),
+                ("out_of_reach", "beyond arm's reach"),
+                ("missing_item", "not in your inventory"),
+                ("missing_station", "the station is not in reach"),
+                ("focus_mismatch", "the intent does not apply to that target"),
+                ("screen_closed", "no container screen opened"),
+                ("no_target", "not in sight"),
+                ("no_effect", "nothing changed"),
+                ("interrupted", "something else took over"),
+                ("timeout", "ran out of time"),
+                ("bad_call", "the call is malformed"),
+                ("repeated_call", "this exact call already failed from this same state"),
+            ],
+        );
+        // One string per cause in both columns.
+        for col in [0usize, 1] {
+            let mut seen: Vec<&str> = table.iter().map(|r| if col == 0 { r.0 } else { r.1 }).collect();
+            seen.sort();
+            let n = seen.len();
+            seen.dedup();
+            assert_eq!(seen.len(), n, "two causes share a string in column {col}");
+        }
+        // No imperatives, no tool names: a phrase states what is true and
+        // stops. Word-level so "because" doesn't trip on "use".
+        const FORBIDDEN: [&str; 12] = [
+            "try", "use", "goto", "craft", "equip", "check", "first", "then",
+            "instead", "should", "hit", "mine",
+        ];
+        for (cause, phrase) in &table {
+            for word in phrase.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                assert!(
+                    !FORBIDDEN.contains(&word.to_ascii_lowercase().as_str()),
+                    "{cause}'s phrase carries an imperative/tool word {word:?}: {phrase:?}"
+                );
+            }
+        }
+        // The phrased constructor and the shared LOS refusal render the table
+        // rows, not fresh prose.
+        let (json, err) = Outcome::fail_phrased(Cause::Unreachable).render();
+        assert!(err);
+        assert_eq!(json, r#"{"ok":false,"cause":"unreachable","note":"no route reached it"}"#);
+        let (json, _) = los_refusal(azalea::BlockPos::new(10, 60, 10)).render();
+        assert_eq!(json, r#"{"ok":false,"at":[10,60,10],"cause":"no_target","note":"not in sight"}"#);
+    }
+
+    /// C6's wiring gate: every `Cause` variant is constructed somewhere in the
+    /// bot OUTSIDE this module and outside test code. A variant only ever named
+    /// in `as_str`/tests is an unwired taxonomy row — exactly what the review
+    /// found for wrong_tool_tier/out_of_reach/screen_closed/interrupted.
+    #[test]
+    fn every_cause_is_constructed_outside_this_module_and_tests() {
+        let src_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let mut non_test_src = String::new();
+        for entry in std::fs::read_dir(src_dir).expect("bot/src readable") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().is_none_or(|e| e != "rs")
+                || path.file_name().is_some_and(|n| n == "controls.rs")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("source readable");
+            // Everything before the test module is non-test code; the repo
+            // convention keeps `#[cfg(test)] mod tests` last in the file.
+            let cut = text.find("#[cfg(test)]").unwrap_or(text.len());
+            non_test_src.push_str(&text[..cut]);
+        }
+        for cause in Cause::ALL {
+            let needle = format!("Cause::{cause:?}");
+            assert!(
+                non_test_src.contains(&needle),
+                "{needle} is never constructed outside controls.rs/tests — unwired taxonomy row"
+            );
+        }
     }
 
     #[test]
