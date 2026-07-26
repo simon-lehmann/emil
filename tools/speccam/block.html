@@ -1,0 +1,139 @@
+<figure class="bench-player">
+  <div class="bp-grid">
+    <video id="bp-video" controls muted playsinline preload="none"
+      poster="/videos/emil-bench-poster.jpg" src="/videos/emil-bench-s1.webm"></video>
+    <div class="bp-log" id="bp-log" aria-label="Agent transcript, synced to the video">
+      <div class="bp-row bp-obs" data-t="0.0"><span class="bp-tag">OBS</span><span class="bp-time">0:00</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-reasoning" data-t="29.9"><span class="bp-tag">MODEL</span><span class="bp-time">0:29</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-action" data-t="31.0"><span class="bp-tag">CALL</span><span class="bp-time">0:31</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-error" data-t="31.0"><span class="bp-tag">HARNESS</span><span class="bp-time">0:31</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-action" data-t="32.4"><span class="bp-tag">CALL</span><span class="bp-time">0:32</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-result" data-t="32.4"><span class="bp-tag">HARNESS</span><span class="bp-time">0:32</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-action" data-t="34.5"><span class="bp-tag">CALL</span><span class="bp-time">0:34</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-result" data-t="34.5"><span class="bp-tag">HARNESS</span><span class="bp-time">0:34</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-action" data-t="35.9"><span class="bp-tag">CALL</span><span class="bp-time">0:35</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-error" data-t="35.9"><span class="bp-tag">HARNESS</span><span class="bp-time">0:35</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-action" data-t="36.4"><span class="bp-tag">CALL</span><span class="bp-time">0:36</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-error" data-t="36.5"><span class="bp-tag">HARNESS</span><span class="bp-time">0:36</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-action" data-t="38.7"><span class="bp-tag">CALL</span><span class="bp-time">0:38</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-result" data-t="38.7"><span class="bp-tag">HARNESS</span><span class="bp-time">0:38</span><span class="bp-text"></span></div>
+      <div class="bp-row bp-obs" data-t="47.6"><span class="bp-tag">OBS</span><span class="bp-time">0:47</span><span class="bp-text"></span></div>
+    </div>
+  </div>
+  <figcaption>
+    One unedited bench run, start to PASS: scenario s1 — spawn in a fresh
+    world, find a tree, collect three logs. Left: the spectator cam. Right:
+    the actual traffic between harness and model at that moment — the
+    observation the harness sends (OBS), the model's reasoning and tool calls
+    (MODEL, CALL), and what the harness answers (HARNESS). Click a line to
+    jump the video there.
+  </figcaption>
+</figure>
+
+<style>
+  .bench-player .bp-grid { display: grid; gap: 0.75rem; grid-template-columns: 1fr; }
+  @media (min-width: 768px) { .bench-player .bp-grid { grid-template-columns: 3fr 2fr; align-items: stretch; } }
+  .bench-player video { width: 100%; border-radius: 0.5rem; margin: 0; }
+  .bp-log { position: relative; overflow-y: auto; max-height: 420px; border: 1px solid rgb(51 65 85);
+    border-radius: 0.5rem; padding: 0.5rem; font-family: ui-monospace, monospace; font-size: 0.72rem;
+    line-height: 1.35; background: rgb(2 6 23 / 0.6); }
+  @media (min-width: 768px) { .bp-log { max-height: none; height: 0; min-height: 100%; } }
+  .bp-row { display: block; padding: 0.3rem 0.4rem; border-radius: 0.3rem; margin: 0.15rem 0;
+    opacity: 0.28; transition: opacity 0.3s; cursor: pointer; }
+  .bp-row.bp-past { opacity: 0.75; }
+  .bp-row.bp-now { opacity: 1; background: rgb(30 41 59); }
+  .bp-tag { display: inline-block; min-width: 4.2em; font-weight: 700; letter-spacing: 0.03em; }
+  .bp-obs .bp-tag { color: rgb(148 163 184); }
+  .bp-reasoning .bp-tag { color: rgb(196 181 253); }
+  .bp-action .bp-tag { color: rgb(103 232 249); }
+  .bp-result .bp-tag { color: rgb(134 239 172); }
+  .bp-error .bp-tag { color: rgb(252 165 165); }
+  .bp-time { color: rgb(100 116 139); margin-right: 0.5em; }
+  .bp-text { color: rgb(203 213 225); white-space: pre-wrap; word-break: break-word; }
+  .bp-reasoning .bp-text { font-style: italic; }
+</style>
+
+<script type="module">
+  const texts = ["you spawned into the world; safe moment — think ahead: review the plan against your progression, update it with set_plan, then keep acting on it · nearby: SpruceLog SE4, SpruceLog SE5, SpruceLog SE6 · progression: next: punch trees, craft planks + a crafting table — a SpruceLog is 4m away, mineable RIGHT NOW by hand: mine_block{\"kind\":\"SpruceLog\",\"count\":3}. Do this before any crafting — every recipe starts from logs you don't hav", "We have a user request: they gave a JSON observation with various fields, and they also included some memory recall references to documents about progression checklists. They recall a memory surfaced just now (not part of conversation) that we should silently use to inform what we do next, and never thank, acknowledge, or reply to it.\n\nWe must act as Emil, a player in Minecraft survival world. We need to parse the observation JSON, understand our current state, inventory, health, hunger, location, biome, dimension, etc. Then decide what to do next, using the tools appropriately.\n\nWe have to follow the instructions: we can only either send a message (chat) or make a tool call per turn, not both. We can chain multiple tool calls across turns, but each turn we can do only one action: either a tool call or a chat (or end turn). Actually the instructions say: \"Each turn you receive an observation (JSON)... You can call tools to do things. Chaining several tool calls in one turn is normal and encouraged (e.g. answer a player, then walk over to them) — you are never limited to one action per turn.\" Wait that seems contradictory: \"You can call tools to do things. Chaining several tool calls in one turn is normal and encouraged... You are never limited to one action per turn.\" But then later: \"End the turn when there is nothing left to do right now: queue your work, say any final word with chat, then call end_turn (or wait) ...\" So effectively we can make multiple tool calls in a single turn? The instructions say \"Chaining several tool calls in one turn is normal and encouraged\". It seems we can issue multiple tool calls sequentially in one turn before ending the turn. But the system output we produce can only be either a tool call (function call) or a final response? The \"analysis\" channel is used for internal reasoning, \"commentary\" for output? Actually the user is providing JSON observation and expecting a response in the same structured manner? In previous examples of this task, the assistant must output either a tool call in the special call format or a final answer. Given the environment, we need to output a function call (in the \"commentary\" channel) to perform an action. The guidelines: \"Each turn you can either: - Send a message to the user. - Use a tool (e.g. move, craft, etc.)\". But also \"Chaining several tool calls in one turn is normal and encouraged\". So we could possibly output multiple tool calls? Usually the format is that we can only output one function call per turn; but the instruction says \"Chaining several tool calls in one turn is normal and encouraged\". How is that implemented? Possibly we can output a series of calls separated by newlines? Or we can embed multiple calls? In typical usage of the \"functions\" tool, we can only call one function at a time. However, the description says \"You can call tools to do things. Chaining several tool calls in one turn is normal and encouraged (e.g. answer a player, then walk over to them) — you are never limited to one action per turn.\" That suggests that we can perform multiple actions within a turn, perhaps by calling several functions sequentially. But the interface only allows one function call per message. However perhaps we can embed multiple calls in separate messages? Actually typical format: we produce a single tool call JSON, then the system will respond with the result, then we can do another turn. So perhaps \"chaining several tool calls in one turn\" means that we can produce multiple calls in separate turns but they are part of the same overall turn? Hmm.\n\nGiven the guidelines: \"End the turn when there is nothing left to do right now: queue your work, say any final word with `chat`, then call `end_turn` (or `wait` to deliberately sit for a few seconds). You wake when your body finishes, on the next event, and on your own every ~45 seconds.\" So we need to end the turn after we have queued any work. So we likely need to issue a tool call (or several) to start actions, then call end_turn. But we can only output one tool call per turn? Actually we can queue actions by calling functions that are \"queued\" and will execute after our turn ends. For example, \"goto\" will queue a plan and return \"queued: ...\". That is considered an acknowledgment, not the outcome. Then we can \"end_turn\" and later we will get a result. So we can queue multiple actions by calling multiple functions? Possibly we can queue multiple actions by calling multiple functions in separate turns? Actually the \"goto\" tool \"queues a plan and returns 'queued: ...' immediately — that is an acknowledgment, not the outcome. The body executes the plan step by step after your turn ends, and you wake with the result\". So to queue a movement, we call \"goto\". Then we end the turn. The body will start moving, and after some time we will get a result (maybe \"goto done: arrived ...\").\n\nThus, in a single turn we can issue exactly one tool call? Actually we could issue multiple calls but they'd be queued? The description says \"Chaining several tool calls in one turn is normal and encouraged (e.g. answer a player, then walk over to them)\". That suggests we could answer a player (chat) and then issue a movement call all in the same turn? Possibly the system can accept multiple calls in the same response? But typical usage is one call per response. However the prompt says \"You can call tools to do things. Chaining several tool calls in one turn is normal and encouraged\". This suggests that we can include multiple calls in our output, perhaps as separate calls sequentially. But the format of the response expects a single JSON with \"name\" and \"arguments\". Possibly we can output an array? But the defined tool calls are functions; the system may accept a single function call per turn. The instruction \"You cannot do both at the same time\" is not explicitly stated but implied: \"In each turn you can either: - Send a message - Use a tool\". Actually the initial bullet list says \"Each turn you can either: - Send a message to the user. - Use a tool (e.g. move, craft, ...) to change the world or your state.\" So it's either send a message or use a tool, not both. But then later \"Chaining several tool calls in one turn is normal and encouraged — you are never limited to one action per turn.\" This seems contradictory. Possibly they meant that you can chain tool calls across turns but you can do multiple actions within a turn by queuing them (like \"goto\" plus \"mine_block\")? Or they might have intended that you can call multiple tools sequentially before ending the turn, but the environment only registers the last call? Hmm.\n\nGiven typical usage of the \"function call\" approach, we can only make one function call per turn. However, the description says we can chain multiple calls. Possibly they mean that we can call a tool that will itself chain internally (like \"mine_block\" with count > 1). Or that we can make multiple calls across multiple turns but treat them as part of the same high-level turn until we decide to end_turn. In practice, we likely need to make a single function call now, then end the turn. Or we could also chat and then call a function? The instructions: \"End the turn when there is nothing left to do right now: queue your work, say any final word with `chat`, then call `end_turn` (or `wait` to deliberately sit for a few seconds).\" So we can queue work by calling tools; then we can optionally chat as final word; then we must call end_turn to signal the end. So we need to produce a function call? Or we can produce chat and then end_turn? But \"you can either: send a message to the user; use a tool\". So maybe we cannot both chat and call a tool in the same turn. But they also say \"say any final word with `chat`, then call `end_turn`\". That suggests we can do both: first send a chat message, then call end_turn. But the earlier rule says we can only either send a message or use a tool. Possibly the rule is that we can either send a message or use a tool, but we can also end turn after sending a message? Or perhaps you can only either send a message or use a tool, but you can end turn without doing anything else. Actually \"End the turn when there is nothing left to do right now: queue your work, say any final word with `chat`, then call `end_turn` (or `wait`)\". So the process: you have queued some work (perhaps by calling a movement tool earlier). Then you can say final word via chat, then call end_turn. So you can do a chat after queuing work. So you can both use a tool (to queue work) and chat in the same turn? The phrasing \"say any final word with `chat`, then call `end_turn`\" suggests that after you have queued your work, you can talk, then end turn. But earlier they said you cannot do both at the same time. Actually the earlier \"How to act\" bullet says \"Call tools to do things. Chaining several tool calls in one turn is normal and encouraged (e.g. answer a player, then walk over to them) — you are never limited to one action per turn.\" So you can answer a player (i.e., send a message) then walk over (i.e., use a tool). So indeed you can both send a message and", "craft {\"count\": 3, \"item\": \"Stick\"}", "not enough planks — have 0, need 2 — no wood at all: mine a tree for logs, then craft planks", "mine_block {\"count\": 3, \"kind\": \"SpruceLog\", \"radius\": 16}", "queued: mining 3 SpruceLog — starting now; you'll wake when the plan finishes or something happens. Queue it ONCE: re-issuing it next turn restarts it from scratch. You can keep talking or end the turn.", "remember {\"body\": \"Punched spruce logs to get first wood. Now have 3 logs in inventory. Next steps: craft planks → crafting table → sticks → wooden pickaxe → mine cobblestone → furnace → charcoal → torches.\", \"name\": \"wood_progression_stage_1\"}", "remembered \"wood_progression_stage_1\"", "craft {\"count\": 64, \"item\": \"Planks\"}", "unknown item 'Planks' — check spelling/case (e.g. OakPlanks)", "craft {\"count\": 1, \"item\": \"CraftingTable\"}", "not enough planks — have 0, need 4 — no wood at all: mine a tree for logs, then craft planks", "remember {\"body\": \"Punched spruce logs to get first wood. Now have 3 logs in inventory. Next steps: craft planks → crafting table → sticks → wooden pickaxe → mine cobblestone → furnace → charcoal → torches.\", \"name\": \"wood_progression_stage_1\"}", "remembered \"wood_progression_stage_1\"", "mine_block done: mined 3 SpruceLog (got 2); safe moment — think ahead: review the plan against your progression, update it with set_plan, then keep acting on it · inventory: SpruceLog x2 · nearby: SpruceLog NE6, SpruceLog NE7, SpruceLog SW8, SpruceLog E1, SpruceLog E3, SpruceLog SW5 · progression: next: punch trees, craft planks + a crafting table — a SpruceLog is 1m away, mineable RIGHT NOW by hand: mine_block{\"kind\":\"SpruceLog\",\"count\":3}. Do this before any crafting — every recipe starts from logs you don't hav"];
+  // Fill row texts now and after every view-transition swap.
+  const fill = () => document.querySelectorAll('#bp-log .bp-text').forEach((el, i) => {
+    if (!el.textContent) el.textContent = texts[i];
+  });
+  fill();
+  document.addEventListener('astro:page-load', fill);
+  // Everything else is delegated at the document level and bound exactly
+  // once per document, so it survives Astro view-transition DOM swaps and
+  // works no matter when the player enters the page.
+  // Hosts without HTTP range support (Cloudflare Pages) leave the video
+  // unseekable until the whole file is downloaded. Fetch it once in the
+  // background and swap in a blob: URL — blobs are fully seekable instantly.
+  const upgrade = async () => {
+    const video = document.getElementById('bp-video');
+    if (!video || video.dataset.bpBlob) return;
+    video.dataset.bpBlob = '1';
+    try {
+      const res = await fetch(video.getAttribute('src'));
+      const url = URL.createObjectURL(await res.blob());
+      const t = video.currentTime, playing = !video.paused;
+      video.src = url;
+      video.addEventListener('loadedmetadata', () => {
+        if (window.__bpPending !== null && window.__bpPending !== undefined) {
+          video.currentTime = window.__bpPending; window.__bpPending = null; video.play();
+        } else { video.currentTime = t; if (playing) video.play(); }
+      }, { once: true });
+      video.load();
+    } catch { delete video.dataset.bpBlob; }
+  };
+  upgrade();
+  document.addEventListener('astro:page-load', upgrade);
+  if (!window.__bpInit) {
+    window.__bpInit = true;
+    window.__bpPending = null;
+    // Seeking is only possible inside video.seekable. On hosts without
+    // HTTP range support (Cloudflare Pages) that range only grows as the
+    // download progresses — so an early click parks a pending seek that is
+    // retried on every progress/canplay event until the buffer reaches it.
+    const coverage = (video, t) => {
+      for (let i = 0; i < video.seekable.length; i++)
+        if (video.seekable.start(i) <= t && t <= video.seekable.end(i)) return true;
+      return false;
+    };
+    const applySeek = () => {
+      const video = document.getElementById('bp-video');
+      if (!video || window.__bpPending === null) return;
+      if (coverage(video, window.__bpPending)) { video.currentTime = window.__bpPending; window.__bpPending = null; video.play(); }
+    };
+    ['progress', 'canplay', 'canplaythrough', 'loadedmetadata'].forEach(evName =>
+      document.addEventListener(evName, (ev) => { if (ev.target && ev.target.id === 'bp-video') applySeek(); }, true));
+    document.addEventListener('click', (ev) => {
+      const row = ev.target.closest && ev.target.closest('.bp-row');
+      if (!row) return;
+      const video = document.getElementById('bp-video');
+      if (!video) return;
+      window.__bpPending = Number(row.dataset.t);
+      if (video.readyState === 0) video.load(); // preload=none: first gesture starts the load
+      applySeek();
+      if (window.__bpPending !== null) video.play(); // buffering toward it; play meanwhile
+    });
+    document.addEventListener('timeupdate', (ev) => {
+      const video = ev.target;
+      if (!video || video.id !== 'bp-video') return;
+      const rows = [...document.querySelectorAll('#bp-log .bp-row')];
+      const t = video.currentTime;
+      let current = null;
+      rows.forEach(r => {
+        const past = Number(r.dataset.t) <= t;
+        r.classList.toggle('bp-past', past);
+        if (past) current = r;
+      });
+      rows.forEach(r => r.classList.toggle('bp-now', r === current));
+      // Scroll ONLY the log panel — scrollIntoView also scrolls the page,
+      // which hijacks the reader's scroll position while the video plays.
+      const log = document.getElementById('bp-log');
+      if (current && log && !video.paused) {
+        const top = current.offsetTop - log.clientHeight / 2 + current.clientHeight / 2;
+        log.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+      }
+    }, true);
+  }
+</script>

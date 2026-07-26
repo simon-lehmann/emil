@@ -1,0 +1,26 @@
+# cloudflared ingress for the Spark. Copy to ~/.cloudflared/config.yml and fill
+# in <TUNNEL_UUID> and <HOSTNAME>; setup-tunnel.sh does that for you.
+#
+# THE INGRESS LIST IS THE ALLOWLIST. cloudflared will only ever proxy to a
+# service named here — everything else on this box (vLLM :8000, Minecraft
+# :25565, ssh :22, the Docker socket) is unreachable through the tunnel no
+# matter what the edge sends. Adding a rule is the ONLY way to widen that, so
+# think of every line you add as opening a door.
+
+tunnel: <TUNNEL_UUID>
+credentials-file: /home/simon/.cloudflared/<TUNNEL_UUID>.json
+
+# Don't let a slow probe hang a request forever, and keep the connection pool
+# small — this is a single-user dashboard, not a service.
+originRequest:
+  connectTimeout: 10s
+  noTLSVerify: false
+  httpHostHeader: localhost
+
+ingress:
+  - hostname: <HOSTNAME>
+    service: http://127.0.0.1:8787
+
+  # Catch-all: REQUIRED as the last rule. Anything not matched above is
+  # refused at the connector, before it touches the box.
+  - service: http_status:404

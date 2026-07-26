@@ -56,7 +56,32 @@ docker build -t emil-train -f train/Dockerfile train/
 documented in the Dockerfile: causal-conv1d needs its hardcoded Jetson arch list
 patched to sm_120, and mamba-ssm must be ≥2.3.2 (2.2.5 cannot compile on CUDA 13).
 
-### 1. Build the dataset
+### 1. Prepare the dataset (distill thinks → curation review → build)
+
+```bash
+./train/prepare_data.sh                   # the whole step-1 pipeline in one command
+```
+
+Runs `distill_thinks.py` against the **current** episode pool (needs a model on
+:8000 — the era-mismatch that silently trained npc-v8 on empty-think targets is
+a hard abort now), reviews never-seen example ids with a haiku pass
+(`train/review_dataset.py` via `claude -p`, appending to the cumulative
+`data/review/curation.jsonl` store seeded from the manual v8 review), rebuilds
+with the fresh verdicts, and hard-fails if episodes are in the mix with
+`short_thinks_attached=0`. Knobs: `SKIP_THINKS=1`, `SKIP_REVIEW=1`,
+`ALLOW_UNREVIEWED=1`; extra args pass through to `build_dataset.py`.
+
+**Think-coverage gate (v9+, non-negotiable):** the chat template renders any
+assistant message without `reasoning_content` as a literal empty
+`<think></think>` — training on that lobotomized v6/v7/v8 (broken think-closing
++ prior-locked no-think behavior). The builder now attaches a think to EVERY
+assistant message (distilled sidecar first, grounded one-line fallback
+otherwise) and refuses to emit gaps; `sft_lora.py` additionally raises on any
+`<think></think>` in rendered training text. Datasets are thinking-native;
+serve-time speed comes from the bot's two-speed profile (plan turns think
+explicitly, act turns don't), never from `NO_THINK`.
+
+The underlying builder is still callable directly:
 
 ```bash
 python3 train/build_dataset.py            # defaults read data/, write train/data/
@@ -80,6 +105,22 @@ Sanitization gates (all counted in the build's `dropped (...)` line — verify i
 - Era cutoff, tool-diversity, meta-chat, score filters (see script docstrings).
 - Suspect episodes: quarantine to `data/episodes/quarantine/` (+ MANIFEST.md entry);
   `eval/audit_episodes.py` flags stated-but-never-observed facts.
+
+**Dataset lineage (2026-07-23, the "which data actually helps" chain).** Every build
+writes `train/data/MANIFEST.json`: a content-derived `dataset_id`, per-source mix,
+builder args/rev, and drop counters. The id then travels the whole flywheel —
+`sft_lora.sh` stamps it into the run dir as `dataset_manifest.json` (and REFUSES on a
+manifest that doesn't match `train.jsonl`), `merge_lora.py` and `quantize_nvfp4.py`
+carry it forward as `lineage.json` in the model dirs, and `eval/bench.sh` records
+`dataset_id` + `train_run` in each bench run's `meta.json` (auto-read from the serving
+container's model dir; `MODEL_PATH=` overrides). `python3 eval/attribution.py` joins
+it all: dataset roster (id → mix → which runs trained on it) + bench ledger (run →
+stages passed → dataset behind the weights).
+
+**Ablation builds**: `--sources episodes,scenarios` (tokens: the five buckets or a
+converted corpus's own name, e.g. `andy4`) restricts the mix; the id-keyed split is
+untouched, so per-source checkpoints bench against each other on identical val
+membership. Each ablation gets its own `dataset_id` for the scoreboard.
 
 **Era cutoff**: `DEFAULT_EPISODE_MIN_EPOCH = 1784722062` — the first
 honest-harness episode (TOOLS.md amendment 2026-07-22: live clock, result

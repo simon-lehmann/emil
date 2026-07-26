@@ -1,20 +1,141 @@
 {
-  "comment": "Staged early-game capability ladder. Each stage GIVES the outputs of the previous stages as a kit, so one broken capability can't cascade into every later score. Objectives are world-truth: crafted-stat scoreboard criteria or live inventory counts — never episode self-reports. Edit timeouts/kits freely, but bump `suite_version` when you do: scores are only comparable within one suite_version.",
-  "suite_version": 1,
+  "comment": "Staged early-game capability ladder. Each stage GIVES the outputs of the previous stages as a kit, so one broken capability can't cascade into every later score. Objectives are world-truth: crafted-stat scoreboard criteria or live inventory counts \u2014 never episode self-reports. Each stage is scored by an ORDERED list of milestones instead of a single pass/fail, because a binary score can't tell 'did nothing' apart from 'did four of five steps' \u2014 and for most of this suite's history the model has been failing somewhere in the middle. The last milestone is the completion objective. Every milestone must lie on the CRITICAL PATH \u2014 something a successful run cannot avoid doing. A liveness check like 'walked 5+ blocks' fails this test: calibration on seed emil-bench-1 spawns the bot 2m from a spruce tree, so a perfect s1 run barely moves, and scoring it as a missed milestone would penalise the fastest possible success. Liveness belongs in telemetry, not in the rubric. Edit timeouts/kits/milestones freely, but bump `suite_version` when you do: scores are only comparable within one suite_version.",
+  "suite_version": 2,
+  "start_pos_comment": "Every stage teleports the bot here before its kit is handed over. A fixed seed is NOT enough to fix the initial condition: Minecraft picks a random point inside the spawn radius on each join, and across ten runs of seed emil-bench-1 the bot spawned anywhere in a ~20-block horizontal box spanning y=71..83 \u2014 different terrain, different trees in range, sometimes no trees in sight at all. That variance was landing directly in the score and is the most likely source of the 0/5 <-> 1/5 flapping in suite v1. Teleporting makes 'same seed' actually mean 'same starting world'. This spot was observed to have ten spruce logs within 9 blocks. Changing it changes every stage's difficulty, so bump suite_version if you do.",
+  "start_pos": {
+    "x": -51,
+    "y": 83,
+    "z": -24
+  },
+  "criteria_sets": {
+    "_comment": "Named sets of scoreboard criteria, summed when polled. Species-varying goals (any log, any plank) live here so a stage doesn't silently score 0 because the bot found spruce where the criterion said oak. Prefer these monotonic `crafted`/`mined`/`picked_up` counters over inventory probes: an inventory count falls again when the item is consumed, so a 5s poll can miss it entirely, while a stat counter only ever goes up.",
+    "mined_any_log": [
+      "minecraft.mined:minecraft.oak_log",
+      "minecraft.mined:minecraft.birch_log",
+      "minecraft.mined:minecraft.spruce_log",
+      "minecraft.mined:minecraft.jungle_log",
+      "minecraft.mined:minecraft.acacia_log",
+      "minecraft.mined:minecraft.dark_oak_log",
+      "minecraft.mined:minecraft.mangrove_log",
+      "minecraft.mined:minecraft.cherry_log",
+      "minecraft.mined:minecraft.pale_oak_log"
+    ],
+    "picked_up_any_log": [
+      "minecraft.picked_up:minecraft.oak_log",
+      "minecraft.picked_up:minecraft.birch_log",
+      "minecraft.picked_up:minecraft.spruce_log",
+      "minecraft.picked_up:minecraft.jungle_log",
+      "minecraft.picked_up:minecraft.acacia_log",
+      "minecraft.picked_up:minecraft.dark_oak_log",
+      "minecraft.picked_up:minecraft.mangrove_log",
+      "minecraft.picked_up:minecraft.cherry_log",
+      "minecraft.picked_up:minecraft.pale_oak_log"
+    ],
+    "crafted_any_planks": [
+      "minecraft.crafted:minecraft.oak_planks",
+      "minecraft.crafted:minecraft.birch_planks",
+      "minecraft.crafted:minecraft.spruce_planks",
+      "minecraft.crafted:minecraft.jungle_planks",
+      "minecraft.crafted:minecraft.acacia_planks",
+      "minecraft.crafted:minecraft.dark_oak_planks",
+      "minecraft.crafted:minecraft.mangrove_planks",
+      "minecraft.crafted:minecraft.cherry_planks",
+      "minecraft.crafted:minecraft.pale_oak_planks"
+    ],
+    "mined_any_stone": [
+      "minecraft.mined:minecraft.stone",
+      "minecraft.mined:minecraft.cobblestone",
+      "minecraft.mined:minecraft.deepslate",
+      "minecraft.mined:minecraft.cobbled_deepslate",
+      "minecraft.mined:minecraft.andesite",
+      "minecraft.mined:minecraft.diorite",
+      "minecraft.mined:minecraft.granite",
+      "minecraft.mined:minecraft.tuff"
+    ],
+    "picked_up_any_cobble": [
+      "minecraft.picked_up:minecraft.cobblestone",
+      "minecraft.picked_up:minecraft.cobbled_deepslate"
+    ]
+  },
   "scenarios": [
     {
       "id": "s1_wood",
       "title": "Find a tree, collect 3 logs",
       "kit": [],
-      "objective": { "type": "inventory", "item": "#minecraft:logs", "target": 3 },
-      "timeout_s": 360
+      "timeout_s": 360,
+      "par_s": null,
+      "milestones": [
+        {
+          "id": "first_log",
+          "desc": "mined a log of any species",
+          "type": "stat",
+          "criteria_set": "mined_any_log",
+          "target": 1
+        },
+        {
+          "id": "three_logs",
+          "desc": "picked up 3 logs",
+          "type": "stat",
+          "criteria_set": "picked_up_any_log",
+          "target": 3,
+          "completion": true
+        }
+      ]
     },
     {
       "id": "s2_wooden_pickaxe",
       "title": "Logs -> planks -> table -> wooden pickaxe",
-      "kit": ["give {player} minecraft:birch_log 8"],
-      "objective": { "type": "stat", "criterion": "minecraft.crafted:minecraft.wooden_pickaxe", "target": 1 },
-      "timeout_s": 480
+      "kit": [
+        "give {player} minecraft:birch_log 8"
+      ],
+      "timeout_s": 480,
+      "par_s": 136,
+      "milestones": [
+        {
+          "id": "planks",
+          "desc": "crafted planks from the kit logs",
+          "type": "stat",
+          "criteria_set": "crafted_any_planks",
+          "target": 4
+        },
+        {
+          "id": "sticks",
+          "desc": "crafted sticks",
+          "type": "stat",
+          "criteria": [
+            "minecraft.crafted:minecraft.stick"
+          ],
+          "target": 1
+        },
+        {
+          "id": "table",
+          "desc": "crafted a crafting table",
+          "type": "stat",
+          "criteria": [
+            "minecraft.crafted:minecraft.crafting_table"
+          ],
+          "target": 1
+        },
+        {
+          "id": "table_placed",
+          "desc": "placed the crafting table",
+          "type": "stat",
+          "criteria": [
+            "minecraft.used:minecraft.crafting_table"
+          ],
+          "target": 1
+        },
+        {
+          "id": "pickaxe",
+          "desc": "crafted a wooden pickaxe",
+          "type": "stat",
+          "criteria": [
+            "minecraft.crafted:minecraft.wooden_pickaxe"
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ]
     },
     {
       "id": "s3_stone_pickaxe",
@@ -24,8 +145,43 @@
         "give {player} minecraft:wooden_pickaxe 1",
         "give {player} minecraft:stick 4"
       ],
-      "objective": { "type": "stat", "criterion": "minecraft.crafted:minecraft.stone_pickaxe", "target": 1 },
-      "timeout_s": 600
+      "timeout_s": 600,
+      "par_s": null,
+      "milestones": [
+        {
+          "id": "first_stone",
+          "desc": "mined a stone-family block",
+          "type": "stat",
+          "criteria_set": "mined_any_stone",
+          "target": 1
+        },
+        {
+          "id": "three_cobble",
+          "desc": "picked up 3 cobblestone",
+          "type": "stat",
+          "criteria_set": "picked_up_any_cobble",
+          "target": 3
+        },
+        {
+          "id": "table_placed",
+          "desc": "placed the kit crafting table",
+          "type": "stat",
+          "criteria": [
+            "minecraft.used:minecraft.crafting_table"
+          ],
+          "target": 1
+        },
+        {
+          "id": "pickaxe",
+          "desc": "crafted a stone pickaxe",
+          "type": "stat",
+          "criteria": [
+            "minecraft.crafted:minecraft.stone_pickaxe"
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ]
     },
     {
       "id": "s4_furnace",
@@ -34,8 +190,43 @@
         "give {player} minecraft:crafting_table 1",
         "give {player} minecraft:wooden_pickaxe 1"
       ],
-      "objective": { "type": "stat", "criterion": "minecraft.crafted:minecraft.furnace", "target": 1 },
-      "timeout_s": 600
+      "timeout_s": 600,
+      "par_s": null,
+      "milestones": [
+        {
+          "id": "first_stone",
+          "desc": "mined a stone-family block",
+          "type": "stat",
+          "criteria_set": "mined_any_stone",
+          "target": 1
+        },
+        {
+          "id": "eight_cobble",
+          "desc": "picked up 8 cobblestone",
+          "type": "stat",
+          "criteria_set": "picked_up_any_cobble",
+          "target": 8
+        },
+        {
+          "id": "table_placed",
+          "desc": "placed the kit crafting table",
+          "type": "stat",
+          "criteria": [
+            "minecraft.used:minecraft.crafting_table"
+          ],
+          "target": 1
+        },
+        {
+          "id": "furnace",
+          "desc": "crafted a furnace",
+          "type": "stat",
+          "criteria": [
+            "minecraft.crafted:minecraft.furnace"
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ]
     },
     {
       "id": "s5_torches",
@@ -46,8 +237,54 @@
         "give {player} minecraft:stone_pickaxe 1",
         "give {player} minecraft:birch_log 8"
       ],
-      "objective": { "type": "stat", "criterion": "minecraft.crafted:minecraft.torch", "target": 4 },
-      "timeout_s": 720
+      "timeout_s": 720,
+      "par_s": null,
+      "milestones": [
+        {
+          "id": "furnace_placed",
+          "desc": "placed the kit furnace",
+          "type": "stat",
+          "criteria": [
+            "minecraft.used:minecraft.furnace"
+          ],
+          "target": 1
+        },
+        {
+          "id": "fuel",
+          "desc": "crafted planks to burn as fuel",
+          "type": "stat",
+          "criteria_set": "crafted_any_planks",
+          "target": 4
+        },
+        {
+          "id": "furnace_opened",
+          "desc": "opened the furnace to load it",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.interact_with_furnace"
+          ],
+          "target": 1
+        },
+        {
+          "id": "charcoal",
+          "desc": "smelted charcoal out",
+          "type": "stat",
+          "criteria": [
+            "minecraft.picked_up:minecraft.charcoal"
+          ],
+          "target": 1
+        },
+        {
+          "id": "torches",
+          "desc": "crafted 4 torches",
+          "type": "stat",
+          "criteria": [
+            "minecraft.crafted:minecraft.torch"
+          ],
+          "target": 4,
+          "completion": true
+        }
+      ]
     }
   ]
 }

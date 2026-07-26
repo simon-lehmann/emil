@@ -128,11 +128,44 @@ pub struct Shared {
     /// cached and reused between scans.
     pub nearby_cache: Arc<Mutex<Vec<BlockSnap>>>,
     pub nearby_scan_at: Arc<Mutex<Option<Instant>>>,
+    /// Where the bot stood when the cached sweep was taken. The throttle alone
+    /// was a correctness bug, not just a staleness one: a cached list built
+    /// several blocks ago answered the observation while the mine planner
+    /// raycast from the CURRENT eye, and the two contradicted each other in the
+    /// same turn (OBSERVATION_OVERHAUL.md P0, finding (a)). Moving invalidates.
+    pub nearby_scan_pos: Arc<Mutex<Option<Vec3>>>,
+    /// Observation-shape flags, installed from `Config` at startup (see
+    /// `Shared::set_observation_config`). `no_imperatives` is stored inverted so
+    /// the all-false `Default` is the v1 behaviour.
+    pub obs_v2: Arc<AtomicBool>,
+    pub no_imperatives: Arc<AtomicBool>,
+    /// The frozen per-turn perception (`percept::build`) behind the same
+    /// throttle. `nearby_blocks` is a *view* of this, not a parallel scan.
+    pub visible_cache: Arc<Mutex<Arc<crate::percept::VisibleSet>>>,
+    /// Stable `#N` object numbering across turns — a reference the model wrote
+    /// down last turn has to still mean the same tree this turn.
+    pub object_ids: Arc<Mutex<crate::percept::Ids>>,
+    /// Memory tier for the surface map: the top block of every column the eye
+    /// has actually reached, keyed by world (x, z). Columns out of sight render
+    /// dimmed from here instead of as unknown. Pruned to a window around the
+    /// bot; only ever written from cells that passed the sight gate.
+    pub seen_columns: Arc<Mutex<HashMap<(i32, i32), (BlockKind, i32)>>>,
     /// Cache + throttle for the long-range horizon scan (see
     /// `activity::horizon`): per-compass-direction "what's the first thing
     /// sight hits out to ~96 blocks". Empty = indoors/underground (no sky).
     pub horizon_cache: Arc<Mutex<Vec<String>>>,
     pub horizon_scan_at: Arc<Mutex<Option<Instant>>>,
+    /// The diary, for the observation's `memories` table of contents. Recall
+    /// only ever shows him 5 query-matched snippets, so without this he writes
+    /// memories blind and re-remembers the same thing forever (60 copies of one
+    /// title in the live diary). A cheap Clone handle; None in tests.
+    /// Arc'd, not a plain field: `Shared` is cloned into the tick handler and
+    /// the brain task, so a value written after a clone would be invisible to
+    /// the other copies.
+    pub diary: Arc<Mutex<Option<lc_rag::DiaryStore>>>,
+    /// (max lines, max chars per line) for that index — see `Config`. The
+    /// all-zero `Default` means "no index", which is what tests get.
+    pub memory_index_caps: Arc<Mutex<(usize, usize)>>,
     /// Cross-turn salience memory for the attention ranking (perception Phase 2).
     /// BRAIN-THREAD-ONLY: written and read exclusively inside `observe::observation`
     /// (once per decision). Deliberately NOT inside `Snapshot` — it is not a
@@ -253,9 +286,31 @@ struct PlanFile {
 
 /// `"3. Craft a pickaxe"` / `"3) Craft"` → `Some(3)`; unnumbered lines → None.
 fn parse_step_no(line: &str) -> Option<u32> {
+    // A status prefix from `plan_rendered` may still be there when the model
+    // echoes its own rendered plan back through set_plan.
     let t = line.trim_start();
+    let t = t.strip_prefix("[done]").or_else(|| t.strip_prefix("[next]")).unwrap_or(t).trim_start();
     let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() || !matches!(t.as_bytes().get(digits.len()), Some(b'.') | Some(b')')) {
+    if digits.is_empty() {
+        return None;
+    }
+    let rest = &t[digits.len()..];
+    // Keycap-emoji numbering: the model writes step 1 as "1️⃣" — an ASCII digit
+    // plus U+FE0F (variation selector) and U+20E3 (combining keycap) — where the
+    // parser wanted "1." or "1)". Unrecognized, a whole plan has zero steps: no
+    // [next] marker ever appears and every plan_step_done answers "you have no
+    // standing plan" against a plan sitting right there in the observation
+    // (live 2026-07-26).
+    let keycap = rest.starts_with('\u{fe0f}') || rest.starts_with('\u{20e3}');
+    let rest = rest.trim_start_matches(['\u{fe0f}', '\u{20e3}']);
+    // A separator is still required, so an ordinary line ("3 planks + 2 sticks")
+    // is not mistaken for step 3.
+    let numbered = if keycap {
+        rest.is_empty() || rest.starts_with(char::is_whitespace)
+    } else {
+        rest.starts_with(['.', ')', ':'])
+    };
+    if !numbered {
         return None;
     }
     digits.parse().ok()
@@ -326,7 +381,19 @@ pub struct Snapshot {
     /// ore must not look "new" every turn just because the bot moved and its
     /// rendered `DIR dist` shifted. Rendered to `"Kind DIR dist"` in `observe`.
     /// Recomputed on a throttle (see `Shared::nearby_scan_at`), not every tick.
+    ///
+    /// Since the observation overhaul this is a *derived view* of
+    /// `visible.blocks` (tier-ordered, capped) rather than its own world sweep —
+    /// there is exactly one visibility computation per turn.
     pub nearby_blocks: Vec<BlockSnap>,
+    /// The single per-turn visibility pass: what the eye reached, grouped into
+    /// referenceable objects, plus the surface/underfoot/audio layers. Read by
+    /// the renderer AND by every tool that resolves a target, so the two can
+    /// never disagree (OBSERVATION_OVERHAUL.md P1).
+    /// Behind an `Arc`: the whole `Snapshot` is cloned twice per 20 Hz tick
+    /// (once out of the sweep cache, once into `Shared::snapshot`), and the
+    /// layers are the only part of it big enough for that to matter.
+    pub visible: Arc<crate::percept::VisibleSet>,
     /// Long-range per-direction sightlines ("NW: BirchLog ~42m", "E: open
     /// 96m+"), only when the bot has sky access. NEARBY_RADIUS bounds what the
     /// notable sweep lists, but a player on the surface sees a hundred blocks —
@@ -389,6 +456,10 @@ pub struct Snapshot {
     /// `"inventory_full"`). Empty = none. Read from the bot's own entity on the
     /// fast path (self-state, no entity scan).
     pub hazards: Vec<String>,
+    /// What the crosshair is on, from the same hit-result the body clicks with
+    /// (CONTROLS_OVERHAUL.md §6). `None` = the ray misses everything within
+    /// reach, which is why a bare `use` falls through to the held item.
+    pub focus: Option<crate::controls::Focus>,
 }
 
 #[derive(Debug, Clone)]
@@ -574,11 +645,14 @@ pub struct QueuedBody {
 }
 
 /// Sub-state for the `Mine` activity's per-block walk→dig loop.
+///
+/// There is no `Plan` phase: the targets are resolved by the tool, from the
+/// visibility pass the model read. A body phase that re-derives its own targets
+/// is a body phase that can disagree with the observation, which is how "a
+/// SpruceLog is 2m away" and "no SpruceLog in sight within 32 blocks" once
+/// landed in the same turn.
 #[derive(Clone, Copy, PartialEq)]
 pub enum MinePhase {
-    /// Kind mode: resolve the target block positions (exact mode skips straight
-    /// to `Reach` with a single preset target).
-    Plan,
     /// Pathfinding to reach the current target block.
     Reach,
     /// Standing in reach, breaking the current target block.
@@ -775,29 +849,33 @@ pub enum Activity {
         /// failure instead (live 2026-07-22: 4× "goto timed out", zero travel).
         progress: Option<(Vec3, Instant)>,
     },
-    /// Mine a single block by coord (`exact`) or up to `wanted` of a kind within
-    /// `radius`. Walks to each block, auto-picks the best hotbar tool, breaks it,
-    /// and reports the drops collected (inventory diff).
+    /// Break the listed blocks: walk into reach, equip the best tool Emil is
+    /// carrying, swing, and report which positions are verifiably gone plus what
+    /// the drops added.
+    ///
+    /// The target list is always resolved BEFORE the activity is installed, from
+    /// the same visibility pass the observation was rendered from — `hit` names
+    /// percepts (`#3`, `underfoot`, coordinates), it never searches. That is why
+    /// this variant has no `kind`/`radius`/`replans`: there is nothing to look
+    /// for, so "no X in sight within N blocks" is structurally unreachable
+    /// (CONTROLS_OVERHAUL.md §8).
     Mine {
-        /// Exact mode only: the kind the model SAID is at the coords (it passed
-        /// kind + x/y/z together — usually a remembered fact). When the world
-        /// disagrees, the mismatch is reported as a memory refutation instead
-        /// of silently mining whatever is there (live 2026-07-22: a phantom
-        /// birch tree from a false diary fact was "mined" repeatedly).
-        expect: Option<String>,
-        /// PascalCase kind for messages — given up front (count mode) or filled
-        /// in from the block that was actually read (exact mode).
+        /// PascalCase kind for messages — from the object label, or read off the
+        /// first target when the call named bare coordinates.
         kind_display: String,
-        /// True = exact single-block mode; false = kind/count sweep mode.
-        exact: bool,
         /// Remaining blocks to break (front = current target).
         targets: Vec<BlockPos>,
-        /// How many blocks were requested (1 in exact mode).
+        /// Positions VERIFIED gone (re-read as air after the swing). The result's
+        /// `broke` fact, and the reason a break can no longer be asserted.
+        broke: Vec<BlockPos>,
+        /// How many blocks were requested.
         wanted: usize,
         /// How many blocks have actually been broken so far.
         mined: usize,
-        /// Search radius (kind mode), for the "none left" message.
-        radius: i32,
+        /// The tool the body equipped for this run, if it found one worth
+        /// equipping. Reported so a swing that yielded nothing can say whether
+        /// it was for want of a tool or for want of the right tier.
+        tool: Option<ItemKind>,
         /// Total inventory item count at the start, for the drop diff.
         got_before: Option<i32>,
         /// Total inventory item count snapshotted when the current target's dig
@@ -813,6 +891,12 @@ pub enum Activity {
         /// body's own bound now that the per-turn movement budget is gone; a
         /// capped sweep stops with a partial-ok and the model re-plans.
         cap_ms: u64,
+    },
+    /// One sonar sweep of the surroundings (`ping.rs`). Instant: it computes on
+    /// the tick thread — where the world lives — and returns in a single step.
+    /// Not queued, because it gathers the evidence a queue is planned FROM.
+    Ping {
+        radius: f64,
     },
     /// Eat a food item from the hotbar (named, or best-nutrition auto-pick),
     /// holding through the vanilla eat animation, then report the new hunger.
@@ -894,6 +978,10 @@ pub enum Activity {
         placed: u32,
         /// Pillar: the foot block we place under next; rises one block per layer.
         base_foot: Option<BlockPos>,
+        /// Sneak while placing, so a face belonging to an interactable block
+        /// (chest, furnace, door) takes the block instead of opening its screen.
+        /// The same suppressor `UseItem::sneak` documents; set by the harness.
+        sneak: bool,
         phase: PlacePhase,
         phase_start: Instant,
         /// Whether the look/use/interact packet for the current sub-step has been
@@ -956,6 +1044,14 @@ pub enum Activity {
         aim: Option<Entity>,
         /// Bare-use only: hold before releasing (bow draw power), 0 = instant tap.
         hold_ms: u64,
+        /// Sneak while using, suppressing the focused block's own interaction.
+        ///
+        /// This is vanilla's right-click priority made usable: without it, using
+        /// the held item while looking at a chest opens the chest instead, which
+        /// is the whole reason `use` carries `intent` (CONTROLS_OVERHAUL.md §2).
+        /// Set by the harness when the focus would intercept, never by the model
+        /// — sneaking is mechanism, and mechanism belongs to the body.
+        sneak: bool,
         phase: UseItemPhase,
         phase_start: Instant,
         /// Whether the current sub-step's action has been fired yet.
@@ -989,6 +1085,46 @@ pub enum Activity {
 }
 
 impl Shared {
+    /// Install the observation-shape flags (`EMIL_OBS_V2`,
+    /// `EMIL_PROGRESSION_IMPERATIVES`) so `observe` can read them without a
+    /// `Config`. Set once at startup; the defaults (v1 layout, imperatives on)
+    /// are what an unconfigured `Shared` in a test sees.
+    /// Wire the diary into the observation's memory index. Called once at
+    /// brain start, before the handle is cloned into the agent.
+    pub fn set_memory_index(&self, diary: lc_rag::DiaryStore, max_entries: usize, line_chars: usize) {
+        *self.diary.lock() = Some(diary);
+        *self.memory_index_caps.lock() = (max_entries, line_chars);
+    }
+
+    /// `(title — hook)` lines for the observation, plus how many distinct
+    /// titles did not fit. Empty when unconfigured (tests) or when he has
+    /// written nothing yet.
+    pub fn memory_index(&self) -> (Vec<String>, usize) {
+        let (max_entries, line_chars) = *self.memory_index_caps.lock();
+        if max_entries == 0 || line_chars == 0 {
+            return (Vec::new(), 0);
+        }
+        match self.diary.lock().as_ref() {
+            Some(d) => d.index(max_entries, line_chars),
+            None => (Vec::new(), 0),
+        }
+    }
+
+    pub fn set_observation_config(&self, obs_v2: bool, imperatives: bool) {
+        self.obs_v2.store(obs_v2, Ordering::Relaxed);
+        // Stored inverted so an unconfigured `Shared` (all-false Default, as in
+        // tests) means the v1 behaviour: imperatives on.
+        self.no_imperatives.store(!imperatives, Ordering::Relaxed);
+    }
+
+    pub fn obs_v2(&self) -> bool {
+        self.obs_v2.load(Ordering::Relaxed)
+    }
+
+    pub fn progression_imperatives(&self) -> bool {
+        !self.no_imperatives.load(Ordering::Relaxed)
+    }
+
     pub fn send(&self, ev: GameEvent) {
         if let Some(tx) = self.tx.lock().as_ref() {
             self.event_buf.lock().push(ev);
@@ -1343,36 +1479,24 @@ impl Shared {
         }
     }
 
-    /// The freshest remembered sighting of `kind`, if any recent one exists.
-    /// `keep` lets the caller drop entries it can prove stale (block gone) —
-    /// it is called under the sightings lock with each candidate, newest
-    /// first, and the first accepted candidate is returned.
-    pub fn remembered_block(
-        &self,
-        kind: BlockKind,
-        mut keep: impl FnMut(BlockPos) -> bool,
-    ) -> Option<BlockPos> {
-        const REMEMBER_FOR: Duration = Duration::from_secs(60 * 60);
-        let mut mem = self.block_sightings.lock();
-        let v = mem.get_mut(&kind)?;
-        v.retain(|(_, at)| at.elapsed() < REMEMBER_FOR);
-        // Drop stale entries the caller disproves, keep the rest.
-        let mut hit = None;
-        while let Some(&(pos, _)) = v.first() {
-            if keep(pos) {
-                hit = Some(pos);
-                break;
-            }
-            v.remove(0);
+    /// Drop surface-column memories far enough away that they can no longer
+    /// appear on any grid the bot could render from here. Memory is a tier of
+    /// the observation, not an archive.
+    pub fn prune_seen_columns(&self, at: Vec3) {
+        const KEEP_RADIUS: i32 = 64;
+        let mut cols = self.seen_columns.lock();
+        if cols.len() < 8192 {
+            return;
         }
-        // A fully drained kind must not linger as an empty key: presence
-        // checks over `block_sightings` keys (progression pointer) would
-        // read it as "we know where one is" (live bug, 2026-07-22).
-        if v.is_empty() {
-            mem.remove(&kind);
-        }
-        hit
+        let (cx, cz) = (at.x.floor() as i32, at.z.floor() as i32);
+        cols.retain(|(x, z), _| (x - cx).abs() <= KEEP_RADIUS && (z - cz).abs() <= KEEP_RADIUS);
     }
+
+    /// What the eye once saw on top of this world column, if anything.
+    pub fn remembered_column(&self, x: i32, z: i32) -> Option<BlockKind> {
+        self.seen_columns.lock().get(&(x, z)).map(|(k, _)| *k)
+    }
+
 
     /// Stamp where we just died (drops a fresh site over any older one — the
     /// newest death is the one with recoverable items).
@@ -1655,13 +1779,11 @@ mod tests {
         // Re-seeing `a` moves it to freshest, no duplicate.
         s.note_block_sightings([(BlockKind::BirchLog, a)]);
         assert_eq!(s.block_sightings.lock()[&BlockKind::BirchLog].len(), 2);
-        // Freshest kept entry wins.
-        assert_eq!(s.remembered_block(BlockKind::BirchLog, |_| true), Some(a));
-        // Caller disproves `a` (mined out) — it is forgotten, `b` returned.
-        assert_eq!(s.remembered_block(BlockKind::BirchLog, |p| p != a), Some(b));
-        assert_eq!(s.block_sightings.lock()[&BlockKind::BirchLog].len(), 1);
+        // Freshest first — `known_places` renders in this order.
+        assert_eq!(s.block_sightings.lock()[&BlockKind::BirchLog][0].0, a);
+        assert_eq!(s.block_sightings.lock()[&BlockKind::BirchLog][1].0, b);
         // Unknown kind: nothing remembered.
-        assert_eq!(s.remembered_block(BlockKind::DiamondOre, |_| true), None);
+        assert!(!s.block_sightings.lock().contains_key(&BlockKind::DiamondOre));
     }
 
     #[test]
@@ -1755,6 +1877,30 @@ mod tests {
         assert!(s.plan_rendered().contains("[next] 1. C"));
     }
 
+    /// Keycap-emoji numbering is real model output, not a typo: without it the
+    /// plan has no steps at all — no [next] marker, and plan_step_done answers
+    /// "you have no standing plan" while the plan is right there (live 2026-07-26).
+    #[test]
+    fn plan_steps_parse_keycap_emoji_numbering() {
+        let s = Shared::default();
+        s.set_plan("1\u{fe0f}\u{20e3} Mine BirchLogs\n2\u{fe0f}\u{20e3} Craft Planks", None);
+        assert_eq!(s.mark_plan_step_done(1).unwrap().as_deref(), Some("2\u{fe0f}\u{20e3} Craft Planks"));
+        let r = s.plan_rendered();
+        assert!(r.contains("[done] 1\u{fe0f}\u{20e3} Mine BirchLogs"), "{r}");
+        assert!(r.contains("[next] 2\u{fe0f}\u{20e3} Craft Planks"), "{r}");
+    }
+
+    #[test]
+    fn plan_step_parser_still_ignores_unnumbered_lines() {
+        assert_eq!(parse_step_no("3. Craft a pickaxe"), Some(3));
+        assert_eq!(parse_step_no("10) Sleep"), Some(10));
+        assert_eq!(parse_step_no("2: Chop wood"), Some(2));
+        assert_eq!(parse_step_no("[next] 4. Mine stone"), Some(4));
+        assert_eq!(parse_step_no("3 planks + 2 sticks"), None);
+        assert_eq!(parse_step_no("- gather wood"), None);
+        assert_eq!(parse_step_no("(plan set 2m ago, at (1,2,3))"), None);
+    }
+
     #[test]
     fn spatial_memory_roundtrips_through_disk() {
         let dir = std::env::temp_dir().join(format!("emil-spatial-test-{}", std::process::id()));
@@ -1767,8 +1913,8 @@ mod tests {
         let fresh = Shared::default();
         fresh.load_spatial(&path);
         assert_eq!(fresh.visited_cols.lock().len(), 2);
-        let hit = fresh.remembered_block(BlockKind::BirchLog, |_| true);
-        assert_eq!(hit, Some(BlockPos::new(-17, 55, 22)));
+        let hit = fresh.block_sightings.lock()[&BlockKind::BirchLog][0].0;
+        assert_eq!(hit, BlockPos::new(-17, 55, 22));
         // Missing file is a silent no-op.
         Shared::default().load_spatial(&dir.join("nope.json"));
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>emil — training data</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>emil<span class="dim"> · training data</span></h1>
+    </header>
+
+    <main>
+      <section class="card wide">
+        <h2>Dataset <span class="dim" id="ds-id"></span></h2>
+        <div id="manifest" class="body">…</div>
+      </section>
+
+      <section class="card wide">
+        <h2>Files</h2>
+        <div id="files" class="body">…</div>
+      </section>
+
+      <section class="card wide">
+        <h2>
+          Rows
+          <span class="dim" id="row-info"></span>
+        </h2>
+        <div class="toolbar">
+          <input id="search" type="search" placeholder="search rows (substring, whole file)…" />
+          <label class="chk"><input type="checkbox" id="flagged-only" /> flagged only</label>
+          <button id="prev" class="btn">← prev</button>
+          <button id="next" class="btn">next →</button>
+          <span class="dim" id="page"></span>
+        </div>
+        <p class="flag-summary" id="flag-summary"></p>
+        <div id="rows" class="body"></div>
+      </section>
+    </main>
+
+    <dialog id="flagdlg" class="dlg"></dialog>
+
+    <script src="/nav.js"></script>
+    <script src="/training.js"></script>
+  </body>
+</html>

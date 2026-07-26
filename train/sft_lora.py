@@ -129,6 +129,21 @@ def messages_to_text(tokenizer, messages: list) -> str:
     jinja iterates arguments|items. Do NOT enable _to_openai_toolcalls for this
     template family; arguments must stay dicts.
     """
+    # EMPTY-THINK TRIPWIRE (2026-07-24, refined same day): the lobotomy is an
+    # assistant TARGET rendered as a literal empty "<think></think>", which happens
+    # iff an assistant message carries no reasoning_content (the template then emits
+    # "<think></think>"; see emil-empty-think-lobotomy). Enforce THAT invariant at the
+    # MESSAGE level — do NOT substring-scan the rendered text. The template also emits
+    # a legitimate "<think></think>" when truncate_history_thinking (the base default)
+    # collapses a PAST turn's thinking; that is serve-faithful history (emil keeps no
+    # past reasoning in the served context either), not an empty target. A naive
+    # `"<think></think>" in text` check false-fires on every multi-turn example.
+    for m in messages:
+        if m.get("role") == "assistant" and not str(m.get("reasoning_content") or "").strip():
+            raise ValueError(
+                "empty-think training target — an assistant message is missing "
+                "reasoning_content. Rebuild with train/prepare_data.sh (coverage gate)."
+            )
     return tokenizer.apply_chat_template(
         messages,
         tokenize=False,

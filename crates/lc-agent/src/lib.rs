@@ -78,6 +78,25 @@ pub struct Agent {
     /// turn — refusing each call is not enough, the fixation must cost the
     /// turn (176× drop_item against a circuit breaker, bench 2026-07-23).
     turn_fuse: Option<u32>,
+    /// Stop executing a round's remaining tool calls once one of them fails.
+    ///
+    /// A batch of calls in one response is a *plan*: every call after the first
+    /// is predicated on the ones before it having worked. None of them was
+    /// written with knowledge of any result — the model cannot know, mid
+    /// generation, that step 1 failed. Executing the rest anyway acts on a
+    /// world state that never happened, so the failures cascade and what the
+    /// model finally sees is a wall of errors about a state it never chose to be
+    /// in (live 2026-07-26: one response queued a mine for logs, then crafted
+    /// planks/sticks/pickaxe/furnace, smelted charcoal, placed torches and a bed
+    /// out of an empty inventory — 13 errors from one bad step, with the body
+    /// walking back and forth serving the doomed calls).
+    ///
+    /// With this on, the failing result ends the round: every later call gets a
+    /// paired "not executed" result, the response stream is dropped (whatever it
+    /// is still writing is predicated on the same dead state), and the next
+    /// round starts with the real error in view. Off by default — batched reads
+    /// in a coding agent are independent and should all run.
+    abort_round_on_error: bool,
 }
 
 impl Agent {
@@ -113,6 +132,7 @@ impl Agent {
             midturn_injector: None,
             terminal_tool: None,
             turn_fuse: None,
+            abort_round_on_error: false,
         }
     }
 
@@ -121,6 +141,9 @@ impl Agent {
 
     /// Arm the turn fuse (see the field doc). `None` disables.
     pub fn set_turn_fuse(&mut self, n: Option<u32>) { self.turn_fuse = n; }
+
+    /// Cancel the rest of a round's calls after one fails (see the field doc).
+    pub fn set_abort_round_on_error(&mut self, on: bool) { self.abort_round_on_error = on; }
 
     /// Toggle stream-dispatch (see the field doc). On by default; embedders can
     /// disable it for A/B comparison — behavior is then byte-identical to the
@@ -202,13 +225,16 @@ impl Agent {
             // operator's total budget: a blind ×2 with a full prompt overflowed
             // the serve context and turned retries into 400s (live 2026-07-22).
             let mut params = self.params.clone();
-            // One think per turn: reasoning is for the turn's first round —
-            // later rounds are follow-through on tool results, and re-thinking
-            // from scratch each round made a 6-round plan turn pay the full
-            // think-block latency six times (~40 s/round, bench-20260723-144338:
-            // 3 turns in a 6-minute stage even with the no-think retry). An
-            // explicit operator thinking=Some(true) is respected.
-            if rounds > 1 && self.params.thinking != Some(true) {
+            // One think per turn — UNCONDITIONAL contract: reasoning is for the
+            // turn's first round; later rounds are follow-through on tool
+            // results, and re-thinking from scratch each round made a 6-round
+            // plan turn pay the full think-block latency six times
+            // (~40 s/round, bench-20260723-144338: 3 turns in a 6-minute stage
+            // even with the no-think retry). The old Some(true) exemption is
+            // gone: the bot now always requests thinking explicitly (thinking
+            // is never disabled at the mode level — 2026-07-24 directive), so
+            // the exemption would have re-priced every follow-through round.
+            if rounds > 1 {
                 params.thinking = Some(false);
             }
             if empty_streak > 0 {
@@ -244,8 +270,47 @@ impl Agent {
             let mut in_flight: Option<(usize, futures::future::BoxFuture<'_, ToolResult>)> = None;
             let mut stream_open = true;
             let mut stream_err: Option<Error> = None;
+            // Duplicate calls refused so far in this round — the trigger for
+            // cutting the stream short (see the dedupe branch below).
+            let mut dup_calls = 0u32;
+            let mut dup_tripped = false;
+            // Name of the tool whose failure aborted the round, once one has
+            // (see `abort_round_on_error`). Set at most once per round.
+            let mut aborted_by: Option<String> = None;
+            // Index of the call whose result landed in the previous iteration.
+            // Both dispatch paths (immediate `Ready` and awaited `Run`) record it
+            // and the abort gate below runs once, at the top — so a failure is
+            // seen before anything else is started.
+            let mut landed: Option<usize> = None;
 
             while stream_open || in_flight.is_some() || !pending.is_empty() {
+                // Round abort (see `abort_round_on_error`): one call failed, so
+                // every call the model wrote after it — in the same breath,
+                // without knowing this — is cancelled rather than executed
+                // against a state that never happened.
+                if let Some(idx) = landed.take() {
+                    if self.abort_round_on_error
+                        && aborted_by.is_none()
+                        && results[idx].as_ref().is_some_and(|d| d.result().is_error)
+                    {
+                        let failed = calls[idx].name.clone();
+                        // Queued calls and Ask-policy calls held for post-stream
+                        // dispatch alike: nothing undispatched runs.
+                        let rest: Vec<usize> =
+                            pending.drain(..).chain(deferred.drain(..)).collect();
+                        cancel_remaining(&failed, &calls, rest, &mut results, sink);
+                        // Stop reading: the rest of the response was written
+                        // under the same dead assumption, and finishing it only
+                        // buys more calls to cancel.
+                        stream_open = false;
+                        aborted_by = Some(failed);
+                        // Re-check the loop condition: with the stream closed and
+                        // the queue drained there is nothing left to poll, and
+                        // falling through would hit a `select!` with every arm
+                        // disabled.
+                        continue;
+                    }
+                }
                 if in_flight.is_none() {
                     if let Some(idx) = pending.pop_front() {
                         // Round dedupe: an identical (name, args) call earlier in
@@ -255,20 +320,52 @@ impl Agent {
                         // executing each copy restarts body work and floods the
                         // breaker (bench 2026-07-23).
                         if calls[..idx].iter().any(|c| c.name == calls[idx].name && c.arguments == calls[idx].arguments) {
+                            // This error result deliberately never sets `landed`,
+                            // so it can't trip the round abort: a refused
+                            // duplicate is bookkeeping about this round, not a
+                            // world failure, and aborting on it would discard the
+                            // distinct calls that follow. Duplicates have their
+                            // own fuse, just below.
                             let r = ToolResult::err(
                                 "duplicate call — you already made this exact call this round; \
                                  not executed (the first result stands)",
                             );
                             sink.tool_finished(&calls[idx].name, &r);
                             results[idx] = Some(Dispatch::Ran(r));
+                            // Stop READING once the model is clearly stuck. The
+                            // turn fuse already catches fixation, but only after
+                            // the round's stream has fully drained — and a
+                            // fixated model under tool_choice:"required" fills
+                            // the whole output budget with copies. One bench s3
+                            // round emitted 130 duplicate calls over 64s and
+                            // reached zero milestones in 600s (npc-v10,
+                            // 2026-07-26); duplicates were the top error in all
+                            // five stages, 359 of 657. Dropping the stream ends
+                            // the round in seconds with the useful calls kept,
+                            // and `fuse_blown` ends the turn so the next one
+                            // starts from a fresh observation instead of
+                            // looping harder. Already-queued calls still run:
+                            // they are legitimate, and every call must end up
+                            // with a result.
+                            dup_calls += 1;
+                            if !dup_tripped && self.turn_fuse.is_some_and(|f| dup_calls >= f) {
+                                dup_tripped = true;
+                                stream_open = false;
+                                fuse_blown = true;
+                                sink.notice(&format!(
+                                    "{dup_calls} duplicate tool calls this round — cutting the \
+                                     response short and ending the turn so the next one can \
+                                     rethink"
+                                ));
+                            }
                             continue;
                         }
                         match self.start_dispatch(&calls[idx], sink) {
                             Start::Run(fut) => in_flight = Some((idx, fut)),
                             Start::Ready(d) => {
-                                let (Dispatch::Ran(r) | Dispatch::Denied(r)) = &d;
-                                sink.tool_finished(&calls[idx].name, r);
+                                sink.tool_finished(&calls[idx].name, d.result());
                                 results[idx] = Some(d);
+                                landed = Some(idx);
                             }
                             Start::NeedsAsk => deferred.push(idx),
                         }
@@ -319,11 +416,25 @@ impl Agent {
                         let (idx, _) = in_flight.take().unwrap();
                         sink.tool_finished(&calls[idx].name, &res);
                         results[idx] = Some(Dispatch::Ran(res));
+                        landed = Some(idx);
                     }
                 }
             }
             drop(in_flight); // release the &self borrow before history writes
             if let Some(e) = stream_err { return Err(e); }
+
+            // The round's LAST call failing never reaches the in-loop gate (the
+            // loop had nothing left to do and exited). Nothing is queued to
+            // cancel, but Ask-deferred calls are still ahead — mark the abort so
+            // the deferred loop below cancels instead of dispatching them.
+            if let Some(idx) = landed.take() {
+                if self.abort_round_on_error
+                    && aborted_by.is_none()
+                    && results[idx].as_ref().is_some_and(|d| d.result().is_error)
+                {
+                    aborted_by = Some(calls[idx].name.clone());
+                }
+            }
 
             // Reasoning goes to the sink only (log/display) — never into history:
             // resending thinking as context would diverge from how the model was
@@ -381,6 +492,13 @@ impl Agent {
             // whole round when the flag is off (legacy path), or Ask-policy calls
             // (the permission prompt holds the sink across an await).
             for idx in deferred {
+                // Round abort, legacy/Ask path: an earlier call already failed,
+                // so this one is cancelled unexecuted (same rule as the
+                // streaming gate above — see `abort_round_on_error`).
+                if let Some(failed) = aborted_by.clone() {
+                    cancel_remaining(&failed, &calls, vec![idx], &mut results, sink);
+                    continue;
+                }
                 // Same round-dedupe as the streaming path (legacy/Ask calls).
                 if calls[..idx].iter().any(|c| c.name == calls[idx].name && c.arguments == calls[idx].arguments) {
                     let r = ToolResult::err(
@@ -397,9 +515,21 @@ impl Agent {
                 } else {
                     self.dispatch(&calls[idx], sink).await
                 };
-                let (Dispatch::Ran(r) | Dispatch::Denied(r)) = &d;
-                sink.tool_finished(&calls[idx].name, r);
+                sink.tool_finished(&calls[idx].name, d.result());
+                if self.abort_round_on_error && d.result().is_error {
+                    aborted_by = Some(calls[idx].name.clone());
+                }
                 results[idx] = Some(d);
+            }
+            let dropped = results
+                .iter()
+                .filter(|r| matches!(r, Some(Dispatch::Cancelled(_))))
+                .count();
+            if let (Some(failed), 1..) = (&aborted_by, dropped) {
+                sink.notice(&format!(
+                    "'{failed}' failed — cancelled the {dropped} call(s) that followed it in this \
+                     response and cut the response short; the next round starts from the real error"
+                ));
             }
             // Replay buffered results into history in call order — identical
             // rows and bookkeeping to the historical dispatch-then-record loop.
@@ -416,6 +546,12 @@ impl Agent {
                     }
                 }
                 match slot.take().expect("every call has a result") {
+                    // Cancelled by the round abort: pair the tool_call id so the
+                    // conversation stays valid, and nothing else — no rejection
+                    // count (no policy said no), no read budget (nothing ran).
+                    Dispatch::Cancelled(result) => {
+                        self.history.push(Message::tool_result(&call.id, result.content));
+                    }
                     Dispatch::Denied(result) => {
                         // Surface the denial and pair the tool_call id, but don't grow
                         // read-budget bookkeeping — nothing was read.
@@ -738,11 +874,52 @@ impl Agent {
 
 /// Outcome of dispatching one tool call. `Denied` means a permission check (policy
 /// or the user) blocked it; the turn loop counts these to break a rejection loop
-/// early instead of retrying up to MAX_ROUNDS. Both variants carry a `ToolResult`
-/// that still flows to the sink and into history so every tool_call id stays paired.
+/// early instead of retrying up to MAX_ROUNDS. `Cancelled` means an earlier call in
+/// the same round failed and `abort_round_on_error` dropped this one unexecuted —
+/// it is bookkeeping, not evidence, so it feeds neither the rejection breaker nor
+/// the turn fuse. Every variant carries a `ToolResult` that still flows to the sink
+/// and into history so every tool_call id stays paired.
 enum Dispatch {
     Ran(ToolResult),
     Denied(ToolResult),
+    Cancelled(ToolResult),
+}
+
+impl Dispatch {
+    fn result(&self) -> &ToolResult {
+        let (Self::Ran(r) | Self::Denied(r) | Self::Cancelled(r)) = self;
+        r
+    }
+}
+
+/// Fill in `Cancelled` results for calls the round abort dropped, reporting each
+/// to the sink exactly like a real result so logs and displays stay complete.
+/// A free function (not a method) so it can take the sink and the round's buffers
+/// mutably without fighting the in-flight `&self` borrow.
+fn cancel_remaining(
+    failed_tool: &str,
+    calls: &[Call],
+    idxs: Vec<usize>,
+    results: &mut [Option<Dispatch>],
+    sink: &mut dyn EventSink,
+) {
+    let cancel = cancelled_result(failed_tool);
+    for i in idxs {
+        sink.tool_cancelled(&calls[i].name, &cancel);
+        results[i] = Some(Dispatch::Cancelled(cancel.clone()));
+    }
+}
+
+/// The paired result a cancelled call gets: short (it repeats once per dropped
+/// call), and it names the tool that actually failed so the model looks at that
+/// error instead of at the cancellation. It asks for a re-plan, NOT for smaller
+/// responses — chaining calls is wanted; what the model must not do is carry on
+/// with a chain whose premise just died, or re-send it unchanged.
+fn cancelled_result(failed_tool: &str) -> ToolResult {
+    ToolResult::err(format!(
+        "not executed — '{failed_tool}' failed earlier in this same response, so every call \
+         after it was cancelled: they assumed a state that never happened."
+    ))
 }
 
 /// Outcome of the stream-dispatch prologue. `Run` carries the not-yet-awaited
@@ -954,7 +1131,8 @@ mod tests {
     async fn rounds_after_the_first_run_no_think() {
         // Round 1 may think (params untouched); every later round of the same
         // turn is follow-through and must request thinking=false — re-thinking
-        // per round cost ~40 s/round on the bench. Explicit Some(true) wins.
+        // per round cost ~40 s/round on the bench. Unconditional: even an
+        // explicit Some(true) turn thinks only on round 1.
         let call = Call { id: "c1".into(), name: "echo".into(), arguments: json!({"msg":"hi"}) };
         let seen = std::sync::Arc::new(Mutex::new(vec![]));
         let model = RecordingModel {
@@ -972,6 +1150,30 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].thinking, None, "round 1 keeps the turn's params");
+        assert_eq!(seen[1].thinking, Some(false), "round 2 is follow-through: no-think");
+    }
+
+    #[tokio::test]
+    async fn explicit_think_true_still_one_think_per_turn() {
+        // The bot always sends thinking=Some(true) (2026-07-24 directive) —
+        // the one-think-per-turn downgrade must still apply to rounds 2+ or
+        // every follow-through round pays full think latency.
+        let call = Call { id: "c1".into(), name: "echo".into(), arguments: json!({"msg":"hi"}) };
+        let seen = std::sync::Arc::new(Mutex::new(vec![]));
+        let model = RecordingModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                vec![Event::ToolCall(call), Event::Done { usage: Usage::default() }],
+                vec![Event::TextDelta("done".into()), Event::Done { usage: Usage::default() }],
+            ])),
+            params: seen.clone(),
+        };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(AllowAll), "sys".into(), None);
+        a.set_params(SamplingParams { thinking: Some(true), ..Default::default() });
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].thinking, Some(true), "round 1 thinks");
         assert_eq!(seen[1].thinking, Some(false), "round 2 is follow-through: no-think");
     }
 
@@ -1710,6 +1912,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_flood_cuts_the_stream_and_ends_the_turn() {
+        // A fixated model under tool_choice:"required" fills its whole output
+        // budget with copies of one call. The dedupe alone refuses each copy but
+        // still waits out the generation — bench s3 burned 64s on a single such
+        // round (2026-07-26). Tripping the fuse mid-stream stops reading, so a
+        // real provider's remaining deltas are never awaited.
+        //
+        // The saved wall-clock is not observable here: `ScriptModel` yields
+        // every event without suspending and the select loop is `biased` toward
+        // the stream, so all five calls are already buffered before the first
+        // dispatch runs. What IS guaranteed regardless of arrival timing — and
+        // is what this pins — is that every emitted call still gets a result,
+        // the cut is announced, and the turn ends instead of going another
+        // round.
+        let dup = |id: &str| Event::ToolCall(Call {
+            id: id.into(), name: "echo".into(), arguments: json!({"msg": "same"}),
+        });
+        let model = ScriptModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                vec![dup("c1"), dup("c2"), dup("c3"), dup("c4"), dup("c5"),
+                     Event::Done { usage: Usage::default() }],
+                vec![Event::TextDelta("second round".into()), Event::Done { usage: Usage::default() }],
+            ])),
+        };
+        let mut a = agent_with(model);
+        a.set_turn_fuse(Some(2));
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+
+        let finished: Vec<&str> = sink.finished.iter().map(|f| f.2.as_str()).collect();
+        // c1 ran for real; every copy was refused, and none was left resultless
+        // (the replay loop panics on a missing result).
+        assert_eq!(finished[0], "same");
+        assert!(finished[1..].iter().all(|r| r.contains("duplicate call")), "{finished:?}");
+        assert!(
+            sink.notices.iter().any(|n| n.contains("duplicate tool calls this round")),
+            "no cut-short notice: {:?}", sink.notices
+        );
+        // Turn ended on the fuse — the second scripted round was never requested.
+        assert!(
+            !a.debug_history().iter().any(|m| m.content.contains("second round")),
+            "turn continued past the flood"
+        );
+    }
+
+    #[tokio::test]
     async fn two_streamed_calls_land_results_in_call_order() {
         let mut a = agent_with(two_call_script());
         let mut sink = CollectSink::default();
@@ -1720,5 +1968,162 @@ mod tests {
             .collect();
         assert_eq!(tool_results, vec!["a", "b"]);
         assert_eq!(sink.finished.iter().map(|f| f.2.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+    }
+
+    /// Fails when called with `{"fail":true}` and records every step it actually
+    /// ran, so a test can prove the cancelled calls never executed.
+    #[derive(Clone, Default)]
+    struct StepTool { ran: std::sync::Arc<Mutex<Vec<String>>> }
+    #[async_trait]
+    impl Tool for StepTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "act".into(), description: "act".into(), parameters: json!({"type":"object"}) }
+        }
+        async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+            let step = input["step"].as_str().unwrap_or("").to_string();
+            self.ran.lock().unwrap().push(step.clone());
+            if input["fail"].as_bool().unwrap_or(false) {
+                ToolResult::err(format!("{step} failed"))
+            } else {
+                ToolResult::ok(format!("{step} ok"))
+            }
+        }
+    }
+
+    // Round of three calls where the middle one fails, then a final-text round.
+    fn plan_batch_script() -> ScriptModel {
+        let call = |id: &str, step: &str, fail: bool| {
+            Event::ToolCall(Call {
+                id: id.into(),
+                name: "act".into(),
+                arguments: json!({"step": step, "fail": fail}),
+            })
+        };
+        ScriptModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                vec![
+                    call("c1", "a", false),
+                    call("c2", "b", true),
+                    call("c3", "c", false),
+                    Event::Done { usage: Usage::default() },
+                ],
+                vec![Event::TextDelta("recovered".into()), Event::Done { usage: Usage::default() }],
+            ])),
+        }
+    }
+
+    fn agent_with_step_tool(model: ScriptModel, tool: StepTool) -> Agent {
+        Agent::new(
+            Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(tool)], Box::new(AllowAll), "sys".into(), None,
+        )
+    }
+
+    #[tokio::test]
+    async fn round_abort_cancels_every_call_after_the_first_failure() {
+        let tool = StepTool::default();
+        let mut a = agent_with_step_tool(plan_batch_script(), tool.clone());
+        a.set_abort_round_on_error(true);
+        let mut sink = CollectSink::default();
+        let out = a.turn("go", &mut sink).await.unwrap();
+
+        // 'c' was written in the same breath as 'b' and predicated on it — never run.
+        assert_eq!(*tool.ran.lock().unwrap(), vec!["a", "b"]);
+        // Every call still has a paired result, in call order, and the cancelled
+        // one points at the failure instead of inventing its own.
+        let tool_results: Vec<&str> = a.debug_history().iter()
+            .filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
+        assert_eq!(tool_results.len(), 3, "{tool_results:?}");
+        assert_eq!(tool_results[0], "a ok");
+        assert_eq!(tool_results[1], "b failed");
+        assert!(tool_results[2].contains("not executed"), "{}", tool_results[2]);
+        assert!(tool_results[2].contains("'act'"), "{}", tool_results[2]);
+        // The cancellation is reported like any other result (logs stay complete).
+        assert_eq!(sink.finished.len(), 3);
+        assert!(sink.notices.iter().any(|n| n.contains("cancelled")), "{:?}", sink.notices);
+        // The TURN continues: the model sees the real error on the next round.
+        assert_eq!(out.text, "recovered");
+        assert_eq!(out.rounds, 2);
+    }
+
+    #[tokio::test]
+    async fn round_abort_off_by_default_runs_the_whole_batch() {
+        let tool = StepTool::default();
+        let mut a = agent_with_step_tool(plan_batch_script(), tool.clone());
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert_eq!(*tool.ran.lock().unwrap(), vec!["a", "b", "c"]);
+    }
+
+    #[tokio::test]
+    async fn round_abort_holds_on_the_post_stream_dispatch_path() {
+        let tool = StepTool::default();
+        let mut a = agent_with_step_tool(plan_batch_script(), tool.clone());
+        a.set_abort_round_on_error(true);
+        a.set_stream_dispatch(false); // legacy: the whole round dispatches post-stream
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert_eq!(*tool.ran.lock().unwrap(), vec!["a", "b"]);
+        let tool_results: Vec<&str> = a.debug_history().iter()
+            .filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
+        assert_eq!(tool_results.len(), 3, "{tool_results:?}");
+        assert!(tool_results[2].contains("not executed"), "{}", tool_results[2]);
+    }
+
+    /// Sink that keeps the two report paths apart, the way emil's does: cancelled
+    /// calls must NOT reach the failure-streak counter that `tool_finished` feeds.
+    #[derive(Default)]
+    struct CancelSink { finished: Vec<String>, cancelled: Vec<String> }
+    #[async_trait]
+    impl EventSink for CancelSink {
+        fn text(&mut self, _d: &str) {}
+        fn tool_started(&mut self, _n: &str, _i: &Value) {}
+        fn tool_finished(&mut self, n: &str, _r: &ToolResult) { self.finished.push(n.into()); }
+        fn tool_cancelled(&mut self, n: &str, _r: &ToolResult) { self.cancelled.push(n.into()); }
+        fn notice(&mut self, _m: &str) {}
+        async fn ask_permission(&mut self, _a: &Action) -> PermissionChoice {
+            PermissionChoice::AllowOnce
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_calls_report_through_tool_cancelled() {
+        let mut a = agent_with_step_tool(plan_batch_script(), StepTool::default());
+        a.set_abort_round_on_error(true);
+        let mut sink = CancelSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert_eq!(sink.finished, vec!["act", "act"]); // the two that really ran
+        assert_eq!(sink.cancelled, vec!["act"]); // the one taken down with them
+    }
+
+    /// A cancelled call is bookkeeping, not evidence: N identical cancellations
+    /// in one aborted batch must not read as the model looping and burn the turn.
+    #[tokio::test]
+    async fn cancellations_do_not_blow_the_turn_fuse() {
+        let call = |id: &str, step: &str, fail: bool| {
+            Event::ToolCall(Call {
+                id: id.into(), name: "act".into(),
+                arguments: json!({"step": step, "fail": fail}),
+            })
+        };
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![
+                call("c1", "a", true),
+                call("c2", "b", false),
+                call("c3", "c", false),
+                call("c4", "d", false),
+                Event::Done { usage: Usage::default() },
+            ],
+            vec![Event::TextDelta("recovered".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let tool = StepTool::default();
+        let mut a = agent_with_step_tool(model, tool.clone());
+        a.set_abort_round_on_error(true);
+        a.set_turn_fuse(Some(2));
+        let mut sink = CollectSink::default();
+        let out = a.turn("go", &mut sink).await.unwrap();
+        assert_eq!(*tool.ran.lock().unwrap(), vec!["a"]);
+        assert!(!sink.notices.iter().any(|n| n.contains("turn fused")), "{:?}", sink.notices);
+        assert_eq!(out.text, "recovered");
     }
 }

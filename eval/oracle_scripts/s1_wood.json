@@ -1,0 +1,63 @@
+{
+  "comment": "ORACLE for s1_wood \u2014 competent play-through, no kit. REFERENCE-FIRST since the observation overhaul (OBSERVATION_OVERHAUL.md P3): with EMIL_OBS_V2=1 the observation numbers what it can see, so the opening steps say 'chop that tree' by object reference instead of asking the world to search for a species. `$object:<Label>` is bound by eval/mock_llm.py against the CURRENT observation; when nothing in view matches \u2014 including any run on the v1 observation, which has no `objects` layer \u2014 the step is skipped and the by-kind fallbacks below run instead, so this script still measures a v1 baseline unchanged. SPECIES ORDER IS SEED-SPECIFIC and deliberately so: on emil-bench-1 the bot spawns 2m from spruce with no oak within 32 blocks, and calibration showed that chasing a species that isn't there walks the body 11 blocks away and downhill, after which even the spruce is out of range ('mined 1 SpruceLog \u2014 none left within 32 blocks' \u2014 which was itself a harness lie, fixed in P0: the sweep never re-checked the world before claiming it). The oracle is an upper bound, not a discovery test, so it mines what the world actually has first and keeps the other species only as fallbacks. Re-check this order if the bench seed ever changes. Holds are long because they are only a deadlock guard \u2014 failures advance the script instantly, and interrupting work that is going fine restarts it from scratch.",
+  "default_hold_s": 180,
+  "steps": [
+    {
+      "tool": "mine_block",
+      "args": {
+        "target": "$object:Tree",
+        "count": 4
+      },
+      "repeat": 2
+    },
+    {
+      "tool": "mine_block",
+      "args": {
+        "kind": "SpruceLog",
+        "count": 3,
+        "radius": 32
+      },
+      "repeat": 2
+    },
+    {
+      "tool": "mine_block",
+      "args": {
+        "kind": "OakLog",
+        "count": 3,
+        "radius": 32
+      }
+    },
+    {
+      "tool": "mine_block",
+      "args": {
+        "kind": "BirchLog",
+        "count": 3,
+        "radius": 32
+      }
+    },
+    {
+      "tool": "mine_block",
+      "args": {
+        "kind": "DarkOakLog",
+        "count": 3,
+        "radius": 32
+      }
+    },
+    {
+      "tool": "mine_block",
+      "args": {
+        "kind": "JungleLog",
+        "count": 3,
+        "radius": 32
+      }
+    },
+    {
+      "tool": "mine_block",
+      "args": {
+        "kind": "AcaciaLog",
+        "count": 3,
+        "radius": 32
+      }
+    }
+  ]
+}

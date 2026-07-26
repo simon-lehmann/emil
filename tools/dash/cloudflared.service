@@ -1,0 +1,29 @@
+# cloudflared — the tunnel connector, as a USER service.
+#
+#   mkdir -p ~/.config/systemd/user
+#   ln -sf /home/simon/repo/emil/tools/dash/cloudflared.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now cloudflared
+#   loginctl enable-linger simon      # start at boot, survive logout
+#
+# Deliberately not the root `cloudflared service install`: the connector needs
+# no privilege. It dials OUT to the edge and proxies to a loopback port — no
+# bind below 1024, no packet filtering, nothing that wants root. Running it as
+# simon means a bug in it cannot become a root bug on the box.
+[Unit]
+Description=cloudflared tunnel (emil-spark)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/cloudflared --no-autoupdate --config %h/.cloudflared/config.yml tunnel run
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target

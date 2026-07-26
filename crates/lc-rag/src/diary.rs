@@ -23,7 +23,7 @@
 //! falls back to a lazily-built index over the archive whenever the live
 //! window has no match for a query, so an old base location or promise is
 //! still findable months later (snippets from there are labeled
-//! `diary-archive:`).
+//! `memory-archive:`).
 //!
 //! [`DiaryStore`] implements both [`lc_core::Memory`] (recall) and
 //! [`lc_core::MemoryWriter`] (the permission-gated `remember` tool), so it can
@@ -170,6 +170,19 @@ fn write_jsonl(path: &Path, entries: &[DiaryEntry]) -> std::io::Result<()> {
         let _ = std::fs::create_dir_all(parent);
     }
     std::fs::write(path, body)
+}
+
+/// Truncate on a CHARACTER boundary (not a byte one — item names and player
+/// chat carry non-ASCII), appending an ellipsis when anything was cut.
+fn truncate_chars(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let kept: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
 }
 
 fn rebuild_index(entries: &[DiaryEntry]) -> Bm25 {
@@ -336,6 +349,18 @@ impl DiaryStore {
     /// left. Returns the entry's timestamp on success, or `None` if `text` is
     /// blank or the write fails (degrades, never panics).
     pub fn append(&self, text: &str, tags: Vec<String>) -> Option<u64> {
+        self.append_reporting(text, tags).map(|(ts, _)| ts)
+    }
+
+    /// `append`, plus whether the write was absorbed by the near-duplicate
+    /// guard (`true` = nothing new was stored).
+    ///
+    /// The caller needs to know: `remember` used to answer a duplicate write
+    /// with the same cheerful "remembered X" as a real one, so a model writing
+    /// the same memory twice in a minute got no signal that the second call did
+    /// nothing (live, 2026-07-26: two byte-identical writes 55s apart, both
+    /// answered `ok`). Reporting it is a fact about his call, not advice.
+    pub fn append_reporting(&self, text: &str, tags: Vec<String>) -> Option<(u64, bool)> {
         let text = text.trim();
         if text.is_empty() {
             return None;
@@ -354,11 +379,11 @@ impl DiaryStore {
                 let shared = new_toks.intersection(&prev_toks).count();
                 let union = new_toks.len() + prev_toks.len() - shared;
                 if union > 0 && shared * 10 >= union * 8 {
-                    return Some(prev.ts);
+                    return Some((prev.ts, true));
                 }
             }
         }
-        // The ts doubles as the entry's id (recall cites "diary:<ts>") — two
+        // The ts doubles as the entry's id (recall cites "memory:<ts>") — two
         // appends in the same millisecond must not collide, so bump past the
         // newest existing entry when the clock hasn't advanced.
         let ts = {
@@ -392,7 +417,85 @@ impl DiaryStore {
         if compact_if_needed(&self.0.path, &self.0.archive_path, self.0.cap, &mut st.entries) {
             st.index = rebuild_index(&st.entries);
         }
-        Some(ts)
+        Some((ts, false))
+    }
+
+    /// Rewrite the whole store from `entries`, rebuilding the index. Shared by
+    /// replace and forget: both edit history, which an append-only file cannot
+    /// express, so the file is rewritten atomically (tmp + rename) exactly as
+    /// compaction does.
+    fn rewrite(&self, st: &mut State) -> bool {
+        let tmp = tmp_path_for(&self.0.path);
+        if write_jsonl(&tmp, &st.entries).is_err() {
+            return false;
+        }
+        if std::fs::rename(&tmp, &self.0.path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        st.index = rebuild_index(&st.entries);
+        true
+    }
+
+    /// Entries whose title (first line) matches `title`, case-insensitively.
+    fn title_matches(e: &DiaryEntry, title: &str) -> bool {
+        e.text
+            .split('\n')
+            .next()
+            .map(|t| t.trim().eq_ignore_ascii_case(title.trim()))
+            .unwrap_or(false)
+    }
+
+    /// A table of contents for the diary: one `title — hook` line per DISTINCT
+    /// title, newest first, capped.
+    ///
+    /// Why this exists: recall hands the model 5 snippets chosen by a query, so
+    /// it never sees what it has already written down. Writing blind, it
+    /// re-remembers the same thing endlessly — the live diary reached 263
+    /// entries under 100 titles, one of them written 60 times, because nothing
+    /// ever told him it was already there. The near-duplicate guard in
+    /// [`append`] cannot close that gap: it compares token sets, and a
+    /// paraphrase of the same claim overlaps only ~0.3.
+    ///
+    /// Deduping by title (not by body) is deliberate — titles are the stable
+    /// part. He reworded `FirstNightShelter`'s body every time while keeping
+    /// the name identical, so the title is what identifies a memory, and the
+    /// index showing one line per title is exactly the signal that it exists.
+    ///
+    /// Bounded on purpose: this rides in EVERY observation, and context is the
+    /// scarcest resource in this loop. `max_entries` lines of at most
+    /// `line_chars` each. Older memories are not lost — they stay recallable —
+    /// so the caller can report the remainder as a count.
+    pub fn index(&self, max_entries: usize, line_chars: usize) -> (Vec<String>, usize) {
+        if max_entries == 0 {
+            return (Vec::new(), 0);
+        }
+        let st = self.0.state.lock().unwrap();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut lines = Vec::new();
+        // Newest first: the most recently written memory is the most likely to
+        // be about what he is doing now.
+        for e in st.entries.iter().rev() {
+            let mut parts = e.text.splitn(2, '\n');
+            let title = parts.next().unwrap_or("").trim();
+            if title.is_empty() {
+                continue;
+            }
+            let key = title.to_lowercase();
+            if !seen.insert(key) {
+                continue; // an older write of the same memory
+            }
+            let hook = parts.next().unwrap_or("").trim().replace('\n', " ");
+            let line = if hook.is_empty() {
+                title.to_string()
+            } else {
+                format!("{title} — {hook}")
+            };
+            lines.push(truncate_chars(&line, line_chars));
+        }
+        let distinct = lines.len();
+        lines.truncate(max_entries);
+        (lines, distinct.saturating_sub(max_entries))
     }
 
     /// Number of entries in the live window (test/introspection helper) —
@@ -470,7 +573,7 @@ impl DiaryStore {
             out.push(Snippet {
                 // Distinct label so the model (and the rag_recall log line)
                 // can tell an old archived memory from a live-window one.
-                source: format!("diary-archive:{}", e.ts),
+                source: format!("memory-archive:{}", e.ts),
                 text: e.text.clone(),
             });
         }
@@ -519,9 +622,42 @@ impl Memory for DiaryStore {
                 break;
             }
             used += est;
-            out.push(Snippet { source: format!("diary:{}", e.ts), text: e.text.clone() });
+            out.push(Snippet { source: format!("memory:{}", e.ts), text: e.text.clone() });
         }
         out
+    }
+}
+
+impl DiaryStore {
+    /// `<path>.forgotten.jsonl` — where forgotten entries go. Deliberately NOT
+    /// the archive sidecar: the archive is a recall fallback, so archiving a
+    /// forgotten memory would hand it straight back the next time the live
+    /// window missed. This file is never indexed and never recalled; it exists
+    /// so "forget" is undoable by a human, not by the model.
+    fn forgotten_path(&self) -> PathBuf {
+        let mut s = self.0.path.as_os_str().to_os_string();
+        s.push(".forgotten.jsonl");
+        PathBuf::from(s)
+    }
+
+    fn park_forgotten(&self, entries: &[DiaryEntry]) {
+        let mut body = String::new();
+        for e in entries {
+            if let Ok(line) = serde_json::to_string(e) {
+                body.push_str(&line);
+                body.push('\n');
+            }
+        }
+        if body.is_empty() {
+            return;
+        }
+        let path = self.forgotten_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(body.as_bytes());
+        }
     }
 }
 
@@ -548,7 +684,78 @@ impl MemoryWriter for DiaryStore {
         if !m.name.trim().is_empty() {
             tags.push(m.name.trim().to_string());
         }
-        self.append(&text, tags).map(|ts| ts.to_string())
+        // `dup:` marks a write the near-duplicate guard absorbed, so the tool
+        // can tell him nothing new was stored instead of reporting a fresh
+        // memory. The id after the prefix is still the existing entry's ts.
+        self.append_reporting(&text, tags)
+            .map(|(ts, deduped)| if deduped { format!("dup:{ts}") } else { ts.to_string() })
+    }
+
+    /// Replace by title: drop every entry under `title` and store `body` in
+    /// their place, as one new entry. Returns how many were replaced — 0 means
+    /// no memory by that title, and nothing is written, so a `replace` can
+    /// never silently become a `remember` of something he thought he was
+    /// correcting.
+    fn replace_memory(&self, title: &str, body: &str) -> usize {
+        let title = title.trim();
+        let body = body.trim();
+        if title.is_empty() || body.is_empty() {
+            return 0;
+        }
+        let removed = {
+            let mut st = self.0.state.lock().unwrap();
+            let hits: Vec<DiaryEntry> = st
+                .entries
+                .iter()
+                .filter(|e| Self::title_matches(e, title))
+                .cloned()
+                .collect();
+            if hits.is_empty() {
+                return 0;
+            }
+            st.entries.retain(|e| !Self::title_matches(e, title));
+            if !self.rewrite(&mut st) {
+                return 0;
+            }
+            hits
+        };
+        self.park_forgotten(&removed);
+        // Appended after the rewrite so the replacement is the newest entry —
+        // recall's recency tilt should favour the correction, not the thing it
+        // corrected.
+        let text = format!("{title}\n{body}");
+        if self.append(&text, vec!["memory".to_string(), title.to_string()]).is_none() {
+            return 0;
+        }
+        removed.len()
+    }
+
+    /// Forget by title: drop every entry under `title` from the live window and
+    /// the index, parking them in the never-recalled `.forgotten.jsonl`.
+    fn forget_memory(&self, title: &str) -> usize {
+        let title = title.trim();
+        if title.is_empty() {
+            return 0;
+        }
+        let removed = {
+            let mut st = self.0.state.lock().unwrap();
+            let hits: Vec<DiaryEntry> = st
+                .entries
+                .iter()
+                .filter(|e| Self::title_matches(e, title))
+                .cloned()
+                .collect();
+            if hits.is_empty() {
+                return 0;
+            }
+            st.entries.retain(|e| !Self::title_matches(e, title));
+            if !self.rewrite(&mut st) {
+                return 0;
+            }
+            hits
+        };
+        self.park_forgotten(&removed);
+        removed.len()
     }
 }
 
@@ -603,8 +810,8 @@ mod tests {
         let diary = DiaryStore::open(&path, 5, 2000);
         let snips = diary.recall("diamonds cave", TokenBudget(2000));
         assert_eq!(snips.len(), 2);
-        assert_eq!(snips[0].source, "diary:2000", "newest match ranks first");
-        assert_eq!(snips[1].source, "diary:1000");
+        assert_eq!(snips[0].source, "memory:2000", "newest match ranks first");
+        assert_eq!(snips[1].source, "memory:1000");
     }
 
     #[test]
@@ -624,6 +831,124 @@ mod tests {
         let other = diary.append("met a wandering trader at the birch forest edge", vec![]).unwrap();
         assert_ne!(other, first);
         assert_eq!(diary.len(), 2);
+    }
+
+    #[test]
+    fn index_collapses_rewordings_of_one_title_to_a_single_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let diary = DiaryStore::open(dir.path().join("diary.jsonl"), 5, 2000);
+        // The live failure shape: same title, reworded body each time, so the
+        // token-overlap dedupe in `append` lets every one through.
+        diary.append("FirstNightShelter\nBuild a small dirt hole at (-16,53,22) to survive the night", vec![]).unwrap();
+        diary.append("FirstNightShelter\ndig a 1x2 hole at (-16,53,22) and seal it with Dirt blocks", vec![]).unwrap();
+        diary.append("FirstNightShelter\nroof the hole at (-16,53,22) then place a torch inside", vec![]).unwrap();
+        diary.append("TraderMet\na wandering trader stood at the birch forest edge", vec![]).unwrap();
+        assert_eq!(diary.len(), 4, "all four are distinct enough to be stored");
+
+        let (lines, more) = diary.index(10, 80);
+        assert_eq!(more, 0);
+        assert_eq!(lines.len(), 2, "one line per distinct title, not per entry");
+        assert!(lines[0].starts_with("TraderMet"), "newest title first: {lines:?}");
+        assert!(lines[1].starts_with("FirstNightShelter"));
+        // The surviving line carries the NEWEST body for that title.
+        assert!(lines[1].contains("roof the hole"), "kept the latest wording: {}", lines[1]);
+    }
+
+    #[test]
+    fn index_is_bounded_and_reports_the_remainder() {
+        let dir = tempfile::tempdir().unwrap();
+        let diary = DiaryStore::open(dir.path().join("diary.jsonl"), 5, 2000);
+        for i in 0..8 {
+            diary.append(&format!("Memory{i}\nbody number {i} with enough words to be distinct"), vec![]).unwrap();
+        }
+        let (lines, more) = diary.index(3, 24);
+        assert_eq!(lines.len(), 3, "capped at max_entries");
+        assert_eq!(more, 5, "the rest are reported as a count, not dropped silently");
+        for l in &lines {
+            assert!(l.chars().count() <= 24, "line over budget: {l:?}");
+        }
+        assert!(lines[0].starts_with("Memory7"), "newest first: {lines:?}");
+    }
+
+    #[test]
+    fn append_reports_when_a_duplicate_was_absorbed() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = DiaryStore::open(dir.path().join("d.jsonl"), 5, 2000);
+        let (_, dup1) = d.append_reporting("mined 8 cobblestone at the ridge east of camp", vec![]).unwrap();
+        assert!(!dup1, "first write is new");
+        let (_, dup2) = d.append_reporting("mined 8 cobblestone at the ridge east of camp", vec![]).unwrap();
+        assert!(dup2, "the identical second write is reported as a duplicate");
+        assert_eq!(d.len(), 1);
+    }
+
+    #[test]
+    fn remember_marks_an_absorbed_duplicate_so_the_tool_can_say_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = DiaryStore::open(dir.path().join("d.jsonl"), 5, 2000);
+        let first = d.remember(newmem("spot", "spot", "mined 8 cobblestone at the ridge east of camp")).unwrap();
+        assert!(!first.starts_with("dup:"), "a real write is not marked: {first}");
+        let again = d.remember(newmem("spot", "spot", "mined 8 cobblestone at the ridge east of camp")).unwrap();
+        assert!(again.starts_with("dup:"), "the duplicate is marked: {again}");
+        assert_eq!(d.len(), 1);
+    }
+
+    #[test]
+    fn replace_swaps_the_body_and_keeps_one_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = DiaryStore::open(dir.path().join("d.jsonl"), 5, 2000);
+        d.append("StoneSpot\nstone is at (30,68,0)", vec![]).unwrap();
+        d.append("TraderMet\na wandering trader camped by the birches", vec![]).unwrap();
+
+        let n = d.replace_memory("StoneSpot", "no stone at (30,68,0) — it was air; found stone at (30,67,0)");
+        assert_eq!(n, 1, "replaced exactly the one entry under that title");
+        assert_eq!(d.len(), 2, "still two memories, not three");
+
+        let snips = d.recall("stone", TokenBudget(2000));
+        let text = snips.iter().map(|s| s.text.clone()).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("(30,67,0)"), "the correction is recallable: {text}");
+        assert!(!text.contains("stone is at (30,68,0)"), "the wrong version is gone: {text}");
+    }
+
+    #[test]
+    fn replace_of_an_unknown_title_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = DiaryStore::open(dir.path().join("d.jsonl"), 5, 2000);
+        d.append("TraderMet\na wandering trader camped by the birches", vec![]).unwrap();
+        // Must not silently become a fresh remember of something he believed
+        // he was correcting.
+        assert_eq!(d.replace_memory("NoSuchMemory", "some corrected text"), 0);
+        assert_eq!(d.len(), 1);
+    }
+
+    #[test]
+    fn forget_removes_from_recall_but_parks_the_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.jsonl");
+        let d = DiaryStore::open(path.clone(), 5, 2000);
+        d.append("BadSpot\nstone is at (30,68,0)", vec![]).unwrap();
+        d.append("TraderMet\na wandering trader camped by the birches", vec![]).unwrap();
+
+        assert_eq!(d.forget_memory("BadSpot"), 1);
+        assert_eq!(d.len(), 1);
+        let snips = d.recall("stone", TokenBudget(2000));
+        assert!(
+            !snips.iter().any(|s| s.text.contains("(30,68,0)")),
+            "a forgotten memory must not come back through recall"
+        );
+        // Parked, not destroyed — and NOT in the archive, which recall falls
+        // back to.
+        let parked = std::fs::read_to_string(format!("{}.forgotten.jsonl", path.display())).unwrap();
+        assert!(parked.contains("(30,68,0)"));
+        assert_eq!(d.forget_memory("BadSpot"), 0, "forgetting twice is a no-op");
+    }
+
+    #[test]
+    fn index_of_an_empty_diary_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let diary = DiaryStore::open(dir.path().join("diary.jsonl"), 5, 2000);
+        let (lines, more) = diary.index(10, 80);
+        assert!(lines.is_empty());
+        assert_eq!(more, 0);
     }
 
     #[test]
@@ -697,7 +1022,7 @@ mod tests {
         assert_eq!(diary.len(), 1, "a row with no ts field still loads, not skipped as malformed");
         let snips = diary.recall("wandering trader", TokenBudget(2000));
         assert_eq!(snips.len(), 1);
-        assert_eq!(snips[0].source, "diary:0", "missing ts defaults to 0");
+        assert_eq!(snips[0].source, "memory:0", "missing ts defaults to 0");
     }
 
     #[test]
@@ -718,7 +1043,7 @@ mod tests {
         assert_eq!(snips.len(), 2);
         assert_eq!(
             snips[0].source,
-            "diary:5000",
+            "memory:5000",
             "recency=0 for the undated legacy row loses to the dated row's real recency"
         );
     }
@@ -838,7 +1163,7 @@ mod tests {
         assert_eq!(snips.len(), 1, "archive fallback finds the evicted memory");
         assert!(snips[0].text.contains("ruby amulet"));
         assert!(
-            snips[0].source.starts_with("diary-archive:"),
+            snips[0].source.starts_with("memory-archive:"),
             "archived recalls are labeled as such, got {}",
             snips[0].source
         );

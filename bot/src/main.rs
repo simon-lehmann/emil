@@ -1,9 +1,14 @@
 mod activity;
+mod block_tags;
 mod brain;
 mod config;
+mod controls;
+mod drops;
 mod episode;
 mod memory_log;
 mod observe;
+mod percept;
+mod ping;
 mod prompt;
 mod recipes;
 mod reflexes;
@@ -59,6 +64,35 @@ async fn main() -> AppExit {
             );
             skills::mark_fallback_recipes_active();
         }
+    }
+    // Block → drop map from the same server dump, so a mine sweep can report
+    // what it actually collected instead of a whole-inventory delta.
+    match drops::init(&cfg.mc_drops_path) {
+        Ok(s) => tracing::info!(
+            "drops: {} block loot tables from server {} dump ({} yield nothing unenchanted)",
+            s.blocks, s.version, s.no_drop
+        ),
+        Err(e) => tracing::warn!(
+            "block drop tables not loaded ({e}) — mine results fall back to the whole-inventory \
+             delta, which overcounts whenever a sweep picks up anything else; run \
+             scripts/extract_mc_data.py and restart"
+        ),
+    }
+    // Block tag families from the same dump: which blocks a right-click can
+    // open/activate/till/fertilize (CONTROLS_OVERHAUL.md §6). Tool TIERS do not
+    // come from here — those are read from the item rules azalea already
+    // carries (controls::yields_drops), so a missing dump costs affordances
+    // only, never the mine pre-check.
+    match block_tags::init(&cfg.mc_block_tags_path) {
+        Ok(s) => tracing::info!(
+            "block tags: {} families from server {} dump ({} unknown members dropped)",
+            s.tags, s.version, s.unknown_blocks
+        ),
+        Err(e) => tracing::warn!(
+            "block tags not loaded ({e}) — every block will report affording nothing in \
+             particular, so the focus line loses its verb and intent/focus mismatches stop \
+             being caught; run scripts/extract_mc_data.py and restart"
+        ),
     }
     let account = match cfg.mc_auth.as_str() {
         "microsoft" => Account::microsoft(&cfg.mc_username)
@@ -218,6 +252,7 @@ fn parse_death(line: &str) -> Option<String> {
 fn start_brain(bot: Client, shared: Shared) {
     let cfg = Config::from_env();
     shared.set_move_config(cfg.goto_timeout_cap_s);
+    shared.set_observation_config(cfg.obs_v2, cfg.progression_imperatives);
     // Standing plan: reload across restarts (same live/sandbox split as the
     // diary it lives beside) so a supervisor bounce doesn't wipe the day-plan.
     {
@@ -268,7 +303,7 @@ fn start_brain(bot: Client, shared: Shared) {
             std::process::exit(143);
         });
     }
-    let system = prompt::system_prompt(&cfg.mc_username);
+    let system = prompt::system_prompt(&cfg.mc_username, cfg.obs_v2);
 
     let model = Box::new(FireworksModel::new(ProviderConfig {
         base_url: cfg.llm_base_url.clone(),
@@ -301,11 +336,34 @@ fn start_brain(bot: Client, shared: Shared) {
                 "llm_context_window": cfg.llm_context_window,
                 "stream_dispatch": cfg.stream_dispatch,
                 "speculate": cfg.speculate,
+                "abort_on_error": cfg.abort_on_error,
                 "turn_round_cap": cfg.turn_round_cap,
                 "two_speed": cfg.two_speed,
                 "act_max_tokens": cfg.act_max_tokens,
                 "plan_every": cfg.plan_every,
                 "tool_choice": cfg.tool_choice.as_deref().unwrap_or("auto"),
+                // The observation SHAPE, stamped so an episode's provenance
+                // says what the model could actually see. Episodes become SFT
+                // data, and OBSERVATION_OVERHAUL.md §7 is explicit that nothing
+                // from P0–P4 may reach a training set before the intermediate
+                // representation is judged good — a mixed-shape corpus would
+                // bake in whatever v2 gets wrong. `build_dataset.py` filters on
+                // this; without it the two shapes are indistinguishable after
+                // the fact.
+                "obs_v2": cfg.obs_v2,
+                "progression_imperatives": cfg.progression_imperatives,
+                // The TOOL SURFACE and RESULT SHAPE, stamped for the same reason
+                // as `obs_v2`: episodes become SFT data, and 2026-07-26's
+                // controls overhaul is a hard cut. Pre-`controls-1` episodes
+                // contain calls to tools that no longer exist (mine_block,
+                // place_block, pillar_up, use_block, use_chest, use_item*,
+                // interact_entity, eat, pillar_up, hunt_mob/hunt_player,
+                // follow_player, drop_item) and prose results; training on them
+                // teaches a vocabulary the harness will refuse. `build_dataset.py`
+                // filters on this — without it the eras are indistinguishable
+                // after the fact (CONTROLS_OVERHAUL.md §7).
+                "tool_surface": "controls-1",
+                "result_shape": "json-1",
                 "bot_built": bot_built,
             }),
         )
@@ -329,6 +387,11 @@ fn start_brain(bot: Client, shared: Shared) {
         cfg.memory_recall_budget,
     );
     tracing::info!("knowledge: {} · diary: {}/{}.jsonl", cfg.knowledge_dir, cfg.diary_dir, cfg.mc_username);
+    // Table of contents for his own diary, rendered into every observation.
+    // Without it he writes memories blind — recall only ever returns snippets a
+    // query matched, so he cannot tell that a memory already exists and simply
+    // writes it again (263 entries under 100 titles in the live diary).
+    shared.set_memory_index(diary.clone(), cfg.memory_index_max, cfg.memory_index_chars);
     // Wrap the combined store in a logging shim so each recall emits a stable
     // `rag_recall:` line (query preview, hit count, sources, size) — proof in
     // bot.log that the knowledge corpus and diary actually reach the model.
@@ -352,14 +415,25 @@ fn start_brain(bot: Client, shared: Shared) {
     );
     agent.set_max_rounds(Some(cfg.turn_round_cap));
     agent.set_stream_dispatch(cfg.stream_dispatch);
-    // Full-reasoning params — the plan-turn (and single-speed) profile. The
-    // brain swaps act/plan profiles per turn when two-speed is on.
+    // Synchronous feedback: the first failed call in a response cancels the rest
+    // of it. The model writes a whole batch before seeing any result, so every
+    // later call assumes the earlier ones worked — running them anyway turned one
+    // bad step into 13 errors and a body walking back and forth between dead
+    // waypoints (live 2026-07-26).
+    agent.set_abort_round_on_error(cfg.abort_on_error);
+    // TWO-SPEED, THINKING-NATIVE (Simon, 2026-07-24: "let a man think"):
+    // plan turns request thinking EXPLICITLY — never `None`, which inherits
+    // the server default and is how NO_THINK=1 serving silently flattened
+    // two-speed into one-speed for three cycles (v6/v7/v8). Act turns stay
+    // no-think by design: that's the fast lane, and its latency is the point.
+    // Plan-turn latency is managed by the harness (one-think-per-turn in
+    // lc-agent, think-overrun retry, turn fuse), never by disabling thinking.
     let plan_params = SamplingParams {
         temperature: 0.7,
         max_tokens: cfg.llm_max_tokens,
         stop: None,
         seed: None,
-        thinking: None,
+        thinking: Some(true),
         tool_choice: cfg.tool_choice.clone(),
     };
     let act_params = SamplingParams {

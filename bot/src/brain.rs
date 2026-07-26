@@ -670,6 +670,15 @@ impl EventSink for NpcSink<'_> {
         }
     }
 
+    fn tool_cancelled(&mut self, name: &str, result: &ToolResult) {
+        tracing::info!("result (cancelled): {}", result.content);
+        self.log.result_cancelled(name, &result.content);
+        // Deliberately NOT note_tool_result: nothing ran, so there is no
+        // identical-failure evidence here — and one aborted batch emits the same
+        // cancellation text several times, which would trip the ×3 escalation on
+        // the strength of a single real error.
+    }
+
     fn notice(&mut self, msg: &str) {
         tracing::info!("agent: {msg}");
         self.log.event("notice", msg);

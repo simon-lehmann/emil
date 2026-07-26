@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Show the bench ladder over time from eval/results/history.jsonl.
+
+Progress used to be a manual diff of bench.md files, which is why nobody did
+it. Every scored run appends one line to history.jsonl; this prints them as a
+table.
+
+Runs are only comparable when **seed, suite_version AND observation shape
+match** (`EMIL_OBS_V2` / `EMIL_PROGRESSION_IMPERATIVES` change what the model can
+see — OBSERVATION_OVERHAUL.md §7), so the default is to show one group at a
+time — the most recent combination —
+and to say what it is skipping rather than quietly mixing incomparable rows.
+
+    ./eval/bench_trend.py                  # latest comparable group
+    ./eval/bench_trend.py --all            # every group, separately
+    ./eval/bench_trend.py --last 10
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import sys
+
+
+def load(path: pathlib.Path) -> list[dict]:
+    if not path.exists():
+        return []
+    rows = []
+    for line in path.read_text().splitlines():
+        if line.strip():
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return rows
+
+
+def render(group: tuple[str, int, bool, bool], rows: list[dict], last: int) -> None:
+    seed, suite, obs_v2, imperatives = group
+    shape = "obs v2" if obs_v2 else "obs v1"
+    if not imperatives:
+        shape += " no-imperatives"
+    print(f"\n=== seed={seed}  suite_version={suite}  {shape}  "
+          f"({len(rows)} runs) ===")
+    shown = rows[-last:]
+    stages: list[str] = []
+    for r in shown:
+        for k in r.get("per_stage", {}):
+            if k not in stages:
+                stages.append(k)
+
+    head = f"{'run':<22} {'model':<16} {'rev':<9} {'score':>6} {'stages':>7} {'miles':>8}"
+    head += "".join(f" {s.split('_')[0]:>5}" for s in stages)
+    print(head)
+    print("-" * len(head))
+    for r in shown:
+        line = (f"{r['run_id']:<22} {str(r.get('model'))[:16]:<16} "
+                f"{str(r.get('bot_rev'))[:7]}{'*' if r.get('bot_dirty') else ' '}"
+                f"{'':<1}"
+                f"{r.get('suite_score', 0):>6.2f} "
+                f"{r.get('stages_passed', 0)}/{r.get('stages_total', 0):<5} "
+                f"{r.get('milestones_hit', 0)}/{r.get('milestones_total', 0):<6}")
+        for s in stages:
+            v = r.get("per_stage", {}).get(s)
+            line += f" {v:>5.2f}" if v is not None else f" {'—':>5}"
+        print(line)
+    if len(rows) > len(shown):
+        print(f"({len(rows) - len(shown)} older runs in this group not shown; --last)")
+    print("\n* = bot working tree was dirty at run time")
+
+
+def main() -> int:
+    here = pathlib.Path(__file__).parent
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--history", default=str(here / "results" / "history.jsonl"))
+    ap.add_argument("--last", type=int, default=15)
+    ap.add_argument("--all", action="store_true",
+                    help="show every (seed, suite, obs-shape) group")
+    args = ap.parse_args()
+
+    rows = load(pathlib.Path(args.history))
+    if not rows:
+        print(f"no history at {args.history} — score a run first "
+              f"(eval/bench.sh writes it)", file=sys.stderr)
+        return 1
+
+    # The observation SHAPE is part of the comparability key, not a footnote:
+    # P2/P4 of OBSERVATION_OVERHAUL.md change what the model can see, and P4 is
+    # expected to cost score before it gains any. Averaging a hint-free v2 run
+    # in with the v1 baseline would read as a regression that never happened.
+    groups: dict[tuple[str, int, bool, bool], list[dict]] = {}
+    for r in rows:
+        key = (r.get("seed", "?"), r.get("suite_version", 0),
+               bool(r.get("obs_v2", False)),
+               bool(r.get("progression_imperatives", True)))
+        groups.setdefault(key, []).append(r)
+
+    if args.all:
+        for g in sorted(groups):
+            render(g, groups[g], args.last)
+    else:
+        latest = max(groups, key=lambda g: groups[g][-1]["run_id"])
+        render(latest, groups[latest], args.last)
+        skipped = [g for g in groups if g != latest]
+        if skipped:
+            print(f"\n{len(skipped)} other (seed, suite, obs-shape) group(s) not comparable "
+                  f"with this one: " +
+                  ", ".join(f"{s}/v{v}" for s, v in sorted(skipped)) +
+                  "  — use --all")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

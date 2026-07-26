@@ -157,6 +157,28 @@ def main():
             output_dir=OUT_DIR,
         )
     tokenizer.save_pretrained(OUT_DIR)
+
+    # Lineage: wrap the merged model's lineage.json (written by merge_lora.py) so the
+    # served dir still knows its training run + dataset_id. A hub-id MODEL (plain base
+    # quant) has no lineage — that is recorded explicitly rather than omitted.
+    parent = None
+    parent_path = os.path.join(MODEL, "lineage.json")
+    if os.path.isdir(MODEL) and os.path.isfile(parent_path):
+        with open(parent_path, encoding="utf-8") as fh:
+            parent = json.load(fh)
+    lineage = {
+        "stage": "quantized",
+        "quant_scheme": scheme,
+        "source_model": MODEL,
+        "train_run": (parent or {}).get("train_run"),
+        "dataset_id": (parent or {}).get("dataset_id"),
+        "dataset_manifest": (parent or {}).get("dataset_manifest"),
+    }
+    with open(os.path.join(OUT_DIR, "lineage.json"), "w", encoding="utf-8") as fh:
+        json.dump(lineage, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    print(f"[quant] lineage: train_run={lineage['train_run']} "
+          f"dataset_id={lineage['dataset_id']}", flush=True)
     print(f"[quant] done -> {OUT_DIR}", flush=True)
 
 

@@ -1,0 +1,76 @@
+{
+  "comment": "ORACLE for s3_stone_pickaxe — kit is a crafting table, a wooden pickaxe and 4 sticks. THE STAGE IS A DIG, NOT A SEARCH. `underfoot` says what the column is made of (e.g. 'Podzol x1, Dirt x2, Stone x7'), and mine_block{target:\"underfoot\", count:N} is the verb that acts on it — mining N blocks straight down from the feet. Before that verb existed the stage was inexpressible for a scripted agent: mine_block{kind} resolves the NEAREST VISIBLE block of a kind, which is horizontal wandering, so the oracle reached solid ground at 115 s with stone four blocks below and then spent 480 s walking sideways without breaking one (bench-20260726-122907). FIRST, GET OUT OF THE TREE: the suite's fixed start position (-51,83,-24 on seed emil-bench-1) is INSIDE A SPRUCE CANOPY — `underfoot` reads 'you are standing on SpruceLeaves, then unknown'. Three leaf sweeps drop the bot to the ground (measured: it lands by ~115 s); that is a workaround, not a fix — the teleport target is the defect and belongs to eval/BENCH_PLAN.md §4f-bis, since changing it needs a suite_version bump. Deepslate stays a fallback for a deep spawn. Steps are TIME-PACED via hold_s (see eval/mock_llm.py), and the real cadence floor is the bot's ~45 s idle wake, so keep the step count low: eight leaf repeats alone ate 410 s of a 600 s budget.",
+  "default_hold_s": 60,
+  "steps": [
+    {
+      "tool": "mine_block",
+      "args": {
+        "kind": "SpruceLeaves",
+        "count": 4,
+        "radius": 3
+      },
+      "repeat": 3,
+      "hold_s": 15
+    },
+    {
+      "tool": "mine_block",
+      "args": {
+        "target": "underfoot",
+        "count": 6
+      },
+      "hold_s": 40
+    },
+    {
+      "tool": "mine_block",
+      "args": {
+        "kind": "Stone",
+        "count": 8,
+        "radius": 16
+      },
+      "hold_s": 60
+    },
+    {
+      "tool": "craft",
+      "args": {
+        "item": "StonePickaxe",
+        "count": 1
+      },
+      "hold_s": 25
+    },
+    {
+      "tool": "mine_block",
+      "args": {
+        "target": "underfoot",
+        "count": 6
+      },
+      "hold_s": 40
+    },
+    {
+      "tool": "mine_block",
+      "args": {
+        "kind": "Stone",
+        "count": 8,
+        "radius": 16
+      },
+      "hold_s": 60
+    },
+    {
+      "tool": "mine_block",
+      "args": {
+        "kind": "Deepslate",
+        "count": 8,
+        "radius": 16
+      },
+      "hold_s": 60
+    },
+    {
+      "tool": "craft",
+      "args": {
+        "item": "StonePickaxe",
+        "count": 1
+      },
+      "repeat": 3,
+      "hold_s": 25
+    }
+  ]
+}

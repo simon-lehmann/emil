@@ -60,60 +60,87 @@ import sys
 from dataclasses import dataclass, field
 
 # --------------------------------------------------------------------------------------
-# Tool vocabulary — transcribed from bot/TOOLS.md (the FROZEN CONTRACT, "Total tools: 10").
-# We validate every emitted tool call against this: (1) name must be one of these 10,
-# (2) every argument key must be allowed for that tool, (3) all `required` keys present,
-# (4) cheap type/range checks that TOOLS.md states explicitly.
-# If bot/TOOLS.md changes, this table MUST be updated in lockstep — it is the gate that
-# stops a stale synthetic trace from poisoning the SFT set.
+# Tool vocabulary — transcribed from the LIVE tool registration in bot/src/skills.rs
+# (the `spec(...)` JSON schemas; see also bot/TOOLS.md "Total tools: 21" amendment,
+# 2026-07-23 one-shape-per-verb redesign + constrained decoding). We validate every
+# emitted tool call against this: (1) name must be registered, (2) every argument key
+# must be allowed for that tool, (3) all `required` keys present, (4) the type/range
+# checks the runtime schema states explicitly. Under EMIL_TOOL_CHOICE=required these
+# schemas are xgrammar-enforced at serve time, so a call this gate rejects is a call
+# the served model could never emit — training on it would be a train/serve mismatch.
+# If skills.rs tool specs change, this table MUST be updated in lockstep — it is the
+# gate that stops a stale synthetic trace from poisoning the SFT set.
 # --------------------------------------------------------------------------------------
 TOOL_SCHEMAS: dict[str, dict] = {
-    # existing, unchanged
     "chat":          {"required": ["message"], "optional": [],
                       "types": {"message": str}},
+    "hunt_player":   {"required": ["name"], "optional": [],
+                      "types": {"name": str}},
+    "hunt_mob":      {"required": ["kind"], "optional": ["radius"],
+                      "types": {"kind": str, "radius": int},
+                      "ranges": {"radius": (1, 32)}},
+    "goto":          {"required": ["x", "y", "z"], "optional": ["allow_break"],
+                      "types": {"x": int, "y": int, "z": int, "allow_break": bool}},
     "follow_player": {"required": ["name"], "optional": [],
                       "types": {"name": str}},
     "wait":          {"required": ["seconds"], "optional": [],
                       "types": {"seconds": int}, "ranges": {"seconds": (1, 60)}},
-    "hunt_player":   {"required": ["name"], "optional": [],
-                      "types": {"name": str}},
-    # goto — extended: x/y/z required, allow_break optional
-    "goto":          {"required": ["x", "y", "z"], "optional": ["allow_break"],
-                      "types": {"x": int, "y": int, "z": int, "allow_break": bool}},
-    # mine_block — two mutually-exclusive modes (exact x/y/z OR kind+count)
+    # mine_block — exact x/y/z OR kind(+count,radius); the runtime schema keeps all
+    # keys optional (the XOR can't be expressed in JSON Schema)
     "mine_block":    {"required": [], "optional": ["x", "y", "z", "kind", "count", "radius"],
                       "types": {"x": int, "y": int, "z": int, "kind": str,
                                 "count": int, "radius": int},
                       "ranges": {"count": (1, 16), "radius": (1, 32)}},
-    # place_block — item required; targeted (x/y/z) OR pillar (under_self,count)
-    "place_block":   {"required": ["item"],
-                      "optional": ["x", "y", "z", "under_self", "count"],
-                      "types": {"item": str, "x": int, "y": int, "z": int,
-                                "under_self": bool, "count": int},
-                      "ranges": {"count": (1, 4)}},
-    # craft — item required, count optional
+    "eat":           {"required": [], "optional": ["item"],
+                      "types": {"item": str}},
     "craft":         {"required": ["item"], "optional": ["count"],
                       "types": {"item": str, "count": int},
                       "ranges": {"count": (1, 64)}},
-    # equip — item optional (absent = auto best armor)
+    # smelt — alias verb, same planner as craft (furnace recipes)
+    "smelt":         {"required": ["item"], "optional": ["count"],
+                      "types": {"item": str, "count": int},
+                      "ranges": {"count": (1, 64)}},
     "equip":         {"required": [], "optional": ["item"],
                       "types": {"item": str}},
-    # eat — item optional (absent = auto best food)
-    "eat":           {"required": [], "optional": ["item"],
-                      "types": {"item": str}},
-    # hunt_mob — TOOLS.md §7 amendment (implemented in batch 4)
-    "hunt_mob":      {"required": ["kind"], "optional": ["radius"],
-                      "types": {"kind": str, "radius": int},
-                      "ranges": {"radius": (1, 32)}},
-    # remember — TOOLS.md §7.2 amendment (implemented in batch 4)
+    # place_block — 2026-07-23 redesign: placement only, all four args required
+    # (under_self/count moved to pillar_up)
+    "place_block":   {"required": ["item", "x", "y", "z"], "optional": [],
+                      "types": {"item": str, "x": int, "y": int, "z": int}},
+    "pillar_up":     {"required": ["item"], "optional": ["count"],
+                      "types": {"item": str, "count": int},
+                      "ranges": {"count": (1, 4)}},
+    "use_block":     {"required": ["x", "y", "z"], "optional": [],
+                      "types": {"x": int, "y": int, "z": int}},
+    # use_chest — put/take are lists of {item, count?}; nested rows are not
+    # deep-validated here (the runtime schema owns that)
+    "use_chest":     {"required": ["x", "y", "z"], "optional": ["put", "take"],
+                      "types": {"x": int, "y": int, "z": int,
+                                "put": list, "take": list}},
+    "drop_item":     {"required": ["item"], "optional": ["count"],
+                      "types": {"item": str, "count": int}},
+    # use_item — bare use only (no coords/entity since the redesign)
+    "use_item":      {"required": ["item"], "optional": ["hold_ms"],
+                      "types": {"item": str, "hold_ms": int},
+                      "ranges": {"hold_ms": (0, 1200)}},
+    "use_item_on_block":  {"required": ["item", "x", "y", "z"], "optional": [],
+                           "types": {"item": str, "x": int, "y": int, "z": int}},
+    "use_item_on_entity": {"required": ["item", "entity"], "optional": ["hold_ms"],
+                           "types": {"item": str, "entity": str, "hold_ms": int},
+                           "ranges": {"hold_ms": (0, 1200)}},
+    "interact_entity": {"required": [],
+                        "optional": ["name", "radius", "trade_index", "dismount"],
+                        "types": {"name": str, "radius": int, "trade_index": int,
+                                  "dismount": bool},
+                        "ranges": {"radius": (1, 32), "trade_index": (0, 1 << 30)}},
     "remember":      {"required": ["name", "body"], "optional": [],
                       "types": {"name": str, "body": str}},
-    # set_plan / plan_step_done — the standing-todo surface (2026-07-22:
-    # plan gained [done]/[next] markers and a cheap per-step check-off).
     "set_plan":      {"required": ["plan"], "optional": [],
                       "types": {"plan": str}},
+    # plan_step_done — the live schema has NO min/max on step; the old (1,10) range
+    # here was dropping real era-2 turns (step=11) the serve happily accepted
     "plan_step_done": {"required": ["step"], "optional": [],
-                       "types": {"step": int}, "ranges": {"step": (1, 10)}},
+                       "types": {"step": int}},
+    "end_turn":      {"required": [], "optional": [], "types": {}},
 }
 TOOL_NAMES = frozenset(TOOL_SCHEMAS)
 
@@ -521,7 +548,8 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
     drops = {"pre_cutoff_episodes": 0, "no_success_turns": 0, "meta_chat_actions": 0,
              "diversity_turns": 0, "low_score_turns": 0,
              "error_context_invalid_turns": 0, "recall_blocks_attached": 0,
-             "sandboxed_episodes": 0, "repair_rewrites": 0, "repair_unmatched": 0,
+             "sandboxed_episodes": 0, "obs_v2_episodes": 0, "tool_surface_mismatch": 0,
+             "repair_rewrites": 0, "repair_unmatched": 0,
              "multicall_runs": 0, "multicall_calls_merged": 0,
              "short_thinks_attached": 0}
     # Speculation telemetry (reasoning-mention rows) — summarized, never rendered.
@@ -545,6 +573,42 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
         if any(r.get("kind") == "session" and r.get("sandboxed") for r in records):
             drops["sandboxed_episodes"] += 1
             continue
+
+        # OBSERVATION-SHAPE GUARD: episodes recorded with EMIL_OBS_V2=1 saw a
+        # DIFFERENT observation (4 egocentric layers + `#N` object references
+        # instead of the flat `nearby_blocks` noun list). Training on a mixed
+        # corpus teaches the model to expect fields half its prompts don't have,
+        # and OBSERVATION_OVERHAUL.md §7 is explicit that nothing from that work
+        # may enter a training set before the representation is judged good.
+        # Opt in with OBS_V2_EPISODES=1 once it is — and then only for a run
+        # whose served prompt matches.
+        if os.environ.get("OBS_V2_EPISODES", "0") == "0" and any(
+            r.get("kind") == "session" and (r.get("config") or {}).get("obs_v2")
+            for r in records
+        ):
+            drops["obs_v2_episodes"] += 1
+            continue
+
+        # TOOL-SURFACE GUARD: 2026-07-26's controls overhaul was a hard cut, not a
+        # rename. Episodes stamped `tool_surface: controls-1` call `hit`/`use`
+        # with an `intent`; everything older calls mine_block/place_block/
+        # pillar_up/use_block/use_chest/use_item*/interact_entity/eat and gets
+        # prose results. Under EMIL_TOOL_CHOICE=required the grammar makes the
+        # old shapes unsamplable, so training on a mixed corpus teaches calls the
+        # harness will refuse — and teaches them in the majority, since the old
+        # era is far larger. Keep ONE era per dataset: set
+        # TOOL_SURFACE=controls-1 to build from the new one (and CONTROLS_MIXED=1
+        # only for a deliberate experiment).
+        want_surface = os.environ.get("TOOL_SURFACE", "legacy")
+        if os.environ.get("CONTROLS_MIXED", "0") == "0":
+            ep_surface = next(
+                ((r.get("config") or {}).get("tool_surface", "legacy")
+                 for r in records if r.get("kind") == "session"),
+                "legacy",
+            )
+            if ep_surface != want_surface:
+                drops["tool_surface_mismatch"] += 1
+                continue
 
         # PERSONA FIX: use THIS episode's own session system_prompt. The passed-in
         # global prompt comes from the alphabetically-first episode file — which was
@@ -726,7 +790,9 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             # SHORT-THINK TARGET (NEXT_STEPS P0 #2): the distilled 1–2-sentence
             # compression of THIS turn's own logged reasoning goes on the first
             # assistant message as `reasoning_content` (template-verified: renders
-            # inside <think> mid-conversation). Later rounds train empty thinks.
+            # inside <think> mid-conversation). Later rounds get grounded
+            # fallback thinks from the coverage gate in main() — NEVER empty
+            # (empty-think targets lobotomized v6/v7/v8).
             think = (thinks or {}).get((ep_id, ti), "")
             first = True
             ci = 0
@@ -947,7 +1013,9 @@ def _bodydone_obs(obs_str: str, done: list[tuple[str, dict, str]]) -> str | None
 
 def build_from_scenarios(scenarios_dir: str,
                          system_prompt: str,
-                         multicall: bool = True) -> tuple[list[Example], dict[str, int]]:
+                         multicall: bool = True,
+                         scenario_thinks: dict | None = None
+                         ) -> tuple[list[Example], dict[str, int]]:
     """Render curated scenarios into served chat examples.
 
     Real scenario schema (data/datasets/scenarios/*.jsonl, one object per line):
@@ -965,7 +1033,8 @@ def build_from_scenarios(scenarios_dir: str,
     """
     examples: list[Example] = []
     drops = {"meta_chat_actions": 0, "scenario_ack_rewrites": 0,
-             "scenario_followup_turns": 0, "scenario_followup_unparseable": 0}
+             "scenario_followup_turns": 0, "scenario_followup_unparseable": 0,
+             "scenario_thinks_attached": 0}
     if not os.path.isdir(scenarios_dir):
         return examples, drops
     # STAGED VISIBILITY GUARD: this build reads only scenarios_dir/*.json{,l} and
@@ -1056,6 +1125,7 @@ def build_from_scenarios(scenarios_dir: str,
 
             ci = 0
             cur_obs = obs_str
+            first_asst = True
             for si, seg in enumerate(segments):
                 # Movement results -> acks; remember the authored outcomes for
                 # the synthetic follow-up observation.
@@ -1081,7 +1151,20 @@ def build_from_scenarios(scenarios_dir: str,
                         ci += 1
                         calls.append(_tool_call(name, args, call_id))
                         results_msgs.append(_tool_msg(result, call_id))
-                    msgs.append(_assistant_msg("", calls))
+                    amsg = _assistant_msg("", calls)
+                    # SCENARIO DECISION THINK: the authored `why`, rewritten first-person
+                    # (train/scenario_thinks.py), on the scenario's FIRST assistant message
+                    # — replaces the _fallback_think "Next: {action}" restatement this
+                    # builder used to fall back to after dropping the why. Mirrors the
+                    # episode think-attach; later same-scenario turns get the coverage-gate
+                    # fallback (never empty).
+                    if first_asst:
+                        th = (scenario_thinks or {}).get(scn_id)
+                        if th:
+                            amsg["reasoning_content"] = th
+                            drops["scenario_thinks_attached"] += 1
+                        first_asst = False
+                    msgs.append(amsg)
                     msgs.extend(results_msgs)
 
                 # More turns follow: wake the model with the plan's outcomes.
@@ -1447,14 +1530,19 @@ def _synth_id(*parts) -> str:
 
 def _write_jsonl(path: str, examples: list[Example]) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    # META IS A JSON STRING, not an object: HF datasets' JSON loader infers its arrow
+    # schema from the first block of rows, so a meta struct whose keys/types vary by
+    # source (url/bucket on qa rows, curation_tags on reviewed rows) fails the cast
+    # and kills the trainer load (npc-v8 launch, 2026-07-23; null-filling doesn't fix
+    # it — an all-null key in block 1 gets arrow type `null` and a later string still
+    # fails). A single string column always loads; consumers json.loads it. The
+    # trainer reads only example["messages"].
     with open(path, "w", encoding="utf-8") as fh:
         for ex in examples:
-            # Training line carries messages + light provenance meta. The trainer reads
-            # only example["messages"]; meta is for auditing/reproducibility. ex.meta
-            # merges extra provenance (e.g. {"repeat": k} on real-floor copies).
+            meta = {"id": ex.ex_id, "source": ex.source,
+                    "score": round(ex.score, 3), **ex.meta}
             rec = {"messages": ex.messages,
-                   "meta": {"id": ex.ex_id, "source": ex.source,
-                            "score": round(ex.score, 3), **ex.meta}}
+                   "meta": json.dumps(meta, ensure_ascii=False, sort_keys=True)}
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
@@ -1501,8 +1589,98 @@ def print_stats(train: list[Example], val: list[Example]) -> None:
 
 
 # --------------------------------------------------------------------------------------
+# Lineage manifest
+# --------------------------------------------------------------------------------------
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_manifest(args, train_path: str, val_path: str,
+                   train: list[Example], val: list[Example],
+                   drops: dict[str, dict]) -> dict:
+    """Everything needed to say, months later, WHAT a checkpoint was trained on.
+
+    dataset_id is derived purely from the emitted file contents, so rebuilding the
+    same data (any path, any machine) yields the same id, and any content change —
+    one row, one score — yields a new one."""
+    import subprocess
+    import time
+
+    train_sha, val_sha = _sha256_file(train_path), _sha256_file(val_path)
+    dataset_id = "ds-" + hashlib.sha256(
+        (train_sha + val_sha).encode()).hexdigest()[:12]
+
+    def by_source(rows: list[Example]) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for ex in rows:
+            out[ex.source] = out.get(ex.source, 0) + 1
+        return dict(sorted(out.items()))
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    def git(*cmd):
+        try:
+            return subprocess.run(["git", "-C", repo_root, *cmd],
+                                  capture_output=True, text=True,
+                                  timeout=10).stdout.strip()
+        except Exception:
+            return ""
+
+    return {
+        "dataset_id": dataset_id,
+        "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "builder_rev": git("rev-parse", "--short", "HEAD") or "unknown",
+        "builder_dirty": bool(git("status", "--porcelain")),
+        "args": {
+            "sources": args.sources, "min_score": args.min_score,
+            "episode_min_epoch": args.episode_min_epoch,
+            "keep_error_context": args.keep_error_context,
+            "multicall": args.multicall, "val_frac": args.val_frac,
+            "max_knowledge_qa": args.max_knowledge_qa,
+            "max_converted": args.max_converted, "real_floor": args.real_floor,
+            "split_seed": args.split_seed,
+        },
+        "files": {
+            "train": {"sha256": train_sha, "examples": len(train)},
+            "val": {"sha256": val_sha, "examples": len(val)},
+        },
+        "mix": {"train": by_source(train), "val": by_source(val)},
+        "drops": drops,
+    }
+
+
+# --------------------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------------------
+def _fallback_think(m: dict) -> str:
+    """Short grounded think for an assistant message with no distilled one.
+
+    Composed ONLY from the message's own tool calls / content — never invents
+    world facts (the v8 traces showed fabricated state is the failure mode we
+    must not teach). One sentence, always closable by the template.
+    """
+    calls = m.get("tool_calls") or []
+    if calls:
+        parts = []
+        for tc in calls[:2]:
+            args = tc.get("arguments") or {}
+            obj = args.get("item") or args.get("kind") or args.get("name") or ""
+            cnt = args.get("count")
+            bits = [str(b) for b in (tc.get("name"), cnt, obj) if b not in (None, "")]
+            parts.append(" ".join(bits))
+        s = ", then ".join(parts)
+        extra = len(calls) - 2
+        if extra > 0:
+            s += f", then {extra} more"
+        return f"Next: {s}."
+    if str(m.get("content") or "").strip():
+        return "I know this — answer directly."
+    return "Nothing more needed this turn."
+
+
 def main() -> int:
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser(description=__doc__,
@@ -1571,6 +1749,31 @@ def main() -> int:
                          "never touched)")
     ap.add_argument("--split-seed", default="emil-sft-v1",
                     help="stable seed string for the deterministic id-keyed split")
+    # ABLATION KNOB: restrict the build to a subset of sources so that per-source
+    # checkpoints can be trained and benched against each other. Tokens are the five
+    # top-level buckets (episodes, scenarios, replays, knowledge_qa, converted) or a
+    # converted corpus's own meta.source name (e.g. andy4). The id-keyed split is
+    # untouched by filtering: every surviving example lands in the same train/val
+    # half it would in the full build, so ablation scores stay comparable.
+    ap.add_argument("--sources", default="all",
+                    help="comma-separated source subset for ablation builds "
+                         "(default: all). e.g. --sources scenarios,episodes")
+    # CURATION VERDICTS: reviewed keep/drop decisions keyed by example id
+    # (episode id / scenario id / qa-… / conv-… — the same id written to each row's
+    # meta.id). Lines: {"id","verdict":"keep"|"drop","tags":[...],"reason":...}.
+    # drop removes ALL rows with that id (id-level, so the split stays untouched);
+    # tags are merged into the row meta as curation_tags. Absent file = no curation.
+    ap.add_argument("--curation", default=None,
+                    help="reviewed-verdicts JSONL (id/verdict/tags); drop verdicts "
+                         "remove the example, tags land in meta.curation_tags")
+    # REVIEW QUEUE: the pipeline half of curation. Writes every assembled example
+    # id NOT covered by the --curation file (with a content sample) so
+    # train/review_dataset.py can pass them to a reviewer model and append fresh
+    # verdicts. The build itself proceeds normally — prepare_data.sh rebuilds
+    # after the queue is reviewed.
+    ap.add_argument("--emit-review-queue", default=None,
+                    help="write unreviewed example ids (id/source/sample) to this "
+                         "JSONL for train/review_dataset.py, then continue the build")
     args = ap.parse_args()
 
     # Resolve keep_error_context: an explicit flag wins; otherwise env KEEP_ERROR_CONTEXT
@@ -1596,13 +1799,26 @@ def main() -> int:
                     continue
         print(f"thinks sidecar: {len(thinks)} distilled thinks from {thinks_path}")
 
+    scenario_thinks: dict = {}
+    scn_thinks_path = os.path.join(repo_root, "train", "data", "scenario_thinks.jsonl")
+    if os.path.exists(scn_thinks_path):
+        with open(scn_thinks_path) as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                    scenario_thinks[row["scn_id"]] = row["think"]
+                except (json.JSONDecodeError, KeyError):
+                    continue
+        print(f"scenario thinks sidecar: {len(scenario_thinks)} from {scn_thinks_path}")
+
     try:
         episodes, ep_drops = build_from_episodes(
             args.episodes_dir, system_prompt, args.min_score, args.episode_min_epoch,
             keep_error_context=args.keep_error_context, multicall=args.multicall,
             thinks=thinks)
         scenarios, scn_drops = build_from_scenarios(args.scenarios_dir, system_prompt,
-                                                    multicall=args.multicall)
+                                                    multicall=args.multicall,
+                                                    scenario_thinks=scenario_thinks)
         replays = build_from_replays(args.replays_dir, system_prompt)
     except ObsSchemaError as exc:
         # Observation-schema gate — the obs-side sibling of the tool-name gate below.
@@ -1612,7 +1828,119 @@ def main() -> int:
     knowledge, qa_drops = build_from_knowledge_qa(args.qa_dir, system_prompt,
                                                   args.max_knowledge_qa)
     converted, conv_drops = build_from_converted(args.conv_dir, args.max_converted)
+
+    # --sources ablation filter. A token keeps a whole bucket; for `converted` it may
+    # also name an individual corpus (Example.source carries the corpus's own name).
+    # Filtering happens BEFORE dedup/floor/split, but the split is id-keyed so the
+    # surviving examples land in the same halves as in the full build.
+    sources_filter = None
+    if args.sources.strip().lower() not in ("", "all"):
+        sources_filter = {t.strip() for t in args.sources.split(",") if t.strip()}
+        buckets = {"episodes": episodes, "scenarios": scenarios, "replays": replays,
+                   "knowledge_qa": knowledge, "converted": converted}
+        known = set(buckets) | {ex.source for ex in converted}
+        unknown = sources_filter - known
+        if unknown:
+            print(f"ERROR: --sources token(s) match nothing: {sorted(unknown)} "
+                  f"(known: {sorted(known)})", file=sys.stderr)
+            return 1
+        for bname in buckets:
+            kept = buckets[bname] if bname in sources_filter else \
+                [ex for ex in buckets[bname] if ex.source in sources_filter]
+            print(f"sources filter: {bname} {len(buckets[bname])} -> {len(kept)}")
+            buckets[bname] = kept
+        episodes, scenarios, replays = (buckets["episodes"], buckets["scenarios"],
+                                        buckets["replays"])
+        knowledge, converted = buckets["knowledge_qa"], buckets["converted"]
+
     all_examples = episodes + scenarios + replays + knowledge + converted
+
+    # Curation verdicts (reviewed keep/drop + tags), applied before dedup/split.
+    curation_stats = None
+    verdicts: dict[str, dict] = {}
+    if args.curation:
+        with open(args.curation, encoding="utf-8") as fh:
+            for ln, line in enumerate(fh, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    v = json.loads(line)
+                    verdicts[v["id"]] = v
+                except (json.JSONDecodeError, KeyError) as exc:
+                    print(f"ERROR: {args.curation}:{ln}: bad verdict line ({exc})",
+                          file=sys.stderr)
+                    return 1
+
+    # Review queue: ids with no verdict yet, one line each with a content sample
+    # for the reviewer model. Emitted BEFORE drops are applied so a re-run after
+    # review sees full coverage and emits an empty queue (the pipeline's
+    # convergence signal).
+    if args.emit_review_queue:
+        by_id: dict[str, list] = {}
+        for ex in all_examples:
+            by_id.setdefault(ex.ex_id, []).append(ex)
+        pending = sorted(set(by_id) - set(verdicts))
+        with open(args.emit_review_queue, "w", encoding="utf-8") as fh:
+            for ex_id in pending:
+                exs = by_id[ex_id]
+                sample = json.dumps(exs[0].messages, ensure_ascii=False,
+                                    default=str)[:6000]
+                fh.write(json.dumps({"id": ex_id, "source": exs[0].source,
+                                     "n_examples": len(exs), "sample": sample},
+                                    ensure_ascii=False) + "\n")
+        print(f"review queue: {len(pending)} unreviewed id(s) "
+              f"-> {args.emit_review_queue}")
+
+    if args.curation:
+        kept, dropped_by_source = [], {}
+        for ex in all_examples:
+            v = verdicts.get(ex.ex_id)
+            if v and v.get("verdict") == "drop":
+                dropped_by_source[ex.source] = dropped_by_source.get(ex.source, 0) + 1
+                continue
+            if v and v.get("tags"):
+                ex.meta = {**ex.meta, "curation_tags": v["tags"]}
+            kept.append(ex)
+        covered = {ex.ex_id for ex in all_examples} & set(verdicts)
+        curation_stats = {"file": os.path.basename(args.curation),
+                          "sha256": _sha256_file(args.curation),
+                          "verdicts": len(verdicts), "ids_matched": len(covered),
+                          "examples_dropped": dict(sorted(dropped_by_source.items()))}
+        print(f"curation: {len(verdicts)} verdicts, {len(covered)} ids matched, "
+              f"dropped {sum(dropped_by_source.values())} example(s) "
+              f"{curation_stats['examples_dropped']}")
+        all_examples = kept
+
+    # THINK COVERAGE GATE (2026-07-24, the empty-think lobotomy fix — see
+    # emil-empty-think-lobotomy): the Nemotron chat template renders any
+    # assistant message WITHOUT reasoning_content as a literal empty
+    # "<think></think>" — so every reasoning-less row silently became an
+    # empty-think training target, which is what lobotomized v6/v7/v8
+    # (destroyed think-closing AND replaced judgment with pattern-matching).
+    # Every assistant message now gets a think: the distilled sidecar where
+    # available, else a short grounded fallback composed from the message's
+    # own tool calls. Emission REFUSES if any assistant message still lacks
+    # one (checked again token-level by sft_lora.py's <think></think> tripwire).
+    synth_count = 0
+    for ex in all_examples:
+        for m in ex.messages:
+            if m.get("role") != "assistant":
+                continue
+            if str(m.get("reasoning_content") or "").strip():
+                continue
+            m["reasoning_content"] = _fallback_think(m)
+            synth_count += 1
+    print(f"think coverage: {synth_count} fallback think(s) synthesized "
+          f"(distilled thinks take precedence)")
+    missing = sum(1 for ex in all_examples for m in ex.messages
+                  if m.get("role") == "assistant"
+                  and not str(m.get("reasoning_content") or "").strip())
+    if missing:
+        print(f"ERROR: {missing} assistant message(s) still lack "
+              f"reasoning_content — refusing to emit empty-think targets.",
+              file=sys.stderr)
+        return 1
 
     # DEDUP GATE: collapse exact duplicates (same canonical message content, tool-call
     # ids normalized away) before the split, keeping the first occurrence in input order.
@@ -1664,6 +1992,22 @@ def main() -> int:
     _write_jsonl(val_path, val)
     print(f"wrote {len(train)} -> {train_path}")
     print(f"wrote {len(val)} -> {val_path}")
+
+    # LINEAGE MANIFEST — "backtrack what data actually helped" starts here. The
+    # dataset_id (content hash of both splits) is the join key that travels
+    # dataset -> checkpoint (sft_lora.sh) -> merged/quantized model (lineage.json)
+    # -> bench meta.json, so a scoreboard row can name its training mix.
+    manifest = build_manifest(args, train_path, val_path, train, val,
+                              {"episodes": ep_drops, "scenarios": scn_drops,
+                               "knowledge_qa": dict(qa_drops),
+                               "converted": dict(conv_drops), "dedup": dup_drops})
+    if curation_stats:
+        manifest["curation"] = curation_stats
+    manifest_path = os.path.join(args.out_dir, "MANIFEST.json")
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2, ensure_ascii=False, sort_keys=True)
+        fh.write("\n")
+    print(f"wrote manifest {manifest['dataset_id']} -> {manifest_path}")
     return 0
 
 

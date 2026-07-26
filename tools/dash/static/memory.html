@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>emil — memory</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>emil<span class="dim"> · memory</span></h1>
+    </header>
+
+    <main>
+      <p class="lede">
+        What the RAG can put in front of him. Two stores, and they are not the
+        same kind of thing: the <b>knowledge corpus</b> is authored Minecraft
+        reference, chunked by heading — it never changes unless you change it.
+        The <b>diary</b> is his own writing, appended as he plays. A
+        <code>recall</code> line in the transcript cites one or the other:
+        <code>early-game-wood-crafting-tools.md#Punching trees</code> is the
+        corpus, <code>diary:1785065461341</code> is the diary.
+      </p>
+
+      <section class="card wide">
+        <h2>Diary <span class="dim" id="diary-info"></span></h2>
+        <div class="toolbar">
+          <input id="diary-search" type="search" placeholder="search his memories…" />
+        </div>
+        <div id="diary" class="body"></div>
+      </section>
+
+      <section class="card wide">
+        <h2>Knowledge corpus <span class="dim" id="kn-info"></span></h2>
+        <div id="docs" class="body"></div>
+      </section>
+
+      <section class="card wide" id="doc-card" hidden>
+        <h2>Document <span class="dim" id="doc-name"></span></h2>
+        <div id="doc" class="body"></div>
+      </section>
+    </main>
+
+    <script src="/nav.js"></script>
+    <script src="/memory.js"></script>
+  </body>
+</html>

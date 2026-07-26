@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""attribution.py — join bench runs to the training data behind the served weights.
+
+The question this answers: "which dataset mix actually helps Emil play?" Every bench
+run's meta.json now carries the served model's dataset_id (bench.sh reads it from the
+model dir's lineage.json); every training run dir carries dataset_manifest.json
+(stamped by sft_lora.sh from the builder's MANIFEST.json). This script walks both and
+prints:
+
+  1. the dataset roster — every dataset_id ever trained on, with its source mix and
+     builder args (the ablation axis), and
+  2. the bench ledger — one row per bench run: stages passed, seconds-per-stage,
+     dataset_id + train_run of the served weights.
+
+Rows are only comparable within the same (seed, suite_version) — the script groups by
+that and says so. Runs with no lineage print as "-" rather than being hidden: an
+unattributable score is a finding, not a formatting problem.
+
+Usage:  python3 eval/attribution.py           # human tables
+        python3 eval/attribution.py --json    # machine-readable dump
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _load_json(path: str):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"WARN: {path}: {exc}", file=sys.stderr)
+        return None
+
+
+def collect_datasets() -> dict[str, dict]:
+    """dataset_id -> {manifest, train_runs:[...]} from stamped checkpoint dirs and the
+    current train/data build."""
+    out: dict[str, dict] = {}
+    stamped = glob.glob(os.path.join(REPO, "train", "checkpoints", "*",
+                                     "dataset_manifest.json"))
+    current = os.path.join(REPO, "train", "data", "MANIFEST.json")
+    for path in stamped + ([current] if os.path.isfile(current) else []):
+        man = _load_json(path)
+        if not man or "dataset_id" not in man:
+            continue
+        entry = out.setdefault(man["dataset_id"], {"manifest": man, "train_runs": []})
+        if "checkpoints" in path:
+            entry["train_runs"].append(os.path.basename(os.path.dirname(path)))
+    return out
+
+
+def collect_bench_runs() -> list[dict]:
+    runs = []
+    for meta_path in sorted(glob.glob(os.path.join(REPO, "eval", "results",
+                                                   "bench-*", "meta.json"))):
+        meta = _load_json(meta_path)
+        if not meta:
+            continue
+        stages = []
+        results_path = os.path.join(os.path.dirname(meta_path), "results.jsonl")
+        if os.path.isfile(results_path):
+            with open(results_path, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line:
+                        try:
+                            stages.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            pass
+        runs.append({"meta": meta, "stages": stages})
+    return runs
+
+
+def _mix_str(mix: dict[str, int]) -> str:
+    total = sum(mix.values()) or 1
+    return " ".join(f"{k}:{v}({100 * v // total}%)" for k, v in sorted(mix.items()))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--json", action="store_true", help="machine-readable dump")
+    args = ap.parse_args()
+
+    datasets = collect_datasets()
+    runs = collect_bench_runs()
+
+    if args.json:
+        json.dump({"datasets": datasets, "bench_runs": runs}, sys.stdout, indent=2)
+        print()
+        return 0
+
+    print("=" * 78)
+    print("DATASET ROSTER (from stamped checkpoints + current train/data build)")
+    print("=" * 78)
+    if not datasets:
+        print("  none — no manifests found (pre-lineage builds only)")
+    for ds_id, entry in sorted(datasets.items()):
+        man = entry["manifest"]
+        note = " [RECONSTRUCTED]" if man.get("reconstructed") else ""
+        print(f"\n  {ds_id}{note}  built {man.get('built_at', '?')}  "
+              f"rev {man.get('builder_rev', '?')}"
+              f"{' (dirty)' if man.get('builder_dirty') else ''}")
+        print(f"    train mix: {_mix_str(man.get('mix', {}).get('train', {}))}")
+        a = man.get("args") or {}  # null in reconstructed manifests
+        print(f"    args: sources={a.get('sources', 'all')} "
+              f"real_floor={a.get('real_floor')} multicall={a.get('multicall')} "
+              f"min_score={a.get('min_score')} split_seed={a.get('split_seed')}")
+        print(f"    trained runs: {', '.join(sorted(entry['train_runs'])) or '(none)'}")
+
+    print()
+    print("=" * 78)
+    print("BENCH LEDGER (comparable only within the same seed + suite_version group)")
+    print("=" * 78)
+    groups: dict[tuple, list[dict]] = {}
+    for run in runs:
+        m = run["meta"]
+        groups.setdefault((m.get("seed", "?"), m.get("suite_version", "?")),
+                          []).append(run)
+    for (seed, suite), grp in sorted(groups.items(), key=lambda kv: str(kv[0])):
+        print(f"\n  seed={seed} suite_version={suite}")
+        hdr = (f"    {'run_id':<22} {'pass':>5} {'train_run':<14} "
+               f"{'dataset_id':<16} {'bot_rev':<9} stages")
+        print(hdr)
+        for run in grp:
+            m, stages = run["meta"], run["stages"]
+            passed = sum(1 for s in stages if s.get("pass"))
+            detail = " ".join(
+                f"{s.get('id', '?')}={'ok' if s.get('pass') else 'FAIL'}"
+                f"@{s.get('seconds', '?')}s" for s in stages) or "(no results)"
+            rev = m.get("bot_rev", "?") + ("*" if m.get("bot_dirty") else "")
+            print(f"    {m.get('run_id', '?'):<22} {passed}/{len(stages):<3} "
+                  f"{str(m.get('train_run') or '-'):<14} "
+                  f"{str(m.get('dataset_id') or '-'):<16} {rev:<9} {detail}")
+    print()
+    unattr = sum(1 for r in runs if not r["meta"].get("dataset_id"))
+    if unattr:
+        print(f"  NOTE: {unattr}/{len(runs)} bench run(s) have no dataset lineage "
+              "(base model, pre-lineage checkpoint, or serve dir without lineage.json).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

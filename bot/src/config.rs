@@ -31,6 +31,14 @@ pub struct Config {
     /// Combined recipe+tag dump extracted from the server jar
     /// (scripts/extract_mc_data.py). Missing file → curated fallback table.
     pub mc_data_path: String,
+    /// Block loot-table dump from the same extractor. Missing file → mine
+    /// results fall back to the (overcounting) whole-inventory delta.
+    pub mc_drops_path: String,
+    /// Block-tag dump from the same extractor. Feeds the `use {intent}`
+    /// affordance families (doors/crops/dirt/…); missing file → every block
+    /// affords nothing in particular, so intent/focus mismatches stop being
+    /// detectable and the `focus` line loses its verb.
+    pub mc_block_tags_path: String,
     /// Curated knowledge corpus directory (how-to notes recalled into context).
     pub knowledge_dir: String,
     /// Diary directory — the NPC's self-authored memories (one file per NPC).
@@ -39,6 +47,13 @@ pub struct Config {
     pub memory_top_k: usize,
     /// Token budget for a single memory recall (split across the stores).
     pub memory_recall_budget: usize,
+    /// Memory index: how many `title — hook` lines ride in EVERY observation,
+    /// and how wide each may be. Small on purpose — this is a table of contents
+    /// so he can see what he has already written down, not a second recall
+    /// channel. 12 x 72 chars is under ~250 tokens; raising it competes with
+    /// the world for a context window that already overruns.
+    pub memory_index_max: usize,
+    pub memory_index_chars: usize,
     /// True only on the live server (MC_PORT 25565). Non-live episodes are
     /// stamped sandboxed in their header so build_dataset.py can drop them.
     pub live: bool,
@@ -49,6 +64,11 @@ pub struct Config {
     /// Recognize + statically validate tool mentions in the reasoning stream
     /// (telemetry-only `speculation` episode rows; default on).
     pub speculate: bool,
+    /// Stop a round at its first failed tool call and cancel the rest (default
+    /// on). A batch of calls is a plan written before any of it ran: when step 1
+    /// fails, steps 2..n act on a world that never happened. `EMIL_ABORT_ON_ERROR=0`
+    /// restores run-everything-regardless (A/B knob).
+    pub abort_on_error: bool,
     /// Consecutive transport-level LLM failures (connection refused/reset,
     /// 5xx, timeout — never ordinary model-output errors) before the brain
     /// probes `llm_base_url`'s `/models` endpoint and, if it's unreachable,
@@ -74,11 +94,25 @@ pub struct Config {
     /// the explicit end_turn tool instead of a tool-free response.
     /// EMIL_TOOL_CHOICE=auto restores unconstrained calls (A/B knob).
     pub tool_choice: Option<String>,
+    /// Egocentric observation layers (`surface` / `objects` /
+    /// `distant`) instead of the flat `nearby_blocks` noun list —
+    /// OBSERVATION_OVERHAUL.md P2. Off by default: it changes what the model
+    /// sees, so a run with it on is NOT comparable to a v1 baseline. Bump
+    /// `suite_version` before benching with it.
+    pub obs_v2: bool,
+    /// Whether `progression` may keep writing the model's call for it
+    /// ("mine_block{…} RIGHT NOW", "do this before any crafting"). P4 retires
+    /// those imperatives — the harness may improve what Emil can SEE, never say
+    /// what he should DO. Defaults to off whenever `obs_v2` is on, since the
+    /// layers are what replace them; `EMIL_PROGRESSION_IMPERATIVES=1` forces
+    /// them back on for an A/B.
+    pub progression_imperatives: bool,
 }
 
 impl Config {
     pub fn from_env() -> Self {
         let mc_port: u16 = env_or("MC_PORT", "25566").parse().unwrap_or(25566);
+        let obs_v2 = env_or("EMIL_OBS_V2", "0") != "0";
         // Persistent memory (session + diary) follows the NPC across restarts,
         // so anything a test run plants in it surfaces in the live NPC forever
         // (a tellraw'd fake fact once sent live Emil drowning toward a
@@ -112,6 +146,8 @@ impl Config {
             goto_timeout_cap_s: env_or("EMIL_GOTO_TIMEOUT_CAP_S", "120").parse().unwrap_or(120),
             turn_round_cap: env_or("EMIL_TURN_ROUND_CAP", "6").parse().unwrap_or(6),
             mc_data_path: env_or("EMIL_MC_DATA", "../data/mc/recipes.json"),
+            mc_drops_path: env_or("EMIL_MC_DROPS", "../data/mc/loot_tables.json"),
+            mc_block_tags_path: env_or("EMIL_MC_BLOCK_TAGS", "../data/mc/block_tags.json"),
             knowledge_dir: env_or("EMIL_KNOWLEDGE_DIR", "../data/datasets/knowledge"),
             diary_dir: env_or(
                 "EMIL_DIARY_DIR",
@@ -119,9 +155,12 @@ impl Config {
             ),
             memory_top_k: env_or("EMIL_MEMORY_TOP_K", "5").parse().unwrap_or(5),
             memory_recall_budget: env_or("EMIL_MEMORY_RECALL_BUDGET", "2000").parse().unwrap_or(2000),
+            memory_index_max: env_or("EMIL_MEMORY_INDEX_MAX", "12").parse().unwrap_or(12),
+            memory_index_chars: env_or("EMIL_MEMORY_INDEX_CHARS", "72").parse().unwrap_or(72),
             live,
             stream_dispatch: env_or("EMIL_STREAM_DISPATCH", "1") != "0",
             speculate: env_or("EMIL_SPECULATE", "1") != "0",
+            abort_on_error: env_or("EMIL_ABORT_ON_ERROR", "1") != "0",
             transport_fail_threshold: env_or("EMIL_TRANSPORT_FAIL_THRESHOLD", "10")
                 .parse()
                 .unwrap_or(10),
@@ -132,6 +171,11 @@ impl Config {
                 "auto" | "" => None,
                 other => Some(other.to_string()),
             },
+            obs_v2,
+            progression_imperatives: env_or(
+                "EMIL_PROGRESSION_IMPERATIVES",
+                if obs_v2 { "0" } else { "1" },
+            ) != "0",
         }
     }
 }

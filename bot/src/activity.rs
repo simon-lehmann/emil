@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use azalea::block::{BlockState, BlockStates};
@@ -36,6 +36,7 @@ use azalea::{BlockPos, Client, ClientMovementState, EntityRef, Vec3};
 use std::ops::RangeInclusive;
 use std::str::FromStr;
 
+use crate::controls;
 use crate::skills::{fold_name, fuel_matches, recipes_for, Ingredient, Recipe, FUEL_PRIORITY};
 use crate::types::{
     Activity, ActivityRun, AnimalSnap, BlockSnap, ChestPhase, CraftPhase, EatPhase, EntityScan,
@@ -267,6 +268,11 @@ pub fn tick(bot: &Client, shared: &Shared) {
 
     match outcome {
         Some((msg, is_error)) => {
+            // Release any sneak this activity held (see `set_sneak`). A crouch
+            // that outlives its activity silently halves walking speed for the
+            // rest of the session, so the release is unconditional and lives
+            // here, at the one place every activity ends.
+            set_sneak(bot, false);
             if let Some((tool, _seq)) = run.from_queue {
                 // Queued (async) body action: report through the wake channel.
                 // A FAILURE flushes the rest of the plan — its remaining steps
@@ -531,13 +537,12 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             None
         }
         Activity::Mine {
-            expect,
             kind_display,
-            exact,
             targets,
+            broke,
             wanted,
             mined,
-            radius,
+            tool,
             got_before,
             dig_base,
             phase,
@@ -545,261 +550,108 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             phase_start,
             cap_ms,
         } => {
+            // What this block actually drops to an unenchanted tool, straight
+            // from the server's loot tables. `None` = no table for this name
+            // (or no dump loaded), and only then does the count fall back to
+            // the whole-inventory delta.
+            //
+            // It has to be the DROP, not the block and not the inventory total.
+            // The total counts every unrelated stack the sweep happens to walk
+            // over, so one spruce log plus two stick drops reported "got 3" and
+            // the model went off to craft with logs it did not have — the
+            // single largest source of bench tool errors (calibration
+            // 2026-07-25). The block's own name is wrong just as often, because
+            // Stone drops Cobblestone and IronOre drops RawIron.
+            let want: Option<&[String]> = crate::drops::drops_for(&fold_name(kind_display));
+            let tally = |snap: &Snapshot| -> i32 {
+                match want {
+                    Some(items) => snap
+                        .inventory
+                        .iter()
+                        .filter(|(item, _)| items.contains(&fold_name(item)))
+                        .map(|(_, n)| *n)
+                        .sum(),
+                    None => inv_total(snap),
+                }
+            };
             // Baseline the inventory once, so the "got N" diff reflects only what
             // this run's drops added (vanilla auto-collects within ~1 block).
             if got_before.is_none() {
-                *got_before = Some(inv_total(snap));
+                *got_before = Some(tally(snap));
             }
-            let got = || inv_total(snap) - got_before.unwrap_or(0);
+            let got = || tally(snap) - got_before.unwrap_or(0);
 
             // Sweep wall-clock cap (the body's own bound; the per-turn movement
             // budget is gone — Phase 6). A capped sweep reports partial progress
             // and the model re-plans on the wake.
             if run.started.elapsed().as_millis() as u64 >= *cap_ms {
                 bot.stop_pathfinding();
-                if *mined == 0 {
-                    return Some((
-                        "mine sweep hit its time cap before reaching any target".to_string(),
-                        true,
-                    ));
-                }
-                return Some((
-                    format!(
-                        "mined {mined} of {wanted} {kind_display} — sweep time cap reached (got {})",
-                        got()
-                    ),
-                    false,
+                return Some(hit_report(
+                    bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                    Some(controls::Cause::Timeout),
                 ));
             }
 
             match *phase {
-                MinePhase::Plan => {
-                    // Kind-of-interest exists within radius but every candidate
-                    // failed the LOS gate (set by the sweep below).
-                    let mut saw_occluded = false;
-                    // Kind mode: resolve up to `wanted` nearest blocks of the kind.
-                    if let Ok(kind) = BlockKind::from_str(&fold_name(kind_display)) {
-                        let states: BlockStates = kind.into();
-                        if let Ok(world) = bot.world() {
-                            let world = world.read();
-                            let origin: BlockPos = snap.pos.map(BlockPos::from).unwrap_or_default();
-                            let eye = snap.pos.map(crate::visibility::eye);
-                            let mut found: Vec<BlockPos> = Vec::new();
-                            let mut examined = 0usize;
-                            let mut occluded = 0usize;
-                            for bp in world.find_blocks(origin, &states) {
-                                // Bound the sweep: LOS rays aren't free, and
-                                // find_blocks iterates out to 32 chunks.
-                                examined += 1;
-                                if examined > 256 {
-                                    break;
-                                }
-                                let d = snap
-                                    .pos
-                                    .map(|p| p.distance_to(bp.center()))
-                                    .unwrap_or(f64::MAX);
-                                if d as i32 > *radius {
-                                    continue;
-                                }
-                                // HONEST PERCEPTION GATE: only mine what the eye
-                                // can see — kind-mode must not be an x-ray scan.
-                                if !eye.is_some_and(|e| crate::visibility::sees_block(&world, e, bp))
-                                {
-                                    // Existence within radius is kept as a
-                                    // BOOLEAN nudge only (never a position) —
-                                    // it steers "climb out and look around"
-                                    // vs "explore farther", the same call a
-                                    // player makes from biome knowledge.
-                                    occluded += 1;
-                                    continue;
-                                }
-                                found.push(bp);
-                                if found.len() >= *wanted {
-                                    break;
-                                }
-                            }
-                            *targets = found;
-                            saw_occluded = occluded > 0;
-                        }
-                    }
-                    if targets.is_empty() {
-                        // Spatial-memory fallback: nothing in sight, but maybe
-                        // we've SEEN one (block_sightings). Validated against
-                        // the world so a mined-out memory is forgotten instead
-                        // of looping the model at a ghost target — validation
-                        // only ever forgets; discovery still requires sight.
-                        // An unloaded chunk can't disprove a memory: keep it.
-                        let remembered = BlockKind::from_str(&fold_name(kind_display))
-                            .ok()
-                            .and_then(|kind| {
-                                let w = bot.world().ok()?;
-                                let w = w.read();
-                                shared.remembered_block(kind, |bp| {
-                                    w.get_block_state(bp)
-                                        .is_none_or(|s| s.as_block_kind() == kind)
-                                })
-                            });
-                        if let Some(bp) = remembered {
-                            let d = snap
-                                .pos
-                                .map(|p| p.distance_to(bp.center()))
-                                .unwrap_or(0.0);
-                            return Some((
-                                format!(
-                                    "no {kind_display} in sight within {radius} blocks from here — \
-                                     but you remember seeing one at ({},{},{}), {d:.0}m away: goto \
-                                     near it first, then mine it",
-                                    bp.x, bp.y, bp.z
-                                ),
-                                true,
-                            ));
-                        }
-                        if saw_occluded {
-                            return Some((
-                                format!(
-                                    "no {kind_display} in your line of sight, but there ARE some \
-                                     within {radius} blocks — you just can't see them from down \
-                                     here. Get to open ground: climb higher — pillar_up{{item: \
-                                     Dirt}} climbs you straight up — then look again"
-                                ),
-                                true,
-                            ));
-                        }
-                        return Some((
-                            format!(
-                                "no {kind_display} within {radius} blocks at all — explore: pick a \
-                                 direction, walk 30+ blocks over open ground, and look around"
-                            ),
-                            true,
+                MinePhase::Reach => {
+                    // The quota is filled, or the list is done: report.
+                    if *mined >= *wanted || targets.is_empty() {
+                        return Some(hit_report(
+                            bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                            None,
                         ));
                     }
-                    *phase = MinePhase::Reach;
-                    *started_nav = false;
-                    *phase_start = Instant::now();
-                    None
-                }
-                MinePhase::Reach => {
-                    let Some(&target) = targets.first() else {
-                        // Sweep exhausted. A fruitless sweep — nothing broken at
-                        // all, whether none were found at plan time or every
-                        // candidate turned out to be air/unreachable — is the §2
-                        // teaching error, not a zero-yield "ok". Only a sweep that
-                        // actually broke ≥1 block reports a partial/full success.
-                        if *mined == 0 {
-                            return Some((
-                                format!(
-                                    "no {kind_display} in sight within {radius} blocks — move, look around, or dig to expose some"
-                                ),
-                                true,
-                            ));
-                        }
-                        // Zero yield despite broken blocks means the wrong (or
-                        // no) tool — say so, or the model re-mines all night
-                        // wondering where its cobblestone went.
-                        let note = if got() == 0 { zero_drop_note(kind_display) } else { "" };
-                        return Some(if *mined == *wanted {
-                            (format!("mined {mined} {kind_display} (got {}{note})", got()), false)
-                        } else {
-                            (
-                                format!(
-                                    "mined {mined} {kind_display} — none left within {radius} blocks (got {}{note})",
-                                    got()
-                                ),
-                                false,
-                            )
-                        });
-                    };
-                    // HONEST PERCEPTION GATE (exact mode, first tick): a
-                    // coordinate the eye can't see is unknown terrain — no
-                    // reading its state ("already air", its kind) would be a
-                    // coordinate-probing oracle. Dig-down/tunnel loops are
-                    // unaffected: the block underfoot and tunnel faces are
-                    // always in sight.
-                    if *exact && !*started_nav {
-                        let hidden = match (snap.pos, bot.world()) {
-                            (Some(p), Ok(world)) => !crate::visibility::sees_block(
-                                &world.read(),
-                                crate::visibility::eye(p),
-                                target,
-                            ),
-                            _ => true,
-                        };
-                        if hidden {
-                            return Some((
-                                format!(
-                                    "you can't see ({},{},{}) from here — move or dig to expose it first",
-                                    target.x, target.y, target.z
-                                ),
-                                true,
-                            ));
-                        }
-                    }
+                    let target = targets[0];
                     let state = block_at(bot, target);
-                    // Exact mode with a claimed kind: the world confirms or
-                    // refutes the claim BEFORE anything is broken. A false
-                    // remembered fact must come back as "your memory is wrong",
-                    // not as silently mining whatever sits there.
-                    if *exact {
-                        if let Some(exp) = expect.as_ref() {
-                            let actual = format!("{:?}", state.as_block_kind());
-                            if state.is_air() || actual != *exp {
-                                let there = if state.is_air() {
-                                    "only air".to_string()
-                                } else {
-                                    actual.clone()
-                                };
-                                targets.clear();
-                                return Some((
-                                    format!(
-                                        "no {exp} at ({},{},{}) — there is {there}. If a memory or \
-                                         your plan said {exp} is there, it's wrong: note the \
-                                         correction with remember and update the plan. (To mine \
-                                         the block anyway, call mine_block with the coords alone.)",
-                                        target.x, target.y, target.z
-                                    ),
-                                    true,
-                                ));
-                            }
-                        }
-                    }
-                    // Exact mode learns the kind name from the block it was pointed at.
-                    if *exact && kind_display.is_empty() {
-                        *kind_display = format!("{:?}", state.as_block_kind());
-                    }
-                    // Already gone (mismatch/air): drop it and move on.
+                    // Already gone: nothing to swing at. Not an error in itself —
+                    // the world may simply have moved on — but it must not be
+                    // counted as a break this call made.
                     if state.is_air() {
                         targets.remove(0);
                         *started_nav = false;
                         *phase_start = Instant::now();
-                        if *exact {
-                            return Some((
-                                format!(
-                                    "nothing to mine at ({},{},{}) — it's already air",
-                                    target.x, target.y, target.z
-                                ),
-                                true,
-                            ));
-                        }
                         return None;
                     }
-                    // No hotbar tool can break it (percentage_per_tick == 0).
-                    let best = bot.best_tool_in_hotbar_for_block(state);
-                    let can_break = best.as_ref().map(|b| b.percentage_per_tick > 0.0).unwrap_or(false);
-                    if !can_break {
-                        if *mined == 0 {
-                            return Some((
-                                format!(
-                                    "no tool in your hotbar can break {kind_display} at ({},{},{}) — equip a pickaxe/axe first",
-                                    target.x, target.y, target.z
-                                ),
-                                true,
-                            ));
-                        }
-                        // Some work already done — stop honestly with what we got.
-                        return Some((format!("mined {mined} {kind_display} (got {})", got()), false));
+                    // Learn the kind from the block we were actually pointed at,
+                    // for a call that named bare coordinates.
+                    if kind_display.is_empty() {
+                        *kind_display = format!("{:?}", state.as_block_kind());
                     }
-                    if let Ok(best) = best {
-                        bot.set_selected_hotbar_slot(best.index as u8);
+                    // EQUIP THE BEST TOOL EMIL IS CARRYING — hotbar or backpack.
+                    // Picking a tool is mechanism, not a decision: a player with
+                    // a pickaxe in their inventory does not stand there failing
+                    // to mine stone. Done once per run, on the first target,
+                    // since a target list is one kind of thing in practice.
+                    if tool.is_none() {
+                        *tool = equip_best_tool(bot, state);
+                    }
+                    // Nothing at all can break it (bedrock, or a full-hardness
+                    // block with a -1 destroy time).
+                    if !can_break_at_all(bot, state) {
+                        return Some(hit_report(
+                            bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                            Some(controls::Cause::NoEffect),
+                        ));
+                    }
+                    // ALREADY IN ARM'S REACH: dig it, don't walk first.
+                    //
+                    // This phase used to route every target through the
+                    // pathfinder before it would break anything — including the
+                    // block directly under the bot's feet, which is the entire
+                    // mechanism for descending. Inside cluttered geometry the
+                    // pathfinder churns, each target burns MINE_REACH_TIMEOUT,
+                    // and the sweep hits its wall-clock cap having broken
+                    // nothing: eight consecutive leaf sweeps, zero blocks
+                    // broken, never left y=80 (bench-20260726-121722). The
+                    // target came out of the visibility pass and is within
+                    // reach — there is nothing to search for and nowhere to go.
+                    if !*started_nav
+                        && snap.pos.is_some_and(|p| p.distance_to(target.center()) <= REACH_DIST)
+                    {
+                        *phase = MinePhase::Dig;
+                        *phase_start = Instant::now();
+                        *dig_base = Some(inv_total(snap));
+                        return None;
                     }
                     if !*started_nav {
                         if let Ok(world) = bot.world() {
@@ -827,17 +679,18 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                             *dig_base = Some(inv_total(snap));
                             return None;
                         }
-                        // Unreachable — skip it (or fail hard in exact mode).
+                        // Couldn't get there. Drop it and try the next one; if it
+                        // was the only one, the report says `unreachable` — which
+                        // is a DIFFERENT fact from "none in sight", and conflating
+                        // the two is what sent the model looking elsewhere while
+                        // standing next to the thing it wanted.
                         targets.remove(0);
                         *started_nav = false;
                         *phase_start = Instant::now();
-                        if *exact && *mined == 0 {
-                            return Some((
-                                format!(
-                                    "can't reach {kind_display} at ({},{},{}) — pathfinding failed; try a closer/clearer approach",
-                                    target.x, target.y, target.z
-                                ),
-                                true,
+                        if targets.is_empty() && *mined == 0 {
+                            return Some(hit_report(
+                                bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                                Some(controls::Cause::Unreachable),
                             ));
                         }
                         return None;
@@ -847,13 +700,10 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         targets.remove(0);
                         *started_nav = false;
                         *phase_start = Instant::now();
-                        if *exact && *mined == 0 {
-                            return Some((
-                                format!(
-                                    "can't reach {kind_display} at ({},{},{}) — pathfinding failed; try a closer/clearer approach",
-                                    target.x, target.y, target.z
-                                ),
-                                true,
+                        if targets.is_empty() && *mined == 0 {
+                            return Some(hit_report(
+                                bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                                Some(controls::Cause::Unreachable),
                             ));
                         }
                     }
@@ -864,13 +714,15 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         *phase = MinePhase::Reach;
                         return None;
                     };
-                    // Broke through: count it. Vanilla auto-collects within ~1
-                    // block; `ReachBlockPosGoal` stops adjacent, which is
-                    // sometimes just too far, so if this target's drop didn't
+                    // VERIFY, don't assert: the block counts as broken only when
+                    // re-reading its position returns air. Vanilla auto-collects
+                    // within ~1 block; `ReachBlockPosGoal` stops adjacent, which
+                    // is sometimes just too far, so if this target's drop didn't
                     // land in the inventory, chase it with one bounded step in
                     // the `Collect` phase before advancing.
                     if block_at(bot, target).is_air() {
                         *mined += 1;
+                        broke.push(target);
                         if inv_total(snap) <= dig_base.unwrap_or(i32::MAX) {
                             *phase = MinePhase::Collect;
                             *started_nav = false;
@@ -880,15 +732,6 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         targets.remove(0);
                         *started_nav = false;
                         *phase_start = Instant::now();
-                        if *exact {
-                            return Some((
-                                format!(
-                                    "mined {kind_display} at ({},{},{}), got {}",
-                                    target.x, target.y, target.z, got()
-                                ),
-                                false,
-                            ));
-                        }
                         *phase = MinePhase::Reach;
                         return None;
                     }
@@ -941,15 +784,6 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         targets.remove(0);
                         *started_nav = false;
                         *phase_start = Instant::now();
-                        if *exact {
-                            return Some((
-                                format!(
-                                    "mined {kind_display} at ({},{},{}), got {}",
-                                    target.x, target.y, target.z, got()
-                                ),
-                                false,
-                            ));
-                        }
                         *phase = MinePhase::Reach;
                         return None;
                     }
@@ -957,15 +791,16 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 }
             }
         }
+        Activity::Ping { radius } => Some(ping_report(bot, snap, *radius)),
         Activity::Eat { want, display, phase, hunger_before, use_at } => match *phase {
             EatPhase::Select => {
                 let Some((slot, name)) = pick_food(bot, want.as_deref()) else {
                     return Some((
                         match want {
                             Some(_) => format!(
-                                "{display} isn't in your hotbar — equip it first"
+                                "{display} is not in your hotbar"
                             ),
-                            None => "no food in your hotbar or hand — equip a food item first"
+                            None => "no food in your hotbar or hand"
                                 .to_string(),
                         },
                         true,
@@ -990,13 +825,22 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     return None;
                 }
                 let now = snap.hunger;
+                // Hunger is the effect that defines the action: unchanged means
+                // nothing was consumed (vanilla refuses to eat on a full bar),
+                // so it is a failure however smoothly the animation played.
+                if now > *hunger_before {
+                    return Some((format!("ate {display}, hunger now {now}/20"), false));
+                }
                 Some((
-                    if now > *hunger_before {
-                        format!("ate {display}, hunger now {now}/20")
+                    if now >= 20 {
+                        format!("didn't eat {display} — you are already full at {now}/20")
                     } else {
-                        format!("ate {display}, hunger unchanged at {now}/20")
+                        format!(
+                            "didn't eat {display} — hunger is unchanged at {now}/20, so nothing \
+                             was consumed; check it is really food and in your hotbar"
+                        )
                     },
-                    false,
+                    true,
                 ))
             }
         },
@@ -1052,10 +896,17 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             wanted,
             placed,
             base_foot,
+            sneak,
             phase,
             phase_start,
             acted,
         } => {
+            // Suppress the focused block's own interaction for the duration of
+            // the place, so a face belonging to a chest takes the block instead
+            // of opening the screen. Held for the whole activity and released in
+            // `finish` — a crouch that outlives its activity would silently
+            // halve walking speed.
+            set_sneak(bot, *sneak);
             if *pillar {
                 pillar_step(bot, snap, *item, display, *wanted, placed, base_foot, phase_start, acted)
             } else {
@@ -1080,7 +931,13 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
         Activity::DropItem { want, display, wanted, dropped, done_at } => {
             drop_step(bot, snap, want, display, *wanted, dropped, done_at)
         }
-        Activity::UseItem { item, display, target, aim, hold_ms, phase, phase_start, acted } => {
+        Activity::UseItem {
+            item, display, target, aim, hold_ms, sneak, phase, phase_start, acted
+        } => {
+            // Same suppressor as PlaceBlock: without it, using the held item
+            // while the crosshair sits on a chest opens the chest. This is the
+            // entire mechanical content of `use {intent:"hand"}`.
+            set_sneak(bot, *sneak);
             use_item_step(bot, snap, *item, display, *target, *aim, *hold_ms, phase, phase_start, acted)
         }
         Activity::InteractEntity {
@@ -1123,7 +980,7 @@ fn reach_block_step(
         };
         if !visible {
             return Some(Err(format!(
-                "you can't see ({},{},{}) from here — move until you can",
+                "you can't see ({},{},{}) from here",
                 target.x, target.y, target.z
             )));
         }
@@ -1214,7 +1071,7 @@ fn use_block_step(
                     return Some((msg, false));
                 }
                 return Some((
-                    format!("{display} opened a container screen — use use_chest to move items"),
+                    format!("{display} opened a container screen"),
                     false,
                 ));
             }
@@ -1311,7 +1168,7 @@ fn use_item_step(
                     .iter()
                     .any(|(n, c)| *c > 0 && n.starts_with(display));
                 let msg = if in_backpack {
-                    format!("{display} is in your backpack, not your hotbar — equip it first")
+                    format!("{display} is in your backpack, not your hotbar")
                 } else {
                     format!(
                         "you don't have any {display}.{}",
@@ -1421,7 +1278,7 @@ fn use_item_step(
                     }
                 }
                 return Some((
-                    format!("using {display} opened a container screen — use use_chest to move items"),
+                    format!("using {display} opened a container screen"),
                     false,
                 ));
             }
@@ -1656,7 +1513,7 @@ fn interact_entity_step(
                         .map(|e| (e, format!("{kind:?}")))
                         .ok_or_else(|| {
                             format!(
-                                "no {kind:?} in sight within {radius:.0} blocks — move or look around"
+                                "no {kind:?} in sight within {radius:.0} blocks"
                             )
                         }),
                     // The registry has no generic `Boat` kind (only per-species
@@ -1670,7 +1527,7 @@ fn interact_entity_step(
                             .map(|(e, k)| (e, format!("{k:?}")))
                             .ok_or_else(|| {
                                 format!(
-                                    "no boat in sight within {radius:.0} blocks — move or look around"
+                                    "no boat in sight within {radius:.0} blocks"
                                 )
                             })
                     }
@@ -1689,7 +1546,7 @@ fn interact_entity_step(
                 return Some((format!("the {disp} is gone"), true));
             };
             if origin.distance_to(tpos) > ENTITY_REACH {
-                return Some((format!("too far from the {disp} — goto closer first"), true));
+                return Some((format!("too far from the {disp}"), true));
             }
             *target = Some(entity);
             *display = disp;
@@ -1752,7 +1609,7 @@ fn interact_entity_step(
                 close_container(bot);
                 return Some((
                     format!(
-                        "interacting with the {display} opened a container screen — use use_chest to move items"
+                        "interacting with the {display} opened a container screen"
                     ),
                     false,
                 ));
@@ -2169,17 +2026,35 @@ fn craft_step(
                 recipes[choice]
             };
             *station = recipe.station;
-            // Grid recipes: fail early if the ingredients aren't there. The
-            // shortage names its own prerequisite where one exists — a bare
-            // "have 0, need 3" left the no-think act loop retrying the same
-            // craft while the logs to fix it sat in inventory (2026-07-21).
+            // Grid recipes: fail early if the ingredients aren't there.
+            //
+            // The message states the SHORTFALL and nothing else. It used to
+            // append a prerequisite ("no wood at all: mine a tree for logs,
+            // then craft planks") and that was the harness playing RAG — and
+            // playing it WRONG, because `planks` is a tag family, not a
+            // craftable item. Emil would dutifully call craft{item:"planks"}
+            // and fail on a name the harness invented. When a cell is a family,
+            // say so by listing what actually satisfies it: that is a fact
+            // about the recipe he just invoked, not a lesson about the game.
             if recipe.station != Station::Furnace {
                 if let Some((ing, have, need)) = missing_ingredient(&menu, recipe, wanted) {
-                    let hint = craft_prereq_hint(&menu, &ing);
-                    return Some((
-                        format!("not enough {} — have {have}, need {need}{hint}", ing.label),
-                        true,
-                    ));
+                    let mut out = controls::Outcome::fail(controls::Cause::MissingItem)
+                        .fact("need", need as i64)
+                        .fact("have", have as i64);
+                    if ing.any.len() == 1 {
+                        out = out.fact("item", format!("{:?}", ing.any[0]));
+                    } else {
+                        // A tag cell: name the real items, capped — the label
+                        // alone ("planks") is not something he can ask for.
+                        let any: Vec<String> =
+                            ing.any.iter().take(8).map(|k| format!("{k:?}")).collect();
+                        out = out
+                            .fact("item", ing.label.clone())
+                            .fact("any_of", serde_json::Value::Array(
+                                any.into_iter().map(serde_json::Value::String).collect(),
+                            ));
+                    }
+                    return Some(out.render());
                 }
             }
             match recipe.station {
@@ -2194,7 +2069,7 @@ fn craft_step(
                         BlockKind::CraftingTable
                     };
                     let Some(pos) = find_station(bot, want_block) else {
-                        return Some((station_missing_msg(recipe.station, output_display), true));
+                        return Some(station_missing(recipe.station));
                     };
                     *station_pos = Some(pos);
                     *phase = CraftPhase::Open;
@@ -2205,7 +2080,7 @@ fn craft_step(
         }
         CraftPhase::Open => {
             let Some(pos) = *station_pos else {
-                return Some((station_missing_msg(*station, output_display), true));
+                return Some(station_missing(*station));
             };
             if !*opened {
                 bot.look_at(pos.center());
@@ -2224,7 +2099,7 @@ fn craft_step(
                 return None;
             }
             if phase_start.elapsed() > OPEN_TIMEOUT {
-                return Some((station_missing_msg(*station, output_display), true));
+                return Some(station_missing(*station));
             }
             None
         }
@@ -2309,7 +2184,7 @@ fn craft_step(
             if made == 0 {
                 return Some((
                     format!(
-                        "the station closed before making any {output_display} — goto the station and try again"
+                        "the station closed before making any {output_display}"
                     ),
                     true,
                 ));
@@ -2528,14 +2403,18 @@ fn find_station(bot: &Client, kind: BlockKind) -> Option<BlockPos> {
     .then_some(bp)
 }
 
-/// The teaching error for a missing station.
-fn station_missing_msg(station: Station, item: &str) -> String {
-    match station {
-        Station::Furnace => {
-            format!("{item} must be smelted — no furnace within reach; goto near one first")
-        }
-        _ => format!("{item} needs a crafting table — none within reach; goto near one first"),
-    }
+/// The missing-station failure, as a fact and a machine cause.
+///
+/// It used to name the item and tell him to walk to a station first; both were
+/// the harness playing oracle. `cause: missing_station` plus which station is
+/// the whole of what the harness knows.
+fn station_missing(station: Station) -> (String, bool) {
+    controls::Outcome::fail(controls::Cause::MissingStation)
+        .fact("station", match station {
+            Station::Furnace => "Furnace",
+            _ => "CraftingTable",
+        })
+        .render()
 }
 
 /// Whether the expected station container is open (id != 0 and the right menu).
@@ -2553,76 +2432,195 @@ fn container_ready(bot: &Client, station: Station) -> bool {
 
 /// The first ingredient the inventory is short of for `wanted` outputs, as
 /// `(kind, have, need)`. `None` if everything is covered.
-/// Actionable next step for a missing craft ingredient, appended to the
-/// shortage error. Covers the tech-tree chokepoints that stall a terse act
-/// loop: planks (craftable from carried logs), sticks (planks → sticks), and
-/// stone-tier materials (mined, never crafted). Empty when there's nothing
-/// smarter to say than the count.
-fn craft_prereq_hint(menu: &Menu, ing: &Ingredient) -> String {
-    let range = menu.player_slots_range();
-    let slots = menu.slots();
-    let carrying = |pred: fn(ItemKind) -> bool| -> bool {
-        range.clone().filter_map(|i| slots.get(i)).any(|s| match s {
-            ItemStack::Present(d) => d.count > 0 && pred(d.kind),
-            _ => false,
-        })
+/// Run one sonar sweep and render it.
+///
+/// Grouped BY KIND rather than listed per block: a sweep can touch a couple of
+/// hundred voxels and the model reads this inside a 20k-token window, so what
+/// goes back is "what is out there, how much of it, and where the nearest one
+/// is" — the shape a player takes away from looking around, not a voxel dump.
+fn ping_report(bot: &Client, snap: &Snapshot, radius: f64) -> (String, bool) {
+    let Some(feet) = snap.pos else {
+        return controls::Outcome::fail(controls::Cause::NoTarget)
+            .hint("don't know where you are yet — try again in a moment")
+            .render();
     };
-    if ing.any.iter().any(|&k| crate::skills::is_planks(k)) {
-        return if carrying(crate::skills::is_log) {
-            " — first craft your logs into planks (craft BirchPlanks or similar)".into()
-        } else {
-            " — no wood at all: mine a tree for logs, then craft planks".into()
-        };
-    }
-    if ing.any.contains(&ItemKind::Stick) {
-        if carrying(crate::skills::is_planks) {
-            return " — first craft Stick from your planks".into();
+    let Ok(world) = bot.world() else {
+        return controls::Outcome::fail(controls::Cause::NoTarget)
+            .hint("no world loaded yet")
+            .render();
+    };
+    let hits = {
+        let world = world.read();
+        let view = crate::percept::LiveWorld(&world);
+        crate::ping::ping(&view, crate::visibility::eye(feet), radius)
+    };
+    // Fold to one row per kind: how many came back, and the nearest one.
+    let mut rows: Vec<(BlockKind, usize, BlockPos, f64)> = Vec::new();
+    for h in &hits {
+        match rows.iter_mut().find(|(k, ..)| *k == h.kind) {
+            Some(row) => {
+                row.1 += 1;
+                if h.dist < row.3 {
+                    row.2 = h.pos;
+                    row.3 = h.dist;
+                }
+            }
+            None => rows.push((h.kind, 1, h.pos, h.dist)),
         }
-        if carrying(crate::skills::is_log) {
-            return " — first craft your logs into planks, then Stick".into();
-        }
     }
-    if ing.any.contains(&ItemKind::Cobblestone) {
-        // Naming the tool call matters: with this hint ending at "mine Stone",
-        // the act loop retried the craft all night without once issuing
-        // mine_block — stone isn't visible from the surface, and nothing said
-        // the missing move was digging (2026-07-21).
-        return " — cobblestone is mined, not crafted: with a pickaxe equipped, \
-                mine_block {\"kind\":\"Stone\",\"radius\":16} — stone sits a few blocks \
-                underground, so if none is found, first mine the Dirt/Grass under you to dig down"
-            .into();
+    rows.sort_by(|a, b| a.3.total_cmp(&b.3));
+    // Cap the rendered list: a sweep over open terrain returns mostly grass and
+    // stone, and the tail of that is noise the model pays for every time.
+    const CAP: usize = 20;
+    let more = rows.len().saturating_sub(CAP);
+    let found: Vec<serde_json::Value> = rows
+        .iter()
+        .take(CAP)
+        .map(|(kind, n, pos, dist)| {
+            serde_json::json!({
+                "kind": format!("{kind:?}"),
+                "n": n,
+                "nearest": [pos.x, pos.y, pos.z],
+                "dir": compass(pos.x - feet.x.floor() as i32,
+                               pos.y - feet.y.floor() as i32,
+                               pos.z - feet.z.floor() as i32),
+                "dist": dist.round() as i64,
+            })
+        })
+        .collect();
+    let mut out = controls::Outcome::ok()
+        .fact("radius", radius.round() as i64)
+        .fact("found", serde_json::Value::Array(found));
+    if more > 0 {
+        out = out.fact("kinds_more", more as i64);
     }
-    String::new()
+    if hits.is_empty() {
+        out = out.hint(
+            "nothing came back — you are enclosed, or the surrounding chunks are not loaded yet",
+        );
+    }
+    out.render()
 }
 
-/// Why a broken block yielded nothing — the tech-tree chokepoints only.
-/// Hand-authored for the tool-tier cases that stall progression; the proper
-/// data-driven fix reads the match_tool conditions in data/mc/loot_tables.json
-/// (dumped 2026-07-21, not yet parsed for this).
-fn zero_drop_note(kind_display: &str) -> &'static str {
-    let k = kind_display;
-    if k.contains("DiamondOre") || k.contains("EmeraldOre") || k.contains("GoldOre")
-        || k.contains("RedstoneOre")
-    {
-        return " — drops nothing without an IRON pickaxe or better"
+/// Hold or release the crouch.
+///
+/// Sneaking is how vanilla suppresses a focused block's own interaction, which
+/// makes it the harness's repair for `use {intent:"hand"}` aimed at something
+/// interactable — the "aim off it" that a player performs by holding shift
+/// instead of turning away. azalea sends `using_secondary_action` from this same
+/// state with every block interaction, so setting it here is what the click
+/// actually carries.
+///
+/// Called from the tick thread only: it queries the client's own components, and
+/// the brain task must never touch the ECS (cross-task ECS locking deadlocks the
+/// client).
+fn set_sneak(bot: &Client, on: bool) {
+    let _ = bot.set_crouching(on);
+}
+
+/// Every item Emil is carrying, hotbar and backpack alike — the candidate set
+/// for `controls::best_tool_for`. Reading the menu (not the snapshot) keeps the
+/// tool pick on the same data the click will use.
+fn carried_items(bot: &Client) -> Vec<ItemKind> {
+    let Some(menu) = read_menu(bot) else { return vec![] };
+    let mut out: Vec<ItemKind> = menu
+        .player_slots_range()
+        .filter_map(|s| kind_at(&menu, s))
+        .collect();
+    out.sort_by_key(|k| format!("{k:?}"));
+    out.dedup();
+    out
+}
+
+/// Equip the best tool Emil carries for breaking `state`, and report which one.
+///
+/// This is the whole of `hit`'s "sanitize before acting": a player with a
+/// pickaxe in their inventory does not stand there failing to mine stone, and
+/// choosing a hotbar slot is mechanism, which belongs to the body
+/// (CONTROLS_OVERHAUL.md §2.4). `None` = nothing carried beats bare hands, which
+/// for most blocks is the correct answer rather than a problem.
+///
+/// Note the reach into the BACKPACK: azalea's own
+/// `best_tool_in_hotbar_for_block` only ever sees the nine hotbar slots, so a
+/// pickaxe one row up used to be a pickaxe Emil could not use.
+fn equip_best_tool(bot: &Client, state: BlockState) -> Option<ItemKind> {
+    let carried = carried_items(bot);
+    let pick = controls::best_tool_for(state, &carried)?;
+    let menu = read_menu(bot)?;
+    let src = slot_of_kind(&menu, pick, menu.player_slots_range())?;
+    hold_mainhand(bot, &menu, src);
+    Some(pick)
+}
+
+/// Whether ANY swing can break this block at all (bedrock, barriers, and other
+/// -1 destroy-time blocks answer no). Distinct from "yields drops": a fist
+/// breaks stone, it just brings nothing back.
+fn can_break_at_all(bot: &Client, state: BlockState) -> bool {
+    // azalea's hotbar probe is the cheapest source of the destroy-time answer,
+    // and by this point the best carried tool is already held, so what it
+    // measures is what the swing will do.
+    bot.best_tool_in_hotbar_for_block(state)
+        .map(|b| b.percentage_per_tick > 0.0)
+        .unwrap_or(false)
+}
+
+/// The `hit` result: what verifiably broke, what did not, and what arrived.
+///
+/// `ok` is "did anything break", because breaking is what a left-click does. The
+/// acquisition half is reported as fact rather than folded into the verdict —
+/// digging down through stone with no pickaxe is a perfectly good swing, and the
+/// old harness had to guess between the two from whether the call used exact
+/// coordinates. `got` sitting empty in the JSON is the signal, and the `hint`
+/// names the tier that would change it (derived from the item rules, never from
+/// a hand-kept list of ore names).
+fn hit_report(
+    bot: &Client,
+    kind_display: &str,
+    broke: &[BlockPos],
+    left: &[BlockPos],
+    wanted: usize,
+    mined: usize,
+    tool: Option<ItemKind>,
+    got: i32,
+    cause: Option<controls::Cause>,
+) -> (String, bool) {
+    let mut out = match cause {
+        // Nothing broke and there is a named reason: that is the failure.
+        Some(c) if mined == 0 => controls::Outcome::fail(c),
+        // Partial work with a reason (timed out mid-list) still succeeded at
+        // what it did; the reason rides along as a fact.
+        _ => controls::Outcome::ok(),
+    };
+    if !kind_display.is_empty() {
+        out = out.fact("block", kind_display);
     }
-    if k.contains("IronOre") || k.contains("CopperOre") || k.contains("LapisOre") {
-        return " — drops nothing without a STONE pickaxe or better"
+    out = out
+        .fact(
+            "broke",
+            serde_json::Value::Array(broke.iter().map(|p| controls::pos_json(*p)).collect()),
+        )
+        .fact("got", got);
+    if !left.is_empty() {
+        out = out.fact(
+            "still_there",
+            serde_json::Value::Array(left.iter().map(|p| controls::pos_json(*p)).collect()),
+        );
     }
-    if k == "Obsidian" {
-        return " — drops nothing without a DIAMOND pickaxe"
+    if wanted > mined {
+        out = out.fact("wanted", wanted as i64);
     }
-    if k.contains("Ore")
-        || k == "Stone" || k.contains("Cobblestone") || k.contains("Deepslate")
-        || k == "Andesite" || k == "Diorite" || k == "Granite" || k == "Tuff"
-        || k == "Furnace" || k.contains("Bricks")
-    {
-        return " — stone-type blocks drop nothing without a pickaxe equipped; craft a WoodenPickaxe first"
+    if let Some(t) = tool {
+        out = out.fact("tool", format!("{t:?}"));
     }
-    if k.contains("Leaves") {
-        return " — leaves only rarely drop saplings; use shears to collect the leaf block itself"
+    if let (Some(c), true) = (cause, mined > 0) {
+        out = out.fact("stopped", c.as_str());
     }
-    ""
+    // NOTE: no tier hint here. "Stone needs a wooden pickaxe or better" is a
+    // game mechanic, and Emil knows it — it is in every wiki page ever written
+    // about Minecraft. The FACT is `got: 0`; what that implies is his to work
+    // out. See .claude/skills/harness-not-oracle.
+    let _ = bot;
+    out.render()
 }
 
 fn missing_ingredient(menu: &Menu, recipe: &Recipe, wanted: u32) -> Option<(Ingredient, u32, u32)> {
@@ -2736,7 +2734,7 @@ fn smelt_step(
     if let Some((k, _)) = present_at(&menu, ing_slot) {
         if !input.matches(k) {
             return Err(format!(
-                "furnace's ingredient slot has {k:?} in it — collect/clear it first"
+                "the furnace ingredient slot holds {k:?}"
             ));
         }
         // The slot already holds a matching kind; only same-kind stacks
@@ -2846,7 +2844,7 @@ fn do_equip(bot: &Client, want: Option<&str>, display: &str) -> (String, bool) {
     if let Ok(inv) = bot.component::<Inventory>() {
         if inv.id != 0 {
             return (
-                "can't equip — another container is open; finish that first".to_string(),
+                "another container is open".to_string(),
                 true,
             );
         }
@@ -3035,7 +3033,7 @@ fn classify_goto_failure(
     if n > 3 {
         return (
             format!(
-                "blocked by a cliff — {n}m drop, no safe way down; try a lower approach or different x/z"
+                "blocked by a cliff — {n}m drop, no safe way down"
             ),
             true,
         );
@@ -3051,9 +3049,9 @@ fn classify_goto_failure(
 fn hotbar_miss_msg(snap: &Snapshot, display: &str) -> String {
     let owned = snap.inventory.iter().any(|(n, c)| *c > 0 && n.starts_with(display));
     if owned {
-        format!("{display} is in your backpack, not your hotbar — equip it first")
+        format!("{display} is in your backpack, not your hotbar")
     } else {
-        format!("you don't have any {display} — get some first")
+        format!("you don't have any {display}")
     }
 }
 
@@ -3113,7 +3111,7 @@ fn place_targeted_step(
             if !ts.is_air() {
                 return Some((
                     format!(
-                        "target already occupied by {:?} — pick empty space or mine it first",
+                        "target already occupied by {:?}",
                         ts.as_block_kind()
                     ),
                     true,
@@ -3130,7 +3128,7 @@ fn place_targeted_step(
                 let d = p.distance_to(target.center());
                 if d > PLACE_REACH + 0.5 {
                     return Some((
-                        format!("too far to place ({d:.0}m, reach ~4.5m) — goto closer first"),
+                        format!("too far to place ({d:.0}m, reach ~4.5m)"),
                         true,
                     ));
                 }
@@ -3624,12 +3622,30 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
 
     // Notable-block sweep is far heavier than the reads above, so throttle it and
     // reuse the cached result between scans (this runs on every 20 Hz tick).
-    let nearby_blocks = nearby_blocks(bot, shared, pos);
+    let visible = visible_set(bot, shared, pos);
+    let nearby_blocks = nearby_blocks(&visible);
     let horizon = horizon(bot, shared, pos);
     let craftable = craftable_now(bot, shared);
     // Interaction-updated hint (set by the craft furnace path); no passive scan
     // is possible because azalea doesn't sync furnace contents until opened.
     let furnace_ready = shared.furnace_ready.lock().clone();
+    // What the crosshair is on. The hit-result is azalea's own, the one
+    // `PlacePhase::Look` waits on and every interaction ultimately clicks with —
+    // read here so the model can SEE its aim rather than discover it through a
+    // failed interaction (CONTROLS_OVERHAUL.md P0). No second ray-cast exists:
+    // `focus_from` is pure and takes this hit.
+    let focus = pos.and_then(|p| {
+        let hit = bot
+            .hit_result()
+            .ok()
+            .and_then(|h| h.as_block_hit_result_if_not_miss().map(|b| b.block_pos));
+        crate::controls::focus_from(
+            hit,
+            hit.map(|h| block_at(bot, h)).unwrap_or(BlockState::AIR),
+            crate::visibility::eye(p),
+            &visible,
+        )
+    });
 
     Snapshot {
         pos,
@@ -3640,6 +3656,7 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         players,
         monsters,
         nearby_blocks,
+        visible,
         horizon,
         craftable,
         armor,
@@ -3657,6 +3674,7 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         biome,
         day_time: shared.day_time_now(),
         hazards,
+        focus,
     }
 }
 
@@ -3800,57 +3818,80 @@ fn horizon_sweep(bot: &Client, pos: Option<Vec3>) -> Vec<String> {
 /// within a tier, cap `NEARBY_CAP` — "PascalCase dir+dist" like `"OakLog N4"`.
 /// Throttled: only re-sweeps every `NEARBY_THROTTLE`, otherwise returns the
 /// cached result.
-fn nearby_blocks(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Vec<BlockSnap> {
-    {
-        let mut at = shared.nearby_scan_at.lock();
-        match *at {
-            Some(t) if t.elapsed() < NEARBY_THROTTLE => {
-                return shared.nearby_cache.lock().clone();
-            }
-            _ => *at = Some(Instant::now()),
-        }
-    }
-
-    let Some(bot_pos) = pos else { return shared.nearby_cache.lock().clone() };
-    let Ok(world) = bot.world() else { return shared.nearby_cache.lock().clone() };
-    let world = world.read();
-    let origin: BlockPos = bot_pos.into();
-
-    // Carry pos+kind (identity), not a rendered string — `observe` renders the
-    // compass `DIR dist` and the salience ledger keys the block by `pos`.
-    let mut found: Vec<(f64, BlockSnap)> = Vec::new();
-    let mut examined = 0usize;
-    for bp in world.find_blocks(origin, &NOTABLE_STATES) {
-        examined += 1;
-        // find_blocks searches out to 32 chunks; cap the work per sweep.
-        if examined > 96 {
-            break;
-        }
-        let d = bot_pos.distance_to(bp.center());
-        if d > NEARBY_RADIUS {
-            continue;
-        }
-        let Some(state) = world.get_block_state(bp) else { continue };
-        // HONEST PERCEPTION GATE: only blocks the eye can actually see. This
-        // is what keeps buried ore invisible until a cave or Emil's own tunnel
-        // exposes it — find_blocks alone is x-ray.
-        if !crate::visibility::sees_block(&world, crate::visibility::eye(bot_pos), bp) {
-            continue;
-        }
-        found.push((d, BlockSnap { pos: bp, kind: state.as_block_kind() }));
-    }
+fn nearby_blocks(visible: &crate::percept::VisibleSet) -> Vec<BlockSnap> {
+    let mut found: Vec<(f64, BlockSnap)> = visible
+        .blocks
+        .iter()
+        .filter(|b| b.dist <= NEARBY_RADIUS)
+        .map(|b| (b.dist, BlockSnap { pos: b.pos, kind: b.kind }))
+        .collect();
     // Priority tier first (ores/stations before common terrain), distance
     // breaks ties within a tier — a torch-lit CraftingTable at N10 must not be
     // bumped off the raised cap by a wall of OakLog at N4.
     found.sort_by(|a, b| notable_tier(a.1.kind).cmp(&notable_tier(b.1.kind)).then(a.0.total_cmp(&b.0)));
     found.truncate(NEARBY_CAP);
-    let out: Vec<BlockSnap> = found.into_iter().map(|(_, b)| b).collect();
+    found.into_iter().map(|(_, b)| b).collect()
+}
+
+/// Should the cached visibility pass be reused, or is it stale?
+///
+/// Time alone is not enough. The pre-overhaul sweep answered from a cache keyed
+/// only on elapsed time, so after a few blocks of walking the observation
+/// described the view from where Emil *had been* while every tool raycast from
+/// where he *was* — finding (a) of OBSERVATION_OVERHAUL.md P0. Any real
+/// movement invalidates.
+fn rescan_due(last_at: Option<Instant>, last_pos: Option<Vec3>, now: Option<Vec3>) -> bool {
+    let Some(t) = last_at else { return true };
+    if t.elapsed() >= NEARBY_THROTTLE {
+        return true;
+    }
+    match (last_pos, now) {
+        (Some(a), Some(b)) => a.distance_to(b) > MOVED_ENOUGH,
+        // Gaining or losing a position is itself a change.
+        (a, b) => a.is_some() != b.is_some(),
+    }
+}
+
+/// How far the bot may move before the cached pass is thrown away. Under a
+/// block: line of sight past a corner changes within one step.
+const MOVED_ENOUGH: f64 = 0.75;
+
+/// THE visibility pass. One per turn (throttled, and invalidated by movement),
+/// feeding the renderer, the object grouper and every tool that resolves a
+/// target. There is no second sight computation anywhere in the bot.
+fn visible_set(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Arc<crate::percept::VisibleSet> {
+    {
+        let at = *shared.nearby_scan_at.lock();
+        let last = *shared.nearby_scan_pos.lock();
+        if !rescan_due(at, last, pos) {
+            return shared.visible_cache.lock().clone();
+        }
+    }
+    let Some(bot_pos) = pos else { return shared.visible_cache.lock().clone() };
+    let Ok(world) = bot.world() else { return shared.visible_cache.lock().clone() };
+    *shared.nearby_scan_at.lock() = Some(Instant::now());
+    *shared.nearby_scan_pos.lock() = Some(bot_pos);
+
+    let world = world.read();
+    let view = crate::percept::LiveWorld(&world);
+    let mut ids = shared.object_ids.lock();
+    let set = {
+        let mut cols = shared.seen_columns.lock();
+        crate::percept::build(&view, bot_pos, &mut *ids, |x, z, kind, y| {
+            cols.insert((x, z), (kind, y));
+        })
+    };
+    ids.prune(256);
+    drop(ids);
+    let set = Arc::new(set);
+    shared.prune_seen_columns(bot_pos);
     // Spatial memory: everything that passed the LOS gate is worth
     // remembering — a player doesn't forget the forest when he climbs into
-    // a hole (feeds mine-by-kind's "you remember one at ..." fallback).
-    shared.note_block_sightings(out.iter().map(|b| (b.kind, b.pos)));
-    *shared.nearby_cache.lock() = out.clone();
-    out
+    // a hole (feeds `known_places`).
+    shared.note_block_sightings(set.blocks.iter().map(|b| (b.kind, b.pos)));
+    *shared.visible_cache.lock() = set.clone();
+    *shared.nearby_cache.lock() = nearby_blocks(&set);
+    set
 }
 
 /// A compact compass tag for a block offset: `up`/`down` when clearly vertical,
@@ -3934,7 +3975,7 @@ const RESOURCE_SINGLES: [BlockKind; 13] = [
 /// early/mid/late-game functional stations. Built once (the sweep itself is
 /// throttled in `nearby_blocks`, but the union/hashing here is redone per call
 /// otherwise).
-static NOTABLE_STATES: LazyLock<BlockStates> = LazyLock::new(|| {
+pub(crate) static NOTABLE_STATES: LazyLock<BlockStates> = LazyLock::new(|| {
     BlockStates::from(&blocks::COAL_ORES)
         + BlockStates::from(&blocks::IRON_ORES)
         + BlockStates::from(&blocks::COPPER_ORES)
@@ -3970,7 +4011,7 @@ fn is_ore(kind: BlockKind) -> bool {
 }
 
 /// Whether `kind` is a functional station (crafting/smelting/storage/etc).
-fn is_station(kind: BlockKind) -> bool {
+pub(crate) fn is_station_kind(kind: BlockKind) -> bool {
     STATION_SINGLES.contains(&kind) || blocks::ANVIL.contains(&kind) || blocks::CAMPFIRES.contains(&kind)
 }
 
@@ -3982,8 +4023,8 @@ fn is_resource(kind: BlockKind) -> bool {
 /// Priority tier for `nearby_blocks` ordering: 0 = ores/stations, 1 = other
 /// notable resources, 2 = common terrain (logs, beds, water/lava). Lower
 /// sorts first, so with the raised cap a distant ore still beats a nearby log.
-fn notable_tier(kind: BlockKind) -> u8 {
-    if is_ore(kind) || is_station(kind) {
+pub(crate) fn notable_tier(kind: BlockKind) -> u8 {
+    if is_ore(kind) || is_station_kind(kind) {
         0
     } else if is_resource(kind) {
         1
@@ -4162,7 +4203,8 @@ pub fn abort(shared: &Shared, bot: &Client, reason: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{inv_gain, is_adjacent, notable_tier, roman_numeral};
+    use super::{inv_gain, is_adjacent, notable_tier, rescan_due, roman_numeral};
+    use super::{Duration, Instant, Vec3, NEARBY_THROTTLE, REACH_DIST};
     use azalea::registry::builtin::BlockKind;
     use azalea::BlockPos;
 
@@ -4178,6 +4220,52 @@ mod tests {
         let after = s(&[("Cobblestone", 4), ("RottenFlesh", 2), ("Bread", 4), ("BlazeRod", 1)]);
         let gains = inv_gain(&before, &after);
         assert_eq!(gains, vec!["1 Cobblestone".to_string(), "1 BlazeRod".to_string()]);
+    }
+
+    /// The block under your own feet is always within reach, so a mine sweep
+    /// must never need the pathfinder to get to it — that is what "dig down"
+    /// IS. Reach used to walk first unconditionally, and inside a spruce canopy
+    /// that cost the whole sweep cap per target with nothing broken
+    /// (bench-20260726-121722: eight leaf sweeps, zero blocks, never left y=80).
+    #[test]
+    fn the_block_underfoot_is_in_reach_without_pathfinding() {
+        let feet = Vec3::new(-54.5, 80.0, -30.5);
+        let underfoot = BlockPos::new(-55, 79, -31);
+        assert!(
+            feet.distance_to(underfoot.center()) <= REACH_DIST,
+            "dist {} must be inside reach {REACH_DIST}",
+            feet.distance_to(underfoot.center())
+        );
+        // …as is a block at arm's length beside you, and the one you stand in.
+        for bp in [BlockPos::new(-53, 80, -30), BlockPos::new(-55, 80, -31)] {
+            assert!(feet.distance_to(bp.center()) <= REACH_DIST, "{bp:?}");
+        }
+        // A block across the clearing is NOT, and still has to be walked to.
+        assert!(feet.distance_to(BlockPos::new(-45, 80, -30).center()) > REACH_DIST);
+    }
+
+    /// P0 regression (OBSERVATION_OVERHAUL.md finding (a)): the notable sweep
+    /// used to be cached on elapsed time ALONE. Walking a few blocks inside the
+    /// throttle window left the observation describing the view from where Emil
+    /// had been while the mine planner raycast from where he was — the two
+    /// contradicted each other in the same turn.
+    #[test]
+    fn a_cached_visibility_pass_does_not_survive_movement() {
+        let now = Instant::now();
+        let here = Vec3::new(10.0, 64.0, 10.0);
+        // Standing still inside the throttle: reuse is correct and cheap.
+        assert!(!rescan_due(Some(now), Some(here), Some(here)));
+        assert!(!rescan_due(Some(now), Some(here), Some(Vec3::new(10.2, 64.0, 10.1))));
+        // One step is enough to change what a corner hides.
+        assert!(rescan_due(Some(now), Some(here), Some(Vec3::new(11.0, 64.0, 10.0))));
+        assert!(rescan_due(Some(now), Some(here), Some(Vec3::new(10.0, 66.0, 10.0))));
+        // Gaining or losing a position is a change; so is never having scanned.
+        assert!(rescan_due(Some(now), None, Some(here)));
+        assert!(rescan_due(Some(now), Some(here), None));
+        assert!(rescan_due(None, Some(here), Some(here)));
+        // And the plain time bound still applies when standing still.
+        let old = now - NEARBY_THROTTLE - Duration::from_millis(1);
+        assert!(rescan_due(Some(old), Some(here), Some(here)));
     }
 
     #[test]

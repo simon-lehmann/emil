@@ -73,6 +73,6 @@ mod tests {
         let snips = combined.recall("how do I make a furnace", TokenBudget(2000));
         // A knowledge chunk (file#heading source) and the diary entry (diary:ts).
         assert!(snips.iter().any(|s| s.source.contains(".md#")), "want a knowledge hit");
-        assert!(snips.iter().any(|s| s.source.starts_with("diary:")), "want a diary hit");
+        assert!(snips.iter().any(|s| s.source.starts_with("memory:")), "want a memory hit");
     }
 }

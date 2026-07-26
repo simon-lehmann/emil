@@ -9,10 +9,12 @@ use async_trait::async_trait;
 use azalea::registry::Registry;
 use azalea::registry::builtin::{BlockKind, EntityKind, ItemKind};
 use azalea::{BlockPos, Client, Vec3};
+use azalea::inventory::default_components::get_default_component;
 use lc_core::{MemoryWriter, NewMemory, Tool, ToolCx, ToolResult, ToolSpec};
 use serde_json::{Value, json};
 
 use crate::activity;
+use crate::controls;
 use crate::types::{
     Activity, ChestPhase, CraftPhase, EatPhase, EquipPhase, InteractPhase, MinePhase, PlacePhase,
     Shared, Station, UseItemPhase, UsePhase,
@@ -229,7 +231,7 @@ pub(crate) fn resolve_name<K: Named>(input: &str) -> NameHit<K> {
     // one-edit typo auto-applies: at distance 1 with no tie the intended name is
     // near-certain, the tool result notes the interpretation, and the repair row
     // feeds the flywheel so the crutch trains away. The hazard (a real MC concept
-    // one edit from a different registry entry, e.g. mine_block "Coal" → "Coral")
+    // one edit from a different registry entry, e.g. "Coal" → "Coral")
     // is contained by the note + the model's next-round correction; if flywheel
     // stats show edit1 repairs correlating with errored follow-ups, demote this
     // back to a suggestion. Ties and distance ≥ 2 stay suggestions — the model
@@ -726,6 +728,22 @@ pub(crate) fn inv_by_kind(inv: &[(String, i32)]) -> std::collections::HashMap<It
     m
 }
 
+/// A block Emil is actually carrying, for hints that suggest `pillar_up` or
+/// `place_block`. An item counts when its name also names a block — that is
+/// exactly the placeability test the body applies.
+///
+/// Hints must never name an item the bot does not hold. The occlusion hint used
+/// to hardcode `pillar_up{item: Dirt}`; the model obeyed it literally and the
+/// s4 bench stage recorded seven consecutive `you don't have any Dirt — get
+/// some first` errors (2026-07-25). Prefers the largest stack so the suggestion
+/// survives a few metres of climbing.
+pub(crate) fn placeable_in_inventory(inv: &[(String, i32)]) -> Option<String> {
+    inv.iter()
+        .filter(|(name, n)| *n > 0 && BlockKind::from_str(&fold_name(name)).is_ok())
+        .max_by_key(|(_, n)| *n)
+        .map(|(name, _)| name.clone())
+}
+
 /// Curated emergency fallback — the load-bearing beat-the-game set, used ONLY
 /// when `data/mc/recipes.json` is missing (the loader logs a warning). The
 /// real table comes from the server's own data; keep this list short.
@@ -859,24 +877,33 @@ impl SkillCx {
     /// The real outcome arrives later as a `BodyDone` wake event; the ack tells
     /// the model the plan is accepted, not that anything happened yet.
     fn enqueue_body(&self, kind: Activity, tool: &'static str, label: String) -> ToolResult {
-        match activity::enqueue(&self.shared, kind, tool, label.clone()) {
-            Ok(activity::Ack::Queued(0)) => ToolResult::ok(format!(
-                "queued: {label} — starting now; you'll wake when the plan finishes \
-                 or something happens. Queue it ONCE: re-issuing it next turn restarts \
-                 it from scratch. You can keep talking or end the turn."
-            )),
+        // An ack is NOT an outcome, and the shape says so: `queued` rather than
+        // `ok:true` with facts. The model's standing failure mode here was
+        // reading "queued: mining #3" as "I have the logs" and crafting from an
+        // empty inventory in the same response, so the field it reads first has
+        // to be the one that says nothing has happened yet.
+        let out = match activity::enqueue(&self.shared, kind, tool, label.clone()) {
+            Ok(activity::Ack::Queued(0)) => controls::Outcome::ok()
+                .fact("queued", label)
+                .fact("position", 0)
+                .hint(
+                    "starting now — nothing has been produced yet. Queue it ONCE: re-issuing \
+                     it next turn restarts it from scratch. You wake when it finishes.",
+                ),
             Ok(activity::Ack::Queued(n)) => {
-                ToolResult::ok(format!("queued: {label} (step {} of the plan)", n + 1))
+                controls::Outcome::ok().fact("queued", label).fact("position", n as i64)
             }
-            Ok(activity::Ack::AlreadyRunning(secs)) => ToolResult::ok(format!(
-                "already doing that: {label} ({secs}s in) — it continues; end your turn \
-                 and you'll wake when it finishes"
-            )),
-            Ok(activity::Ack::AlreadyQueued) => ToolResult::ok(format!(
-                "already queued: {label} — no need to repeat it; end your turn"
-            )),
-            Err(e) => ToolResult::err(e),
-        }
+            Ok(activity::Ack::AlreadyRunning(secs)) => controls::Outcome::ok()
+                .fact("already_running", label)
+                .fact("seconds_in", secs as i64)
+                .hint("it continues — end your turn and you'll wake when it finishes"),
+            Ok(activity::Ack::AlreadyQueued) => controls::Outcome::ok()
+                .fact("already_queued", label)
+                .hint("no need to repeat it; end your turn"),
+            Err(e) => controls::Outcome::unclassified_failure().fact("note", e),
+        };
+        let (json, is_error) = out.render();
+        if is_error { ToolResult::err(json) } else { ToolResult::ok(json) }
     }
 
     /// Like `run_activity` but for non-movement body actions (eat/craft/equip):
@@ -890,11 +917,39 @@ impl SkillCx {
         rx: tokio::sync::oneshot::Receiver<(String, bool)>,
     ) -> ToolResult {
         match rx.await {
-            Ok((msg, false)) => ToolResult::ok(msg),
-            Ok((msg, true)) => ToolResult::err(msg),
-            Err(_) => ToolResult::err("activity was dropped"),
+            Ok((msg, is_error)) => as_result(msg, is_error),
+            Err(_) => as_result("activity was dropped".into(), true),
         }
     }
+}
+
+/// The single boundary where a body outcome becomes a tool result.
+///
+/// EVERY result the model reads is JSON, without exception — a turn that shows
+/// two shapes is the mixed-signal problem `CONTROLS_OVERHAUL.md` §1e is about,
+/// and "mostly JSON" is the worst of both. Outcomes that already built a
+/// `controls::Outcome` pass through untouched; the activities that still speak
+/// prose are wrapped as `{"ok":…,"note":"…"}`.
+///
+/// `note` is deliberately named for what it is: a sentence, not a fact. Lifting
+/// each family's facts out of it (`crafted`, `placed`, `arrived`, …) is the
+/// remaining half of P3 — this function is what makes that an incremental,
+/// per-family change instead of a flag day, because the shape stops moving now
+/// and only the contents get richer.
+pub(crate) fn as_result(msg: String, is_error: bool) -> ToolResult {
+    let body = if msg.starts_with('{') && msg.ends_with('}') && msg.contains("\"ok\":") {
+        msg
+    } else {
+        let mut out = if is_error {
+            controls::Outcome::unclassified_failure()
+        } else {
+            controls::Outcome::ok()
+        };
+        out = out.fact("note", msg);
+        let (json, _) = out.render();
+        json
+    };
+    if is_error { ToolResult::err(body) } else { ToolResult::ok(body) }
 }
 
 /// Distance-scaled `goto` timeout: ~1.5 s/block plus 15 s slack, floored at
@@ -908,6 +963,14 @@ fn goto_timeout_s(dist: Option<f64>, cap_s: u64) -> u64 {
 }
 
 /// The NPC's full action vocabulary, as lc-core tools for the agent loop.
+///
+/// **Controls, not nouns** (CONTROLS_OVERHAUL.md §4). `hit` is left-click and
+/// `use` is right-click, so a new interactable block in the game can never imply
+/// a new tool — the surface went from 24 tools, nine of them variants of
+/// right-click-something, to 16. The body macros below are deliberately NOT
+/// controls: pathfinding, a chase loop and the recipe book are real affordances
+/// a player has without steering them keypress by keypress.
+///
 /// `writer` is the diary's write side, wired into the `remember` tool.
 /// World-acting tools are wrapped in the identical-failure circuit breaker
 /// (`Shared::check_call_blocked`); the reflective/verbal ones (chat, set_plan,
@@ -915,32 +978,51 @@ fn goto_timeout_s(dist: Option<f64>, cap_s: u64) -> u64 {
 /// exactly right.
 pub fn all(cx: &SkillCx, writer: Arc<dyn MemoryWriter>) -> Vec<Box<dyn Tool>> {
     let g = |t: Box<dyn Tool>| -> Box<dyn Tool> { Box::new(Guarded { inner: t, shared: cx.shared.clone() }) };
-    vec![
-        Box::new(Chat(cx.clone())),
-        g(Box::new(HuntPlayer(cx.clone()))),
-        g(Box::new(HuntMob(cx.clone()))),
+    let tools: Vec<Box<dyn Tool>> = vec![
+        // --- controls: the two clicks, and the inventory ---
+        g(Box::new(Hit(cx.clone()))),
+        g(Box::new(Use(cx.clone()))),
+        g(Box::new(Equip(cx.clone()))),
+        g(Box::new(Drop(cx.clone()))),
+        g(Box::new(Transfer(cx.clone()))),
+        g(Box::new(Ping(cx.clone()))),
+        // --- body macros ---
         g(Box::new(Goto(cx.clone()))),
-        g(Box::new(FollowPlayer(cx.clone()))),
-        Box::new(Wait(cx.clone())),
-        g(Box::new(MineBlock(cx.clone()))),
-        g(Box::new(Eat(cx.clone()))),
+        g(Box::new(Follow(cx.clone()))),
+        g(Box::new(Hunt(cx.clone()))),
         g(Box::new(Craft(cx.clone()))),
         g(Box::new(Smelt(cx.clone()))),
-        g(Box::new(Equip(cx.clone()))),
-        g(Box::new(PlaceBlock(cx.clone()))),
-        g(Box::new(PillarUp(cx.clone()))),
-        g(Box::new(UseBlock(cx.clone()))),
-        g(Box::new(UseChest(cx.clone()))),
-        g(Box::new(DropItem(cx.clone()))),
-        g(Box::new(UseItem(cx.clone()))),
-        g(Box::new(UseItemOnBlock(cx.clone()))),
-        g(Box::new(UseItemOnEntity(cx.clone()))),
-        g(Box::new(InteractEntity(cx.clone()))),
+        // --- no world effect ---
+        Box::new(Chat(cx.clone())),
+        Box::new(Wait(cx.clone())),
         Box::new(Remember(writer)),
         Box::new(SetPlan(cx.clone())),
         Box::new(PlanStepDone(cx.clone())),
         Box::new(EndTurn),
-    ]
+    ];
+    // EVERY result the model reads is JSON, enforced in one place rather than at
+    // ~40 `ToolResult::err` sites. Idempotent: a tool that already built a
+    // `controls::Outcome` passes through untouched, so per-family fact-lifting
+    // can proceed one family at a time without the shape ever moving again.
+    tools.into_iter().map(|t| Box::new(Shaped(t)) as Box<dyn Tool>).collect()
+}
+
+/// Applies the JSON result shape to whatever the inner tool returned.
+///
+/// Outermost wrapper on purpose — outside `Guarded`, so even the circuit
+/// breaker's refusals are shaped. See `as_result`.
+struct Shaped(Box<dyn Tool>);
+
+#[async_trait]
+impl Tool for Shaped {
+    fn spec(&self) -> ToolSpec {
+        self.0.spec()
+    }
+
+    async fn run(&self, input: Value, cx: &ToolCx) -> ToolResult {
+        let res = self.0.run(input, cx).await;
+        as_result(res.content, res.is_error)
+    }
 }
 
 /// Circuit-breaker wrapper: refuses an exact (tool, args) call that has
@@ -961,11 +1043,17 @@ impl Tool for Guarded {
 
     async fn run(&self, input: Value, cx: &ToolCx) -> ToolResult {
         let name = self.inner.spec().name;
+        // The breaker refuses BEFORE any activity runs, so its results never
+        // pass through `as_result` — they get the shape here instead. `bad_call`
+        // is the right cause: the call is well-formed but has already been
+        // proven not to work from this exact state.
         if let Some(msg) = self.shared.check_call_blocked(&name, &input) {
-            return ToolResult::err(msg);
+            let (json, _) = controls::Outcome::fail(controls::Cause::BadCall).hint(msg).render();
+            return ToolResult::err(json);
         }
         if let Some(msg) = self.shared.check_error_blocked(&name, &input) {
-            return ToolResult::err(msg);
+            let (json, _) = controls::Outcome::fail(controls::Cause::BadCall).hint(msg).render();
+            return ToolResult::err(json);
         }
         let res = self.inner.run(input.clone(), cx).await;
         self.shared.note_call_outcome(&name, &input, &res.content, res.is_error);
@@ -994,7 +1082,11 @@ impl Tool for SetPlan {
         if plan.is_empty() {
             return ToolResult::err("give the new plan text");
         }
-        let plan = unescape_plan(plan);
+        let plan = strip_plan_render(&unescape_plan(plan));
+        let plan = plan.trim().to_string();
+        if plan.is_empty() {
+            return ToolResult::err("give the new plan text");
+        }
         // Executable-first-step lint: with a completely empty inventory, a
         // plan whose step 1 is a possession verb (craft/smelt/place/equip)
         // is guaranteed dead on arrival — and it then drives act turns into
@@ -1022,7 +1114,8 @@ impl Tool for SetPlan {
                 return ToolResult::err(
                     "plan rejected: step 1 needs items and you own NOTHING yet. A plan must \
                      start with something you can do right now — gather what you can see \
-                     (mine_block a visible block; check nearby_blocks and progression), \
+                     (mine_block something you can see — check your observation's objects/nearby_blocks \
+                     and progression), \
                      then build from it. Rewrite with the gathering step first",
                 );
             }
@@ -1032,7 +1125,7 @@ impl Tool for SetPlan {
         let plan: String = plan.chars().take(1200).collect();
         if plan == self.0.shared.plan() {
             return ToolResult::ok(
-                "plan unchanged — it's already set; work on the next step instead",
+                "plan unchanged — it was already set",
             );
         }
         let pos = {
@@ -1068,7 +1161,7 @@ impl Tool for PlanStepDone {
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
         let Some(step) = input["step"].as_u64().and_then(|s| u32::try_from(s).ok()) else {
-            return ToolResult::err("give the step number to check off, e.g. {\"step\": 2}");
+            return ToolResult::err("no step number given");
         };
         match self.0.shared.mark_plan_step_done(step) {
             Ok(Some(next)) => ToolResult::ok(format!("step {step} done — next: {next}")),
@@ -1112,6 +1205,36 @@ fn unescape_plan(s: &str) -> String {
         }
     }
     out
+}
+
+/// Strip the render artifacts back out of a plan the model echoed at us: the
+/// `[done]`/`[next]` status prefixes and the `(plan set …)` provenance line that
+/// `Shared::plan_rendered` adds for the observation. Re-sending the plan it just
+/// read is the model's most natural way to rewrite it, and every round-trip
+/// baked another stamp line into the stored plan — four of them stacked inside
+/// one plan, contradicting each other about when and where it was written (live
+/// 2026-07-26), all of it re-rendered into every future observation.
+fn strip_plan_render(plan: &str) -> String {
+    let lines: Vec<&str> = plan
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !(t.starts_with("(plan ") && t.ends_with(')'))
+        })
+        .collect();
+    lines
+        .iter()
+        .map(|l| {
+            let t = l.trim_end();
+            let lead: String = t.chars().take_while(|c| c.is_whitespace()).collect();
+            let body = t.trim_start();
+            match body.strip_prefix("[done]").or_else(|| body.strip_prefix("[next]")) {
+                Some(rest) => format!("{lead}{}", rest.trim_start()),
+                None => t.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Explicit turn terminator. Under tool_choice:"required" the model can never
@@ -1180,114 +1303,80 @@ impl Tool for Chat {
     }
 }
 
-struct HuntPlayer(SkillCx);
+/// Chase and fight, until it dies, escapes, or Emil is in danger. A body macro,
+/// not a control: a chase-and-swing loop is the kind of sustained thing a player
+/// does with held keys, and steering it keypress by keypress from the brain would
+/// cost a turn per swing. `hit` is the single swing at something already in
+/// reach; this is the pursuit.
+struct Hunt(SkillCx);
 
 #[async_trait]
-impl Tool for HuntPlayer {
+impl Tool for Hunt {
     fn spec(&self) -> ToolSpec {
         spec(
-            "hunt_player",
-            "Hunt a player: chase them and attack until they die, they escape, or you are in danger. Reports the outcome.",
-            json!({"type":"object","properties":{"name":{"type":"string","description":"exact player username"}},"required":["name"]}),
-        )
-    }
-
-    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let target = input["name"].as_str().unwrap_or_default().to_string();
-        if target.is_empty() {
-            return ToolResult::err("missing player name");
-        }
-        let label = format!("hunting player {target}");
-        self.0.enqueue_body(
-            Activity::Hunt {
-                target,
-                last_seen: Instant::now(),
-                last_goto: None,
-                swings: 0,
-            },
-            "hunt_player",
-            label,
-        )
-    }
-}
-
-struct HuntMob(SkillCx);
-
-#[async_trait]
-impl Tool for HuntMob {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "hunt_mob",
-            "Fight the nearest mob of a kind: chase and attack until it dies, escapes, or you are endangered. Picks up drops in reach and reports them.",
+            "hunt",
+            "Chase down a player or mob and fight it until it dies, escapes, or you are in \
+             danger. Name something your observation lists — a player username, or a mob kind \
+             like Zombie. Picks up drops in reach and reports the outcome. For one swing at \
+             something already next to you, use hit instead.",
             json!({"type":"object","properties":{
-                "kind":{"type":"string","description":"mob kind, e.g. Blaze, Enderman, Zombie"},
-                "radius":{"type":"integer","minimum":1,"maximum":32,"description":"search radius, default 16"}
-            },"required":["kind"]}),
+                "target":{"type":"string","description":"a player username or mob kind you can see"}
+            },"required":["target"]}),
         )
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let kind = input["kind"].as_str().unwrap_or_default();
-        if kind.is_empty() {
-            return ToolResult::err("name a mob kind to hunt, e.g. Blaze or Zombie");
+        let raw = input["target"].as_str().unwrap_or_default().trim().to_string();
+        if raw.is_empty() {
+            return ToolResult::err("name who to hunt — a player username or a mob kind you can see");
         }
-        let radius = input["radius"].as_i64().unwrap_or(16).clamp(1, 32);
-        let folded = fold_name(kind);
-        // Target selection on the snapshot (the tick thread owns the ECS): the
-        // nearest live mob of the kind within radius. `monsters` is sorted
-        // nearest-first, so the first match is the nearest.
-        let target = {
+        // A player is hunted by NAME (they reconnect, respawn, move between
+        // chunks — the name survives all of it); a mob by entity, since mobs
+        // have no name to re-find them by.
+        let is_player = {
             let snap = self.0.shared.snapshot.lock();
-            snap.monsters
-                .iter()
-                .find(|m| fold_name(&format!("{:?}", m.kind)) == folded && m.dist.round() as i64 <= radius)
-                .map(|m| (m.entity, format!("{:?}", m.kind)))
+            snap.players.iter().any(|p| p.name == raw)
         };
-        let Some((entity, kind_display)) = target else {
-            // Echo the canonical PascalCase kind name (the Debug form the model
-            // was taught), falling back to the raw input if it doesn't resolve.
-            let kind_label = EntityKind::from_str(&folded)
-                .map(|k| format!("{k:?}"))
-                .unwrap_or_else(|_| kind.to_string());
-            // Cite the observation's own evidence: a model hunting phantom
-            // threats (hunt_mob Zombie ×3 in broad daylight, live 2026-07-22)
-            // needs the rule, not just the miss.
-            let (no_hostiles, is_day) = {
-                let snap = self.0.shared.snapshot.lock();
-                (
-                    snap.monsters.is_empty(),
-                    snap.day_time.is_some_and(|t| (t % 24000) < 12000),
+        if is_player {
+            let label = format!("hunting player {raw}");
+            return self.0.enqueue_body(
+                Activity::Hunt {
+                    target: raw,
+                    last_seen: Instant::now(),
+                    last_goto: None,
+                    swings: 0,
+                },
+                "hunt",
+                label,
+            );
+        }
+        match resolve_hit_target(&self.0, &raw, Some(1)) {
+            Ok(Target::Entity { entity, display }) => {
+                let label = format!("hunting the {display}");
+                self.0.enqueue_body(
+                    Activity::HuntMob {
+                        target: entity,
+                        kind_display: display,
+                        last_seen: Instant::now(),
+                        last_goto: None,
+                        swings: 0,
+                        last_dist: f64::MAX,
+                        last_pos: None,
+                        inv_before: None,
+                        kill_at: None,
+                    },
+                    "hunt",
+                    label,
                 )
-            };
-            let cite = if no_hostiles && is_day {
-                " — your observation lists no hostile mobs, and it's day: hostiles don't spawn in daylight"
-            } else if no_hostiles {
-                " — your observation lists no hostile mobs at all right now"
-            } else {
-                ""
-            };
-            return ToolResult::err(format!(
-                "no {kind_label} in sight within {radius} blocks{cite} — move or look around"
-            ));
-        };
-        let label = format!("hunting the {kind_display}");
-        self.0.enqueue_body(
-            Activity::HuntMob {
-                target: entity,
-                kind_display,
-                last_seen: Instant::now(),
-                last_goto: None,
-                swings: 0,
-                last_dist: f64::MAX,
-                last_pos: None,
-                inv_before: None,
-                kill_at: None,
-            },
-            "hunt_mob",
-            label,
-        )
+            }
+            Ok(Target::Blocks { label, .. }) => ToolResult::err(format!(
+                "{label} is a block, not something to hunt"
+            )),
+            Err(e) => ToolResult::err(e),
+        }
     }
 }
+
 
 struct Goto(SkillCx);
 
@@ -1300,20 +1389,75 @@ impl Tool for Goto {
              enough: the walk continues after your turn ends and you wake on arrival — do NOT \
              re-issue it while body.doing already shows the walk (that restarts it from \
              scratch). Only reaches places you could walk to; a spot inside the ground is \
-             mine_block territory.",
+             something to break with hit.",
             json!({"type":"object","properties":{
+                "target":{"type":"string","description":"where to walk: \"#3\" | \"x,y,z\" | a player name you can see"},
                 "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
                 "allow_break":{"type":"boolean","description":"may break blocks in the way (default true)"}
-            },"required":["x","y","z"]}),
+            }}),
         )
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let (x, y, z) = (
-            input["x"].as_i64().unwrap_or(0) as f64,
-            input["y"].as_i64().unwrap_or(64) as f64,
-            input["z"].as_i64().unwrap_or(0) as f64,
-        );
+        // ONE target syntax across the whole surface. `goto` used to run its own
+        // reference-only resolver while hit/use/hunt/transfer took `"#3"`,
+        // `"x,y,z"` and names — so `goto{target:"-16,53,22"}` failed live on
+        // 2026-07-26 for no reason the model could see. A model that learns a
+        // syntax from one tool will use it on the next one.
+        let mut referenced: Option<crate::percept::Object> = None;
+        let (x, y, z) = match input["target"].as_str().filter(|s| !s.trim().is_empty()) {
+            Some(raw) => match resolve_hit_target(&self.0, raw, Some(1)) {
+                Ok(Target::Blocks { positions, .. }) => {
+                    let Some(p) = positions.first().copied() else {
+                        return ToolResult::err(format!("nothing to walk to at {raw}"));
+                    };
+                    // Keep the object for the label/radius decision below.
+                    referenced = self.0.shared.snapshot.lock().visible.object_by_ref(raw).cloned();
+                    (p.x as f64, p.y as f64, p.z as f64)
+                }
+                // Walking to a creature is a moving target: take its position
+                // now and let the walk end where it stood, exactly as
+                // `follow` does. Chasing is `hunt`.
+                Ok(Target::Entity { display, .. }) => {
+                    let at = {
+                        let snap = self.0.shared.snapshot.lock();
+                        snap.players
+                            .iter()
+                            .find(|p| p.name == display)
+                            .map(|p| p.pos)
+                            .or_else(|| {
+                                snap.monsters
+                                    .iter()
+                                    .find(|m| format!("{:?}", m.kind) == display)
+                                    .map(|m| m.pos)
+                            })
+                            .or_else(|| {
+                                snap.animals
+                                    .iter()
+                                    .find(|a| format!("{:?}", a.kind) == display)
+                                    .map(|a| a.pos)
+                            })
+                    };
+                    let Some(at) = at else {
+                        return ToolResult::err(format!("lost sight of {display}"));
+                    };
+                    (at.x, at.y, at.z)
+                }
+                Err(e) => return ToolResult::err(e),
+            },
+            None => {
+                if !(input.get("x").is_some() && input.get("z").is_some()) {
+                    return ToolResult::err(
+                        "no target given",
+                    );
+                }
+                (
+                    input["x"].as_i64().unwrap_or(0) as f64,
+                    input["y"].as_i64().unwrap_or(64) as f64,
+                    input["z"].as_i64().unwrap_or(0) as f64,
+                )
+            }
+        };
         // Default true (azalea already digs by default); the arg only lets the
         // model opt out. Absent in old traces ⇒ preserves today's behavior.
         let allow_break = input["allow_break"].as_bool().unwrap_or(true);
@@ -1327,7 +1471,7 @@ impl Tool for Goto {
         // repositioning move (line of sight past an edge), not a no-op.
         if dist.is_some_and(|d| d <= 1.2) {
             return ToolResult::ok(format!(
-                "you're already at ({}, {}, {}) — no walk needed (reach is ~4.5m; act directly)",
+                "you're already at ({}, {}, {})",
                 x as i64, y as i64, z as i64
             ));
         }
@@ -1354,12 +1498,24 @@ impl Tool for Goto {
             ));
         }
         let timeout_s = goto_timeout_s(dist, self.0.shared.goto_cap_s());
-        let label = format!("walking to ({}, {}, {})", x as i64, y as i64, z as i64);
+        let label = match &referenced {
+            Some(o) => format!("walking to #{} ({})", o.id, o.label),
+            None => format!("walking to ({}, {}, {})", x as i64, y as i64, z as i64),
+        };
         // Short hops are precise repositioning (sidestep for line of sight, a
         // one-block ledge): path to the exact block. Long treks keep the loose
         // radius — "near there" is the intent and exact-block goals make the
         // pathfinder grind on cluttered terrain.
-        let radius = if dist.is_some_and(|d| d < 6.0) { 0.5 } else { 2.0 };
+        //
+        // A referenced object is a SOLID block: standing on it is not a goal.
+        // "Get within reach of it" is what the reference means.
+        let radius = if referenced.is_some() {
+            2.0
+        } else if dist.is_some_and(|d| d < 6.0) {
+            0.5
+        } else {
+            2.0
+        };
         self.0.enqueue_body(
             Activity::Goto {
                 pos,
@@ -1376,13 +1532,13 @@ impl Tool for Goto {
     }
 }
 
-struct FollowPlayer(SkillCx);
+struct Follow(SkillCx);
 
 #[async_trait]
-impl Tool for FollowPlayer {
+impl Tool for Follow {
     fn spec(&self) -> ToolSpec {
         spec(
-            "follow_player",
+            "follow",
             "Walk to a player and stand near them (one-shot approach; call again to keep following).",
             json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
         )
@@ -1408,7 +1564,7 @@ impl Tool for FollowPlayer {
                 saw_partial: false,
                 progress: None,
             },
-            "follow_player",
+            "follow",
             label,
         )
     }
@@ -1441,158 +1597,266 @@ impl Tool for Wait {
     }
 }
 
-struct MineBlock(SkillCx);
+/// A resolved `hit`/`use` target: a list of block positions, or an entity.
+///
+/// One string field, several syntaxes that cannot overlap — that is what keeps
+/// the call one shape (grammar-enforceable under `tool_choice:"required"`) while
+/// still letting the model name the thing it is actually looking at. Every form
+/// REFERS to something the observation already showed; none of them searches.
+pub(crate) enum Target {
+    Blocks {
+        /// Front-first order the body should work through.
+        positions: Vec<BlockPos>,
+        /// PascalCase kind for messages; empty when only coordinates were given
+        /// (the body reads the kind off the block it is pointed at).
+        display: String,
+        /// Short label for the queue/observation ("#3 (SpruceTree)").
+        label: String,
+    },
+    Entity {
+        entity: azalea::ecs::entity::Entity,
+        display: String,
+    },
+}
 
-#[async_trait]
-impl Tool for MineBlock {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "mine_block",
-            "Mine ONE block at exact x,y,z (best when you can see it in nearby_blocks), OR mine up to count blocks of a kind within radius (e.g. kind=OakLog, count=3). Give coordinates alone, or a kind with a count; count defaults to 1. Auto-picks the best tool in your hotbar and collects the drops. Reports what you actually got. One call is enough — the mining continues after your turn ends; wait for the result instead of re-issuing it.",
-            json!({"type":"object","properties":{
-                "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
-                "kind":{"type":"string","description":"block kind, e.g. OakLog, Stone, IronOre"},
-                "count":{"type":"integer","minimum":1,"maximum":16},
-                "radius":{"type":"integer","minimum":1,"maximum":32,"description":"kind mode only, default 16"}
-            }}),
-        )
-    }
-
-    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let has_xyz = input.get("x").is_some() && input.get("y").is_some() && input.get("z").is_some();
-        let has_kind = input["kind"].as_str().is_some_and(|s| !s.is_empty());
-        let has_count = input.get("count").is_some();
-
-        // Sweep wall-clock cap from the goto ceiling — the body's own bound now
-        // that the per-turn movement budget is gone (Phase 6).
-        let cap_ms = self.0.shared.goto_cap_s().saturating_mul(1000);
-        let mut repair_note: Option<String> = None;
-        // Mode inference — a strict superset of the old two-branch guard. An
-        // explicit `count` is a request for a QUANTITY of a kind, which only kind
-        // mode delivers, so kind+count wins even when a stray coordinate rides
-        // along (the model naming one visible OakLog's coords while asking for 8
-        // must still mine 8, not silently mine the single block at that voxel).
-        // Otherwise full coordinates are the most specific signal and mine the one
-        // named block; a kind alone mines by kind with count defaulting to 1. The
-        // old both/neither error only survives as the clearer true-neither message.
-        let label;
-        let kind_activity = if has_xyz && !(has_kind && has_count) {
-            let (x, y, z) = (
-                input["x"].as_i64().unwrap_or(0) as i32,
-                input["y"].as_i64().unwrap_or(0) as i32,
-                input["z"].as_i64().unwrap_or(0) as i32,
-            );
-            label = format!("mining the block at ({x}, {y}, {z})");
-            // A kind riding along with exact coords is a claim about what's
-            // there (usually a remembered fact) — carry it so the world can
-            // confirm or refute it.
-            let expect = input["kind"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .and_then(|k| BlockKind::from_str(&fold_name(k)).ok())
-                .map(|k| format!("{k:?}"));
-            Activity::Mine {
-                expect,
-                kind_display: String::new(),
-                exact: true,
-                targets: vec![BlockPos::new(x, y, z)],
-                wanted: 1,
-                mined: 0,
-                radius: 0,
-                got_before: None,
-                dig_base: None,
-                phase: MinePhase::Reach,
-                started_nav: false,
-                phase_start: Instant::now(),
-                cap_ms,
-            }
-        } else if let Some(kind_str) = input["kind"].as_str().filter(|s| !s.is_empty()) {
-            let (hit, note) = self.0.resolve_logged::<BlockKind>("mine_block", kind_str);
-            let k = match hit {
-                NameHit::Kind(k, _) => k,
-                NameHit::DidYouMean(n) => {
-                    return ToolResult::err(format!(
-                        "don't recognize block kind '{kind_str}' — did you mean {n}?"
-                    ));
-                }
-                NameHit::Miss => {
-                    return ToolResult::err(format!(
-                        "don't recognize block kind '{kind_str}' — copy an exact name like OakLog or Stone"
-                    ));
-                }
-            };
-            repair_note = note;
-            let count = (input["count"].as_i64().unwrap_or(1).clamp(1, 16)) as usize;
-            let radius = input["radius"].as_i64().unwrap_or(16).clamp(1, 32) as i32;
-            label = format!("mining {count} {k:?}");
-            Activity::Mine {
-                expect: None,
-                // Canonical PascalCase: activity.rs re-resolves this via
-                // `fold_name` + `from_str`, so it must round-trip to `k`.
-                kind_display: format!("{k:?}"),
-                exact: false,
-                targets: vec![],
-                wanted: count,
-                mined: 0,
-                radius,
-                got_before: None,
-                dig_base: None,
-                phase: MinePhase::Plan,
-                started_nav: false,
-                phase_start: Instant::now(),
-                cap_ms,
-            }
-        } else {
-            return ToolResult::err(
-                "say which block: give x,y,z coordinates, or a kind like OakLog (I'll mine 1 by default; add count for more)",
-            );
-        };
-        with_note(self.0.enqueue_body(kind_activity, "mine_block", label), repair_note)
+/// Resolve a `target` string. The forms, in resolution order:
+///
+///   `"underfoot"` / `"down"` / `"below"` — the column under Emil's feet, the
+///        one percept a reference by kind can never reach and the whole
+///        mechanism for descending.
+///   `"#3"`        — a numbered object from the observation's `objects` layer.
+///   `"12,68,-4"`  — bare coordinates, for a remembered spot.
+///   `"Zombie"` / `"Simon"` — a mob kind or player name the observation listed.
+///
+/// `Err` carries what IS in view, which is information rather than a failed
+/// search: 359 of npc-v10's 657 suite-v2 errors were `duplicate call`, because a
+/// by-name query refused against a positive observation leaves asking again as
+/// the only move.
+pub(crate) fn resolve_hit_target(
+    cx: &SkillCx,
+    raw: &str,
+    count: Option<usize>,
+) -> Result<Target, String> {
+    match target_syntax(raw) {
+        TargetSyntax::Empty => Err(
+            // No target, and no restatement of the schema: that is in the tool
+            // spec he was given. Echoing it here teaches him he need not read it
+            // (.claude/skills/harness-not-oracle).
+            "no target given"
+                .into(),
+        ),
+        TargetSyntax::Underfoot => resolve_underfoot(cx, count),
+        TargetSyntax::Object => resolve_object(cx, raw.trim(), count),
+        TargetSyntax::Coords(at) => Ok(Target::Blocks {
+            positions: vec![at],
+            display: String::new(),
+            label: format!("({},{},{})", at.x, at.y, at.z),
+        }),
+        TargetSyntax::Name => resolve_named_entity(cx, raw.trim()),
     }
 }
 
-struct Eat(SkillCx);
+/// Which addressing form a `target` string is, decided WITHOUT touching the
+/// world. Pure and total, so the dispatch itself is testable — the forms must
+/// not overlap, and a silent reclassification (a coordinate read as a mob name)
+/// would send a call somewhere the model never meant.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TargetSyntax {
+    Empty,
+    Underfoot,
+    /// `"#3"` or a bare `"3"` — the model drops the hash sooner or later.
+    Object,
+    Coords(BlockPos),
+    /// A mob kind or player name the observation listed.
+    Name,
+}
+
+pub(crate) fn target_syntax(raw: &str) -> TargetSyntax {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return TargetSyntax::Empty;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if matches!(lower.as_str(), "underfoot" | "down" | "below" | "under" | "feet") {
+        return TargetSyntax::Underfoot;
+    }
+    // Coordinates FIRST: "12,68,-4" or "12 68 -4". All three must parse as
+    // integers, so a player called "Ada" or a kind like "Zombie" can never be
+    // read as one. Order matters — the object form below also accepts digits
+    // followed by whitespace, so checking it first would swallow "12 68 -4" as
+    // object #12 (caught by `target_syntaxes_do_not_overlap`).
+    let parts: Vec<&str> =
+        raw.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
+    if parts.len() == 3 {
+        let nums: Vec<i32> = parts.iter().filter_map(|s| s.parse::<i32>().ok()).collect();
+        if nums.len() == 3 {
+            return TargetSyntax::Coords(BlockPos::new(nums[0], nums[1], nums[2]));
+        }
+    }
+    // `"#3"`, a bare `"3"`, or the whole rendered line copied back
+    // (`"#1 CraftingTable"`) — see `VisibleSet::object_by_ref`.
+    let after_hash = lower.trim_start_matches('#');
+    let digits: String = after_hash.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        let rest = &after_hash[digits.len()..];
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return TargetSyntax::Object;
+        }
+    }
+    TargetSyntax::Name
+}
+
+/// The column under Emil's feet — the one percept a by-kind reference could
+/// never reach, and the whole mechanism for descending.
+fn resolve_underfoot(cx: &SkillCx, count: Option<usize>) -> Result<Target, String> {
+    let Some(feet) = cx.shared.snapshot.lock().pos else {
+        return Err("don't know where you are yet — try again in a moment".into());
+    };
+    let base = BlockPos::from(feet);
+    let n = count.unwrap_or(1).clamp(1, 16) as i32;
+    // Straight down from the feet. Each block breaks, the body drops into the
+    // gap, and the NEXT one is again underfoot — so the column is enumerated
+    // from where we stand now.
+    let positions: Vec<BlockPos> =
+        (1..=n).map(|dy| BlockPos::new(base.x, base.y - dy, base.z)).collect();
+    Ok(Target::Blocks {
+        positions,
+        display: String::new(),
+        label: if n == 1 {
+            "the block underfoot".to_string()
+        } else {
+            format!("{n} blocks straight down")
+        },
+    })
+}
+
+/// A numbered object from the observation's `objects` layer, resolved against
+/// the SAME visibility pass the model read.
+fn resolve_object(cx: &SkillCx, raw: &str, count: Option<usize>) -> Result<Target, String> {
+    let snap = cx.shared.snapshot.lock();
+    // A miss states the miss and stops. It used to append "In view now: #1 …",
+    // which is the harness volunteering perception — if he wants to know what
+    // is around him he looks, and looking is `ping`. Listing it here also made
+    // the refusal a substitute for perceiving, which is the dependency this
+    // harness is trying not to train (.claude/skills/harness-not-oracle).
+    let Some(o) = snap.visible.object_by_ref(raw) else {
+        return Err(format!("{raw} isn't in view"));
+    };
+    let o = o.clone();
+    let mut positions: Vec<BlockPos> =
+        snap.visible.blocks.iter().filter(|b| b.object == o.id).map(|b| b.pos).collect();
+    drop(snap);
+    // Default: take the whole thing (chop the tree, clear the vein). An explicit
+    // count still wins — a player may want three logs.
+    let n = count.unwrap_or_else(|| positions.len().max(1)).clamp(1, 16);
+    positions.truncate(n);
+    Ok(Target::Blocks {
+        display: format!("{:?}", o.kind),
+        label: format!("#{} ({})", o.id, o.label),
+        positions,
+    })
+}
+
+/// A player name (exact) or a mob/animal kind (nearest of that kind) the
+/// observation listed.
+fn resolve_named_entity(cx: &SkillCx, raw: &str) -> Result<Target, String> {
+    let snap = cx.shared.snapshot.lock();
+    if let Some(p) = snap.players.iter().find(|p| p.name == raw) {
+        return Ok(Target::Entity { entity: p.entity, display: p.name.clone() });
+    }
+    let folded = fold_name(raw);
+    let same = |k: &EntityKind| fold_name(&format!("{k:?}")) == folded;
+    if let Some(m) = snap.monsters.iter().find(|m| same(&m.kind)) {
+        return Ok(Target::Entity { entity: m.entity, display: format!("{:?}", m.kind) });
+    }
+    if let Some(a) = snap.animals.iter().find(|a| same(&a.kind)) {
+        return Ok(Target::Entity { entity: a.entity, display: format!("{:?}", a.kind) });
+    }
+    // Same rule as `resolve_object`: the miss is the whole answer.
+    Err(format!("no '{raw}' in sight"))
+}
+
+/// LEFT-CLICK. One control, no intent: the crosshair decides whether the swing
+/// breaks a block or hits an entity, exactly as in vanilla.
+struct Hit(SkillCx);
 
 #[async_trait]
-impl Tool for Eat {
+impl Tool for Hit {
     fn spec(&self) -> ToolSpec {
         spec(
-            "eat",
-            "Eat food to restore hunger. Auto-picks the best food in your hotbar, or eats a specific one if you name it.",
-            json!({"type":"object","properties":{"item":{"type":"string","description":"optional; a specific food, else auto-picks"}}}),
+            "hit",
+            "Left-click: break a block, or strike a mob/player. Say WHAT to hit — \
+             target=\"#3\" for a numbered object in your observation (best: it's the exact \
+             thing you're looking at), target=\"underfoot\" with a count to dig straight down \
+             through the column your `underfoot` line describes, target=\"12,68,-4\" for a \
+             remembered spot, or a name you can see like target=\"Zombie\". The body equips the \
+             best tool you are CARRYING (backpack included) before swinging and picks up what \
+             drops. One call is enough — it continues after your turn ends; wait for the result.",
+            json!({"type":"object","properties":{
+                "target":{"type":"string","description":"\"#3\" | \"underfoot\" | \"x,y,z\" | a mob kind or player name you can see"},
+                "count":{"type":"integer","minimum":1,"maximum":16,"description":"how many blocks to break (or swings to land); default: the whole object, or 1"}
+            },"required":["target"]}),
         )
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let raw = input["item"].as_str().filter(|s| !s.is_empty());
-        let mut note = None;
-        let want = match raw {
-            None => None,
-            Some(raw) => {
-                let (hit, n) = self.0.resolve_logged::<ItemKind>("eat", raw);
-                note = n;
-                match hit {
-                    NameHit::Kind(k, _) => Some(format!("{k:?}")),
-                    NameHit::DidYouMean(n) => {
-                        return ToolResult::err(format!("unknown food '{raw}' — did you mean {n}?"));
-                    }
-                    NameHit::Miss => {
-                        return ToolResult::err(format!("unknown food '{raw}'"));
-                    }
-                }
-            }
+        let raw = input["target"].as_str().unwrap_or_default();
+        let count = input["count"].as_i64().map(|n| n.clamp(1, 16) as usize);
+        let target = match resolve_hit_target(&self.0, raw, count) {
+            Ok(t) => t,
+            Err(e) => return ToolResult::err(e),
         };
-        let display = want.clone().unwrap_or_default();
-        let res = self.0
-            .run_action(Activity::Eat {
-                want,
-                display,
-                phase: EatPhase::Select,
-                hunger_before: 0,
-                use_at: None,
-            })
-            .await;
-        with_note(res, note)
+        match target {
+            Target::Blocks { positions, display, label } => {
+                if positions.is_empty() {
+                    return ToolResult::err(format!("nothing to break at {label}"));
+                }
+                let wanted = positions.len();
+                let cap_ms = self.0.shared.goto_cap_s().saturating_mul(1000);
+                self.0.enqueue_body(
+                    Activity::Mine {
+                        kind_display: display,
+                        targets: positions,
+                        broke: vec![],
+                        wanted,
+                        mined: 0,
+                        tool: None,
+                        got_before: None,
+                        dig_base: None,
+                        // Straight to Reach: the targets came out of the same
+                        // visibility pass the model read, so re-planning them
+                        // would be re-deriving a fact already established.
+                        phase: MinePhase::Reach,
+                        started_nav: false,
+                        phase_start: Instant::now(),
+                        cap_ms,
+                    },
+                    "hit",
+                    format!("breaking {label}"),
+                )
+            }
+            Target::Entity { entity, display } => {
+                // A swing at something already in reach is a swing; chasing it
+                // across the map is `hunt`, a body macro. Keeping that boundary
+                // is what stops `hit` from quietly becoming a search.
+                let label = format!("hitting the {display}");
+                self.0.enqueue_body(
+                    Activity::HuntMob {
+                        target: entity,
+                        kind_display: display,
+                        last_seen: Instant::now(),
+                        last_goto: None,
+                        swings: 0,
+                        last_dist: f64::MAX,
+                        last_pos: None,
+                        inv_before: None,
+                        kill_at: None,
+                    },
+                    "hit",
+                    label,
+                )
+            }
+        }
     }
 }
 
@@ -1717,6 +1981,9 @@ async fn place_station_nearby(cx: &SkillCx, station: ItemKind) -> Option<String>
                 wanted: 1,
                 placed: 0,
                 base_foot: None,
+                // Auto-placing a station beside us; nothing is aimed at an
+                // interactable block, so there is nothing to suppress.
+                sneak: false,
                 phase: PlacePhase::Plan,
                 phase_start: Instant::now(),
                 acted: false,
@@ -1867,152 +2134,371 @@ impl Tool for Equip {
     }
 }
 
-struct PlaceBlock(SkillCx);
-
-#[async_trait]
-impl Tool for PlaceBlock {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "place_block",
-            "Place a block from your hotbar at exact x,y,z (torches, dirt, crafting table, furnace — anything placeable). Hold the block in your hotbar first (see equip). To build a column under your own feet use pillar_up instead.",
-            json!({"type":"object","properties":{
-                "item":{"type":"string"},
-                "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}
-            },"required":["item","x","y","z"]}),
-        )
-    }
-
-    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let (kind, note) = match resolve_place_item(&self.0, "place_block", &input) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let (Some(x), Some(y), Some(z)) =
-            (input["x"].as_i64(), input["y"].as_i64(), input["z"].as_i64())
-        else {
-            return ToolResult::err("give the x/y/z to place at (to pillar under yourself, use pillar_up)");
-        };
-        let activity = Activity::PlaceBlock {
-            item: kind,
-            display: format!("{kind:?}"),
-            pillar: false,
-            target: BlockPos::new(x as i32, y as i32, z as i32),
-            against: None,
-            wanted: 1,
-            placed: 0,
-            base_foot: None,
-            phase: PlacePhase::Plan,
-            phase_start: Instant::now(),
-            acted: false,
-        };
-        with_note(self.0.run_activity(activity).await, note)
-    }
-}
-
-/// Shared hotbar-item resolution for place_block/pillar_up: the model-facing
-/// name must land on an ItemKind, or it is by definition not a block in the
-/// hotbar.
-fn resolve_place_item(
+/// Resolve the item a `use` should act with: the named one, or whatever is in
+/// hand. Returns `None` only when nothing is named AND nothing is held.
+fn resolve_use_item(
     cx: &SkillCx,
-    tool: &str,
     input: &Value,
-) -> Result<(ItemKind, Option<String>), ToolResult> {
-    let item = input["item"].as_str().filter(|s| !s.is_empty());
-    let Some(item) = item else {
-        return Err(ToolResult::err(
-            "name a block to place — hold it in your hotbar first (see equip)",
-        ));
-    };
-    let (hit, note) = cx.resolve_logged::<ItemKind>(tool, item);
-    match hit {
-        NameHit::Kind(k, _) => Ok((k, note)),
-        NameHit::DidYouMean(n) => Err(ToolResult::err(format!(
-            "don't recognize '{item}' — did you mean {n}? Hold it in your hotbar first (see equip)"
-        ))),
-        NameHit::Miss => Err(ToolResult::err(format!(
-            "don't have {item} in your hotbar — equip it first"
-        ))),
+) -> Result<(Option<ItemKind>, Option<String>), ToolResult> {
+    match input["item"].as_str().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => {
+            let (hit, note) = cx.resolve_logged::<ItemKind>("use", raw);
+            match hit {
+                NameHit::Kind(k, _) => Ok((Some(k), note)),
+                NameHit::DidYouMean(n) => Err(ToolResult::err(
+                    controls::Outcome::fail(controls::Cause::BadCall)
+                        .fact("item", raw)
+                        .hint(format!("don't recognize '{raw}' — did you mean {n}?"))
+                        .render()
+                        .0,
+                )),
+                NameHit::Miss => Err(ToolResult::err(
+                    controls::Outcome::fail(controls::Cause::MissingItem)
+                        .fact("item", raw)
+                        .hint(format!("don't recognize any item called '{raw}'"))
+                        .render()
+                        .0,
+                )),
+            }
+        }
+        None => {
+            // Whatever is held. `held` renders as "IronSword x1", so take the
+            // leading name.
+            let held = cx.shared.snapshot.lock().held.clone();
+            let kind = held
+                .as_deref()
+                .and_then(|h| h.split_whitespace().next())
+                .and_then(|n| ItemKind::from_str(&fold_name(n)).ok());
+            Ok((kind, None))
+        }
     }
 }
 
-/// The old `place_block under_self:true` pillar mode as its own verb. The
-/// combined tool's mutually-exclusive shape (under_self XOR x/y/z) was a
-/// standing slot-filling trap — the model kept sending both and erroring
-/// (live 2026-07-22/23); one calling shape per tool ends that, and lets
-/// tool_choice:"required" grammar-enforce each shape.
-struct PillarUp(SkillCx);
+/// Whether the block Emil would click intercepts a right-click, and therefore
+/// needs a sneak for `intent:"hand"` to reach the item.
+///
+/// Reads the block at `at` out of the snapshot's own visibility pass when it is
+/// there, and otherwise falls back to the ambient focus — both come from the
+/// turn the model actually saw.
+fn would_intercept(cx: &SkillCx, at: Option<BlockPos>) -> Option<BlockKind> {
+    let snap = cx.shared.snapshot.lock();
+    let kind = match at {
+        Some(p) => snap.visible.blocks.iter().find(|b| b.pos == p).map(|b| b.kind),
+        None => snap.focus.as_ref().map(|f| f.kind),
+    }?;
+    controls::intercepts_hand_use(kind).then_some(kind)
+}
+
+/// RIGHT-CLICK. One control; `intent` says which of the two things vanilla could
+/// have meant by it.
+struct Use(SkillCx);
 
 #[async_trait]
-impl Tool for PillarUp {
+impl Tool for Use {
     fn spec(&self) -> ToolSpec {
         spec(
-            "pillar_up",
-            "Jump and place blocks under your own feet to climb straight up `count` blocks (escape a pit, scout, reach height). Costs one block per meter — hold them in your hotbar first (see equip). The reverse (descending) is mining the block you stand on.",
+            "use",
+            "Right-click. intent=\"hand\" uses what you are HOLDING — eat food, place a block, \
+             fill/empty a bucket, till dirt with a hoe, bone-meal a crop, light a fire, draw a \
+             bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — \
+             open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, \
+             trade with a villager. Both take an optional target (\"#3\", \"x,y,z\", \
+             \"underfoot\" to build under your feet, or a mob/player name); with no target, \
+             \"hand\" uses the item on yourself and \"focus\" uses whatever your observation's \
+             `focus` line shows.",
             json!({"type":"object","properties":{
-                "item":{"type":"string"},
-                "count":{"type":"integer","minimum":1,"maximum":4,"description":"blocks to climb, default 1"}
-            },"required":["item"]}),
+                "intent":{"type":"string","enum":["hand","focus"],"description":"\"hand\" = use the held item; \"focus\" = operate the thing you're aimed at"},
+                "item":{"type":"string","description":"hand intent only; defaults to what you're already holding"},
+                "target":{"type":"string","description":"\"#3\" | \"x,y,z\" | \"underfoot\" | a mob/player name; default: whatever is in focus"},
+                "count":{"type":"integer","minimum":1,"maximum":8,"description":"placing only: how many blocks (\"underfoot\" climbs you that many up)"}
+            },"required":["intent"]}),
         )
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let (kind, note) = match resolve_place_item(&self.0, "pillar_up", &input) {
+        let raw_intent = input["intent"].as_str().unwrap_or_default();
+        let Some(intent) = controls::UseIntent::parse(raw_intent) else {
+            let (msg, _) = controls::Outcome::fail(controls::Cause::BadCall)
+                .fact("intent", raw_intent)
+                .hint("unrecognized intent")
+                .render();
+            return ToolResult::err(msg);
+        };
+        // A target may be named, or left to the ambient focus.
+        let raw_target = input["target"].as_str().filter(|s| !s.trim().is_empty());
+        let count = input["count"].as_i64().map(|n| n.clamp(1, 8) as usize);
+        let resolved = match raw_target {
+            Some(raw) => match resolve_hit_target(&self.0, raw, count) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
+                        .intent(intent.as_str())
+                        .hint(e)
+                        .render();
+                    return ToolResult::err(msg);
+                }
+            },
+            None => None,
+        };
+        match intent {
+            controls::UseIntent::Focus => self.operate_focus(resolved).await,
+            controls::UseIntent::Hand => self.use_held(input, resolved, count).await,
+        }
+    }
+}
+
+impl Use {
+    /// `intent:"focus"` — operate the thing being looked at, by its own function.
+    /// The crosshair must be on it; the body aims for us, which is the nudge in
+    /// this direction.
+    async fn operate_focus(&self, resolved: Option<Target>) -> ToolResult {
+        // No explicit target: use the ambient focus, which is the whole point of
+        // having it in the observation.
+        let target = match resolved {
+            Some(t) => t,
+            None => {
+                let focus = self.0.shared.snapshot.lock().focus.clone();
+                let Some(f) = focus else {
+                    let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
+                        .intent("focus")
+                        .fact("focus", "none")
+                        .hint(
+                            "your crosshair is not on anything, and no target was named",
+                        )
+                        .render();
+                    return ToolResult::err(msg);
+                };
+                Target::Blocks {
+                    positions: vec![f.pos],
+                    display: format!("{:?}", f.kind),
+                    label: format!("{:?}", f.kind),
+                }
+            }
+        };
+        match target {
+            Target::Blocks { positions, display, .. } => {
+                let Some(&pos) = positions.first() else {
+                    let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
+                        .intent("focus")
+                        .render();
+                    return ToolResult::err(msg);
+                };
+                // Refuse when the block has no interaction at all: there is no
+                // reading of "operate this" for plain stone, so nothing can be
+                // nudged into place and guessing would invent an action.
+                let kind = BlockKind::from_str(&fold_name(&display)).ok();
+                if let Some(k) = kind {
+                    if !controls::intercepts_hand_use(k) {
+                        let (msg, _) = controls::Outcome::fail(controls::Cause::FocusMismatch)
+                            .intent("focus")
+                            .fact("focus", format!("{k:?}"))
+                            .hint(format!(
+                                "{k:?} has nothing to operate — to break it use hit, to place \
+                                 something against it use intent \"hand\""
+                            ))
+                            .render();
+                        return ToolResult::err(msg);
+                    }
+                }
+                self.0
+                    .run_activity(Activity::UseBlock {
+                        pos,
+                        display,
+                        phase: UsePhase::Reach,
+                        started_nav: false,
+                        phase_start: Instant::now(),
+                    })
+                    .await
+            }
+            Target::Entity { display, .. } => {
+                // Mount / trade / talk to: the existing entity interaction,
+                // addressed by the name the observation showed.
+                self.0
+                    .run_activity(Activity::InteractEntity {
+                        query: display,
+                        radius: 8.0,
+                        trade_index: None,
+                        dismount: false,
+                        target: None,
+                        display: String::new(),
+                        phase: InteractPhase::Plan,
+                        phase_start: Instant::now(),
+                        acted: false,
+                        offers: None,
+                        result_before: 0,
+                    })
+                    .await
+            }
+        }
+    }
+
+    /// `intent:"hand"` — use what is held. The item decides what happens; the
+    /// harness only makes sure the focus does not swallow the click.
+    async fn use_held(
+        &self,
+        input: Value,
+        resolved: Option<Target>,
+        count: Option<usize>,
+    ) -> ToolResult {
+        let (item, note) = match resolve_use_item(&self.0, &input) {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let wanted = input["count"].as_i64().unwrap_or(1).clamp(1, 4) as u32;
-        let activity = Activity::PlaceBlock {
-            item: kind,
-            display: format!("{kind:?}"),
-            pillar: true,
-            target: BlockPos::default(),
-            against: None,
-            wanted,
-            placed: 0,
-            base_foot: None,
-            phase: PlacePhase::Pillar,
-            phase_start: Instant::now(),
-            acted: false,
+        let Some(item) = item else {
+            let (msg, _) = controls::Outcome::fail(controls::Cause::MissingItem)
+                .intent("hand")
+                .hint("your hand is empty and no item was named")
+                .render();
+            return ToolResult::err(msg);
         };
-        with_note(self.0.run_activity(activity).await, note)
-    }
-}
+        let display = format!("{item:?}");
 
-struct UseBlock(SkillCx);
+        // FOOD goes through the eat activity, which watches the hunger bar —
+        // the one postcondition that is not a world read.
+        let is_food = get_default_component::<
+            azalea::inventory::components::Consumable,
+        >(item)
+        .is_some();
+        if is_food && resolved.is_none() {
+            let res = self
+                .0
+                .run_action(Activity::Eat {
+                    want: Some(fold_name(&display)),
+                    display: display.clone(),
+                    phase: EatPhase::Select,
+                    hunger_before: 0,
+                    use_at: None,
+                })
+                .await;
+            return with_note(res, note);
+        }
 
-#[async_trait]
-impl Tool for UseBlock {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "use_block",
-            "Right-click a block you can see: open/close doors and gates, flip levers, press buttons, sleep in a bed. Walks into reach first. For chests use use_chest.",
-            json!({"type":"object","properties":{
-                "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}
-            },"required":["x","y","z"]}),
-        )
-    }
-
-    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let (Some(x), Some(y), Some(z)) =
-            (input["x"].as_i64(), input["y"].as_i64(), input["z"].as_i64())
-        else {
-            return ToolResult::err("give the x/y/z of the block to use");
+        // Where is the click going? An explicit block target, else the focus.
+        let at = match &resolved {
+            Some(Target::Blocks { positions, .. }) => positions.first().copied(),
+            _ => None,
         };
-        self.0
-            .run_activity(Activity::UseBlock {
-                pos: BlockPos::new(x as i32, y as i32, z as i32),
-                display: String::new(),
-                phase: UsePhase::Reach,
-                started_nav: false,
+        // THE ONE RULE: if the block the click lands on runs its own
+        // interaction, it eats the item use. Sneak suppresses it — vanilla's own
+        // mechanism, and exactly what a player does to place a block against a
+        // chest. Logged as a repair so the flywheel teaches the aim rather than
+        // leaving Emil dependent on the harness (CONTROLS_OVERHAUL.md §6).
+        let intercepted = would_intercept(&self.0, at);
+        if let Some(k) = intercepted {
+            self.0.log.repair("use", &format!("focus={k:?}"), Some("sneak"), "nudge", true);
+        }
+        let sneak = intercepted.is_some();
+
+        // A placeable item plus a target is a placement; anything else is the
+        // item being applied. `BlockKind::from_str` IS the placeability test the
+        // body applies, so this branch cannot claim something is placeable that
+        // the body would then refuse.
+        let placeable = BlockKind::from_str(&fold_name(&display)).is_ok();
+        if placeable {
+            let pillar = matches!(
+                input["target"].as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+                Some("underfoot" | "down" | "below" | "under" | "feet")
+            );
+            if pillar {
+                // The old `pillar_up`, with the jump timing still owned by the
+                // body: climbing is a technique, not a tool.
+                let wanted = count.unwrap_or(1).clamp(1, 8) as u32;
+                let res = self
+                    .0
+                    .run_activity(Activity::PlaceBlock {
+                        item,
+                        display,
+                        pillar: true,
+                        target: BlockPos::default(),
+                        against: None,
+                        wanted,
+                        placed: 0,
+                        base_foot: None,
+                        sneak,
+                        phase: PlacePhase::Pillar,
+                        phase_start: Instant::now(),
+                        acted: false,
+                    })
+                    .await;
+                return with_note(res, note);
+            }
+            // Placing against a named object means the free cell above the
+            // member the eye is closest to — the one unambiguous face of an
+            // arbitrary blob. Bare coordinates name the cell itself.
+            let target = match (&resolved, input["target"].as_str()) {
+                (Some(Target::Blocks { positions, label, .. }), Some(raw))
+                    if raw.trim().starts_with('#') =>
+                {
+                    let _ = label;
+                    positions.first().map(|p| BlockPos::new(p.x, p.y + 1, p.z))
+                }
+                (Some(Target::Blocks { positions, .. }), _) => positions.first().copied(),
+                _ => None,
+            };
+            let Some(target) = target else {
+                let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
+                    .intent("hand")
+                    .fact("item", display)
+                    .hint("no target given")
+                    .render();
+                return ToolResult::err(msg);
+            };
+            let res = self
+                .0
+                .run_activity(Activity::PlaceBlock {
+                    item,
+                    display,
+                    pillar: false,
+                    target,
+                    against: None,
+                    wanted: 1,
+                    placed: 0,
+                    base_foot: None,
+                    sneak,
+                    phase: PlacePhase::Plan,
+                    phase_start: Instant::now(),
+                    acted: false,
+                })
+                .await;
+            return with_note(res, note);
+        }
+
+        // Not placeable: apply the item. Block target (bucket, hoe, bone meal,
+        // flint & steel), entity target (feed, bow), or neither (drink, rod).
+        let aim = match &resolved {
+            Some(Target::Entity { entity, .. }) => Some(*entity),
+            _ => None,
+        };
+        let res = self
+            .0
+            .run_activity(Activity::UseItem {
+                item,
+                display,
+                target: at,
+                aim,
+                // Bow/crossbow/trident need a real draw. Derived from the item
+                // rather than asked for: a charge time is mechanism.
+                hold_ms: if matches!(
+                    item,
+                    ItemKind::Bow | ItemKind::Crossbow | ItemKind::Trident
+                ) {
+                    1100
+                } else {
+                    0
+                },
+                sneak,
+                phase: UseItemPhase::Plan,
                 phase_start: Instant::now(),
+                acted: false,
             })
-            .await
+            .await;
+        with_note(res, note)
     }
 }
 
-/// Parse a use_chest transfer list (`[{item, count?}]`) into folded
-/// `(kind, count)` pairs, validating (and repairing) every item name up front
-/// through the shared resolver. Collects repair notes into `notes`.
+/// Parse a transfer list (`[{item, count?}]`) into folded `(kind, count)` pairs,
+/// validating (and repairing) every item name up front through the shared
+/// resolver. Collects repair notes into `notes`.
 fn parse_transfer(
     cx: &SkillCx,
     v: &Value,
@@ -2026,7 +2512,7 @@ fn parse_transfer(
         if name.is_empty() {
             return Err(format!("each {side} entry needs an item name"));
         }
-        let (hit, note) = cx.resolve_logged::<ItemKind>("use_chest", name);
+        let (hit, note) = cx.resolve_logged::<ItemKind>("transfer", name);
         let kind = match hit {
             NameHit::Kind(k, _) => k,
             NameHit::DidYouMean(n) => {
@@ -2041,29 +2527,56 @@ fn parse_transfer(
     Ok(out)
 }
 
-struct UseChest(SkillCx);
+/// Move stacks between Emil and a container. The item-movement half of the old
+/// `use_chest`; `use {intent:"focus"}` is the looking-inside half.
+struct Transfer(SkillCx);
 
 #[async_trait]
-impl Tool for UseChest {
+impl Tool for Transfer {
     fn spec(&self) -> ToolSpec {
         spec(
-            "use_chest",
-            "Open a chest (or barrel, or a slot-driven station like a brewing stand/anvil/smithing table/grindstone) you can see and move whole stacks: put stores items in (they route to the right slots), take pulls items out; either may be empty (just looking reports the contents). Reports what moved and what the container holds.",
+            "transfer",
+            "Move whole stacks between you and a container you can see (chest, barrel, or a \
+             slot-driven station): put stores items in, take pulls items out, and either may be \
+             empty (just looking reports the contents). Both together is one trip. Reports what \
+             moved and what the container holds.",
             json!({"type":"object","properties":{
-                "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
+                "target":{"type":"string","description":"the container: \"#3\" | \"x,y,z\"; default: whatever is in focus"},
                 "put":{"type":"array","items":{"type":"object","properties":{
                     "item":{"type":"string"},"count":{"type":"integer","minimum":1}},"required":["item"]}},
                 "take":{"type":"array","items":{"type":"object","properties":{
                     "item":{"type":"string"},"count":{"type":"integer","minimum":1}},"required":["item"]}}
-            },"required":["x","y","z"]}),
+            }}),
         )
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let (Some(x), Some(y), Some(z)) =
-            (input["x"].as_i64(), input["y"].as_i64(), input["z"].as_i64())
-        else {
-            return ToolResult::err("give the x/y/z of the chest");
+        // Target the named container, or the one in focus.
+        let pos = match input["target"].as_str().filter(|s| !s.trim().is_empty()) {
+            Some(raw) => match resolve_hit_target(&self.0, raw, Some(1)) {
+                Ok(Target::Blocks { positions, .. }) => positions.first().copied(),
+                Ok(Target::Entity { display, .. }) => {
+                    let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
+                        .fact("target", display)
+                        .hint("that's a creature, not a container")
+                        .render();
+                    return ToolResult::err(msg);
+                }
+                Err(e) => {
+                    let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
+                        .hint(e)
+                        .render();
+                    return ToolResult::err(msg);
+                }
+            },
+            None => self.0.shared.snapshot.lock().focus.as_ref().map(|f| f.pos),
+        };
+        let Some(pos) = pos else {
+            let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
+                .fact("focus", "none")
+                .hint("say which container: target=\"#3\" or coordinates, or look at one")
+                .render();
+            return ToolResult::err(msg);
         };
         let mut notes = Vec::new();
         let put = match parse_transfer(&self.0, &input["put"], "put", &mut notes) {
@@ -2075,9 +2588,10 @@ impl Tool for UseChest {
             Err(e) => return ToolResult::err(e),
         };
         let note = if notes.is_empty() { None } else { Some(notes.join(" ")) };
-        let res = self.0
+        let res = self
+            .0
             .run_activity(Activity::Chest {
-                pos: BlockPos::new(x as i32, y as i32, z as i32),
+                pos,
                 put,
                 take,
                 phase: ChestPhase::Reach,
@@ -2091,14 +2605,48 @@ impl Tool for UseChest {
     }
 }
 
-struct DropItem(SkillCx);
+/// Look around, properly: one sonar sweep of the surroundings.
+///
+/// NOT queued, and that is the point — this gathers the evidence a queue gets
+/// planned from, so it has to answer inside the turn or it is useless. It is
+/// also the only honest way Emil learns what is out of sight: it reports
+/// SURFACES, so what is buried behind them stays his to discover.
+struct Ping(SkillCx);
 
 #[async_trait]
-impl Tool for DropItem {
+impl Tool for Ping {
     fn spec(&self) -> ToolSpec {
         spec(
-            "drop_item",
-            "Toss items from your inventory onto the ground in front of you — to give them to a player, or to make room.",
+            "ping",
+            "Sweep your surroundings and report what is out there. Rays go out in every \
+             direction and stop at the first solid thing, so you learn what SURFACES are around \
+             you — not what is hidden behind or beneath them. Leaves, water and glass let the \
+             sweep pass and are reported too. Use it when you need something you cannot \
+             currently see; then act on what comes back. Costs nothing but the call.",
+            json!({"type":"object","properties":{
+                "radius":{"type":"integer","minimum":1,"maximum":100,"description":"how far to sweep, in blocks (default 48). Farther is coarser — small things slip between the rays at long range."}
+            }}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        let radius = input["radius"]
+            .as_f64()
+            .unwrap_or(crate::ping::DEFAULT_RADIUS)
+            .clamp(1.0, crate::ping::MAX_RADIUS);
+        self.0.run_action(Activity::Ping { radius }).await
+    }
+}
+
+struct Drop(SkillCx);
+
+#[async_trait]
+impl Tool for Drop {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "drop",
+            "Toss items from your inventory onto the ground in front of you — to give them to a \
+             player, or to make room.",
             json!({"type":"object","properties":{
                 "item":{"type":"string"},
                 "count":{"type":"integer","minimum":1,"description":"default: the whole stack"}
@@ -2111,7 +2659,7 @@ impl Tool for DropItem {
         if item.is_empty() {
             return ToolResult::err("name an item to drop");
         }
-        let (hit, note) = self.0.resolve_logged::<ItemKind>("drop_item", item);
+        let (hit, note) = self.0.resolve_logged::<ItemKind>("drop", item);
         let kind = match hit {
             NameHit::Kind(k, _) => k,
             NameHit::DidYouMean(n) => {
@@ -2121,7 +2669,8 @@ impl Tool for DropItem {
         };
         let display = format!("{kind:?}");
         let wanted = input["count"].as_i64().unwrap_or(64).clamp(1, 2304) as u32;
-        let res = self.0
+        let res = self
+            .0
             .run_action(Activity::DropItem {
                 want: fold_name(&display),
                 display,
@@ -2131,205 +2680,6 @@ impl Tool for DropItem {
             })
             .await;
         with_note(res, note)
-    }
-}
-
-/// Shared core of the three use_item_* verbs. The old single `use_item` packed
-/// three actions behind mutually-exclusive optional args (bare XOR x/y/z XOR
-/// entity) — the single biggest malformed-call source in era-2 episodes (the
-/// model slot-filled `entity:"none"` next to coordinates, 29+ errors/night).
-/// One verb per calling shape, every field required, grammar-enforceable.
-async fn use_item_impl(
-    cx: &SkillCx,
-    tool: &str,
-    input: &Value,
-    target: Option<BlockPos>,
-    aim_name: Option<&str>,
-) -> ToolResult {
-    let item = input["item"].as_str().filter(|s| !s.is_empty());
-    let Some(item) = item else {
-        return ToolResult::err("name the item to use — hold it in your hotbar first (see equip)");
-    };
-    let (hit, note) = cx.resolve_logged::<ItemKind>(tool, item);
-    let kind = match hit {
-        NameHit::Kind(k, _) => k,
-        NameHit::DidYouMean(n) => {
-            return ToolResult::err(format!("don't recognize '{item}' — did you mean {n}?"));
-        }
-        NameHit::Miss => {
-            return ToolResult::err(format!("don't have {item} in your hotbar — equip it first"));
-        }
-    };
-    let display = format!("{kind:?}");
-    let aim = match aim_name {
-        Some(name) => {
-            let snap = cx.shared.snapshot.lock();
-            let e = snap
-                .players
-                .iter()
-                .find(|p| p.name == name)
-                .map(|p| p.entity)
-                .or_else(|| {
-                    let folded = fold_name(name);
-                    snap.monsters
-                        .iter()
-                        .find(|m| fold_name(&format!("{:?}", m.kind)) == folded)
-                        .map(|m| m.entity)
-                        .or_else(|| {
-                            snap.animals
-                                .iter()
-                                .find(|a| fold_name(&format!("{:?}", a.kind)) == folded)
-                                .map(|a| a.entity)
-                        })
-                });
-            match e {
-                Some(e) => Some(e),
-                None => return ToolResult::err(format!("can't see any '{name}' to aim at")),
-            }
-        }
-        None => None,
-    };
-    // Bow/crossbow/trident need a real draw; the per-verb schemas default to 0.
-    let hold_ms = input["hold_ms"].as_u64().unwrap_or(0).min(1200);
-    let res = cx
-        .run_activity(Activity::UseItem {
-            item: kind,
-            display,
-            target,
-            aim,
-            hold_ms,
-            phase: UseItemPhase::Plan,
-            phase_start: Instant::now(),
-            acted: false,
-        })
-        .await;
-    with_note(res, note)
-}
-
-struct UseItem(SkillCx);
-
-#[async_trait]
-impl Tool for UseItem {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "use_item",
-            "Use a held item with NO target: fishing rod cast/reel, throw an ender pearl where \
-             you're looking, drink a potion. Hold the item in your hotbar first (see equip). \
-             To use it on a specific block see use_item_on_block; to aim at a player/mob see \
-             use_item_on_entity.",
-            json!({"type":"object","properties":{
-                "item":{"type":"string"},
-                "hold_ms":{"type":"integer","minimum":0,"maximum":1200,"description":"charge time before releasing (bow draw power); bow/crossbow/trident need ~1100, default 0"}
-            },"required":["item"]}),
-        )
-    }
-
-    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        use_item_impl(&self.0, "use_item", &input, None, None).await
-    }
-}
-
-struct UseItemOnBlock(SkillCx);
-
-#[async_trait]
-impl Tool for UseItemOnBlock {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "use_item_on_block",
-            "Use a held item ON the block at x,y,z: bucket fill/empty, flint & steel, bone meal \
-             a crop, shear a beehive. Hold the item in your hotbar first (see equip). NOT for \
-             placing blocks (place_block) or breaking them (mine_block).",
-            json!({"type":"object","properties":{
-                "item":{"type":"string"},
-                "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}
-            },"required":["item","x","y","z"]}),
-        )
-    }
-
-    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        // All three coords are in `required`; the guard survives for unconstrained
-        // (tool_choice:auto) serves, where a truncated call could drop one — a
-        // partial set must error, never silently degrade into a bare use ( `{x,y}`
-        // would otherwise empty a bucket wherever the bot happens to be looking).
-        let (Some(x), Some(y), Some(z)) =
-            (input["x"].as_i64(), input["y"].as_i64(), input["z"].as_i64())
-        else {
-            return ToolResult::err("give all three of x/y/z — the block to use the item on");
-        };
-        let target = Some(BlockPos::new(x as i32, y as i32, z as i32));
-        use_item_impl(&self.0, "use_item_on_block", &input, target, None).await
-    }
-}
-
-struct UseItemOnEntity(SkillCx);
-
-#[async_trait]
-impl Tool for UseItemOnEntity {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "use_item_on_entity",
-            "Aim a held item at a player or mob and use it: draw and release a bow/crossbow \
-             (hold_ms = charge), throw an ender pearl or splash potion at them. Hold the item \
-             in your hotbar first (see equip). To feed/tame/trade, use interact_entity instead.",
-            json!({"type":"object","properties":{
-                "item":{"type":"string"},
-                "entity":{"type":"string","description":"exact player username, or a mob kind like Zombie, Cow"},
-                "hold_ms":{"type":"integer","minimum":0,"maximum":1200,"description":"charge time before releasing; bow/crossbow/trident need ~1100, default 0"}
-            },"required":["item","entity"]}),
-        )
-    }
-
-    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let Some(name) = input["entity"].as_str().filter(|s| !s.is_empty()) else {
-            return ToolResult::err("say who to aim at — a player name or mob kind you can see");
-        };
-        let name = name.to_string();
-        use_item_impl(&self.0, "use_item_on_entity", &input, None, Some(&name)).await
-    }
-}
-
-struct InteractEntity(SkillCx);
-
-#[async_trait]
-impl Tool for InteractEntity {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "interact_entity",
-            "Right-click a named/nearest entity: mount a boat or minecart, open villager trading \
-             (lists offers; pass trade_index to buy one), or feed/tame an animal (equip the food \
-             first, see equip). Set dismount:true (name not needed) to hop off whatever you're riding.",
-            json!({"type":"object","properties":{
-                "name":{"type":"string","description":"exact player username, or an entity kind like Villager, Boat, Cow, Minecart (Boat matches the nearest boat/raft of any wood species)"},
-                "radius":{"type":"integer","minimum":1,"maximum":32,"description":"default 8"},
-                "trade_index":{"type":"integer","minimum":0,"description":"buy this villager trade offer (0-based, from a prior call's list)"},
-                "dismount":{"type":"boolean"}
-            }}),
-        )
-    }
-
-    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let dismount = input["dismount"].as_bool().unwrap_or(false);
-        let name = input["name"].as_str().unwrap_or_default().to_string();
-        if !dismount && name.is_empty() {
-            return ToolResult::err("name a player or entity kind to interact with, or set dismount:true");
-        }
-        let radius = input["radius"].as_i64().unwrap_or(8).clamp(1, 32) as f64;
-        let trade_index = input["trade_index"].as_i64().map(|i| i.max(0) as u32);
-        self.0
-            .run_activity(Activity::InteractEntity {
-                query: name,
-                radius,
-                trade_index,
-                dismount,
-                target: None,
-                display: String::new(),
-                phase: InteractPhase::Plan,
-                phase_start: Instant::now(),
-                acted: false,
-                offers: None,
-                result_before: 0,
-            })
-            .await
     }
 }
 
@@ -2343,29 +2693,72 @@ impl Tool for Remember {
     fn spec(&self) -> ToolSpec {
         spec(
             "remember",
-            "Write a lasting diary memory — people, places, promises, deaths, discoveries. It will come back to you in future moments when relevant.",
+            "Your memory of what HAPPENED, so you still have it later: what you tried and what the world did, what a player told you, what you found and where. Not plans, not intentions — those go in `plan`. `op` picks what to do with the memory called `name`: \"save\" stores a new one (default), \"replace\" overwrites the one you already have under that name — use it when you learn the old one was wrong — and \"forget\" drops it. Comes back to you when it is relevant.",
             json!({"type":"object","properties":{
                 "name":{"type":"string","description":"short title, e.g. 'Simon's tower location'"},
-                "body":{"type":"string","description":"the memory itself, 1-3 sentences"}
-            },"required":["name","body"]}),
+                "body":{"type":"string","description":"the memory itself, 1-3 sentences. Not needed to forget."},
+                "op":{"type":"string","enum":["save","replace","forget"],"description":"save (default), replace, or forget"}
+            },"required":["name"]}),
         )
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
         let name = input["name"].as_str().unwrap_or_default().trim();
         let body = input["body"].as_str().unwrap_or_default().trim();
-        if name.is_empty() || body.is_empty() {
+        let op = input["op"].as_str().unwrap_or("save").trim();
+        if name.is_empty() {
+            return ToolResult::err("give a name");
+        }
+
+        match op {
+            // Report the count, not a verdict: 0 means there was nothing under
+            // that name, which is a fact about his call and the thing he needs
+            // to know — his correction did NOT land.
+            "forget" => {
+                return match self.0.forget_memory(name) {
+                    0 => ToolResult::err(format!("no memory called \"{name}\"")),
+                    n => ToolResult::ok(format!("forgot \"{name}\" ({n} entr{})", if n == 1 { "y" } else { "ies" })),
+                };
+            }
+            "replace" => {
+                if body.is_empty() {
+                    return ToolResult::err("give a body to replace it with");
+                }
+                return match self.0.replace_memory(name, body) {
+                    0 => ToolResult::err(format!("no memory called \"{name}\" — nothing was replaced")),
+                    n => ToolResult::ok(format!("replaced \"{name}\" ({n} entr{})", if n == 1 { "y" } else { "ies" })),
+                };
+            }
+            "save" => {}
+            other => return ToolResult::err(format!("unknown op \"{other}\" — save, replace or forget")),
+        }
+
+        if body.is_empty() {
             return ToolResult::err("give both name and body");
         }
         let m = NewMemory {
             name: name.to_string(),
             // The title doubles as the recall-relevance description.
             description: name.to_string(),
-            kind: "diary".to_string(),
+            kind: "memory".to_string(),
             body: body.to_string(),
         };
         match self.0.remember(m) {
-            Some(_) => ToolResult::ok(format!("remembered \"{name}\"")),
+            Some(id) => {
+                // A duplicate absorbed by the near-duplicate guard used to be
+                // answered exactly like a fresh write, so a model writing the
+                // same memory twice got no signal that the second call stored
+                // nothing (live 2026-07-26: two identical writes 55s apart,
+                // both "remembered"). The id is unchanged on a dedupe, which is
+                // what `already` reports.
+                if id.starts_with("dup:") {
+                    ToolResult::ok(format!(
+                        "already remembered \"{name}\" — nothing new stored (use op:\"replace\" to change it)"
+                    ))
+                } else {
+                    ToolResult::ok(format!("remembered \"{name}\""))
+                }
+            }
             None => ToolResult::err("give both name and body"),
         }
     }
@@ -2380,6 +2773,101 @@ mod tests {
     use crate::types::Station;
     use azalea::registry::builtin::{BlockKind, ItemKind};
     use std::str::FromStr;
+
+    /// `hit`/`use`/`hunt`/`transfer` all take ONE `target` string, so the whole
+    /// surface depends on these four syntaxes never overlapping. A silent
+    /// reclassification — a coordinate read as a mob name, a player called
+    /// "Down" read as the block underfoot — sends a call somewhere the model
+    /// never meant, and would look like the harness ignoring him.
+    #[test]
+    fn target_syntaxes_do_not_overlap() {
+        use super::{target_syntax, TargetSyntax as T};
+        use azalea::BlockPos;
+
+        assert_eq!(target_syntax(""), T::Empty);
+        assert_eq!(target_syntax("   "), T::Empty);
+
+        // Downward, in the words the model actually reaches for.
+        for s in ["underfoot", "UNDERFOOT", " down ", "below", "under", "feet"] {
+            assert_eq!(target_syntax(s), T::Underfoot, "{s:?}");
+        }
+
+        // Object references, with and without the hash.
+        assert_eq!(target_syntax("#3"), T::Object);
+        assert_eq!(target_syntax("3"), T::Object);
+        assert_eq!(target_syntax("#12"), T::Object);
+
+        // Coordinates, comma- or space-separated, negatives included.
+        assert_eq!(target_syntax("12,68,-4"), T::Coords(BlockPos::new(12, 68, -4)));
+        assert_eq!(target_syntax("12 68 -4"), T::Coords(BlockPos::new(12, 68, -4)));
+        assert_eq!(target_syntax(" -1, 0 , 5 "), T::Coords(BlockPos::new(-1, 0, 5)));
+
+        // The whole rendered line, copied back verbatim — the most natural
+        // thing for a model to do with a list it was just shown. Refusing it
+        // produced the absurd "#1 CraftingTable isn't in view any more … In
+        // view now: #1 CraftingTable" (live, 2026-07-26).
+        assert_eq!(target_syntax("#1 CraftingTable"), T::Object);
+        assert_eq!(target_syntax("#3 BirchTree (28,70,-5) 5m NW"), T::Object);
+        assert_eq!(target_syntax("3 SpruceTree"), T::Object);
+        // …but an id glued to more word characters is prose, not a reference.
+        assert_eq!(target_syntax("3rd tree"), T::Name);
+
+        // A label glued to a position (`"Cobblestone@28,72,-5"`) is NOT
+        // accepted, deliberately: it is a made-up syntax, and teaching the
+        // harness to swallow it removes the refusal the model would have
+        // learned from. The refusal is the feedback.
+        assert_eq!(target_syntax("Cobblestone@28,72,-5"), T::Name);
+
+        // Names — and crucially, things that merely LOOK numeric-ish are not
+        // coordinates. Two numbers is not a position; a name among numbers is
+        // not a position either.
+        assert_eq!(target_syntax("Zombie"), T::Name);
+        assert_eq!(target_syntax("Simon"), T::Name);
+        assert_eq!(target_syntax("12,68"), T::Name);
+        assert_eq!(target_syntax("12,68,-4,9"), T::Name);
+        assert_eq!(target_syntax("12,sixty,4"), T::Name);
+        // A player may legitimately be called this; the exact-match reserved
+        // words win, but anything longer stays a name.
+        assert_eq!(target_syntax("Downhill"), T::Name);
+        assert_eq!(target_syntax("Feetsie"), T::Name);
+    }
+
+    /// The invariant `Shaped` exists to hold: every result the model reads is
+    /// JSON opening with `ok`, and applying the shape twice changes nothing.
+    /// Idempotence is what lets the awaited families be converted to real facts
+    /// one at a time without the shape moving under the model again.
+    #[test]
+    fn every_result_is_json_and_shaping_is_idempotent() {
+        use super::as_result;
+
+        // Prose in, JSON out — and the prose is preserved verbatim as a `note`,
+        // labelled for what it is: a sentence, not a machine field.
+        let r = as_result("placed OakPlanks at (15,68,18)".into(), false);
+        assert!(!r.is_error);
+        assert_eq!(r.content, r#"{"ok":true,"note":"placed OakPlanks at (15,68,18)"}"#);
+
+        // An unclassified failure carries NO `cause`: nothing determined one,
+        // and the bench falls back to its regexes for exactly these rows.
+        let e = as_result("no path to (10,64,10)".into(), true);
+        assert!(e.is_error);
+        assert!(e.content.starts_with(r#"{"ok":false,"#));
+        assert!(!e.content.contains("\"cause\""), "must not invent a cause: {}", e.content);
+
+        // Already-shaped results pass through untouched, in both directions.
+        let already = r#"{"ok":true,"intent":"hand","at":[1,2,3]}"#;
+        assert_eq!(as_result(already.into(), false).content, already);
+        let failed = r#"{"ok":false,"cause":"unreachable"}"#;
+        assert_eq!(as_result(failed.into(), true).content, failed);
+        // …which makes double application a no-op.
+        let once = as_result("said it".into(), false);
+        let twice = as_result(once.content.clone(), once.is_error);
+        assert_eq!(once.content, twice.content);
+
+        // A prose message that merely LOOKS bracketed is still prose — the
+        // pass-through test is `ok` at the front, not a leading brace.
+        let tricky = as_result("{not json}".into(), false);
+        assert_eq!(tricky.content, r#"{"ok":true,"note":"{not json}"}"#);
+    }
 
     #[test]
     fn timeout_scales_with_distance_and_caps() {
@@ -2444,6 +2932,24 @@ mod tests {
         // Idempotent: a clean plan is a fixed point.
         let clean = "1. mine\n2. craft";
         assert_eq!(unescape_plan(&unescape_plan(clean)), clean);
+    }
+
+    #[test]
+    fn strip_plan_render_drops_stamps_and_status_markers() {
+        use super::strip_plan_render;
+        // The live 2026-07-26 shape: the model re-sends what it read, stamp and all.
+        let echoed = "[done] 1. Mine BirchLogs\n[next] 2. Craft Planks\n3. Craft Sticks\n\
+                      (plan set 10m ago, at (36,62,-1))";
+        assert_eq!(
+            strip_plan_render(echoed),
+            "1. Mine BirchLogs\n2. Craft Planks\n3. Craft Sticks"
+        );
+        // Idempotent, and a clean plan is untouched.
+        let clean = "1. Mine BirchLogs\n2. Craft Planks";
+        assert_eq!(strip_plan_render(clean), clean);
+        assert_eq!(strip_plan_render(&strip_plan_render(echoed)), strip_plan_render(echoed));
+        // A parenthesized step line is NOT a stamp — only "(plan …)" is.
+        assert_eq!(strip_plan_render("(bring the pickaxe)"), "(bring the pickaxe)");
     }
 
     #[test]
@@ -2547,7 +3053,7 @@ mod tests {
         ));
     }
 
-    /// Pin the documented Edit1 hazard: mine_block "Coal" (an ItemKind concept,
+    /// Pin the documented Edit1 hazard: "Coal" (an ItemKind concept,
     /// not a BlockKind) is one edit from "coral". Whatever this resolves to must
     /// be a conscious choice — today `coal` isn't a block, `coral` is not unique
     /// at distance 1? Document the actual behavior so a registry bump that
@@ -2565,7 +3071,7 @@ mod tests {
         }
     }
 
-    /// mine_block writes `format!("{k:?}")` into kind_display and craft into
+    /// `hit` writes `format!("{k:?}")` into kind_display and craft into
     /// output_display; activity.rs re-resolves via `fold_name` + `from_str`.
     /// Guard that the Debug→fold_name→from_str round-trip holds for a sample.
     #[test]

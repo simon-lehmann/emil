@@ -113,7 +113,14 @@ def main():
         if isinstance(getattr(m, "_tied_weights_keys", None), list):
             m._tied_weights_keys = None
     os.makedirs(args.out, exist_ok=True)
-    model.save_pretrained(args.out, safe_serialization=True)
+    # Unified-memory OOM guard (npc-v9, 2026-07-25): this box shares 121 GB across
+    # CPU+GPU, and save_pretrained's default (a few huge shards) spiked the
+    # safetensors serialization buffer past earlyoom's 10%-avail SIGTERM limit and
+    # killed the save mid-write (only config.json landed). Drop the pre-merge
+    # garbage and cap shards at 4 GB so the transient clone stays small.
+    import gc
+    gc.collect()
+    model.save_pretrained(args.out, safe_serialization=True, max_shard_size="4GB")
     AutoTokenizer.from_pretrained(args.base, trust_remote_code=True).save_pretrained(args.out)
     # remote-code py files must travel with the merged weights or vLLM/quantizers
     # can't load the arch. Resolve the real snapshot dir via hf_hub_download —
@@ -127,6 +134,37 @@ def main():
         src_dir = snapshot_download(args.base, allow_patterns=["*.py"])
     for py in glob.glob(os.path.join(src_dir, "*.py")):
         shutil.copy(py, args.out)
+
+    # Lineage: carry the training run's dataset manifest into the merged model dir so
+    # the quantize step (and ultimately the bench scoreboard) can name the data this
+    # model was trained on. The adapter arg is usually <run>/checkpoint-<N>; the
+    # manifest sits at the run-dir level (stamped there by sft_lora.sh).
+    manifest = None
+    for d in (args.adapter, os.path.dirname(os.path.normpath(args.adapter))):
+        p = os.path.join(d, "dataset_manifest.json")
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as fh:
+                manifest = json.load(fh)
+            break
+    train_run = os.path.basename(os.path.dirname(os.path.normpath(args.adapter))) \
+        if os.path.basename(os.path.normpath(args.adapter)).startswith("checkpoint-") \
+        else os.path.basename(os.path.normpath(args.adapter))
+    lineage = {
+        "stage": "merged",
+        "base": args.base,
+        "adapter": args.adapter,
+        "train_run": train_run,
+        "dataset_id": (manifest or {}).get("dataset_id"),
+        "dataset_manifest": manifest,
+    }
+    with open(os.path.join(args.out, "lineage.json"), "w", encoding="utf-8") as fh:
+        json.dump(lineage, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    if manifest is None:
+        print("WARN: no dataset_manifest.json next to the adapter — lineage.json has "
+              "dataset_id=null (pre-lineage run?)")
+    else:
+        print(f"lineage: {train_run} <- {manifest['dataset_id']}")
     print("done: merge verified on all sampled modules (experts included)")
 
 

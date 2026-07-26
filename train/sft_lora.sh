@@ -84,6 +84,29 @@ fi
 
 mkdir -p "${CKPT_DIR_HOST}"
 
+# ---------------------------------------------------------------------------------------
+# Dataset lineage. The run is stamped with the builder's MANIFEST.json so every
+# checkpoint names the exact data it saw (the manifest's dataset_id is the join key the
+# bench scoreboard uses). A manifest that doesn't match train.jsonl means someone edited
+# or rebuilt the data after the manifest was written — attribution would silently lie,
+# so that is a hard REFUSE, same ethos as the tool-vocabulary gate.
+# ---------------------------------------------------------------------------------------
+MANIFEST="${DATA_DIR_HOST}/MANIFEST.json"
+if [[ -f "${MANIFEST}" ]]; then
+  WANT_SHA="$(jq -r '.files.train.sha256' "${MANIFEST}")"
+  HAVE_SHA="$(sha256sum "${DATA_DIR_HOST}/train.jsonl" | cut -d' ' -f1)"
+  if [[ "${WANT_SHA}" != "${HAVE_SHA}" ]]; then
+    echo "REFUSING: ${MANIFEST} does not match train.jsonl (stale manifest)." >&2
+    echo "  Rebuild the dataset:  python3 train/build_dataset.py" >&2
+    exit 1
+  fi
+  cp "${MANIFEST}" "${CKPT_DIR_HOST}/dataset_manifest.json"
+  echo "dataset:  $(jq -r '.dataset_id' "${MANIFEST}") (manifest stamped into run dir)"
+else
+  echo "WARNING: ${MANIFEST} missing — this run will have NO dataset lineage." >&2
+  echo "  Rebuild with train/build_dataset.py to get a manifest." >&2
+fi
+
 echo "run:      ${RUN_NAME}"
 echo "image:    ${IMAGE}"
 echo "model:    ${MODEL}"

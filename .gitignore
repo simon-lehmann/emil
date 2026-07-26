@@ -16,3 +16,11 @@ data/ingest/raw/
 data/ingest/staged/
 train/checkpoints/
 run/logs/
+
+# session/build artifacts (2026-07-26)
+.claude/worktrees/
+.claude/settings.local.json
+run/logpub-out/
+tools/speccam/rec*/
+tools/speccam/viaproxy*/
+tools/speccam/*.webm

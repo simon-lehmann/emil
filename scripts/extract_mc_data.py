@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Extract the server's own recipe + item-tag + loot-table data into data/mc/.
+"""Extract the server's own recipe + tag + loot-table data into data/mc/.
 
 The authoritative crafting/loot data lives inside the running server's vanilla
 jar (Mojang bundler: mojang_<ver>.jar → META-INF/versions/<ver>/server-<ver>.jar
 → data/minecraft/recipe/*.json + data/minecraft/tags/item/*.json +
-data/minecraft/loot_table/**.json). The bot loads the recipe dump at startup
-(bot/src/recipes.rs), so crafting always matches the server version Emil
-actually plays on; the loot dump feeds the generated knowledge sheet
-(data/datasets/knowledge/gen/loot-reference.md via
+data/minecraft/tags/block/*.json + data/minecraft/loot_table/**.json). The bot
+loads the recipe dump at startup (bot/src/recipes.rs), so crafting always
+matches the server version Emil actually plays on; the block-tag dump gives
+`bot/src/controls.rs` the interaction families (doors, trapdoors, buttons,
+crops, tillable dirt, beds) so `use {intent}` decides what a right-click can do
+from server data instead of a hand-kept list; the loot dump feeds the generated
+knowledge sheet (data/datasets/knowledge/gen/loot-reference.md via
 data/ingest/fetch_minecraft_data.py). Re-run after a server upgrade:
 
     python3 scripts/extract_mc_data.py                # default container 'minecraft'
@@ -16,10 +19,13 @@ data/ingest/fetch_minecraft_data.py). Re-run after a server upgrade:
 
 Writes:
   data/mc/recipes.json      {"version", "recipes": {name: raw}, "tags": {name: [ids]}}
+  data/mc/block_tags.json   {"version", "tags": {name: [ids]}}
   data/mc/loot_tables.json  {"version", "loot_tables": {path: raw}}
   data/mc/VERSION           bare version string (e.g. "26.2")
 Names/paths are bare (no 'minecraft:' prefix, no .json suffix); payloads are
-verbatim jar JSON.
+verbatim jar JSON. Tag values keep their `#minecraft:other_tag` references
+verbatim — the Rust loaders resolve them (nested, cycle-guarded), so a value
+list here is exactly what the jar shipped.
 """
 import argparse
 import io
@@ -33,12 +39,13 @@ import zipfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 OUT_RECIPES = REPO / "data" / "mc" / "recipes.json"
+OUT_BLOCK_TAGS = REPO / "data" / "mc" / "block_tags.json"
 OUT_LOOT = REPO / "data" / "mc" / "loot_tables.json"
 OUT_VERSION = REPO / "data" / "mc" / "VERSION"
 
 
 def _extract(server: zipfile.ZipFile, version: str) -> None:
-    recipes, tags, loot_tables = {}, {}, {}
+    recipes, tags, block_tags, loot_tables = {}, {}, {}, {}
     for n in server.namelist():
         if n.startswith("data/minecraft/recipe/") and n.endswith(".json"):
             recipes[pathlib.Path(n).stem] = json.loads(server.read(n))
@@ -47,6 +54,11 @@ def _extract(server: zipfile.ZipFile, version: str) -> None:
             # jar-relative path minus prefix/suffix so refs resolve exactly.
             key = n[len("data/minecraft/tags/item/"):-len(".json")]
             tags[key] = json.loads(server.read(n))["values"]
+        elif n.startswith("data/minecraft/tags/block/") and n.endswith(".json"):
+            # Same convention — and the subdir case is load-bearing here:
+            # `mineable/pickaxe` etc. are the tool families.
+            key = n[len("data/minecraft/tags/block/"):-len(".json")]
+            block_tags[key] = json.loads(server.read(n))["values"]
         elif n.startswith("data/minecraft/loot_table/") and n.endswith(".json"):
             # Same convention: key by jar-relative path so entities/, chests/
             # (incl. chests/village/*, chests/trial_chambers/*) all round-trip.
@@ -58,12 +70,17 @@ def _extract(server: zipfile.ZipFile, version: str) -> None:
         {"version": version, "recipes": recipes, "tags": tags},
         separators=(",", ":"), sort_keys=True,
     ))
+    OUT_BLOCK_TAGS.write_text(json.dumps(
+        {"version": version, "tags": block_tags},
+        separators=(",", ":"), sort_keys=True,
+    ))
     OUT_LOOT.write_text(json.dumps(
         {"version": version, "loot_tables": loot_tables},
         separators=(",", ":"), sort_keys=True,
     ))
     OUT_VERSION.write_text(version + "\n")
     print(f"{OUT_RECIPES}: version {version}, {len(recipes)} recipes, {len(tags)} item tags")
+    print(f"{OUT_BLOCK_TAGS}: version {version}, {len(block_tags)} block tags")
     print(f"{OUT_LOOT}: version {version}, {len(loot_tables)} loot tables")
     print(f"{OUT_VERSION}: {version}")
 

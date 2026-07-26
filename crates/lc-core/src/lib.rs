@@ -430,6 +430,20 @@ pub struct NewMemory {
 /// Degrades: returns the stored file name on success, None on failure — never errors.
 pub trait MemoryWriter: Send + Sync {
     fn remember(&self, m: NewMemory) -> Option<String>;
+
+    /// Replace every memory stored under `title` with `body`, returning how
+    /// many were replaced (0 = nothing by that title, so nothing was written).
+    /// Correcting a memory in place is the alternative to the failure mode this
+    /// exists for: with only `remember`, a model that learns its memory was
+    /// wrong can do nothing but append a contradiction, and ends up with both
+    /// versions recallable (13 near-identical "correction-location" entries in
+    /// the live diary, all disagreeing with an entry that stayed put).
+    /// Default: unsupported, reported as 0.
+    fn replace_memory(&self, _title: &str, _body: &str) -> usize { 0 }
+
+    /// Drop every memory stored under `title`, returning how many were dropped.
+    /// Default: unsupported, reported as 0.
+    fn forget_memory(&self, _title: &str) -> usize { 0 }
 }
 
 #[async_trait]
@@ -460,6 +474,14 @@ pub trait EventSink: Send {
     fn reasoning_delta(&mut self, _delta: &str) {}
     fn tool_started(&mut self, name: &str, input: &Value);
     fn tool_finished(&mut self, name: &str, result: &ToolResult);
+    /// A call that never ran because an earlier call in the same round failed
+    /// (lc-agent's round abort). Reported so logs and displays stay complete —
+    /// but sinks that count failures must NOT count these: nothing executed, and
+    /// the identical text repeats once per cancelled call, which reads exactly
+    /// like fixation to a streak counter. Default forwards to `tool_finished`.
+    fn tool_cancelled(&mut self, name: &str, result: &ToolResult) {
+        self.tool_finished(name, result);
+    }
     fn notice(&mut self, msg: &str);
     /// Emit a multi-line block verbatim (e.g. the `/stats` panel). Default routes
     /// each line through `notice`; rich sinks override for clean, unbracketed output.

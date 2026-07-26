@@ -1,0 +1,19 @@
+{
+  "name": "speccam",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "canvas": "^3.2.3",
+    "minecraft-data": "^3.111.0",
+    "mineflayer": "^4.37.1",
+    "playwright": "^1.61.1",
+    "prismarine-viewer": "^1.33.0"
+  }
+}

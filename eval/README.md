@@ -1,5 +1,10 @@
 # eval/ — the emil measuring stick
 
+> **Read [`BENCH_PLAN.md`](BENCH_PLAN.md) before changing anything about the
+> bench.** It carries the redesign rationale, the calibration verdicts (s1
+> currently fails its own oracle), two harness defects that make some stage
+> scores unreliable, and the ordered next steps.
+
 Spin up a fresh training world on the **disposable** `mc-training` server
 (:25566), run the NPC for a fixed wall-clock window against the locally-served
 model, and score what happened. Nothing here ever touches the live `minecraft`
@@ -128,14 +133,79 @@ BENCH_SEED=emil-bench-2 ./eval/bench.sh
 ```
 
 Artifacts land in `results/bench-<ts>/`: per-scenario `bot.log` + episodes +
-`bench.json` / `bench.md`. The headline is **stages passed** plus
-seconds-to-objective per stage; episode telemetry (turns, calls, error rate,
-digit-stripped top errors) explains the result but is never the score.
-`meta.json` pins the conditions (model, bot rev, seed, tool_choice,
-suite_version) — **scores are only comparable when seed and suite_version
-match**. Peaceful difficulty by default: the ladder measures tool-use and
-progression, not combat.
+`trace.jsonl` + `bench.json` / `bench.md`, and one summary line appended to
+`results/history.jsonl`. `meta.json` pins the conditions (model, bot rev,
+seed, tool_choice, suite_version) — **scores are only comparable when seed
+and suite_version match**. Peaceful difficulty by default: the ladder
+measures tool-use and progression, not combat.
 
-Checkpoint gate: run the ladder before promoting any adapter; a candidate
-that passes fewer stages than the incumbent (same seed, same suite) does not
-ship.
+### Scoring: milestones, not pass/fail
+
+Each stage declares an **ordered list of world-truth milestones**; the last
+one is flagged `completion` and is the stage objective. A stage scores
+
+    0.5 · (milestones hit / milestones total)  +  0.5 · (completed ? 1 : 0)
+
+and the suite score is the mean over stages.
+
+The reason is empirical. Under the old single-objective scoring, every run in
+this directory read either 0/5 or 1/5 — a metric with two observed values
+can't rank checkpoints, and "got four of the five steps" was indistinguishable
+from "stood still". Completion still carries half the weight by itself, so
+partial credit never adds up to finishing. This is the standard partial-credit
+formulation from the agentic-benchmark literature, which hit the same wall.
+
+Milestones are **latched**: first sighting wins, and a hit milestone stops
+being polled. That is what makes a non-monotonic probe safe, but prefer
+monotonic `crafted`/`mined`/`picked_up` scoreboard counters anyway — an
+inventory count falls again when the item is consumed and a 5s poll can miss
+it entirely. Species-varying goals ("any log") are `criteria_sets` in the
+scenario file: several criteria registered as separate objectives and summed,
+so a stage can't read 0 because the bot found spruce where the criterion said
+oak.
+
+`trace.jsonl` records every milestone's value on each 5s tick — the progress
+curve, which is what lets a failed stage still say *where and when* it
+stalled. `bench.md` reports `stall_s` (time spent after the last bit of
+progress) for exactly that reason.
+
+### Calibration — is the stage even winnable?
+
+A ladder score means nothing until two things are known about each stage: that
+a competent agent can finish it inside the timeout (**task validity**), and
+that the kit alone cannot (**outcome validity**). Both are measured with
+`eval/mock_llm.py`, a scripted OpenAI-compatible stand-in that replays a fixed
+list of tool calls. **It needs no GPU and no weights**, so calibration can run
+while the box is busy training.
+
+```bash
+./eval/check_criteria.py                                   # every criterion still valid?
+BENCH_SCRIPT_DIR=eval/oracle_scripts ./eval/bench.sh       # upper bound (competent play)
+BENCH_SCRIPT_DIR=eval/floor_scripts  ./eval/bench.sh       # floor (does nothing)
+```
+
+Calibration deliberately runs through the *same* `bench.sh` path as a real
+run — same world, kit, milestones and scoring — because a calibration that
+took a different code path would not be measuring the same thing.
+
+Read the results as:
+
+- **oracle fails a stage** → the stage is mis-specified (timeout too short, kit
+  wrong, objective unreachable on this seed) and every model score on it has
+  been noise. Fix the stage, bump `suite_version`.
+- **floor hits a milestone** → that milestone is satisfied by the kit or by
+  spawn and measures nothing. If the floor hits *completion*, the stage is
+  invalid.
+- oracle time becomes the stage's `par_s`, so model runs can be read against a
+  known-achievable pace rather than against the timeout.
+
+Run `check_criteria.py` after every scenario edit **and after any server
+upgrade** — criterion names track the game version, and a rejected criterion
+fails silently: the objective is never created and the milestone reads 0
+forever, which looks exactly like an agent that never got there.
+
+Checkpoint gate: run the ladder before promoting any adapter; a candidate that
+scores below the incumbent (same seed, same suite) does not ship. Note that
+with a single trial per stage this gate cannot yet separate a real regression
+from run-to-run variance — repeat trials with confidence intervals are the
+next step.

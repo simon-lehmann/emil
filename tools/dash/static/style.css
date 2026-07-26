@@ -1,0 +1,336 @@
+/* Dark, terminal-adjacent, matching the tone of the site's /emil-bench page. */
+:root {
+  --bg: #0a0a0a;
+  --panel: #111214;
+  --line: rgba(203, 213, 225, 0.1);
+  --fg: #cbd5e1;
+  --dim: #64748b;
+  --dimmer: #475569;
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --bad: #fb7185;
+  --act: #7dd3fc;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--fg); }
+body {
+  font: 14px/1.55 ui-sans-serif, system-ui, sans-serif;
+  padding: 0 clamp(12px, 3vw, 40px) 60px;
+}
+/* Past ~1800px the content just stretches; cap and centre it instead. */
+header, main { max-width: 1800px; margin-inline: auto; }
+header {
+  display: flex; align-items: baseline; gap: 16px;
+  padding: 28px 0 20px; border-bottom: 1px solid var(--line); margin-bottom: 24px;
+}
+h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.01em; }
+h2 {
+  margin: 0 0 12px; font-size: 12px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim);
+  display: flex; align-items: center; gap: 12px;
+}
+.dim { color: var(--dim); font-weight: 400; text-transform: none; letter-spacing: 0; }
+.pulse { margin-left: auto; font: 12px var(--mono); color: var(--dim); }
+.pulse.live { color: var(--ok); }
+.pulse.stale { color: var(--warn); }
+.pulse.down { color: var(--bad); }
+
+.grid {
+  display: grid; gap: 16px; margin-bottom: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  /* Cards size to their content. Without this, every card in a row stretches
+     to the tallest one and short cards end in a slab of empty panel. */
+  align-items: start;
+}
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+.card.wide { margin-bottom: 16px; }
+.body { font: 12.5px/1.6 var(--mono); }
+
+/* key/value rows inside the cards */
+.kv { display: grid; grid-template-columns: 104px 1fr; gap: 3px 10px; }
+/* keep a value like "20.0 / 20 · hunger 20/20" on one line where it fits */
+.kv dd { text-wrap: pretty; }
+.kv dt { color: var(--dim); }
+.kv dd { margin: 0; word-break: break-word; }
+.bar { height: 4px; border-radius: 2px; background: rgba(203,213,225,0.12); overflow: hidden; margin-top: 4px; }
+.bar > i { display: block; height: 100%; background: var(--ok); }
+.bar.warn > i { background: var(--warn); }
+.bar.bad > i { background: var(--bad); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.chip {
+  font: 11px var(--mono); color: var(--dim);
+  border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px;
+}
+.ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+
+/* Wide tables scroll inside their own container; the page never scrolls
+   sideways because of one. */
+#files, #docs, #bench-body, .scrollx { overflow-x: auto; }
+/* Cells stay on one line and the table scrolls. Letting the source chips wrap
+   inside a narrow cell made row heights ragged — a two-line row next to a
+   five-line one, with the gap read as broken layout. */
+#files td, #files th { white-space: nowrap; }
+#files td .chip { display: inline-block; }
+/* The headings column is prose; clamp it instead of letting it set the width. */
+#docs td:last-child {
+  max-width: 46ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+table { width: 100%; border-collapse: collapse; font: 12px var(--mono); }
+/* Same reason as .dsrow-line — columns spread across 1900px are hard to read
+   across. Data tables stop at a comfortable measure. */
+#files table, #docs table, #bench-body table { max-width: 1400px; }
+th { text-align: left; font-weight: 400; color: var(--dim); padding: 3px 8px 3px 0; }
+td { padding: 3px 8px 3px 0; border-top: 1px solid var(--line); color: var(--fg); }
+
+pre {
+  margin: 6px 0 0; white-space: pre-wrap; font: 12px/1.5 var(--mono); color: var(--dim);
+  /* a 3 KB single-token error blob would otherwise set the page width */
+  overflow-wrap: anywhere;
+}
+
+.btn {
+  margin-left: auto; font: 11px var(--mono); color: var(--fg); cursor: pointer;
+  background: transparent; border: 1px solid var(--line); border-radius: 6px;
+  padding: 3px 12px; text-transform: none; letter-spacing: 0;
+}
+.btn:hover { border-color: rgba(203, 213, 225, 0.35); }
+.btn[disabled] { opacity: 0.45; cursor: wait; }
+.btn.on { border-color: rgba(74, 222, 128, 0.5); color: var(--ok); }
+#cam-frame {
+  display: block; width: 100%; max-width: 854px; border-radius: 8px;
+  border: 1px solid var(--line); background: #000; image-rendering: auto;
+}
+
+.filters { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 10px; font-size: 12px; color: var(--dim); }
+.filters label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.follow { margin-left: auto; display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--dim); text-transform: none; letter-spacing: 0; }
+
+.stream {
+  height: 62vh; overflow-y: auto; font: 12.5px/1.6 var(--mono);
+  border-top: 1px solid var(--line); padding-top: 10px;
+}
+.row { display: flex; gap: 10px; }
+/* the text half of a log line must be allowed to shrink and wrap */
+.row > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.ts { color: #334155; user-select: none; flex: none; }
+.src {
+  /* inline-block so the fixed width also applies inside <summary>, which is
+     not a flex row like the ordinary log lines are */
+  display: inline-block; flex: none; width: 58px; font-size: 10.5px; letter-spacing: 0.04em;
+  text-transform: uppercase; opacity: 0.75; user-select: none; padding-top: 1px;
+}
+.src-emil    { color: #7dd3fc; }
+.src-harness { color: #94a3b8; }
+.src-world   { color: #fbbf24; }
+.src-serve   { color: #fb7185; }
+/* flex rows get their spacing from the row's gap; summaries need it explicitly */
+.r-turn summary .src, .r-recall summary .src { margin-left: 10px; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 10px; font-size: 11.5px; }
+.legend > span { color: var(--dim); }
+.legend b { font-weight: 600; text-transform: uppercase; font-size: 10.5px; letter-spacing: 0.04em; }
+
+.r-turn { margin-top: 18px; padding-top: 10px; border-top: 1px solid var(--line); }
+.r-turn summary { color: var(--fg); cursor: pointer; }
+.r-reasoning { color: var(--dim); font-style: italic; }
+.r-action { color: var(--act); }
+.r-action .args { color: rgba(125, 211, 252, 0.6); }
+.r-result { color: var(--ok); }
+.r-result.err { color: var(--bad); }
+.r-event { color: rgba(251, 191, 36, 0.75); }
+.r-meta { color: var(--dimmer); }
+.r-context { color: #c4b5fd; }
+.r-context.hard { color: var(--bad); font-weight: 600; }
+
+/* guard marker: where the compression ladder starts cutting */
+.guard { position: relative; height: 8px; margin-top: -4px; }
+.guard > span {
+  position: absolute; top: 0; width: 1px; height: 8px;
+  background: rgba(251, 191, 36, 0.7);
+}
+.r-recall summary { color: var(--dimmer); cursor: pointer; }
+details pre { color: var(--dimmer); font-size: 11.5px; }
+
+/* ---------------------------------------------------------- nav + explorers */
+.nav { display: flex; gap: 4px; margin-left: 24px; }
+.nav a {
+  color: var(--dim); text-decoration: none; font-size: 12.5px;
+  padding: 4px 12px; border-radius: 6px; border: 1px solid transparent;
+}
+.nav a:hover { color: var(--fg); border-color: var(--line); }
+.nav a.on { color: var(--fg); border-color: var(--line); background: var(--panel); }
+
+.lede { max-width: 78ch; color: var(--dim); font-size: 13px; line-height: 1.6; margin: 0 0 20px; }
+.lede b { color: var(--fg); font-weight: 600; }
+.lede code { font: 11.5px var(--mono); color: var(--act); }
+
+.toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.toolbar input {
+  flex: 1; max-width: 460px; background: var(--bg); color: var(--fg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px;
+  font: 12.5px var(--mono);
+}
+.toolbar input:focus { outline: none; border-color: rgba(203, 213, 225, 0.35); }
+.toolbar .btn { margin-left: 0; }
+
+td a { color: var(--act); text-decoration: none; }
+td a:hover { text-decoration: underline; }
+td a.on { color: var(--ok); font-weight: 600; }
+
+.rowcard {
+  border: 1px solid var(--line); border-radius: 8px;
+  padding: 12px 14px; margin-bottom: 12px; background: rgba(255, 255, 255, 0.012);
+}
+.rowcard-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+.rowcard-head b { color: var(--fg); }
+.rowcard-head .dim { margin-left: auto; }
+
+.msg { display: flex; gap: 10px; padding: 5px 0; border-top: 1px solid var(--line); }
+.msg:first-of-type { border-top: none; }
+.msg-role {
+  flex: none; width: 68px; font-size: 10.5px; text-transform: uppercase;
+  letter-spacing: 0.04em; color: var(--dim); padding-top: 3px;
+}
+.msg-body { min-width: 0; flex: 1; }
+.msg-system .msg-role { color: var(--dimmer); }
+.msg-user .msg-role { color: var(--warn); }
+.msg-assistant .msg-role { color: var(--act); }
+.msg-tool .msg-role { color: var(--ok); }
+.msg-call { color: var(--act); font: 12px var(--mono); margin-top: 3px; }
+.msg pre { color: var(--fg); max-height: 260px; overflow: auto; }
+.msg-system pre { color: var(--dim); max-height: 120px; }
+
+#doc pre { color: var(--fg); max-height: 70vh; overflow: auto; }
+#doc .heading { color: var(--act); font-weight: 600; }
+
+.notice-bad {
+  border: 1px solid rgba(251, 113, 133, 0.35); border-radius: 8px;
+  padding: 10px 12px; margin: 0 0 14px; font-size: 12.5px; color: var(--bad);
+}
+.notice-bad code { color: var(--fg); font-size: 11.5px; }
+.notice-bad .dim { display: block; margin-top: 4px; }
+
+/* ---------------------------------------------------------- dataset rows */
+/* One line per row until you open it — the old full-conversation-per-row
+   rendering put a 3 KB system prompt and a 4 KB observation on screen 25 times. */
+.dsrow { border-bottom: 1px solid var(--line); padding: 5px 0; }
+.dsrow:hover { background: rgba(255, 255, 255, 0.02); }
+.dsrow.flagged { border-left: 2px solid var(--bad); padding-left: 8px; }
+.dsrow-line {
+  display: flex; align-items: center; gap: 8px; font: 12.5px var(--mono);
+  /* Stop the line stretching on a wide monitor: without a cap, a short label
+     like "set_plan" sat 900px away from its size/open column. */
+  max-width: 1500px;
+}
+.dsrow-i { color: var(--dimmer); flex: none; width: 52px; }
+.dsrow-teach { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dsrow-teach.act { color: var(--act); }
+.dsrow-size { flex: none; }
+.dsrow-line .btn.open { flex: none; margin-left: 0; padding: 1px 10px; }
+.dsrow-detail { padding: 10px 0 14px 60px; }
+
+.flagbtn {
+  flex: none; background: transparent; border: none; cursor: pointer;
+  color: var(--dimmer); font-size: 14px; line-height: 1; padding: 2px 4px;
+}
+.flagbtn:hover { color: var(--warn); }
+.flagbtn.on { color: var(--bad); }
+.flagnote {
+  margin: 4px 0 4px 60px; font: 11.5px var(--mono); color: var(--bad);
+}
+.flag-summary { margin: 0 0 10px; font-size: 12px; color: var(--dim); }
+.dsrow-detail { max-width: 1500px; }
+.flag-summary code { color: var(--act); }
+.chk { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--dim); }
+
+.facts { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.field { margin: 6px 0; }
+.field b { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--dim); }
+.msg-call .args { color: rgba(125, 211, 252, 0.6); }
+
+/* source chips keep one colour per source across the whole page */
+.chip.src-episodes    { color: #7dd3fc; border-color: rgba(125, 211, 252, 0.3); }
+.chip.src-scenarios   { color: #c4b5fd; border-color: rgba(196, 181, 253, 0.3); }
+.chip.src-knowledge_qa{ color: #4ade80; border-color: rgba(74, 222, 128, 0.3); }
+.chip.src-andy4       { color: #fbbf24; border-color: rgba(251, 191, 36, 0.3); }
+
+.dlg {
+  border: 1px solid var(--line); border-radius: 10px; background: var(--panel);
+  color: var(--fg); padding: 20px 22px; min-width: min(520px, 92vw);
+}
+.dlg::backdrop { background: rgba(0, 0, 0, 0.6); }
+.dlg h3 { margin: 0 0 14px; font-size: 14px; font-weight: 600; }
+.dlg label { display: block; margin-bottom: 12px; font-size: 12px; color: var(--dim); }
+.dlg select, .dlg textarea {
+  display: block; width: 100%; margin-top: 5px; background: var(--bg); color: var(--fg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; font: 12.5px var(--mono);
+}
+.dlg menu { display: flex; gap: 8px; justify-content: flex-end; margin: 16px 0 0; padding: 0; }
+.dlg menu .btn { margin-left: 0; }
+
+/* ---------------------------------------------------------- responsive */
+
+/* Header: on narrow screens the title, status and nav cannot share a line —
+   the nav ran off the right edge and the h1 wrapped around the pulse. */
+@media (max-width: 760px) {
+  header {
+    flex-direction: column; align-items: stretch; gap: 10px;
+    padding: 18px 0 14px; margin-bottom: 18px;
+  }
+  h1 { font-size: 19px; }
+  .nav { margin-left: 0; overflow-x: auto; padding-bottom: 2px; }
+  .nav a { white-space: nowrap; }
+  .pulse { margin-left: 0; }
+  .card { padding: 14px 14px; }
+  .lede { font-size: 12.5px; }
+}
+
+/* Key/value pairs: a 104px label column leaves ~200px for values on a phone.
+   Stack them instead. */
+@media (max-width: 560px) {
+  .kv { grid-template-columns: 1fr; gap: 1px 0; }
+  .kv dt { margin-top: 8px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .kv dd { margin-bottom: 2px; }
+  .msg { flex-direction: column; gap: 2px; }
+  .msg-role { width: auto; }
+  .dsrow-detail { padding-left: 0; }
+  .flagnote { margin-left: 0; }
+  body { padding-bottom: 40px; }
+}
+
+/* Secondary columns are not worth a horizontal scroll on a phone. */
+@media (max-width: 700px) {
+  #files th:nth-child(5), #files td:nth-child(5) { display: none; }  /* modified */
+  #docs th:last-child, #docs td:last-child { display: none; }        /* headings */
+}
+
+/* Toolbars and row lines wrap rather than overflow. */
+@media (max-width: 700px) {
+  .toolbar { flex-wrap: wrap; }
+  .toolbar input { max-width: none; flex: 1 1 100%; }
+  .dsrow-line { flex-wrap: wrap; }
+  .dsrow-teach { flex: 1 1 100%; order: 3; white-space: normal; }
+  .dsrow-size { order: 4; }
+  .dsrow-line .btn.open { order: 5; margin-left: auto; }
+  .stream { height: 70vh; }
+  .legend { gap: 10px; }
+  .legend > span { flex: 1 1 100%; }
+}
+
+/* Fine on a phone, silly on a 27" display: give the log more room and stop the
+   camera frame from being a postage stamp in a wide card. */
+@media (min-width: 1600px) {
+  .stream { height: 68vh; }
+  #cam-frame { max-width: 1100px; }
+  .kv { grid-template-columns: 128px 1fr; }
+}
+
+/* On a phone the transcript's timestamp + source tag ate a third of the line.
+   Trim both so the actual log text gets the width. */
+@media (max-width: 560px) {
+  .stream { font-size: 11.5px; }
+  .src { width: 44px; font-size: 9px; }
+  .ts { font-size: 10.5px; }
+  .row { gap: 6px; }
+}

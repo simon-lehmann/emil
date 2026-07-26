@@ -15,11 +15,13 @@ MODEL="${MODEL:-nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4}"
 MOE_BACKEND="${MOE_BACKEND:-marlin}"
 EXTRA=()
 [ "$MOE_BACKEND" != "auto" ] && EXTRA+=(--moe-backend "$MOE_BACKEND")
-# NO_THINK=1: disable the think block via template kwargs. REQUIRED for npc-v6+
-# merged checkpoints: they are trained on empty-think targets and never learned
-# to CLOSE a think after content — with thinking on, tool calls land inside an
-# unterminated <think> and the parser swallows them (0/6 bench, 2026-07-21).
-# Leave unset for the untuned base (its quality rides on its reasoning).
+# NO_THINK=1: disable the think block via template kwargs. LEGACY ESCAPE HATCH
+# ONLY — for serving the lobotomized v6/v7/v8 checkpoints (trained on
+# empty-think targets, cannot close a think; see emil-empty-think-lobotomy).
+# NEVER set this for the NPC's model (Simon 2026-07-24: thinking stays ON).
+# The bot requests thinking explicitly per turn (plan=on, act=off — two-speed),
+# so the server default must remain thinking-enabled. v9+ checkpoints are
+# thinking-native (think-coverage gate in build_dataset.py + sft_lora tripwire).
 [ "${NO_THINK:-0}" = "1" ] && EXTRA+=(--default-chat-template-kwargs '{"enable_thinking": false}')
 
 docker rm -f "$NAME" 2>/dev/null || true

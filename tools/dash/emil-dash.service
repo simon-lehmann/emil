@@ -1,0 +1,41 @@
+# emil-dash — the read-only dashboard, on loopback only.
+#
+#   mkdir -p ~/.config/systemd/user
+#   ln -sf /home/simon/repo/emil/tools/dash/emil-dash.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now emil-dash
+#   loginctl enable-linger simon      # survive logout / reboot
+#
+# A user unit on purpose: the dashboard reads the repo as simon and needs no
+# privilege at all. Do not run it as root — it has nothing to gain from it and
+# everything to lose.
+[Unit]
+Description=emil dashboard (read-only, loopback)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/simon/repo/emil
+ExecStart=/usr/bin/python3 /home/simon/repo/emil/tools/dash/server.py --host 127.0.0.1 --port 8787
+Restart=always
+RestartSec=5
+# Defence in depth: the process only ever reads. If it is ever made to write,
+# these make it fail loudly instead of quietly.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=512M
+# The camera toggle needs to talk to the systemd user manager over D-Bus, and
+# to read the camera's frames out of the runtime dir. %t (=/run/user/1000) is
+# the ONLY writable path granted — deliberately not the docker socket, which
+# would hand a web-facing process root-equivalent reach. Starting emil-cam.service
+# is the entire extent of what this process can cause to happen.
+ReadWritePaths=%t
+# Dataset review flags are the only thing this service writes to the repo, and
+# they go to exactly one append-only file in this directory. Nothing else under
+# /home/simon/repo/emil is writable — not train/data, not the episodes.
+ReadWritePaths=/home/simon/repo/emil/data/review
+
+[Install]
+WantedBy=default.target

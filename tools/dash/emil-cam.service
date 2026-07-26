@@ -1,0 +1,44 @@
+# emil-cam — the live spectator camera, on demand.
+#
+#   ln -sf /home/simon/repo/emil/tools/dash/emil-cam.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#
+# NOT enabled: this unit is started on demand (from the dashboard's camera
+# toggle, or `systemctl --user start emil-cam`) and never at boot. Filming
+# costs a headless Chromium and a proxy container on a box that is already
+# running a bot and an LLM.
+#
+# RuntimeMaxSec is the safety net that makes the toggle safe to forget: systemd
+# stops the unit after 15 minutes no matter what, camctl.sh's EXIT trap tears
+# down the proxy container, and the dashboard's toggle simply starts it again
+# if you still want to watch. A camera nobody remembered to switch off cannot
+# quietly eat the box for a week.
+[Unit]
+Description=emil live spectator cam (on demand)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/simon/repo/emil
+Environment=CAM_DIR=%t/emil-cam
+Environment=FPS=1
+Environment=TARGET=Emil
+Environment=RCON_CONTAINER=minecraft
+ExecStart=/home/simon/repo/emil/tools/dash/camctl.sh
+# Guaranteed teardown of the proxy container even if camctl.sh is SIGKILLed and
+# its own trap never fires. Leading '-' so a already-gone container is not an
+# error. Without this, a stopped camera can leave a ~780 MB JVM running.
+ExecStopPost=-/usr/bin/docker rm -f viaproxy-live
+Restart=no
+# A stop — yours or RuntimeMaxSec's — is a normal end, not a failure.
+SuccessExitStatus=143 SIGTERM
+RuntimeMaxSec=900
+TimeoutStopSec=30
+KillMode=mixed
+# Deliberately NOT sandboxed the way emil-dash is: this one needs the docker
+# socket. That is exactly why it is a separate unit — the web-facing process
+# never gets that reach, it can only ask systemd to start this.
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

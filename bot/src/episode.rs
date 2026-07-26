@@ -82,6 +82,17 @@ impl EpisodeLog {
         }));
     }
 
+    /// A call the round abort cancelled: the model saw an error result, but
+    /// nothing ran. Flagged so error accounting (bench blockers, attribution)
+    /// can separate the one real failure from the calls it took down with it —
+    /// they are consequences, not independent errors.
+    pub fn result_cancelled(&self, name: &str, content: &str) {
+        self.line(json!({
+            "kind": "result", "ts": now_ts(), "ts_ms": now_ts_ms(),
+            "name": name, "content": content, "is_error": true, "cancelled": true,
+        }));
+    }
+
     /// A static name repair: what the model typed (`raw`), what it resolved to
     /// (`canonical` — the best suggestion when not applied, null on a miss),
     /// which repair layer fired, and whether the repaired form was auto-applied.

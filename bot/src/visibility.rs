@@ -141,9 +141,14 @@ pub fn first_occluder(world: &World, from: Vec3, to: Vec3) -> Option<BlockPos> {
 /// Can the eye see this block? Casts to the center, then to a point pulled
 /// 0.499 toward the eye along the dominant axis (the face we'd be looking at),
 /// so a block exposed only on one face still registers.
-pub fn sees_block(world: &World, eye: Vec3, target: BlockPos) -> bool {
+///
+/// Generic over the occlusion predicate so the *one* sight rule can be reused
+/// against a fake world in tests and against the live `World` in the bot —
+/// there must never be a second implementation of "can Emil see this"
+/// (OBSERVATION_OVERHAUL.md §2, "one source of truth").
+pub fn sees_block_with(mut occ: impl FnMut(BlockPos) -> bool, eye: Vec3, target: BlockPos) -> bool {
     let center = target.center();
-    if ray_clear(world, eye, center) {
+    if ray_clear_with(&mut occ, eye, center) {
         return true;
     }
     let d = eye - center;
@@ -155,7 +160,38 @@ pub fn sees_block(world: &World, eye: Vec3, target: BlockPos) -> bool {
     } else {
         Vec3::new(center.x, center.y, center.z + 0.499 * d.z.signum())
     };
-    ray_clear(world, eye, face)
+    if ray_clear_with(&mut occ, eye, face) {
+        return true;
+    }
+    // Grazing terrain: from eye height, the visible face of the ground you are
+    // walking across is its TOP, but the dominant axis to a cell six blocks
+    // away is horizontal, and that side face is buried in its neighbour. Test
+    // the top face whenever the eye is above the block — without this a player
+    // standing on a flat plain perceives nothing but his own feet, which is how
+    // the first render of the surface map came out ~90% `?`.
+    //
+    // This cannot x-ray anything: a buried block's top face is still covered by
+    // whatever is on top of it, and that is what the ray hits.
+    if d.y <= 0.0 {
+        return false;
+    }
+    ray_clear_with(&mut occ, eye, Vec3::new(center.x, center.y + 0.499, center.z))
+}
+
+/// Does this block state block sight? Public so a `WorldView` adapter over the
+/// live world can answer `occludes_at` with the same rule.
+pub fn state_occludes(state: azalea::block::BlockState) -> bool {
+    occludes(state)
+}
+
+/// Can the eye see this block, in the live world? Thin wrapper over
+/// [`sees_block_with`].
+pub fn sees_block(world: &World, eye: Vec3, target: BlockPos) -> bool {
+    sees_block_with(
+        |bp| world.get_block_state(bp).map_or(true, occludes),
+        eye,
+        target,
+    )
 }
 
 /// Can the eye see an entity standing at `feet`? Tests torso height then feet,

@@ -24,15 +24,15 @@ use crate::skills::{canon, resolve_name, NameHit, Named};
 /// one that resolves against the block registry. Mirrors `skills::all` — a tool
 /// rename must be reflected here (cheap: the recognizer just goes quiet).
 const NAME_TOOLS: &[(&str, bool)] = &[
-    ("mine_block", true),
+    // `hit` takes a REFERENCE, not a kind, so there is no name to resolve for
+    // it any more — that is the point of the controls surface. What remains is
+    // the tools that genuinely name an item.
+    ("use", false),
     ("craft", false),
     ("smelt", false),
-    ("place_block", false),
-    ("pillar_up", false),
-    ("drop_item", false),
+    ("drop", false),
     ("equip", false),
-    ("eat", false),
-    ("use_chest", false),
+    ("transfer", false),
 ];
 
 /// Chars of context inspected on each side of a tool-name mention.
@@ -229,25 +229,35 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_craft_and_mine_mentions_with_names() {
+    fn recognizes_craft_and_use_mentions_with_names() {
         let ms = mentions_of(
-            "I should craft a WoodenPickaxe, but first mine_block some 'OakLog' for planks.",
+            "I should craft a WoodenPickaxe, but first equip the 'OakLog' I picked up.",
         );
         assert!(
             ms.iter().any(|(t, _, r)| t == "craft" && r.as_deref() == Some("WoodenPickaxe")),
             "craft mention missing: {ms:?}"
         );
         assert!(
-            ms.iter().any(|(t, _, r)| t == "mine_block" && r.as_deref() == Some("OakLog")),
-            "mine mention missing: {ms:?}"
+            ms.iter().any(|(t, _, r)| t == "equip" && r.as_deref() == Some("OakLog")),
+            "equip mention missing: {ms:?}"
         );
+    }
+
+    /// `hit` is deliberately absent from NAME_TOOLS: it takes a reference
+    /// (`#3`, `underfoot`, coordinates), never an item name, so there is no
+    /// name near it to resolve. A recognizer that guessed one would be
+    /// inventing the kind argument the controls surface removed.
+    #[test]
+    fn hit_mentions_carry_no_name_to_resolve() {
+        let ms = mentions_of("next I'll hit the Cobblstone vein for a furnace");
+        assert!(!ms.iter().any(|(t, _, _)| t == "hit"), "hit should not be recognized: {ms:?}");
     }
 
     #[test]
     fn typo_near_tool_mention_resolves_via_repair() {
-        let ms = mentions_of("next I'll mine_block a few Cobblstone for a furnace");
+        let ms = mentions_of("next I'll craft a few Cobblstone walls for the base");
         assert!(
-            ms.iter().any(|(t, _, r)| t == "mine_block" && r.as_deref() == Some("Cobblestone")),
+            ms.iter().any(|(t, _, r)| t == "craft" && r.as_deref() == Some("Cobblestone")),
             "typo'd mention should resolve via Edit1: {ms:?}"
         );
     }

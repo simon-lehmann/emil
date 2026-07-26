@@ -225,11 +225,27 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         // evening (Phantom, 2× Drowned) came from grinding the tech tree in
         // the open after dark (2026-07-21).
         let mut prog = progression_hint(&snap.inventory);
+        // AFFORDANCE IMPERATIVES (P4 of OBSERVATION_OVERHAUL.md).
+        //
+        // Each of the three blocks below locates the resource, picks the goal
+        // and writes the call — three violations of "the harness may improve
+        // what Emil can SEE, it must never say what he should DO" in one
+        // sentence. Every one of them was added because the model failed
+        // without it, and each fixed a symptom while deepening the dependence.
+        // With the v2 layers the information is in the observation instead, so
+        // `EMIL_OBS_V2=1` retires them (`EMIL_PROGRESSION_IMPERATIVES=1` forces
+        // them back for an A/B). Expect the score to drop before it rises —
+        // that number is exactly the measurement of how much of v10's behaviour
+        // was hint-driven.
+        //
+        // The recipe/tech-tree knowledge itself stays: that is the Knowledge
+        // tier, not a directive.
+        let imperatives = shared.progression_imperatives();
         // The wood rung with no tree in sight OR memory is the one milestone
         // that needs explicit exploration pressure: the model otherwise grinds
         // stone/dirt plans in place for hours (live, 2026-07-22 — deforested
         // spawn area, nearest logs 26 blocks west and occluded).
-        if prog.contains("punch trees") {
+        if imperatives && prog.contains("punch trees") {
             let nearest_log = snap
                 .nearby_blocks
                 .iter()
@@ -250,26 +266,58 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                 // The tree is RIGHT THERE — name the exact call. Recalled
                 // later-stage checklists kept out-voting the mineable log two
                 // meters away (bench-20260723-160952: correct plan, perfect
-                // obs, zero mine_block calls all stage). Nothing in this game
+                // obs, zero acquisition calls all stage). Nothing in this game
                 // happens before wood; make step one a copy-paste.
+                //
+                // Addressed BY NUMBER, from the same visibility pass the
+                // observation printed: a hint that named a kind would be telling
+                // the model to make a call the tool surface no longer has
+                // (CONTROLS_OVERHAUL.md §4).
                 let kind = format!("{:?}", b.kind);
                 let dist = snap.pos.map(|p| p.distance_to(b.pos.center()).round() as i32).unwrap_or(0);
                 let logs = crate::skills::logs_for_wood_stage();
+                let id = snap
+                    .visible
+                    .blocks
+                    .iter()
+                    .find(|v| v.pos == b.pos)
+                    .map(|v| v.object)
+                    .filter(|id| *id != 0);
+                let call = match id {
+                    Some(id) => format!("hit{{\"target\":\"#{id}\",\"count\":{logs}}}"),
+                    // Ungrouped (a stray log): coordinates are the only handle,
+                    // and they are a handle the tool really accepts.
+                    None => format!(
+                        "hit{{\"target\":\"{},{},{}\"}}",
+                        b.pos.x, b.pos.y, b.pos.z
+                    ),
+                };
                 prog.push_str(&format!(
-                    " — a {kind} is {dist}m away, mineable RIGHT NOW by hand: \
-                     mine_block{{\"kind\":\"{kind}\",\"count\":{logs}}}. Do this before \
-                     any crafting — every recipe starts from logs you don't have yet"
+                    " — a {kind} is {dist}m away, breakable RIGHT NOW by hand: {call}. \
+                     Do this before any crafting — every recipe starts from logs you don't \
+                     have yet"
                 ));
             } else if !log_known {
-                prog.push_str(
+                // Never name an item the bot isn't carrying — the hardcoded
+                // `pillar_up{item: Dirt}` produced a run of "you don't have any
+                // Dirt" errors on the bench (2026-07-25).
+                let climb = match crate::skills::placeable_in_inventory(&snap.inventory) {
+                    Some(item) => format!(
+                        "use{{\"intent\":\"hand\",\"item\":\"{item}\",\"target\":\"underfoot\"}} \
+                         climbs you straight up (the body jumps and places), or dig a diagonal \
+                         staircase"
+                    ),
+                    None => "dig a diagonal staircase up (you have no block to build with)"
+                        .to_string(),
+                };
+                prog.push_str(&format!(
                     " — no tree in sight or memory HERE: get to the surface/open ground, check \
                      `horizon` for a direction that shows logs (or failing that, pick an \
                      unexplored one from `explored`) and walk 30+ blocks that way until you \
-                     see trees. To climb out of a hole: pillar_up{item: Dirt} climbs you \
-                     straight up (jump+place), or mine a diagonal staircase",
-                );
+                     see trees. To climb out of a hole: {climb}"
+                ));
             }
-        } else if prog.contains("craft a wooden pickaxe") {
+        } else if imperatives && prog.contains("craft a wooden pickaxe") {
             // Same affordance rule as the wood rung: when the chain planner
             // says the rung's target is derivable from the inventory RIGHT
             // NOW, name the one call (s2 bench: 9 turns of stone/torch
@@ -291,19 +339,24 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                      stone-related — stone needs the pickaxe",
                 );
             }
-        } else if prog.contains("mine stone") {
+        } else if imperatives && prog.contains("mine stone") {
             // Same affordance for the stone rung: with a pickaxe in hand and
             // stone in sight, the next action is one concrete call.
-            let stone_visible = snap.nearby_blocks.iter().any(|b| {
+            let stone = snap.visible.blocks.iter().find(|b| {
                 matches!(format!("{:?}", b.kind).as_str(), "Stone" | "Cobblestone")
             });
             let has_pick = snap.inventory.iter().any(|(i, n)| *n > 0 && i.contains("Pickaxe"));
-            if stone_visible && has_pick {
+            if let (Some(b), true) = (stone, has_pick) {
                 let n = crate::skills::cobble_for_stone_stage();
+                let target = if b.object != 0 {
+                    format!("#{}", b.object)
+                } else {
+                    format!("{},{},{}", b.pos.x, b.pos.y, b.pos.z)
+                };
                 prog.push_str(&format!(
                     " — Stone is in sight and you have a pickaxe: \
-                     mine_block{{\"kind\":\"Stone\",\"count\":{n}}} gets furnace + tool material \
-                     in one sweep (stone drops cobblestone)"
+                     hit{{\"target\":\"{target}\",\"count\":{n}}} gets furnace + tool material \
+                     in one go (stone drops cobblestone)"
                 ));
             }
         }
@@ -463,7 +516,12 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         }
 
         if let Some(map) = obs.as_object_mut() {
-            map.insert("nearby_blocks".to_string(), json!(blocks));
+            if shared.obs_v2() {
+                render_layers(map, shared, &snap.visible);
+                render_focus(map, &snap);
+            } else {
+                map.insert("nearby_blocks".to_string(), json!(blocks));
+            }
             if !animals.is_empty() {
                 map.insert("animals".to_string(), json!(animals));
             }
@@ -490,6 +548,24 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
     }
     drop(ledger);
 
+    // `memories`: the titles he has already written, newest first. This is a
+    // table of contents, NOT recall — recall still selects by relevance and
+    // carries the bodies. It exists so a write is an informed act: he can see
+    // that `FirstNightShelter` is already on the shelf instead of writing a
+    // 60th copy of it. Bounded hard (see Config::memory_index_max) because it
+    // rides in every observation.
+    {
+        let (lines, more) = shared.memory_index();
+        if !lines.is_empty() {
+            obs["memories"] = json!(lines);
+            if more > 0 {
+                // Report the remainder rather than implying the shelf is this
+                // short — the rest are still recallable.
+                obs["memories_more"] = json!(more);
+            }
+        }
+    }
+
     // --- Cognitive map (research digest 2026-07-22: landmark graph + frontier) ---
     // `known_places`: freshest remembered sighting per notable kind, with
     // direction and distance PRE-COMPUTED by the harness (verbalized geometry
@@ -501,13 +577,24 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         if !places.is_empty() {
             obs["known_places"] = json!(places);
         }
-        obs["explored"] = json!(render_explored(shared, bot_pos));
+        let explored = render_explored(shared, bot_pos);
+        if shared.obs_v2() {
+            // The `distant` layer: one line per sector, plus the frontier. Both
+            // halves were already occlusion-honest — v2 only groups them under
+            // the layer they belong to.
+            obs["distant"] = json!({
+                "sightlines": snap.horizon,
+                "coverage": explored,
+            });
+        } else {
+            obs["explored"] = json!(explored);
+        }
     }
     // Long-range sightlines (only present with sky access): what the eye hits
     // first out to ~96 blocks per compass direction. This is how the model
     // aims a trek — `nearby_blocks` stops at 24 blocks, a surfaced player
     // sees much farther.
-    if !snap.horizon.is_empty() {
+    if !snap.horizon.is_empty() && !shared.obs_v2() {
         obs["horizon"] = json!(snap.horizon);
     }
 
@@ -518,6 +605,82 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         }
     }
     obs
+}
+
+/// The four-layer egocentric observation (OBSERVATION_OVERHAUL.md §4), replacing
+/// the flat `nearby_blocks` noun list when `EMIL_OBS_V2=1`.
+///
+/// ```text
+/// surface    15×15 top-down, material glyph + relative height
+/// objects    #3 SpruceTree (-44,72,-31) 7m S — 5 visible, 5 tall
+/// ```
+///
+/// Why layers and not a voxel dump: a 16³ cube is 4,096 voxels ≈ 6,000+ tokens
+/// against a 20,480 window, ~90% of it air — and OmniVLN measured the flat dump
+/// as not merely dearer but *worse* (16% vs 80% navigation success). Resolution
+/// varies with distance instead.
+///
+/// Every layer is line-of-sight gated. `?` cells are the honest answer for
+/// terrain the eye cannot reach, and they are the only thing in the whole
+/// observation that has ever made exploring a rational action.
+fn render_layers(
+    map: &mut serde_json::Map<String, Value>,
+    shared: &Shared,
+    vis: &crate::percept::VisibleSet,
+) {
+    let origin = vis.surface.origin;
+    let rows = vis.surface.rows(|dx, dz| shared.remembered_column(origin.x + dx, origin.z + dz));
+    map.insert(
+        "surface".into(),
+        json!({
+            "note": format!(
+                "{}×{} top-down map, north up, west left, you at the centre",
+                2 * vis.surface.half + 1,
+                2 * vis.surface.half + 1
+            ),
+            "legend": crate::percept::SURFACE_LEGEND,
+            "rows": rows,
+        }),
+    );
+
+    // Objects carry identity: `hit{target:"#3"}` acts on one of these.
+    // A component qualifies only because ≥1 of its blocks passed the sight
+    // gate, and `count` is what is VISIBLE — the far side of a trunk is not
+    // perceived and the observation must not pretend otherwise.
+    let objects: Vec<String> = vis.objects.iter().take(OBJECT_CAP).map(|o| o.render()).collect();
+    if !objects.is_empty() {
+        map.insert("objects".into(), json!(objects));
+    }
+    if vis.objects.len() > OBJECT_CAP {
+        map.insert("objects_more".into(), json!(vis.objects.len() - OBJECT_CAP));
+    }
+
+    // Restoring a channel the game gives players and Emil never had. Direction
+    // and loudness only — never a position.
+    if !vis.sounds.is_empty() {
+        map.insert("sounds".into(), json!(vis.sounds));
+    }
+}
+
+/// How many objects the `objects` layer lists before it starts counting.
+const OBJECT_CAP: usize = 12;
+
+/// The `focus` line: what the crosshair is on, and what a right-click would do
+/// to it (CONTROLS_OVERHAUL.md P0).
+///
+/// Always rendered, including the miss case — "nothing in focus" is the fact
+/// that makes a bare `use` fall through to the held item, and hiding it would
+/// leave the model guessing at exactly the state the harness checks its calls
+/// against. The value is `snap.focus`, derived from the body's own hit-result;
+/// this function only formats it.
+fn render_focus(map: &mut serde_json::Map<String, Value>, snap: &crate::types::Snapshot) {
+    map.insert(
+        "focus".into(),
+        json!(match &snap.focus {
+            Some(f) => f.render(),
+            None => "none — your crosshair is not on any block in reach".to_string(),
+        }),
+    );
 }
 
 /// Remembered landmarks: freshest sighting per kind from the block-sighting
@@ -670,6 +833,159 @@ mod tests {
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3 { x, y, z }
+    }
+
+    /// A throwaway log — `observation` only writes a provenance row to it.
+    fn scratch_log() -> EpisodeLog {
+        let dir = std::env::temp_dir().join("emil-obs-test");
+        EpisodeLog::create(dir.to_str().unwrap(), "test", "none", "", true, 0, json!({}))
+            .expect("scratch episode log")
+    }
+
+    /// A spruce stand in front of the bot, a rock outcrop behind it, a pond to
+    /// the west and hidden lava below — enough shape that both observations say
+    /// something.
+    fn scene() -> (crate::percept::fake::FakeWorld, Vec3) {
+        use azalea::registry::builtin::BlockKind as K;
+        let mut w = crate::percept::fake::FakeWorld::new();
+        w.ground(63, 16, K::GrassBlock);
+        for y in 55..63 {
+            w.ground(y, 16, K::Stone);
+        }
+        // Two spruces east and north-east.
+        for dy in 0..5 {
+            w.set(BlockPos::new(5, 64 + dy, 0), K::SpruceLog);
+        }
+        for dy in 0..4 {
+            w.set(BlockPos::new(6, 64 + dy, -4), K::SpruceLog);
+        }
+        // A rock step rising to the south.
+        for x in -3..=3 {
+            for z in 4..=6 {
+                w.set(BlockPos::new(x, 64, z), K::Stone);
+                w.set(BlockPos::new(x, 65, z), K::Stone);
+            }
+        }
+        // A pond west.
+        for x in -7..=-4 {
+            for z in -2..=2 {
+                w.set(BlockPos::new(x, 63, z), K::Water);
+            }
+        }
+        // Lava in the rock below — heard, never seen.
+        w.set(BlockPos::new(2, 58, -2), K::Lava);
+        (w, v(0.5, 64.0, 0.5))
+    }
+
+    fn snapshot_for(shared: &Shared, world: &crate::percept::fake::FakeWorld, feet: Vec3) -> crate::types::Snapshot {
+        let mut ids = shared.object_ids.lock();
+        let visible = {
+            let mut cols = shared.seen_columns.lock();
+            crate::percept::build(world, feet, &mut *ids, |x, z, kind, y| {
+                cols.insert((x, z), (kind, y));
+            })
+        };
+        drop(ids);
+        let nearby_blocks = visible
+            .blocks
+            .iter()
+            .take(10)
+            .map(|b| crate::types::BlockSnap { pos: b.pos, kind: b.kind })
+            .collect();
+        crate::types::Snapshot {
+            pos: Some(feet),
+            health: 20.0,
+            hunger: 20,
+            inventory: vec![],
+            nearby_blocks,
+            visible: std::sync::Arc::new(visible),
+            horizon: vec!["E: SpruceLog ~5m".into(), "W: open 96m+".into()],
+            day_time: Some(1000),
+            ..Default::default()
+        }
+    }
+
+    /// The P2 human checkpoint, as a runnable artefact:
+    /// `cargo test -p emil-bot side_by_side -- --nocapture` prints the OLD and
+    /// the NEW observation for the identical spot in the identical world.
+    /// Read them next to each other and judge whether the new one is something
+    /// you could play Minecraft from.
+    #[test]
+    fn side_by_side_observations_for_the_same_spot() {
+        let (world, feet) = scene();
+
+        let v1 = Shared::default();
+        v1.set_observation_config(false, true);
+        *v1.snapshot.lock() = snapshot_for(&v1, &world, feet);
+        let old = observation(&v1, &[], &scratch_log());
+
+        let v2 = Shared::default();
+        v2.set_observation_config(true, false);
+        *v2.snapshot.lock() = snapshot_for(&v2, &world, feet);
+        let new = observation(&v2, &[], &scratch_log());
+
+        println!("\n===== v1 (flat noun list) =====\n{}", serde_json::to_string_pretty(&old).unwrap());
+        println!("\n===== v2 (four layers) =====\n{}", serde_json::to_string_pretty(&new).unwrap());
+
+        // v1 is the flat list and the imperative hint. The call it writes is a
+        // CONTROL now (`hit`) — the imperative survived the controls overhaul,
+        // the noun-catalogue tool it used to name did not.
+        assert!(old.get("nearby_blocks").is_some());
+        assert!(old["progression"].as_str().unwrap().contains("hit{"), "v1 writes the call");
+
+        // v2 is the layers, and nothing writes the call for him any more.
+        assert!(new.get("nearby_blocks").is_none(), "the flat list is gone");
+        for layer in ["surface", "objects", "distant", "focus"] {
+            assert!(new.get(layer).is_some(), "missing layer {layer}: {new}");
+        }
+        let prog = new["progression"].as_str().unwrap();
+        assert!(!prog.contains("hit{"), "P4: no pre-written call: {prog}");
+        assert!(!prog.contains("RIGHT NOW"), "P4: no imperative: {prog}");
+        assert!(prog.contains("punch trees"), "…but the tech-tree knowledge stays: {prog}");
+
+        // The tree is a numbered object the model can act on.
+        let objects = new["objects"].as_array().unwrap();
+        assert!(
+            objects.iter().any(|o| o.as_str().unwrap().contains("SpruceTree")),
+            "{objects:?}"
+        );
+        // Hidden lava is heard, and never located.
+        let sounds = new["sounds"].as_array().unwrap();
+        assert!(sounds.iter().any(|s| s.as_str().unwrap().contains("lava")), "{sounds:?}");
+
+        // And the whole thing stays cheap: the plan budgets ~450 tokens for the
+        // layers against a 20,480 window. Chars/4 is the usual rough estimate.
+        let est = serde_json::to_string(&new).unwrap().len() / 4;
+        assert!(est < 1200, "v2 observation is {est} est. tokens — too fat");
+    }
+
+    /// The §2 invariant, end to end: everything the observation NAMES as an
+    /// object is resolvable back to a position, and every visible block belongs
+    /// to an object that is rendered. This is what makes "no X in sight" against
+    /// a positive observation structurally impossible.
+    #[test]
+    fn everything_rendered_is_referenceable() {
+        let (world, feet) = scene();
+        let shared = Shared::default();
+        shared.set_observation_config(true, false);
+        let snap = snapshot_for(&shared, &world, feet);
+
+        for o in &snap.visible.objects {
+            let by_ref = snap.visible.object_by_ref(&format!("#{}", o.id));
+            assert!(by_ref.is_some(), "rendered #{} does not resolve", o.id);
+            assert_eq!(by_ref.unwrap().nearest, o.nearest);
+            // The bare form the model will inevitably type.
+            assert!(snap.visible.object_by_ref(&o.id.to_string()).is_some());
+        }
+        for b in &snap.visible.blocks {
+            assert!(
+                snap.visible.objects.iter().any(|o| o.id == b.object),
+                "visible {:?} at {:?} belongs to no rendered object",
+                b.kind,
+                b.pos
+            );
+        }
+        assert!(snap.visible.object_by_ref("#9999").is_none(), "a dead reference stays dead");
     }
 
     #[test]
