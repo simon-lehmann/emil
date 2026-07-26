@@ -64,10 +64,13 @@ impl UseIntent {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            // The synonyms are the same declaration in different words, not a
-            // different plan — accepted here rather than "repaired" later.
-            "hand" | "item" | "held" | "self" => Some(UseIntent::Hand),
-            "focus" | "block" | "target" | "entity" => Some(UseIntent::Focus),
+            // Exactly the two schema-enum values (C12). The old synonym rows
+            // ("item"/"held"/"block"/"entity"/…) let eight spellings mean two
+            // intents, so episodes trained a vocabulary the grammar never
+            // emits — and a parser absorbing variants eats the refusal the
+            // model would have learned from (harness-not-oracle).
+            "hand" => Some(UseIntent::Hand),
+            "focus" => Some(UseIntent::Focus),
             _ => None,
         }
     }
@@ -368,6 +371,8 @@ pub enum Cause {
     MissingItem,
     /// The recipe's station (table/furnace) isn't in reach.
     MissingStation,
+    /// The furnace has no fuel and the loader found none to move into it.
+    NoFuel,
     /// The declared intent can't apply to what the call is aimed at.
     FocusMismatch,
     /// `transfer` with no container screen open.
@@ -392,12 +397,13 @@ pub enum Cause {
 impl Cause {
     /// Every variant, for the table tests that pin the taxonomy — a variant
     /// added without a row here fails `one_phrasing_per_cause_is_pinned`.
-    pub const ALL: [Cause; 13] = [
+    pub const ALL: [Cause; 14] = [
         Cause::WrongToolTier,
         Cause::Unreachable,
         Cause::OutOfReach,
         Cause::MissingItem,
         Cause::MissingStation,
+        Cause::NoFuel,
         Cause::FocusMismatch,
         Cause::ScreenClosed,
         Cause::NoTarget,
@@ -415,6 +421,7 @@ impl Cause {
             Cause::OutOfReach => "out_of_reach",
             Cause::MissingItem => "missing_item",
             Cause::MissingStation => "missing_station",
+            Cause::NoFuel => "no_fuel",
             Cause::FocusMismatch => "focus_mismatch",
             Cause::ScreenClosed => "screen_closed",
             Cause::NoTarget => "no_target",
@@ -439,6 +446,7 @@ impl Cause {
             Cause::OutOfReach => "beyond arm's reach",
             Cause::MissingItem => "not in your inventory",
             Cause::MissingStation => "the station is not in reach",
+            Cause::NoFuel => "no fuel in the furnace",
             Cause::FocusMismatch => "the intent does not apply to that target",
             Cause::ScreenClosed => "no container screen opened",
             Cause::NoTarget => "not in sight",
@@ -454,15 +462,17 @@ impl Cause {
 /// A control's result, as the fixed-key JSON object the model reads back.
 ///
 /// Fixed keys mean a field means the same thing in every result: `ok` is the
-/// verdict, the world facts are separate from the diagnosis, and `hint` holds
-/// the one piece of genuine advice. The pre-overhaul results fused all three
-/// into one English sentence, so nothing — model, bench, or dataset builder —
-/// could tell which part was a fact (CONTROLS_OVERHAUL.md §1e).
+/// verdict and the world facts are separate from the diagnosis. The
+/// pre-overhaul results fused verdict, fact and advice into one English
+/// sentence, so nothing — model, bench, or dataset builder — could tell which
+/// part was a fact (CONTROLS_OVERHAUL.md §1e). There is deliberately no
+/// advice channel any more: the `hint` field died with the tier hint (D-hint,
+/// HARNESS_FIXPLAN C-O4) — derived advice is still advice, and every hint the
+/// harness ever wrote was either a fact wearing an imperative or a lesson.
 pub struct Outcome {
     ok: bool,
     intent: Option<&'static str>,
     cause: Option<Cause>,
-    hint: Option<String>,
     /// A factual sentence with no machine field of its own — the prose the
     /// not-yet-lifted activity families report, and precursor-work records
     /// ("(first crafted 4x BirchPlanks)"). A first-class field rather than a
@@ -486,7 +496,6 @@ impl Outcome {
             ok: true,
             intent: None,
             cause: None,
-            hint: None,
             note: None,
             repair: None,
             facts: Vec::new(),
@@ -527,11 +536,6 @@ impl Outcome {
         self
     }
 
-    pub fn hint(mut self, h: impl Into<String>) -> Self {
-        self.hint = Some(h.into());
-        self
-    }
-
     pub fn note(mut self, n: impl Into<String>) -> Self {
         self.note = Some(n.into());
         self
@@ -543,9 +547,9 @@ impl Outcome {
     }
 
     /// Fold into `(json, is_error)` — the pair every tool ultimately returns.
-    /// Key order is stable (`ok`, `intent`, facts, `cause`, `hint`, `note`,
-    /// `repair`) so results read the same way every time, which matters for a
-    /// small model.
+    /// Key order is stable (`ok`, `intent`, facts, `cause`, `note`, `repair`)
+    /// so results read the same way every time, which matters for a small
+    /// model.
     pub fn render(self) -> (String, bool) {
         let mut fields: Vec<(String, serde_json::Value)> =
             vec![("ok".to_string(), self.ok.into())];
@@ -555,9 +559,6 @@ impl Outcome {
         fields.extend(self.facts);
         if let Some(c) = self.cause {
             fields.push(("cause".to_string(), c.as_str().into()));
-        }
-        if let Some(h) = self.hint {
-            fields.push(("hint".to_string(), h.into()));
         }
         if let Some(n) = self.note {
             fields.push(("note".to_string(), n.into()));
@@ -656,20 +657,22 @@ mod tests {
         assert!(crate::block_tags::loaded(), "block tag dump must load for these tests");
     }
 
+    /// C12: the schema enum says `hand | focus`, and the parser accepts
+    /// EXACTLY that. The alias rows ("item"/"held"/"block"/"entity"/…) are
+    /// gone — an alias now fails like any other bad call, so the model's
+    /// vocabulary converges on the two strings the grammar can emit.
     #[test]
-    fn intent_round_trips_and_rejects_gibberish() {
+    fn intent_accepts_exactly_the_two_schema_values() {
         for i in UseIntent::ALL {
             assert_eq!(UseIntent::parse(i.as_str()), Some(i));
         }
-        // Case and whitespace drift is the same declaration, not a new plan;
-        // so are the obvious synonyms for each of the two.
+        // Case and whitespace drift is the same declaration, not a new plan.
         assert_eq!(UseIntent::parse(" Hand "), Some(UseIntent::Hand));
-        assert_eq!(UseIntent::parse("ITEM"), Some(UseIntent::Hand));
-        assert_eq!(UseIntent::parse("block"), Some(UseIntent::Focus));
-        assert_eq!(UseIntent::parse("entity"), Some(UseIntent::Focus));
-        // Anything else is refused with the list, never guessed at.
-        assert_eq!(UseIntent::parse("apply"), None);
-        assert_eq!(UseIntent::parse("mine"), None);
+        assert_eq!(UseIntent::parse("FOCUS"), Some(UseIntent::Focus));
+        // Every former alias is refused, along with plain gibberish.
+        for alias in ["item", "held", "self", "block", "target", "entity", "apply", "mine"] {
+            assert_eq!(UseIntent::parse(alias), None, "{alias:?} must not parse");
+        }
         assert!(UseIntent::list() == "hand | focus");
     }
 
@@ -823,6 +826,7 @@ mod tests {
                 ("out_of_reach", "beyond arm's reach"),
                 ("missing_item", "not in your inventory"),
                 ("missing_station", "the station is not in reach"),
+                ("no_fuel", "no fuel in the furnace"),
                 ("focus_mismatch", "the intent does not apply to that target"),
                 ("screen_closed", "no container screen opened"),
                 ("no_target", "not in sight"),
@@ -907,13 +911,42 @@ mod tests {
         let (json, err) = Outcome::fail(Cause::WrongToolTier)
             .intent("mine")
             .fact("broke", serde_json::json!([]))
-            .hint("Stone needs a wooden pickaxe or better; you are holding nothing")
+            .note("a factual sentence")
             .render();
         assert!(err, "a failed outcome must set is_error");
         assert!(json.contains(r#""ok":false"#));
         assert!(json.contains(r#""cause":"wrong_tool_tier""#));
-        // `cause` before `hint`, facts before both.
+        // `cause` before `note`, facts before both.
         let ci = json.find("cause").unwrap();
-        assert!(json.find("broke").unwrap() < ci && ci < json.find("hint").unwrap());
+        assert!(json.find("broke").unwrap() < ci && ci < json.find("note").unwrap());
+    }
+
+    /// C-O4: the tier hint is DEAD, structurally. This test used to render
+    /// `hint:"Stone needs a wooden pickaxe or better; you are holding
+    /// nothing"` — the harness-not-oracle skill's own ✗ example, and deriving
+    /// the tier from the item rules did not change what it was (derived advice
+    /// is still advice). A `wrong_tool_tier` result now carries the facts —
+    /// `got: 0`, the tool held — and there is no `hint` key for ANY outcome to
+    /// smuggle a lesson back in through: the field itself is gone (D-hint).
+    #[test]
+    fn wrong_tool_tier_reports_facts_and_no_hint_key_exists() {
+        let (json, err) = Outcome::fail(Cause::WrongToolTier)
+            .fact("block", "Stone")
+            .fact("broke", serde_json::json!([[3, 62, 8]]))
+            .fact("got", 0)
+            .render();
+        assert!(err);
+        assert_eq!(
+            json,
+            r#"{"ok":false,"block":"Stone","broke":[[3,62,8]],"got":0,"cause":"wrong_tool_tier"}"#
+        );
+        assert!(!json.contains("hint"), "no hint key: {json}");
+        assert!(!json.contains("pickaxe"), "no tier lesson: {json}");
+        // The channel is gone at the type level, not just unused here: no
+        // `hint` field or builder survives in this module's non-test code.
+        let src = include_str!("controls.rs");
+        let non_test = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(!non_test.contains("hint:"), "Outcome regrew a hint field");
+        assert!(!non_test.contains("pub fn hint"), "Outcome regrew a hint builder");
     }
 }

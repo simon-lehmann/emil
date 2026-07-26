@@ -901,12 +901,6 @@ pub enum Activity {
         /// visibility pass the model just read, so they skip the re-check.
         require_los: bool,
     },
-    /// One sonar sweep of the surroundings (`ping.rs`). Instant: it computes on
-    /// the tick thread — where the world lives — and returns in a single step.
-    /// Not queued, because it gathers the evidence a queue is planned FROM.
-    Ping {
-        radius: f64,
-    },
     /// Eat a food item from the hotbar (named, or best-nutrition auto-pick),
     /// holding through the vanilla eat animation, then report the new hunger.
     Eat {

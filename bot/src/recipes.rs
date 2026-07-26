@@ -125,7 +125,7 @@ fn parse(raw: &str) -> Result<(Vec<Recipe>, LoadStats), String> {
                 None => {}
             }
         }
-        out.dedup();
+        dedup_kinds(&mut out);
         done.insert(name, out.clone());
         out
     }
@@ -172,6 +172,17 @@ fn bare(id: &str) -> &str {
     id.trim_start_matches('#').trim_start_matches("minecraft:")
 }
 
+/// Order-preserving de-duplication (C17). `Vec::dedup` removes only ADJACENT
+/// repeats, and a member reached through two nested tag refs arrives with
+/// other kinds in between — so `#logs_that_burn` = `[#oak_logs, …, oak_log]`
+/// kept OakLog twice, inflating every ingredient-count that walked `any`.
+/// First occurrence wins, so tag-declared order (which labels and tests pin)
+/// is preserved.
+fn dedup_kinds(v: &mut Vec<ItemKind>) {
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|k| seen.insert(*k));
+}
+
 fn parse_item(id: &str) -> Option<ItemKind> {
     ItemKind::from_str(id)
         .ok()
@@ -192,7 +203,7 @@ fn ingredient(spec: &Value, tags: &HashMap<&str, Vec<ItemKind>>) -> Option<Ingre
             for s in specs {
                 any.extend(ingredient(s, tags).map(|i| i.any).unwrap_or_default());
             }
-            any.dedup();
+            dedup_kinds(&mut any);
             match any.len() {
                 0 => None,
                 1 => Some(Ingredient::one(any[0])),
@@ -342,6 +353,37 @@ mod tests {
         assert_eq!(charcoal.station, Station::Furnace);
         let input = charcoal.pattern[0].as_ref().unwrap();
         assert_eq!(input.any, vec![I::BirchLog, I::OakLog], "nested #birch_logs expanded");
+    }
+
+    /// C17: a member reached through a nested tag ref AND directly arrives
+    /// with other kinds in between, so adjacent-only `Vec::dedup` kept it
+    /// twice. The set-based dedup collapses it while preserving first-seen
+    /// order (which the labels and the tests above pin).
+    #[test]
+    fn tag_members_arriving_twice_via_nested_refs_collapse_to_one() {
+        let sample = r####"{
+            "version": "test",
+            "tags": {
+                "oaks": ["minecraft:oak_log"],
+                "burny": ["#minecraft:oaks", "minecraft:birch_log", "minecraft:oak_log"]
+            },
+            "recipes": {
+                "charcoal": {"type": "minecraft:smelting",
+                    "ingredient": "#minecraft:burny",
+                    "result": {"id": "minecraft:charcoal"}},
+                "torch_like": {"type": "minecraft:crafting_shapeless",
+                    "ingredients": [["minecraft:oak_log", "minecraft:birch_log", "#minecraft:oaks"]],
+                    "result": {"id": "minecraft:stick"}}
+            }
+        }"####;
+        let (recipes, _) = parse(sample).unwrap();
+        let charcoal = recipes.iter().find(|r| r.output == I::Charcoal).unwrap();
+        let input = charcoal.pattern[0].as_ref().unwrap();
+        assert_eq!(input.any, vec![I::OakLog, I::BirchLog], "OakLog appears exactly once");
+        // The array-of-specs path collapses the same way.
+        let stick = recipes.iter().find(|r| r.output == I::Stick).unwrap();
+        let cell = stick.pattern[0].as_ref().unwrap();
+        assert_eq!(cell.any, vec![I::OakLog, I::BirchLog]);
     }
 
     #[test]

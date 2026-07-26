@@ -220,6 +220,24 @@ fn collect_lost_sight(
     out
 }
 
+/// A pending look request, answered on the next tick. Its own cell rather
+/// than the activity slot (C21): installing a ping as an activity paused a
+/// queued walk (push-front + a fresh run clock on resume), so "costs nothing
+/// but the call" was a lie in the walk's timeout ledger. A look never touches
+/// the body, so it never touches the slot.
+static PING_PROBE: parking_lot::Mutex<
+    Option<(f64, tokio::sync::oneshot::Sender<(String, bool)>)>,
+> = parking_lot::Mutex::new(None);
+
+/// Ask for one sonar sweep; the receiver resolves on the next tick. Called
+/// from the brain task — world access stays tick-thread-only. A second request
+/// before the first was served replaces it (its waiter reads the drop).
+pub fn request_ping(radius: f64) -> tokio::sync::oneshot::Receiver<(String, bool)> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *PING_PROBE.lock() = Some((radius, tx));
+    rx
+}
+
 /// Runs on every Event::Tick, on the tick task — the ONLY place that queries
 /// the ECS. Rebuilds the world snapshot, then steps the active activity.
 pub fn tick(bot: &Client, shared: &Shared) {
@@ -234,6 +252,12 @@ pub fn tick(bot: &Client, shared: &Shared) {
     *shared.snapshot.lock() = snap.clone();
     for ev in lost {
         shared.send(ev);
+    }
+
+    // Serve a pending look before the body work: it reads the world and
+    // touches nothing, so a walk in the slot keeps walking through it (C21).
+    if let Some((radius, tx)) = PING_PROBE.lock().take() {
+        let _ = tx.send(ping_report(bot, &snap, radius));
     }
 
     // Step the current activity, if any. Take it out of the slot while
@@ -519,8 +543,8 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 // pathfinder grinds until the timeout (minutes) and the model
                 // re-queues the walk forever (live, 2026-07-22: goto (-15,55,19),
                 // 7 blocks under the surface, oscillated all night). Fail fast
-                // and name the tool that can actually get there. Unloaded chunks
-                // read as air, so this can't false-positive on far targets.
+                // with the blockage as facts. Unloaded chunks read as air, so
+                // this can't false-positive on far targets.
                 let passable = |p: BlockPos| {
                     let s = block_at(bot, p);
                     s.is_air()
@@ -853,7 +877,6 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 }
             }
         }
-        Activity::Ping { radius } => Some(ping_report(bot, snap, *radius)),
         Activity::Eat { want, display, phase, hunger_before, use_at } => match *phase {
             EatPhase::Select => {
                 let Some((slot, name)) = pick_food(bot, want.as_deref()) else {
@@ -899,7 +922,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     } else {
                         format!(
                             "didn't eat {display} — hunger is unchanged at {now}/20, so nothing \
-                             was consumed; check it is really food and in your hotbar"
+                             was consumed"
                         )
                     },
                     true,
@@ -921,7 +944,16 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             fill_i,
             fill_b,
         } => {
-            let recipes = recipes_for(*output);
+            // The verb owns its recipe family (C18): the station the call was
+            // installed with says which — Furnace = `smelt`, grids = `craft` —
+            // and the Plan phase may only re-choose within that family. The
+            // unfiltered list let "craft Charcoal" run a furnace and "smelt
+            // WoodenPickaxe" run the grid, making the verbs cosmetic.
+            let want_furnace = *station == Station::Furnace;
+            let recipes: Vec<&Recipe> = recipes_for(*output)
+                .into_iter()
+                .filter(|r| (r.station == Station::Furnace) == want_furnace)
+                .collect();
             if recipes.is_empty() {
                 return Some((format!("no recipe known for {output_display}"), true));
             }
@@ -1128,10 +1160,9 @@ fn use_block_step(
                 .unwrap_or(false);
             if opened_menu {
                 close_container(bot);
-                // Station screens get an accurate, station-specific teach line
-                // (see `station_screen_message`) instead of the blanket
-                // use_chest redirect that sent the model in circles on screens
-                // shift-clicks can't drive.
+                // Screens the surface genuinely cannot drive carry that
+                // capability fact (see `station_screen_message`); everything
+                // else is the plain container fact and nothing more.
                 let kind = block_at(bot, pos).as_block_kind();
                 if let Some(msg) = station_screen_message(kind, display) {
                     return Some((msg, false));
@@ -1150,40 +1181,22 @@ fn use_block_step(
     }
 }
 
-/// Station-screen teach line for a block whose right-click opened a menu, or
-/// `None` for plain item-move containers (chest/barrel/shulker/hopper/…),
-/// which keep the generic use_chest redirect.
-///
-/// Two honest classes (H-8 follow-up, 2026-07-21):
-///  * CLICK-DRIVEN screens need a menu-button/recipe/pattern click no tool
-///    sends (enchant option, stonecutter recipe, loom pattern, beacon power)
-///    — redirecting those to use_chest taught a dead-end loop, so say so.
-///  * SLOT-DRIVEN stations do their work purely from slot contents (a brewing
-///    stand brews the moment bottles/ingredient/blaze powder are in place; an
-///    anvil/smithing table/grindstone/cartography table produce their result
-///    from the input slots); the server's own `quickMoveStack` routes
-///    shift-clicked stacks to the right slots, so use_chest genuinely CAN
-///    drive them — teach that path instead of the old false
-///    "no tool drives that screen" (a wrong game fact).
+/// The one screen family the surface genuinely cannot drive: stations whose
+/// work needs a menu-option click (enchant choice, stonecutter recipe, loom
+/// pattern, beacon power) that no control sends. That is a capability fact
+/// about the harness, so it may be stated. `None` for every other screen —
+/// slot-driven stations and plain containers alike report only that a screen
+/// opened; what to do with slots is Emil's to know, and the old teach line
+/// walked him through it by naming a deleted tool (`use_chest`) step by step
+/// (C-O1).
 fn station_screen_message(kind: BlockKind, display: &str) -> Option<String> {
     match kind {
         BlockKind::EnchantingTable
         | BlockKind::Stonecutter
         | BlockKind::Loom
         | BlockKind::Beacon => Some(format!(
-            "{display} opened, but operating a {display} isn't supported yet — its screen \
-             needs a menu click (choosing an option/recipe/pattern) that no tool sends"
-        )),
-        BlockKind::BrewingStand
-        | BlockKind::Anvil
-        | BlockKind::ChippedAnvil
-        | BlockKind::DamagedAnvil
-        | BlockKind::SmithingTable
-        | BlockKind::Grindstone
-        | BlockKind::CartographyTable => Some(format!(
-            "{display} opened — it works purely from its slots: use use_chest on this block \
-             to put the inputs in (shift-clicks route them to the right slots) and, once the \
-             result appears, take it out"
+            "{display} opened, but its screen needs a menu click no control sends; \
+             the screen was closed"
         )),
         _ => None,
     }
@@ -1211,21 +1224,19 @@ fn use_item_step(
 ) -> Option<(String, bool)> {
     match *phase {
         UseItemPhase::Plan => {
-            // Mining-intent redirect: `use_item{item: BirchLog, x,y,z}` aimed at a
-            // solid block means "break/collect that block" — a 2-hour, 500+ call
-            // loop on exactly this misuse (live, 2026-07-22). Name the right tool
-            // in the error instead of only naming the missing prerequisite.
-            let mine_hint = |t: BlockPos| {
+            // A `use` of an item not held, aimed at a solid block, is usually a
+            // mining intent in the wrong verb (a 2-hour, 500+ call loop on
+            // exactly this misuse, live 2026-07-22). The old error taught the
+            // redirect by naming tools that no longer exist; what survives is
+            // the FACT the redirect rested on — what actually stands at the
+            // target — and the reading of it is his (C-O1).
+            let block_fact = |t: BlockPos| {
                 let b = block_at(bot, t);
                 if b.is_air() {
                     String::new()
                 } else {
-                    // Rule citation, not intent-guessing: state what each tool
-                    // does and the observed fact (block kind at the target).
                     format!(
-                        " Rule: use_item USES a held item (bucket, flint & steel, bone meal …); \
-                         breaking or collecting a block is mine_block. The block at ({},{},{}) \
-                         is {:?}",
+                        " — the block at ({},{},{}) is {:?}",
                         t.x, t.y, t.z, b.as_block_kind()
                     )
                 }
@@ -1239,8 +1250,8 @@ fn use_item_step(
                     format!("{display} is in your backpack, not your hotbar")
                 } else {
                     format!(
-                        "you don't have any {display}.{}",
-                        target.map(mine_hint).unwrap_or_default()
+                        "you don't have any {display}{}",
+                        target.map(block_fact).unwrap_or_default()
                     )
                 };
                 return Some((msg, true));
@@ -1574,10 +1585,10 @@ fn interact_entity_step(
             }
             if query.is_empty() {
                 // No pointer at `dismount:true` — no tool takes that argument.
-                return Some(("name a player or entity kind to interact with".to_string(), true));
+                return Some(("no target given".to_string(), true));
             }
             let Some(origin) = snap.pos else {
-                return Some(("no position yet — try again".to_string(), true));
+                return Some(("your position is not known yet".to_string(), true));
             };
             let (entity, disp) = if let Some(p) = snap.players.iter().find(|p| p.name == query) {
                 (p.entity, p.name.clone())
@@ -1592,11 +1603,10 @@ fn interact_entity_step(
                             )
                         }),
                     // The registry has no generic `Boat` kind (only per-species
-                    // OakBoat/BambooRaft/…), but the tool docs and the goto
-                    // water-blocked advice both say `interact_entity{name:"Boat"}`
-                    // — resolve the family via the same AbstractBoat component
-                    // scan the snapshot's vehicle list uses, and report the
-                    // concrete species that was found.
+                    // OakBoat/BambooRaft/…), but "Boat" is the name a player
+                    // reaches for — resolve the family via the same
+                    // AbstractBoat component scan the snapshot's vehicle list
+                    // uses, and report the concrete species that was found.
                     Err(_) if matches!(folded.as_str(), "boat" | "raft" | "chest_boat" | "chest_raft") => {
                         find_nearest_boat(bot, origin, radius)
                             .map(|(e, k)| (e, format!("{k:?}")))
@@ -1750,7 +1760,7 @@ fn interact_entity_step(
             if phase_start.elapsed() > TRADE_LIST_TIMEOUT {
                 close_container(bot);
                 return Some((
-                    format!("opened the {display} but no trade offers arrived — try again"),
+                    format!("opened the {display} but no trade offers arrived"),
                     true,
                 ));
             }
@@ -1759,7 +1769,7 @@ fn interact_entity_step(
         InteractPhase::TradeFill => {
             let Some(o) = offer_at(offers, trade_index) else {
                 close_container(bot);
-                return Some(("lost the trade offer — try again".to_string(), true));
+                return Some(("lost the trade offer".to_string(), true));
             };
             let Some(menu) = read_menu(bot) else { return None };
             let range = menu.player_slots_range();
@@ -1796,7 +1806,7 @@ fn interact_entity_step(
             };
             let Some(menu) = read_menu(bot) else {
                 return Some((
-                    "closed the trade but couldn't confirm the result — check your inventory".to_string(),
+                    "closed the trade without confirming the result".to_string(),
                     true,
                 ));
             };
@@ -1813,8 +1823,10 @@ fn interact_entity_step(
                     Some((k, c)) => format!("{}x {:?} and {c}x {k:?}", o.cost_a.1, o.cost_a.0),
                     None => format!("{}x {:?}", o.cost_a.1, o.cost_a.0),
                 };
+                // The offer's cost is the fact; whether he had it is his
+                // inventory to read (C-O2).
                 Some((
-                    format!("trade didn't complete — check you had {need}"),
+                    format!("trade didn't complete (cost: {need})"),
                     true,
                 ))
             }
@@ -2345,12 +2357,21 @@ fn left_note(snap: &Snapshot, display: &str) -> String {
 }
 
 /// The count behind `left_note`, for results that carry it as a fact.
+///
+/// Inventory keys carry render annotations (`"WoodenPickaxe [dur 40% LOW]"`,
+/// enchant tags), so the match is on the BASE name and sums across stacks — an
+/// exact-key `find` counted a damaged tool as 0 left (C15).
 fn left_count(snap: &Snapshot, display: &str) -> i64 {
     snap.inventory
         .iter()
-        .find(|(i, _)| i == display)
+        .filter(|(i, _)| base_item_name(i) == display)
         .map(|(_, c)| i64::from(*c))
-        .unwrap_or(0)
+        .sum()
+}
+
+/// An inventory key without its ` [...]` annotation suffix.
+fn base_item_name(key: &str) -> &str {
+    key.split(" [").next().unwrap_or(key)
 }
 
 /// Position + distance of `entity`, whichever snapshot list carries it —
@@ -2699,14 +2720,10 @@ fn container_ready(bot: &Client, station: Station) -> bool {
 /// is" — the shape a player takes away from looking around, not a voxel dump.
 fn ping_report(bot: &Client, snap: &Snapshot, radius: f64) -> (String, bool) {
     let Some(feet) = snap.pos else {
-        return controls::Outcome::fail(controls::Cause::NoTarget)
-            .hint("don't know where you are yet — try again in a moment")
-            .render();
+        return ping_not_ready("position").render();
     };
     let Ok(world) = bot.world() else {
-        return controls::Outcome::fail(controls::Cause::NoTarget)
-            .hint("no world loaded yet")
-            .render();
+        return ping_not_ready("world").render();
     };
     let hits = {
         let world = world.read();
@@ -2753,12 +2770,18 @@ fn ping_report(bot: &Client, snap: &Snapshot, radius: f64) -> (String, bool) {
     if more > 0 {
         out = out.fact("kinds_more", more as i64);
     }
-    if hits.is_empty() {
-        out = out.hint(
-            "nothing came back — you are enclosed, or the surrounding chunks are not loaded yet",
-        );
-    }
+    // An empty sweep reports `found: []` and stops. The old hint speculated
+    // about WHY ("you are enclosed, or the chunks are not loaded") — the empty
+    // list is the fact; the reading of it is his (harness-not-oracle).
     out.render()
+}
+
+/// A ping before the client is in the world: the sweep never ran, which is
+/// `interrupted`, not `no_target` — the old cause claimed a search that found
+/// nothing, and its hint told him to try again (C21/C-O2). Bare `fail`: the
+/// `awaiting` fact carries the whole of what is known.
+fn ping_not_ready(awaiting: &str) -> controls::Outcome {
+    controls::Outcome::fail(controls::Cause::Interrupted).fact("awaiting", awaiting)
 }
 
 /// Hold or release the crouch.
@@ -2829,9 +2852,8 @@ fn can_break_at_all(bot: &Client, state: BlockState) -> bool {
 /// acquisition half is reported as fact rather than folded into the verdict —
 /// digging down through stone with no pickaxe is a perfectly good swing, and the
 /// old harness had to guess between the two from whether the call used exact
-/// coordinates. `got` sitting empty in the JSON is the signal, and the `hint`
-/// names the tier that would change it (derived from the item rules, never from
-/// a hand-kept list of ore names).
+/// coordinates. `got` sitting empty in the JSON is the whole signal — what it
+/// implies about tools is Emil's to work out (C-O4: the tier hint is dead).
 fn hit_report(
     bot: &Client,
     kind_display: &str,
@@ -2959,7 +2981,7 @@ fn craft_report(recipe: &Recipe, display: &str, wanted: u32, made: u32) -> Strin
 }
 
 /// One tick of the furnace path: collect finished output and/or load a fresh
-/// batch. Returns the assembled report, or a teaching error.
+/// batch. Returns the assembled report, or a classified failure.
 fn smelt_step(
     bot: &Client,
     shared: &Shared,
@@ -2968,7 +2990,12 @@ fn smelt_step(
     _wanted: u32,
 ) -> Result<String, String> {
     let Some(menu) = read_menu(bot) else {
-        return Err("the furnace closed before I could use it — try again".to_string());
+        return Err(
+            controls::Outcome::fail_phrased(controls::Cause::ScreenClosed)
+                .fact("station", "Furnace")
+                .render()
+                .0,
+        );
     };
     let Some(input) = recipe.pattern.first().and_then(|c| c.as_ref()) else {
         return Err("no recipe known for that smelt".to_string());
@@ -3004,7 +3031,23 @@ fn smelt_step(
         let fuel_present = present_at(&menu, fuel_slot).is_some();
         let fuel_kind = find_fuel(&menu, range.clone());
         if !fuel_present && fuel_kind.is_none() {
-            return Err("no fuel — need Coal, Charcoal, planks/logs, or a LavaBucket".to_string());
+            // The cause and what he holds — the old message listed what burns
+            // (and named "planks", a tag family, as if it were an item). Fuel
+            // knowledge is his (C-O3).
+            let mut have = serde_json::Map::new();
+            for i in range.clone() {
+                if let Some((k, n)) = present_at(&menu, i) {
+                    let key = format!("{k:?}");
+                    let prev = have.get(&key).and_then(|v| v.as_i64()).unwrap_or(0);
+                    have.insert(key, (prev + i64::from(n.max(0))).into());
+                }
+            }
+            return Err(
+                controls::Outcome::fail_phrased(controls::Cause::NoFuel)
+                    .fact("have", serde_json::Value::Object(have))
+                    .render()
+                    .0,
+            );
         }
         let loaded_count = move_stack_into(bot, input_kind, ing_slot, range.clone());
         let fuel_str = if !fuel_present {
@@ -3109,7 +3152,7 @@ fn do_equip(bot: &Client, want: Option<&str>, display: &str) -> (String, bool) {
         }
     }
     let Some(menu) = read_menu(bot) else {
-        return ("can't read your inventory right now — try again".to_string(), true);
+        return ("can't read your inventory right now".to_string(), true);
     };
     match want {
         Some(folded) => equip_item(bot, &menu, folded, display),
@@ -3168,7 +3211,7 @@ fn auto_equip_armor(bot: &Client) -> (String, bool) {
     let mut upgraded: Vec<&str> = Vec::new();
     for (i, &abs) in ARMOR_ABS.iter().enumerate() {
         let Some(menu) = read_menu(bot) else {
-            return ("can't read your inventory right now — try again".to_string(), true);
+            return ("can't read your inventory right now".to_string(), true);
         };
         let cur = kind_at(&menu, abs);
         let cur_score = cur.map(armor_score).unwrap_or((0.0, 0.0));
@@ -3386,7 +3429,7 @@ fn place_targeted_step(
             }
             let Some(nb) = solid_neighbor(bot, target) else {
                 return Some((
-                    "nothing solid next to the target to place against — stand beside an existing block face".to_string(),
+                    "nothing solid next to the target to place against".to_string(),
                     true,
                 ));
             };
@@ -3464,10 +3507,14 @@ fn place_targeted_step(
                     false,
                 ))
             } else {
+                // The click landed and the re-read still shows air: that is
+                // `no_effect`, with the item as the fact — the old tail told
+                // him what to check (C-O2).
                 Some((
-                    format!(
-                        "placement didn't register — check {display} is a placeable block and the face is clear"
-                    ),
+                    controls::Outcome::fail_phrased(controls::Cause::NoEffect)
+                        .fact("item", display)
+                        .render()
+                        .0,
                     true,
                 ))
             }
@@ -3984,14 +4031,11 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
     }
 }
 
-/// Progression-relevant outputs probed by the craftable-now sweep. Rendered
-/// only when actually craftable, so a long probe list costs nothing in the
-/// prompt. Grid recipes only (smelting is stateful — fuel, time — and stays
-/// interaction-discovered).
-const CRAFT_PROBE: [ItemKind; 24] = [
-    ItemKind::OakPlanks,
-    ItemKind::BirchPlanks,
-    ItemKind::SprucePlanks,
+/// Progression-relevant outputs probed by the craftable-now sweep, beyond the
+/// plank family. Rendered only when actually craftable, so a long probe list
+/// costs nothing in the prompt. Grid recipes only (smelting is stateful —
+/// fuel, time — and stays interaction-discovered).
+const CRAFT_PROBE_FIXED: [ItemKind; 21] = [
     ItemKind::Stick,
     ItemKind::CraftingTable,
     ItemKind::WoodenPickaxe,
@@ -4015,6 +4059,16 @@ const CRAFT_PROBE: [ItemKind; 24] = [
     ItemKind::Bucket,
 ];
 
+/// The full probe set: every plank species the recipe table's tag family
+/// carries, then the fixed list. The planks used to be three hand-written
+/// species (oak/birch/spruce), so a bot in a jungle never saw JunglePlanks in
+/// `craftable_now` while holding a stack of jungle logs (C13).
+fn craft_probe() -> Vec<ItemKind> {
+    let mut v: Vec<ItemKind> = crate::skills::plank_kinds().to_vec();
+    v.extend(CRAFT_PROBE_FIXED);
+    v
+}
+
 /// What could be crafted right now: for each probe output, first grid recipe
 /// whose ingredients are all present; station-gated outputs get a
 /// "(needs a crafting table nearby)" suffix when materials are complete but no
@@ -4033,7 +4087,7 @@ fn craftable_now(bot: &Client, shared: &Shared) -> Vec<String> {
     let Some(menu) = read_menu(bot) else { return shared.craftable_cache.lock().clone() };
     let table_near = find_station(bot, BlockKind::CraftingTable).is_some();
     let mut out: Vec<String> = Vec::new();
-    for output in CRAFT_PROBE {
+    for output in craft_probe() {
         let recipes = crate::skills::recipes_for(output);
         let ok = recipes.iter().find(|r| {
             r.station != Station::Furnace && missing_ingredient(&menu, r, 1).is_none()
@@ -4460,7 +4514,7 @@ pub fn enqueue(
     }
 
     if q.len() >= QUEUE_CAP {
-        return Err("plan is full — at most 8 queued actions; wait for some to finish");
+        return Err("the plan is full — 8 actions are already queued");
     }
     q.push_back(crate::types::QueuedBody { kind, tool, label, turn_seq: seq });
     Ok(Ack::Queued(q.len() - 1))
@@ -4474,6 +4528,26 @@ pub fn enqueue(
 fn stop_mining(bot: &Client) {
     if bot.is_mining() {
         bot.ecs.write().write_message(StopMiningBlockEvent { entity: bot.entity });
+    }
+}
+
+/// Whether the current activity is mid-aim: it has pointed the crosshair at
+/// its target (or is holding that aim for the click/draw about to fire off
+/// it), so a look from anywhere else before the click lands wrenches it onto
+/// the wrong block. Read by the defensive-swing reflex (C19), which used to
+/// `look_at` a mob straight through a Place/Use Look phase.
+pub fn aiming(shared: &Shared) -> bool {
+    let slot = shared.activity.lock();
+    match slot.as_ref().map(|r| &r.kind) {
+        Some(Activity::PlaceBlock { phase, .. }) => {
+            matches!(phase, PlacePhase::Look | PlacePhase::Place | PlacePhase::Pillar)
+        }
+        Some(Activity::UseItem { phase, .. }) => {
+            matches!(phase, UseItemPhase::Look | UseItemPhase::Use)
+        }
+        Some(Activity::UseBlock { phase, .. }) => matches!(phase, UsePhase::Act),
+        Some(Activity::InteractEntity { phase, .. }) => matches!(phase, InteractPhase::Act),
+        _ => false,
     }
 }
 
@@ -4517,7 +4591,7 @@ mod tests {
     use super::{drop_tally, got_delta, hunt_kill_report, hunt_lost_report, snap_entity_pos};
     use super::{Duration, Instant, Snapshot, Vec3, ENGAGE_DIST, NEARBY_THROTTLE, REACH_DIST};
     use crate::types::{AnimalSnap, MonsterSnap};
-    use azalea::registry::builtin::{BlockKind, EntityKind};
+    use azalea::registry::builtin::{BlockKind, EntityKind, ItemKind};
     use azalea::BlockPos;
 
     fn s(pairs: &[(&str, i32)]) -> Vec<(String, i32)> {
@@ -4850,6 +4924,94 @@ mod tests {
         assert!(hunt_drops(None, &now).is_empty());
         let base = s(&[("Bread", 64)]);
         assert_eq!(hunt_drops(Some(&base), &now), vec!["2 Beef".to_string()]);
+    }
+
+    /// C15: inventory keys carry render annotations ("[dur 40% LOW]",
+    /// enchants), so the `left` count matches on the base name and sums
+    /// across stacks — the exact-key lookup counted a damaged pickaxe as 0.
+    #[test]
+    fn left_count_matches_annotated_inventory_keys() {
+        use super::left_count;
+        let snap = {
+            let mut s = Snapshot::default();
+            s.inventory = vec![
+                ("WoodenPickaxe [dur 40% LOW]".to_string(), 1),
+                ("WoodenPickaxe".to_string(), 1),
+                ("Dirt".to_string(), 12),
+                ("OakPlanks [Ench#3 II]".to_string(), 4),
+            ];
+            s
+        };
+        assert_eq!(left_count(&snap, "WoodenPickaxe"), 2, "damaged + pristine");
+        assert_eq!(left_count(&snap, "OakPlanks"), 4);
+        assert_eq!(left_count(&snap, "Dirt"), 12);
+        assert_eq!(left_count(&snap, "Diamond"), 0);
+    }
+
+    /// C13: the craftable-now probe covers EVERY plank species the recipe
+    /// table's tag family carries — the hand-written list stopped at
+    /// oak/birch/spruce, so a bot holding jungle logs never saw JunglePlanks
+    /// listed as craftable.
+    #[test]
+    fn craft_probe_lists_every_plank_species_from_the_family() {
+        use super::craft_probe;
+        let probe = craft_probe();
+        for p in crate::skills::plank_kinds() {
+            assert!(probe.contains(p), "{p:?} missing from the probe");
+        }
+        // The jungle regression by name, and the fixed tail intact.
+        assert!(probe.contains(&ItemKind::JunglePlanks));
+        assert!(probe.contains(&ItemKind::CherryPlanks));
+        for k in [ItemKind::Stick, ItemKind::CraftingTable, ItemKind::WoodenPickaxe] {
+            assert!(probe.contains(&k));
+        }
+    }
+
+    /// C21: a ping is a look, not a body action — requesting one leaves the
+    /// activity slot and the body queue exactly as they were, so a walk in
+    /// progress keeps walking (the old install_action path pushed the run back
+    /// to the queue and restarted its clock on resume).
+    #[test]
+    fn a_ping_probe_leaves_the_walk_untouched() {
+        use crate::types::{ActivityRun, Shared};
+        let shared = Shared::default();
+        *shared.activity.lock() = Some(ActivityRun {
+            kind: crate::types::Activity::Goto {
+                pos: Vec3::new(10.5, 64.0, -3.5),
+                radius: 2.0,
+                started_nav: true,
+                timeout_s: 60,
+                allow_break: true,
+                saw_partial: false,
+                progress: None,
+            },
+            started: Instant::now(),
+            done: None,
+            is_movement: true,
+            from_queue: Some(("goto", 1)),
+            queue_label: Some("walking to (10, 64, -4)".into()),
+        });
+
+        let _rx = super::request_ping(32.0);
+
+        let slot = shared.activity.lock();
+        let run = slot.as_ref().expect("the walk is still in the slot");
+        assert!(matches!(run.kind, crate::types::Activity::Goto { started_nav: true, .. }));
+        assert_eq!(run.from_queue, Some(("goto", 1)));
+        assert!(shared.body_queue.lock().is_empty(), "nothing was pushed back to the queue");
+    }
+
+    /// C21: a ping before the client knows where it stands never ran — that
+    /// is `interrupted` with the missing piece as a fact, not `no_target`
+    /// (which claims a search that found nothing) and not a try-again order.
+    #[test]
+    fn ping_before_position_is_interrupted_not_no_target() {
+        let (json, err) = super::ping_not_ready("position").render();
+        assert!(err);
+        assert_eq!(json, r#"{"ok":false,"awaiting":"position","cause":"interrupted"}"#);
+        for tell in ["try again", "no_target", "moment"] {
+            assert!(!json.contains(tell), "{tell:?} in {json}");
+        }
     }
 
     #[test]
