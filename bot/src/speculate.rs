@@ -187,10 +187,15 @@ fn candidate_tokens(window: &str) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     let bytes = window.as_bytes();
     let mut i = 0;
-    // Quoted spans: '…' "…" `…`
+    // Quoted spans: '…' "…" `…` — a quote char OPENS a span only at a word
+    // boundary. Word-internal apostrophes are English contractions ("I'll",
+    // "Let's"), and treating them as openers paired across sentences into
+    // junk spans like "ll craft a Stick. Let" (A19).
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\'' || b == b'"' || b == b'`' {
+        let word_internal =
+            window[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
+        if (b == b'\'' || b == b'"' || b == b'`') && !word_internal {
             if let Some(rel) = window[i + 1..].find(b as char) {
                 let inner = &window[i + 1..i + 1 + rel];
                 if (1..=48).contains(&inner.len()) && !inner.contains('\n') {
@@ -260,6 +265,21 @@ mod tests {
             ms.iter().any(|(t, _, r)| t == "craft" && r.as_deref() == Some("Cobblestone")),
             "typo'd mention should resolve via Edit1: {ms:?}"
         );
+    }
+
+    #[test]
+    fn apostrophes_inside_words_never_open_quoted_spans() {
+        // A19: "I'll … Let's" — two word-internal apostrophes — paired into a
+        // junk quoted span ("ll craft a Stick. Let"). Quoted spans are the
+        // only multi-word candidates, so no candidate may contain a space.
+        let toks = candidate_tokens("I'll craft a Stick. Let's go");
+        assert!(
+            toks.iter().all(|(t, _)| !t.contains(' ')),
+            "quoted-span junk from apostrophes: {toks:?}"
+        );
+        // real quotes at word boundaries still work
+        let toks = candidate_tokens("equip the 'OakLog' now");
+        assert!(toks.iter().any(|(t, quoted)| t == "OakLog" && *quoted), "{toks:?}");
     }
 
     #[test]

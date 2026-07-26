@@ -57,10 +57,24 @@ impl EpisodeLog {
     }
 
     fn line(&self, v: Value) {
-        if let Ok(json) = serde_json::to_string(&v) {
+        if let Ok(mut json) = serde_json::to_string(&v) {
+            json.push('\n');
             let mut f = self.file.lock();
-            let _ = writeln!(f, "{json}");
+            // One write_all per row (A14): writeln! issues separate writes for
+            // the row and its newline, widening the window in which a dying
+            // process tears the file mid-line.
+            let _ = f.write_all(json.as_bytes());
         }
+    }
+
+    /// SIGTERM support (A14): take the writer lock — waiting out any in-flight
+    /// `line()` — and flush, returning the guard. The exit handler holds it
+    /// until `exit(143)`, so no row can be half-written when the process dies
+    /// and the file's last JSONL line is always whole.
+    pub fn flush_and_lock(&self) -> parking_lot::MutexGuard<'_, File> {
+        let mut f = self.file.lock();
+        let _ = f.flush();
+        f
     }
 
     /// A new agent turn: the observation sent as the user message.
@@ -231,7 +245,11 @@ impl EpisodeLog {
         self.line(json!({"kind": "reasoning", "ts": now_ts(), "text": text}));
     }
 
-    /// Final assistant text that ended the turn (also sent to game chat).
+    /// Assistant text spoken to game chat when its round completed (D-text,
+    /// A16): one row per round that produced text, in stream order — the
+    /// turn's final text is the last such row of its turn. Recorded speech is
+    /// actual speech; suppressed near-repeats still get their row plus a
+    /// `chat_suppressed` event.
     pub fn text(&self, text: &str) {
         self.line(json!({"kind": "text", "ts": now_ts(), "text": text}));
     }
@@ -338,5 +356,35 @@ mod tests {
         log.truncated_call("x1", "chat", raw);
         let rows = rows(&log);
         assert_eq!(rows[1]["raw"].as_str().unwrap(), raw);
+    }
+
+    /// A14: what the SIGTERM handler does before `exit(143)` — take the
+    /// writer lock (waiting out any in-flight row) and flush. Under the
+    /// guard, the file must contain only whole rows: that is the state the
+    /// process dies in.
+    #[test]
+    fn flush_and_lock_waits_out_inflight_writes_leaving_only_whole_rows() {
+        let log = std::sync::Arc::new(temp_log());
+        let writer = log.clone();
+        let hammer = std::thread::spawn(move || {
+            for i in 0..300 {
+                writer.event("spam", &format!("row {i} {}", "x".repeat(256)));
+            }
+        });
+        for _ in 0..10 {
+            {
+                let _guard = log.flush_and_lock();
+                let content = std::fs::read_to_string(&log.path).unwrap();
+                assert!(
+                    content.is_empty() || content.ends_with('\n'),
+                    "torn trailing row under the exit guard"
+                );
+                for line in content.lines() {
+                    serde_json::from_str::<Value>(line).expect("torn row under the exit guard");
+                }
+            }
+            std::thread::yield_now();
+        }
+        hammer.join().unwrap();
     }
 }

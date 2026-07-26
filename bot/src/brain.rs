@@ -42,10 +42,6 @@ pub struct Brain {
     pub log: std::sync::Arc<EpisodeLog>,
     /// Reasoning-mention speculation telemetry (EMIL_SPECULATE).
     pub speculate: bool,
-    /// Write side of the NPC's diary — the sink drops a first-person entry when
-    /// the window backstop hard-resets the conversation, so future recalls know
-    /// a gap exists instead of confabulating continuity.
-    pub diary: lc_rag::DiaryStore,
     /// Two-speed cognition: act turns run no-think with a small output cap so
     /// the body reacts in seconds; a full-reasoning plan turn fires only when
     /// the situation is safe and one is due. Off = every turn uses plan_params
@@ -153,7 +149,10 @@ impl Brain {
             }
             let raw = self.shared.drain_events();
             log_life_events(&self.log, &self.shared, &raw);
-            self.shared.event_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+            // (No pending-flag clear here: `drain_events` snapshots the event
+            // epoch itself, and the old unconditional clear was the A9 race —
+            // a send landing between the drain and the clear vanished from
+            // `wait`'s view.)
             // A new turn starts with a clean interrupt flag and a fresh turn
             // sequence — body actions enqueued this turn carry the new seq, so
             // the first enqueue supersedes any older plan (Phase 6 re-plan rule).
@@ -223,37 +222,26 @@ impl Brain {
             }
             let obs = observation(&self.shared, &events, &self.log).to_string();
             self.log.turn(&obs);
+            let chat_bot = self.bot.clone();
             let mut sink = NpcSink {
                 log: &self.log,
-                diary: &self.diary,
                 shared: &self.shared,
+                speak: Box::new(move |msg: &str| chat_bot.chat(msg)),
+                round_text: String::new(),
                 recog: crate::speculate::Recognizer::new(),
                 pending_specs: Vec::new(),
                 speculate: self.speculate,
             };
             let turn_result = self.agent.turn(&obs, &mut sink).await;
             sink.flush_speculations();
+            // D-text (A16): the turn's last round has no next round boundary
+            // to flush it — fire the same per-round speech path at turn end.
+            // Covers the final response, a fuse/rejection-stopped last round,
+            // and text the stream-error salvage recorded.
+            sink.speak_round_text();
             match turn_result {
-                Ok(outcome) => {
+                Ok(_) => {
                     consecutive_transport_failures = 0;
-                    let text = outcome.text.trim();
-                    if !text.is_empty() {
-                        // Final turn text is the NPC talking — send it to chat
-                        // so nothing the model says is lost. Except near-repeats
-                        // of our own recent lines: those are the acknowledge-loop
-                        // (re-answering recall/idle context every turn), and
-                        // broadcasting them spams the server.
-                        let msg: String = text.chars().take(CHAT_LIMIT).collect();
-                        if self.shared.is_repeat_chat(&msg) {
-                            self.log.event(
-                                "chat_suppressed",
-                                "final text nearly identical to a recent own chat line — not broadcast",
-                            );
-                        } else {
-                            self.bot.chat(&msg);
-                        }
-                        self.log.text(text);
-                    }
                 }
                 Err(e) => {
                     tracing::warn!("model error: {e}");
@@ -590,12 +578,18 @@ impl Compressor for HorizonCompressor {
     }
 }
 
-/// Routes agent progress to tracing and the episode log. Permission prompts
-/// are unreachable (AllowAll) but answered permissively for safety.
+/// Routes agent progress to tracing and the episode log, and owns the NPC's
+/// speech: each round's text goes to game chat when the round completes
+/// (D-text, A16), so recorded speech IS actual speech at round granularity.
+/// Permission prompts are unreachable (AllowAll) but answered permissively
+/// for safety.
 struct NpcSink<'a> {
     log: &'a EpisodeLog,
-    diary: &'a lc_rag::DiaryStore,
     shared: &'a Shared,
+    /// Chat-line sender — `bot.chat` in production, a collector in tests.
+    speak: Box<dyn Fn(&str) + Send + 'a>,
+    /// Text deltas of the current model round, flushed at its round boundary.
+    round_text: String,
     /// Live recognizer over the reasoning stream (speculation telemetry).
     recog: crate::speculate::Recognizer,
     /// Mentions from completed reasoning rounds, awaiting a matching tool call.
@@ -604,22 +598,47 @@ struct NpcSink<'a> {
 }
 
 impl NpcSink<'_> {
-    /// Match a starting tool call against pending reasoning mentions: same tool
-    /// and, when the mention resolved, the same canonical name as the call's
-    /// item/block argument. The headstart is mention→dispatch-start latency.
+    /// Speak the completed round's text (D-text, A16). Near-repeats of our
+    /// own recent lines are suppressed — the acknowledge-loop guard (a model
+    /// re-answering recall/idle context every turn spams the server) — but
+    /// still recorded: the model said them either way.
+    fn speak_round_text(&mut self) {
+        let text = std::mem::take(&mut self.round_text);
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let msg: String = text.chars().take(CHAT_LIMIT).collect();
+        if self.shared.is_repeat_chat(&msg) {
+            self.log.event(
+                "chat_suppressed",
+                "round text nearly identical to a recent own chat line — not broadcast",
+            );
+        } else {
+            (self.speak)(&msg);
+        }
+        self.log.text(text);
+    }
+
+    /// Match a starting tool call against pending reasoning mentions: same
+    /// tool and the same canonical name as the call's item/block argument.
+    /// When the call carries no name argument, the mention's token must
+    /// appear among the call's argument values (A19) — a bare tool-name match
+    /// counted every `use` call as a fulfilled prediction.
     fn match_speculation(&mut self, name: &str, input: &Value) {
         // With stream-dispatch a call can start while its round's reasoning is
         // still only in the recognizer — pull current mentions in first.
         self.pending_specs.extend(self.recog.drain_mentions());
         let arg = input["kind"].as_str().or_else(|| input["item"].as_str());
         let hit = self.pending_specs.iter().position(|m| {
-            m.tool == name
-                && match (&m.resolved, arg) {
-                    (Some(res), Some(arg)) => {
-                        crate::skills::canon(res) == crate::skills::canon(arg)
-                    }
-                    _ => true, // unresolved mention or nameless call: tool match suffices
-                }
+            if m.tool != name {
+                return false;
+            }
+            let mentioned = m.resolved.as_deref().unwrap_or(&m.raw);
+            match arg {
+                Some(arg) => crate::skills::canon(mentioned) == crate::skills::canon(arg),
+                None => args_contain_name(input, mentioned),
+            }
         });
         if let Some(i) = hit {
             let m = self.pending_specs.remove(i);
@@ -642,10 +661,23 @@ impl NpcSink<'_> {
     }
 }
 
+/// True when any string value in the call's arguments canon-matches `name` —
+/// the arg-overlap requirement for speculation matches on calls that carry no
+/// item/kind argument (A19).
+fn args_contain_name(input: &Value, name: &str) -> bool {
+    match input {
+        Value::String(s) => crate::skills::canon(s) == crate::skills::canon(name),
+        Value::Object(o) => o.values().any(|v| args_contain_name(v, name)),
+        Value::Array(a) => a.iter().any(|v| args_contain_name(v, name)),
+        _ => false,
+    }
+}
+
 #[async_trait]
 impl EventSink for NpcSink<'_> {
     fn text(&mut self, delta: &str) {
         tracing::debug!("model text: {delta}");
+        self.round_text.push_str(delta);
     }
 
     fn reasoning_delta(&mut self, delta: &str) {
@@ -692,6 +724,12 @@ impl EventSink for NpcSink<'_> {
     }
 
     fn round_started(&mut self, n: usize) {
+        // Round n starting means round n-1 is complete — its text is spoken
+        // now (D-text, A16) instead of silently riding in history while the
+        // body worked for minutes.
+        if n > 1 {
+            self.speak_round_text();
+        }
         self.log.round(n);
     }
 
@@ -718,17 +756,12 @@ impl EventSink for NpcSink<'_> {
     }
 
     fn notice(&mut self, msg: &str) {
+        // Every notice becomes an `event` row and nothing more (A17): the
+        // reset marker in history plus that row are the full record. Memory
+        // entries are Emil's own words via the `remember` tool, never
+        // harness-authored first-person prose planted for later recall.
         tracing::info!("agent: {msg}");
         self.log.event("notice", msg);
-        if msg.starts_with("context hard reset") {
-            let _ = self.diary.append(
-                "My conversation history overflowed and was reset mid-session — the \
-                 recent chat context is gone. Anything important from before lives in \
-                 my other diary entries; I should re-check the world before acting on \
-                 stale assumptions.",
-                vec!["context-reset".into()],
-            );
-        }
     }
 
     async fn ask_permission(&mut self, _action: &Action) -> PermissionChoice {
@@ -739,6 +772,107 @@ impl EventSink for NpcSink<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_log() -> EpisodeLog {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "emil-brain-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        EpisodeLog::create(dir.to_str().unwrap(), "Test", "m", "sys", true, 0, serde_json::json!({}))
+            .unwrap()
+    }
+
+    fn collecting_sink<'a>(
+        log: &'a EpisodeLog,
+        shared: &'a Shared,
+        spoken: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> NpcSink<'a> {
+        NpcSink {
+            log,
+            shared,
+            speak: Box::new(move |msg: &str| spoken.lock().unwrap().push(msg.to_string())),
+            round_text: String::new(),
+            recog: crate::speculate::Recognizer::new(),
+            pending_specs: Vec::new(),
+            speculate: true,
+        }
+    }
+
+    #[test]
+    fn each_rounds_text_is_spoken_when_the_round_completes() {
+        // D-text (A16): intermediate-round text was recorded in history but
+        // never reached game chat — the model "spoke" only at turn end.
+        // Round boundaries flush speech; the turn-end flush covers the last
+        // round; recorded (episode `text` rows) == spoken.
+        let log = temp_log();
+        let shared = Shared::default();
+        let spoken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sink = collecting_sink(&log, &shared, spoken.clone());
+        sink.round_started(1);
+        sink.text("clearing ");
+        sink.text("the ledge first");
+        sink.round_started(2); // round 1 complete → its text goes out now
+        assert_eq!(*spoken.lock().unwrap(), vec!["clearing the ledge first".to_string()]);
+        sink.text("platform is safe");
+        sink.speak_round_text(); // turn end: the last round's boundary
+        assert_eq!(
+            *spoken.lock().unwrap(),
+            vec!["clearing the ledge first".to_string(), "platform is safe".to_string()]
+        );
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&log.path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let texts: Vec<&str> =
+            rows.iter().filter(|r| r["kind"] == "text").map(|r| r["text"].as_str().unwrap()).collect();
+        assert_eq!(
+            texts,
+            vec!["clearing the ledge first", "platform is safe"],
+            "recorded speech == actual speech"
+        );
+    }
+
+    #[test]
+    fn nameless_call_matches_speculation_only_on_arg_overlap() {
+        // A19: the old `_ => true` arm matched a mention against ANY call of
+        // the same tool — every `use` call counted as a fulfilled prediction.
+        // A call without an item/kind argument matches only when the
+        // mentioned name appears among its argument values.
+        let log = temp_log();
+        let shared = Shared::default();
+        let spoken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sink = collecting_sink(&log, &shared, spoken);
+        sink.pending_specs.push(crate::speculate::Mention {
+            tool: "use",
+            raw: "OakDoor".into(),
+            resolved: Some("OakDoor".into()),
+            at: std::time::Instant::now(),
+        });
+        sink.match_speculation("use", &serde_json::json!({"intent": "hand"}));
+        assert_eq!(sink.pending_specs.len(), 1, "no arg overlap — the mention must not match");
+        sink.match_speculation("use", &serde_json::json!({"intent": "focus", "target": "OakDoor"}));
+        assert!(sink.pending_specs.is_empty(), "arg overlap consumes the mention");
+    }
+
+    #[test]
+    fn harness_authors_no_first_person_memory_entries() {
+        // A17: memory is Emil's own voice — the only writer is the `remember`
+        // tool. The reset handler used to plant a first-person entry that
+        // later recalls surfaced as his own words; the event row is the whole
+        // record now. (Needle assembled so this test's own source can't match.)
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/brain.rs"),
+        )
+        .unwrap();
+        let needle = concat!("di", "ary");
+        assert!(
+            !src.to_lowercase().contains(needle),
+            "brain.rs must not touch the NPC's memory store"
+        );
+    }
 
     #[test]
     fn directed_chat_detects_name_and_question() {
