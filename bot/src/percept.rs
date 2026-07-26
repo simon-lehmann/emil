@@ -231,34 +231,50 @@ impl<'w, W: WorldView + ?Sized> VisiblePass<'w, W> {
         let origin: BlockPos = self.feet.into();
         let mut out = Vec::new();
         for (kind, noise) in [(BlockKind::Lava, "lava crackling"), (BlockKind::Water, "running water")] {
-            let nearest = self
-                .world
-                .find_kind(origin, kind, 64)
-                .into_iter()
-                .map(|bp| (self.dist(bp), bp))
-                .filter(|(d, _)| *d <= HEARING_RADIUS)
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((d, bp)) = nearest {
-                // Only report what sight does NOT already give you, so the
-                // channel adds information instead of duplicating the map.
-                if self.sees(bp) {
+            // Candidate = nearest UNSEEN instance of the kind (P6). The
+            // channel only reports what sight does not already give you — but
+            // a pond in plain sight must not silence the hidden flow behind
+            // the hill, so visible instances are skipped, never the kind.
+            let mut nearest: Option<(f64, BlockPos)> = None;
+            for bp in self.world.find_kind(origin, kind, 64) {
+                let d = self.dist(bp);
+                if d > HEARING_RADIUS || self.sees(bp) {
                     continue;
                 }
-                let dir = crate::activity::compass(bp.x - origin.x, bp.y - origin.y, bp.z - origin.z);
-                let where_ = match dir.as_str() {
-                    "up" => "above you".to_string(),
-                    "down" => "below you".to_string(),
-                    d => format!("to the {d}"),
+                // Total order (P7): equal distances tie-break on position so
+                // the pick never depends on the world index's order.
+                let better = match nearest {
+                    None => true,
+                    Some((bd, bbp)) => {
+                        d < bd || (d == bd && (bp.x, bp.y, bp.z) < (bbp.x, bbp.y, bbp.z))
+                    }
                 };
-                out.push(format!("{noise} {} {where_}", loudness(d)));
+                if better {
+                    nearest = Some((d, bp));
+                }
+            }
+            if let Some((d, bp)) = nearest {
+                let dir = crate::activity::compass(bp.x - origin.x, bp.y - origin.y, bp.z - origin.z);
+                out.push(format!("{noise} {} {}", loudness(d), heard_where(&dir)));
             }
         }
         out
     }
 }
 
+/// Render a compass tag as a hearing direction ("above you", "to the NE").
+/// Shared with the entity audio channel in `observe` (P15).
+pub(crate) fn heard_where(dir: &str) -> String {
+    match dir {
+        "up" => "above you".to_string(),
+        "down" => "below you".to_string(),
+        d => format!("to the {d}"),
+    }
+}
+
 /// Coarse loudness band — hearing localises direction well and distance badly.
-fn loudness(d: f64) -> &'static str {
+/// Shared with the entity audio channel in `observe` (P15).
+pub(crate) fn loudness(d: f64) -> &'static str {
     if d <= 6.0 {
         "close by"
     } else if d <= 12.0 {
@@ -1286,6 +1302,38 @@ mod tests {
         w.set(BlockPos::new(3, 64, 0), BlockKind::Water);
         let sounds = VisiblePass::new(&w, v(0.5, 64.0, 0.5)).sounds();
         assert!(sounds.is_empty(), "sight already covers it: {sounds:?}");
+    }
+
+    /// P6: the candidate is the nearest UNSEEN instance of the kind. Before,
+    /// the nearest instance being visible skipped the whole kind — a pond in
+    /// plain sight silenced the water running behind the hill.
+    #[test]
+    fn a_visible_pond_does_not_silence_hidden_water() {
+        let mut w = FakeWorld::new();
+        w.ground(63, 20, BlockKind::GrassBlock);
+        // Water in plain sight, three blocks east.
+        w.set(BlockPos::new(3, 64, 0), BlockKind::Water);
+        // A stone hill west, with water behind it.
+        for x in -8..=-6 {
+            for y in 64..=68 {
+                for z in -4..=4 {
+                    w.set(BlockPos::new(x, y, z), BlockKind::Stone);
+                }
+            }
+        }
+        w.set(BlockPos::new(-10, 64, 0), BlockKind::Water);
+        let mut pass = VisiblePass::new(&w, v(0.5, 64.0, 0.5));
+        assert!(pass.sees(BlockPos::new(3, 64, 0)), "fixture: the pond is visible");
+        assert!(!pass.sees(BlockPos::new(-10, 64, 0)), "fixture: the far water is hidden");
+        let sounds = pass.sounds();
+        assert!(
+            sounds.iter().any(|s| s.starts_with("running water") && s.contains("to the W")),
+            "the hidden instance is narrated: {sounds:?}"
+        );
+        assert!(
+            sounds.iter().all(|s| !s.contains(|c: char| c.is_ascii_digit())),
+            "no coordinates in a sound: {sounds:?}"
+        );
     }
 
     // -- the pass is cheap enough to run every observation -----------------
