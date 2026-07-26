@@ -148,16 +148,130 @@ def sse(obj) -> bytes:
     return f"data: {json.dumps(obj)}\n\n".encode()
 
 
+# Body outcomes surface in the observation's `events` as
+# "<tool> failed: <why>" or "<tool> done: <what>". Either one means the body
+# is idle and the next step should go out now.
+#
+# Waiting out a hold the world has already resolved is not a competent
+# agent's behaviour, and it is expensive in both directions: on the first
+# reference-form calibration run the oracle got TWO actions into a 360 s
+# stage because each one sat out its full 180 s deadlock guard after the
+# body had already reported back.
+SETTLED_RX = re.compile(r"\b[a-z_]+ (?:failed|done):")
+
+
+class ScriptState:
+    """One stage's script progress, explicit and self-contained.
+
+    Everything the request handlers mutate lives here — never on the handler
+    class — so a stage's state is whatever object main() built for it, not
+    whatever a previous process happened to leave behind. bench.sh restarts
+    the server per stage; that restart is now hygiene, not a correctness
+    requirement.
+    """
+
+    def __init__(self, steps: list[dict],
+                 trace_path: pathlib.Path | None = None):
+        self.steps = steps
+        self.cursor = 0
+        self.last_step_at: float | None = None
+        self.last_hold_s = 0.0
+        # Issuance cursor for the settled-event trigger: `settled_seen` counts
+        # every settled event across all DISTINCT observations so far;
+        # `issued_at_settled` snapshots it when a step goes out. Only an event
+        # from an observation issued after the dispatch can advance the script.
+        self.settled_seen = 0
+        self.issued_at_settled = 0
+        self.last_obs: str | None = None
+        self.lock = threading.Lock()
+        self.trace_path = trace_path
+
+
+def newest_user_content(body: dict) -> str | None:
+    msgs = body.get("messages") or []
+    return next((str(m.get("content")) for m in reversed(msgs)
+                 if m.get("role") == "user"), None)
+
+
+def _note_observation(state: ScriptState, body: dict) -> None:
+    """Fold the request's newest observation into the settled-event count.
+
+    Rounds within a turn re-send the SAME user observation, and the event
+    that settled the PREVIOUS step stays visible in it — matching the newest
+    user message alone advanced the script one step per round off one stale
+    event. Counting only distinct observations (events are drained per turn,
+    so a new observation carries only events since the last one) makes the
+    count a cursor over when events were reported, not over how often the
+    text was re-seen. Caller holds state.lock.
+    """
+    obs = newest_user_content(body)
+    if obs is None or obs == state.last_obs:
+        return
+    state.last_obs = obs
+    state.settled_seen += len(SETTLED_RX.findall(obs))
+
+
+def next_step(state: ScriptState, body: dict, now: float | None = None) -> dict:
+    """The next scripted call if it's time for one, else `end_turn`.
+
+    It is time when either the previous step's hold has expired, or an
+    observation issued after that step's dispatch reported a body outcome
+    (`_note_observation`). The second condition is the only reactivity in
+    this server, and it is there because holds and outcomes pull in opposite
+    directions: a hold long enough to let the body walk to a tree and fell it
+    is also long enough to waste the whole stage idling after "no OakLog
+    within 32 blocks at all", which the body answers instantly and for free.
+    Waiting out a hold the world has already resolved isn't a competent
+    agent's behaviour, and the oracle exists to be one.
+
+    This stays a *reference*, not a policy: it reads only whether the last
+    action settled, never what to do instead.
+
+    Running off the end of the script is normal, not an error — a stage
+    that finishes early keeps polling until the harness stops it, and
+    letting the body finish undisturbed is the best use of the remaining
+    time.
+    """
+    yield_turn = {"tool": "end_turn", "args": {}}
+    if now is None:
+        now = time.monotonic()
+    with state.lock:
+        _note_observation(state, body)
+        if state.cursor >= len(state.steps):
+            return yield_turn
+        if state.last_step_at is not None:
+            held = now - state.last_step_at
+            settled = state.settled_seen > state.issued_at_settled
+            # A settled outcome is the primary advance trigger; the hold is
+            # only a deadlock guard. It has to be this way round. Advancing on
+            # a timer interrupts work that is going fine — re-issuing a queued
+            # action restarts it — and calibration measured the cost: the
+            # oracle mined one of three logs, then a 60s hold expired and the
+            # next species fallback fired, wiping the partial progress. Keep
+            # holds generously long.
+            if held < state.last_hold_s and not settled:
+                return yield_turn
+        step = state.steps[state.cursor]
+        state.cursor += 1
+        state.last_step_at = now
+        state.last_hold_s = step.get("hold_s", 0.0)
+        state.issued_at_settled = state.settled_seen
+        args = bind_object_refs(step["args"], body)
+        if args is None:
+            # A `$object:` placeholder with nothing matching in view. The
+            # reference cannot be invented, so skip this step rather than
+            # send a call that is guaranteed to bounce; the next turn picks
+            # up the following step immediately.
+            state.last_hold_s = 0.0
+            return yield_turn
+        return {"tool": step["tool"], "args": args}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     # Set by main().
-    steps: list[dict] = []
-    cursor = 0
-    last_step_at: float | None = None
-    last_hold_s: float = 0.0
-    lock = threading.Lock()
-    trace_path: pathlib.Path | None = None
+    state: ScriptState
 
     def log_message(self, fmt, *args):  # quieter than the stdlib default
         sys.stderr.write("[mock-llm] " + fmt % args + "\n")
@@ -175,7 +289,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, code=404)
             return
         body = self._read_body()
-        step = self._next_step(body)
+        step = next_step(Handler.state, body)
         self._trace(body, step)
         self._stream_tool_call(step)
 
@@ -189,75 +303,6 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return {}
 
-    def _next_step(self, body: dict) -> dict:
-        """The next scripted call if it's time for one, else `end_turn`.
-
-        It is time when either the previous step's hold has expired, or the
-        world has already reported that the previous step failed. The second
-        condition is the only reactivity in this server, and it is there
-        because holds and failures pull in opposite directions: a hold long
-        enough to let the body walk to a tree and fell it is also long enough
-        to waste the whole stage idling after "no OakLog within 32 blocks at
-        all", which the body answers instantly and for free. Waiting out a
-        hold that the world has already invalidated isn't a competent agent's
-        behaviour, and the oracle exists to be one.
-
-        This stays a *reference*, not a policy: it reads only whether the last
-        action failed, never what to do instead.
-
-        Running off the end of the script is normal, not an error — a stage
-        that finishes early keeps polling until the harness stops it, and
-        letting the body finish undisturbed is the best use of the remaining
-        time.
-        """
-        yield_turn = {"tool": "end_turn", "args": {}}
-        with Handler.lock:
-            if Handler.cursor >= len(Handler.steps):
-                return yield_turn
-            now = time.monotonic()
-            if Handler.last_step_at is not None:
-                held = now - Handler.last_step_at
-                # Failure is the primary advance trigger; the hold is only a
-                # deadlock guard. It has to be this way round. Advancing on a
-                # timer interrupts work that is going fine — re-issuing a
-                # queued action restarts it — and calibration measured the
-                # cost: the oracle mined one of three logs, then a 60s hold
-                # expired and the next species fallback fired, wiping the
-                # partial progress. Keep holds generously long.
-                if held < Handler.last_hold_s and not self._last_action_settled(body):
-                    return yield_turn
-            step = Handler.steps[Handler.cursor]
-            Handler.cursor += 1
-            Handler.last_step_at = now
-            Handler.last_hold_s = step.get("hold_s", 0.0)
-            args = bind_object_refs(step["args"], body)
-            if args is None:
-                # A `$object:` placeholder with nothing matching in view. The
-                # reference cannot be invented, so skip this step rather than
-                # send a call that is guaranteed to bounce; the next turn picks
-                # up the following step immediately.
-                Handler.last_hold_s = 0.0
-                return yield_turn
-            return {"tool": step["tool"], "args": args}
-
-    # Body outcomes surface in the observation's `events` as
-    # "<tool> failed: <why>" or "<tool> done: <what>". Either one means the
-    # body is idle and the next step should go out now.
-    #
-    # Waiting out a hold the world has already resolved is not a competent
-    # agent's behaviour, and it is expensive in both directions: on the first
-    # reference-form calibration run the oracle got TWO actions into a 360 s
-    # stage because each one sat out its full 180 s deadlock guard after the
-    # body had already reported back.
-    SETTLED_RX = re.compile(r"\b[a-z_]+ (?:failed|done):")
-
-    @staticmethod
-    def _last_action_settled(body: dict) -> bool:
-        msgs = body.get("messages") or []
-        last_user = next((m.get("content") for m in reversed(msgs)
-                          if m.get("role") == "user"), None)
-        return bool(last_user and Handler.SETTLED_RX.search(str(last_user)))
-
     def _trace(self, body: dict, step: dict) -> None:
         """Record what the bot asked and what we answered.
 
@@ -265,19 +310,22 @@ class Handler(BaseHTTPRequestHandler):
         calibration run can see *why* an oracle step failed — the script
         itself never branches on it.
         """
-        if Handler.trace_path is None:
+        state = Handler.state
+        if state.trace_path is None:
             return
         msgs = body.get("messages") or []
         last_result = next(
             (m.get("content") for m in reversed(msgs) if m.get("role") == "tool"), None)
         row = {
-            "cursor": Handler.cursor,
+            "cursor": state.cursor,
+            "settled_seen": state.settled_seen,
+            "issued_at_settled": state.issued_at_settled,
             "answered": step,
             "messages": len(msgs),
             "last_tool_result": (str(last_result)[:300] if last_result else None),
         }
-        with Handler.lock:
-            with open(Handler.trace_path, "a", encoding="utf-8") as f:
+        with state.lock:
+            with open(state.trace_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(row) + "\n")
 
     def _json(self, obj, code: int = 200) -> None:
@@ -307,7 +355,7 @@ class Handler(BaseHTTPRequestHandler):
         chunks = [
             {"choices": [{"index": 0, "delta": {"tool_calls": [{
                 "index": 0,
-                "id": f"call_{Handler.cursor}",
+                "id": f"call_{Handler.state.cursor}",
                 "type": "function",
                 "function": {"name": step["tool"],
                              "arguments": json.dumps(step["args"])},
@@ -329,16 +377,14 @@ def main() -> int:
     ap.add_argument("--trace", help="append a JSONL request/answer trace here")
     args = ap.parse_args()
 
-    Handler.steps = load_script(args.script)
-    Handler.cursor = 0
-    Handler.last_step_at = None
-    Handler.last_hold_s = 0.0
+    trace_path = None
     if args.trace:
-        Handler.trace_path = pathlib.Path(args.trace)
-        Handler.trace_path.parent.mkdir(parents=True, exist_ok=True)
+        trace_path = pathlib.Path(args.trace)
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+    Handler.state = ScriptState(load_script(args.script), trace_path)
 
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"[mock-llm] {len(Handler.steps)} steps from {args.script} "
+    print(f"[mock-llm] {len(Handler.state.steps)} steps from {args.script} "
           f"on http://127.0.0.1:{args.port}/v1", file=sys.stderr, flush=True)
     try:
         srv.serve_forever()
