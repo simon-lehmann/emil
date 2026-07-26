@@ -138,6 +138,18 @@ mkdir -p "$RESULTS_DIR"
 BOT_REV="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 BOT_DIRTY="$(git -C "$REPO_DIR" status --porcelain 2>/dev/null | grep -q . && echo true || echo false)"
 
+# The scorer's denominator: what this run PROMISED to attempt. Recorded up
+# front so a runner that crashes mid-suite cannot score over just the stages
+# it happened to finish — bench_score.py scores every id listed here, and a
+# missing result row is a 0 with died:true, not a smaller suite.
+if [ -n "$BENCH_ONLY" ]; then
+  STAGES_EXPECTED="$(jq -c --arg only "$BENCH_ONLY" \
+    '[.scenarios[].id | select(. == $only)]' "$SCENARIOS")"
+  [ "$STAGES_EXPECTED" != "[]" ] || die "BENCH_ONLY='$BENCH_ONLY' matches no scenario id"
+else
+  STAGES_EXPECTED="$(jq -c '[.scenarios[].id]' "$SCENARIOS")"
+fi
+
 # Dataset lineage of the SERVED weights: resolve the model dir (env MODEL_PATH wins;
 # otherwise read --model out of the serving container's args and map the container's
 # HF cache back to the host's) and pick up its lineage.json (written by the
@@ -167,11 +179,13 @@ jq -n \
   --argjson imperatives "$([ "$EMIL_PROGRESSION_IMPERATIVES" = "0" ] && echo false || echo true)" \
   --arg model_path "$MODEL_PATH" \
   --argjson dataset_id "$DATASET_ID" --argjson train_run "$TRAIN_RUN" \
+  --argjson stages_expected "$STAGES_EXPECTED" \
   '{run_id:$run_id, seed:$seed, difficulty:$difficulty, model:$model, base_url:$base_url,
     model_path:(if $model_path == "" then null else $model_path end),
     train_run:$train_run, dataset_id:$dataset_id,
     bot_rev:$bot_rev, bot_dirty:$bot_dirty, suite_version:$suite_version, tool_choice:$tool_choice,
-    obs_v2:$obs_v2, progression_imperatives:$imperatives}' \
+    obs_v2:$obs_v2, progression_imperatives:$imperatives,
+    stages_expected:$stages_expected}' \
   > "$RESULTS_DIR/meta.json"
 
 # ---- helpers -----------------------------------------------------------------

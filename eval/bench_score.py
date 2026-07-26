@@ -244,11 +244,29 @@ def main() -> int:
             malformed += 1
             continue
         rows.append(r)
+
+    # The denominator is what the run PROMISED (meta.stages_expected), not the
+    # rows that survived: a runner that crashed after s1 used to score
+    # suite=1.0 off a one-row results file. A stage with no row scores 0 and
+    # carries died:true — absence of evidence is a zero, not a smaller suite.
+    # (Runs from before the field default to the old surviving-rows behavior.)
+    expected = list(meta.get("stages_expected") or [r["id"] for r in rows])
+    for r in rows:
+        if r["id"] not in expected:
+            expected.append(r["id"])
+    by_id = {r["id"]: r for r in rows}
+    rows = []
+    for sid in expected:
+        rows.append(by_id.get(sid) or {
+            "id": sid, "title": "(no result row)", "pass": False,
+            "seconds": None, "timeout_s": None, "par_s": None,
+            "bot_died": True, "died": True, "missing_row": True,
+            "milestones": [], "episode": "", "trace": ""})
     for row in rows:
         row["episode_stats"] = episode_stats(row.get("episode", ""))
         row.update(stage_score(row))
 
-    passed = sum(1 for r in rows if r["pass"])
+    passed = sum(1 for r in rows if r.get("pass"))
     ms_hit = sum(r["milestones_hit"] for r in rows)
     ms_total = sum(r["milestones_total"] for r in rows)
     results_total = sum(r["episode_stats"]["results"] for r in rows)
@@ -262,6 +280,8 @@ def main() -> int:
 
     latencies = [r["episode_stats"]["median_decision_s"] for r in rows
                  if r["episode_stats"]["median_decision_s"] is not None]
+
+    died_stages = [r["id"] for r in rows if r.get("bot_died") or r.get("died")]
 
     summary = {
         "suite_score": suite,
@@ -280,7 +300,10 @@ def main() -> int:
                               if latencies else None),
         # Surfaced separately from the score: a crashed stage says nothing
         # about capability, and a run with any of these is not a clean result.
-        "stages_bot_died": sum(1 for r in rows if r.get("bot_died")),
+        # Covers both bot crashes bench.sh witnessed and stages with no result
+        # row at all (runner death).
+        "stages_bot_died": len(died_stages),
+        "died_stages": died_stages,
     }
     bench = {"meta": meta, "summary": summary, "scenarios": rows}
     (run / "bench.json").write_text(json.dumps(bench, indent=2) + "\n")
@@ -327,9 +350,10 @@ def main() -> int:
             f"| {done_at} | {par_cell} | {stall} | {es['turns']} | {es['actions']} "
             f"| {rate} | {lat} |")
     md.append("")
-    if summary["stages_bot_died"]:
-        md.append(f"> ⚠ the bot died in {summary['stages_bot_died']} stage(s) — "
-                  f"those are not capability results; treat this run as unclean.")
+    if died_stages:
+        md.append(f"> ⚠ died (bot crash or no result row): "
+                  f"{', '.join(died_stages)} — those stages score 0 and are "
+                  f"not capability results; treat this run as unclean.")
         md.append("")
     if summary["errors_by_class"]:
         md.append("**Error mix:** " + "  ·  ".join(
@@ -339,6 +363,10 @@ def main() -> int:
     md.append("## Milestone timelines")
     md.append("")
     for r in rows:
+        if r.get("missing_row"):
+            md.append(f"- **{r['id']}** — no result row (runner or bot died "
+                      f"before this stage finished)")
+            continue
         marks = []
         for m in r["milestones"]:
             star = "*" if m.get("completion") else ""
@@ -390,6 +418,10 @@ def main() -> int:
                 "error_rate": summary["error_rate"],
                 "median_decision_s": summary["median_decision_s"],
                 "per_stage": {r["id"]: r["score"] for r in rows},
+                # A trend point with died stages is not a capability
+                # measurement — bench_trend.py flags it instead of letting it
+                # read as a regression (or hiding an inflated one).
+                "died_stages": died_stages,
             }) + "\n")
     return 0
 

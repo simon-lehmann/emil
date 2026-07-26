@@ -55,19 +55,32 @@ def render(group: tuple[str, int, bool, bool], rows: list[dict], last: int) -> N
     print(head)
     print("-" * len(head))
     for r in shown:
+        # Stages that died (bot crash or missing result row) score 0 but are
+        # not capability measurements — the † keeps such a point from reading
+        # as a real regression in the trend.
+        died = set(r.get("died_stages") or [])
+        sc = f"{r.get('suite_score', 0):.2f}" + ("†" if died else "")
         line = (f"{r['run_id']:<22} {str(r.get('model'))[:16]:<16} "
                 f"{str(r.get('bot_rev'))[:7]}{'*' if r.get('bot_dirty') else ' '}"
                 f"{'':<1}"
-                f"{r.get('suite_score', 0):>6.2f} "
+                f"{sc:>6} "
                 f"{r.get('stages_passed', 0)}/{r.get('stages_total', 0):<5} "
                 f"{r.get('milestones_hit', 0)}/{r.get('milestones_total', 0):<6}")
         for s in stages:
             v = r.get("per_stage", {}).get(s)
-            line += f" {v:>5.2f}" if v is not None else f" {'—':>5}"
+            if v is None:
+                line += f" {'—':>5}"
+            elif s in died:
+                line += f" {v:>4.2f}†"
+            else:
+                line += f" {v:>5.2f}"
         print(line)
     if len(rows) > len(shown):
         print(f"({len(rows) - len(shown)} older runs in this group not shown; --last)")
     print("\n* = bot working tree was dirty at run time")
+    if any(r.get("died_stages") for r in shown):
+        print("† = stage(s) died (bot crash / no result row) — scored 0, "
+              "not a capability result")
 
 
 def main() -> int:
