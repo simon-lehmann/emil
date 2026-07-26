@@ -287,8 +287,14 @@ pub fn tick(bot: &Client, shared: &Shared) {
                         n
                     };
                     if dropped > 0 {
-                        msg.push_str(&format!(
-                            " — plan abandoned, {dropped} queued action(s) dropped"));
+                        // Merged INTO the result (shaped outcomes gain it as
+                        // `note`), never glued after the closing brace — a
+                        // suffixed brace un-shapes the JSON and the next
+                        // shaping pass nests the whole object in a string.
+                        msg = controls::merge_note(
+                            msg,
+                            &format!("— plan abandoned, {dropped} queued action(s) dropped"),
+                        );
                     }
                 }
                 shared.send(GameEvent::BodyDone { tool, msg, is_error });
@@ -371,29 +377,32 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     return None;
                 }
                 let drops = inv_gain(inv_before.as_deref().unwrap_or(&[]), &snap.inventory);
-                let msg = if drops.is_empty() {
-                    format!("killed {kind_display} (no drops in reach)")
-                } else {
-                    format!("killed {kind_display} (got {})", drops.join(", "))
-                };
-                return Some((msg, false));
+                return Some(hunt_kill_report(kind_display, &drops));
             }
             if run.started.elapsed() > MAX_HUNT {
                 bot.stop_pathfinding();
-                return Some((format!("{kind_display} escaped"), true));
+                // Not "escaped": the target may be standing right there,
+                // unreachable. The facts are the give-up and the swings.
+                return Some((
+                    format!(
+                        "gave up on the {kind_display} after {}s ({swings} hits landed)",
+                        MAX_HUNT.as_secs()
+                    ),
+                    true,
+                ));
             }
             if snap.health < RETREAT_HEALTH {
                 bot.stop_pathfinding();
                 return Some(("broke off — low health".to_string(), true));
             }
-            match snap.monsters.iter().find(|m| m.entity == *target) {
-                Some(m) => {
+            match snap_entity_pos(snap, *target) {
+                Some((pos, dist)) => {
                     *last_seen = Instant::now();
-                    *last_dist = m.dist;
-                    *last_pos = Some(m.pos);
-                    if m.dist <= ENGAGE_DIST {
+                    *last_dist = dist;
+                    *last_pos = Some(pos);
+                    if dist <= ENGAGE_DIST {
                         bot.stop_pathfinding();
-                        let target_ref = EntityRef::new(bot.clone(), m.entity);
+                        let target_ref = EntityRef::new(bot.clone(), *target);
                         let _ = target_ref.look_at();
                         if !bot.has_attack_cooldown() {
                             target_ref.attack();
@@ -401,7 +410,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         }
                     } else if last_goto.map(|t| t.elapsed() > Duration::from_millis(500)).unwrap_or(true) {
                         bot.start_goto_with_opts(
-                            RadiusGoal::new(m.pos, 2.0f32),
+                            RadiusGoal::new(pos, 2.0f32),
                             PathfinderOpts::new()
                                 .retry_on_no_path(false)
                                 .max_timeout(Duration::from_secs(1)),
@@ -433,7 +442,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     }
                     if last_seen.elapsed() > LOSE_AFTER {
                         bot.stop_pathfinding();
-                        return Some((format!("{kind_display} escaped"), true));
+                        return Some(hunt_lost_report(kind_display, last_pos.is_some(), *swings));
                     }
                     None
                 }
@@ -550,36 +559,20 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             phase_start,
             cap_ms,
         } => {
-            // What this block actually drops to an unenchanted tool, straight
-            // from the server's loot tables. `None` = no table for this name
-            // (or no dump loaded), and only then does the count fall back to
-            // the whole-inventory delta.
-            //
-            // It has to be the DROP, not the block and not the inventory total.
-            // The total counts every unrelated stack the sweep happens to walk
-            // over, so one spruce log plus two stick drops reported "got 3" and
-            // the model went off to craft with logs it did not have — the
-            // single largest source of bench tool errors (calibration
-            // 2026-07-25). The block's own name is wrong just as often, because
-            // Stone drops Cobblestone and IronOre drops RawIron.
-            let want: Option<&[String]> = crate::drops::drops_for(&fold_name(kind_display));
-            let tally = |snap: &Snapshot| -> i32 {
-                match want {
-                    Some(items) => snap
-                        .inventory
-                        .iter()
-                        .filter(|(item, _)| items.contains(&fold_name(item)))
-                        .map(|(_, n)| *n)
-                        .sum(),
-                    None => inv_total(snap),
+            // Baseline the tally once — and only once THE KIND IS KNOWN. A
+            // coordinate/underfoot dig learns its kind from the first block it
+            // reaches; baselining before that recorded the whole-inventory
+            // total and then diffed a per-kind count against it, which is how a
+            // full-inventory dig-down reported a large negative "got". Both
+            // sides of the diff go through `drop_tally` with the same
+            // `kind_display`, so the per-kind and whole-inventory counters can
+            // never mix.
+            let got = {
+                if got_before.is_none() && !kind_display.is_empty() {
+                    *got_before = Some(drop_tally(&snap.inventory, kind_display));
                 }
+                got_delta(drop_tally(&snap.inventory, kind_display), *got_before)
             };
-            // Baseline the inventory once, so the "got N" diff reflects only what
-            // this run's drops added (vanilla auto-collects within ~1 block).
-            if got_before.is_none() {
-                *got_before = Some(tally(snap));
-            }
-            let got = || tally(snap) - got_before.unwrap_or(0);
 
             // Sweep wall-clock cap (the body's own bound; the per-turn movement
             // budget is gone — Phase 6). A capped sweep reports partial progress
@@ -587,7 +580,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             if run.started.elapsed().as_millis() as u64 >= *cap_ms {
                 bot.stop_pathfinding();
                 return Some(hit_report(
-                    bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                    bot, kind_display, broke, targets, *wanted, *mined, *tool, got,
                     Some(controls::Cause::Timeout),
                 ));
             }
@@ -597,7 +590,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     // The quota is filled, or the list is done: report.
                     if *mined >= *wanted || targets.is_empty() {
                         return Some(hit_report(
-                            bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                            bot, kind_display, broke, targets, *wanted, *mined, *tool, got,
                             None,
                         ));
                     }
@@ -629,7 +622,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     // block with a -1 destroy time).
                     if !can_break_at_all(bot, state) {
                         return Some(hit_report(
-                            bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                            bot, kind_display, broke, targets, *wanted, *mined, *tool, got,
                             Some(controls::Cause::NoEffect),
                         ));
                     }
@@ -689,7 +682,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         *phase_start = Instant::now();
                         if targets.is_empty() && *mined == 0 {
                             return Some(hit_report(
-                                bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                                bot, kind_display, broke, targets, *wanted, *mined, *tool, got,
                                 Some(controls::Cause::Unreachable),
                             ));
                         }
@@ -702,7 +695,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         *phase_start = Instant::now();
                         if targets.is_empty() && *mined == 0 {
                             return Some(hit_report(
-                                bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                                bot, kind_display, broke, targets, *wanted, *mined, *tool, got,
                                 Some(controls::Cause::Unreachable),
                             ));
                         }
@@ -1378,9 +1371,9 @@ fn release_use_item(bot: &Client) {
 }
 
 /// Nearest entity of `kind` within `radius` of `origin`, via a direct ECS scan.
-/// Vehicles and villagers aren't carried in the Snapshot (only monsters/
-/// animals/players are), so this mirrors `Mine`'s kind-mode block scan: a
-/// one-off, tick-thread-only query instead of a pre-built snapshot list.
+/// The snapshot's entity lists are capped and slow-cadence, so this re-resolve
+/// mirrors `Mine`'s kind-mode block scan: a one-off, tick-thread-only query
+/// that finds the nearest live instance at act time.
 fn find_nearest_entity_by_kind(
     bot: &Client,
     origin: Vec3,
@@ -1438,6 +1431,9 @@ fn offer_at(offers: &Option<Vec<TradeOfferSnap>>, index: Option<u32>) -> Option<
 }
 
 /// Format a villager's trade offers into a model-facing list, one per line.
+/// Facts only: no pointer at how to buy — `trade_index` has no live caller
+/// (see `interact_entity_step`), and naming an argument no tool takes taught
+/// the model calls that could never parse.
 fn format_offers(offers: &[TradeOfferSnap], display: &str) -> String {
     if offers.is_empty() {
         return format!("the {display} has no trades right now");
@@ -1458,10 +1454,7 @@ fn format_offers(offers: &[TradeOfferSnap], display: &str) -> String {
             format!("[{i}] {cost} -> {}x {:?}{stock}", o.result.1, o.result.0)
         })
         .collect();
-    format!(
-        "{display} trades — call again with trade_index to buy one:\n{}",
-        lines.join("\n")
-    )
+    format!("{display} trades:\n{}", lines.join("\n"))
 }
 
 /// One tick of an `interact_entity` activity: resolve the target (or handle
@@ -1469,6 +1462,14 @@ fn format_offers(offers: &[TradeOfferSnap], display: &str) -> String {
 /// screen (list offers, or fill+buy `trade_index`), a generic container (close
 /// + redirect, like `use_block`), a probable mount (proximity heuristic — see
 /// `MOUNT_CONFIRM_DIST`), or a plain feed/tame/interact.
+///
+/// `trade_index` and `dismount` have NO live caller since the controls cut to
+/// 16 tools (2026-07-26): `use {intent:"focus"}` always passes
+/// `trade_index: None, dismount: false`, so the trade-fill/buy phases and the
+/// crouch-dismount branch are unreachable from the tool surface. D-trade
+/// (HARNESS_FIXPLAN.md) wired the ADDRESSING only; the machinery stays for the
+/// trade/riding follow-up. Until a tool passes them, no spec or result string
+/// may mention either parameter.
 #[allow(clippy::too_many_arguments)]
 fn interact_entity_step(
     bot: &Client,
@@ -1496,10 +1497,8 @@ fn interact_entity_step(
                 return None;
             }
             if query.is_empty() {
-                return Some((
-                    "name a player or entity kind to interact with, or set dismount:true".to_string(),
-                    true,
-                ));
+                // No pointer at `dismount:true` — no tool takes that argument.
+                return Some(("name a player or entity kind to interact with".to_string(), true));
             }
             let Some(origin) = snap.pos else {
                 return Some(("no position yet — try again".to_string(), true));
@@ -2200,6 +2199,39 @@ fn inv_total(snap: &Snapshot) -> i32 {
     snap.inventory.iter().map(|(_, n)| *n).sum()
 }
 
+/// How much of `kind_display`'s drops the inventory holds — the counter behind
+/// a mine sweep's "got N" diff, taken from the server's own loot tables
+/// (`drops.rs`). It has to be the DROP, not the block and not the inventory
+/// total: the total counts every unrelated stack the sweep walks over (one
+/// spruce log plus two stick drops reported "got 3", calibration 2026-07-25),
+/// and the block's own name is wrong just as often (Stone drops Cobblestone,
+/// IronOre drops RawIron). `None` from the table (no dump, unknown block,
+/// unresolvable drops) falls back to the lossy whole-inventory total — safe
+/// only because baseline and diff both come through this same function with
+/// the same `kind_display`.
+fn drop_tally(inventory: &[(String, i32)], kind_display: &str) -> i32 {
+    match crate::drops::drops_for(&fold_name(kind_display)) {
+        Some(items) => inventory
+            .iter()
+            .filter(|(item, _)| items.contains(&fold_name(item)))
+            .map(|(_, n)| *n)
+            .sum(),
+        None => inventory.iter().map(|(_, n)| *n).sum(),
+    }
+}
+
+/// The sweep's "got N" against its baseline. No baseline (the kind never
+/// became known — every target was air or unreachable) means nothing was
+/// verifiably picked up: 0, not a diff against a counter that was never taken.
+fn got_delta(now: i32, base: Option<i32>) -> i32 {
+    let Some(base) = base else { return 0 };
+    let diff = now - base;
+    // Baseline and `now` come from the same counter over the same kind, so a
+    // negative diff is a bookkeeping bug, not a world event. Never report it.
+    debug_assert!(diff >= 0, "got tally went backwards: now {now} < base {base}");
+    diff.max(0)
+}
+
 /// ` — <Display> left: N` suffix for results that consume an item. Results are
 /// the only channel guaranteed fresher than the turn-start observation: without
 /// this, the model acts on an inventory view that no longer holds (live
@@ -2213,6 +2245,48 @@ fn left_note(snap: &Snapshot, display: &str) -> String {
         .map(|(_, c)| *c)
         .unwrap_or(0);
     format!(" — {display} left: {n}")
+}
+
+/// Position + distance of `entity`, whichever snapshot list carries it —
+/// monsters, animals, players, villagers, vehicles. ONE lookup, so a hunted
+/// target is tracked the same way whatever list the observation put it in. The
+/// old monsters-only search never found a Cow in `animals`: the pursuit never
+/// started, no swing ever landed, and 15 s later the result said "escaped"
+/// about a chase that had not happened.
+fn snap_entity_pos(snap: &Snapshot, entity: Entity) -> Option<(Vec3, f64)> {
+    if let Some(m) = snap.monsters.iter().find(|m| m.entity == entity) {
+        return Some((m.pos, m.dist));
+    }
+    if let Some(p) = snap.players.iter().find(|p| p.entity == entity) {
+        return Some((p.pos, p.dist));
+    }
+    for group in [&snap.animals, &snap.villagers, &snap.vehicles] {
+        if let Some(a) = group.iter().find(|a| a.entity == entity) {
+            return Some((a.pos, a.dist));
+        }
+    }
+    None
+}
+
+/// The out-of-sight-past-timeout result. "escaped" is a claim about a pursuit,
+/// so it requires one to have happened (the target was seen at least once); a
+/// target that never appeared during the activity was not chased and did not
+/// escape — it is simply not in sight.
+fn hunt_lost_report(kind_display: &str, pursued: bool, swings: u32) -> (String, bool) {
+    if pursued {
+        (format!("the {kind_display} escaped ({swings} hits landed)"), true)
+    } else {
+        (format!("no {kind_display} in sight"), true)
+    }
+}
+
+/// The kill result: the fact of the kill, plus what verifiably arrived.
+fn hunt_kill_report(kind_display: &str, drops: &[String]) -> (String, bool) {
+    if drops.is_empty() {
+        (format!("killed {kind_display} (no drops in reach)"), false)
+    } else {
+        (format!("killed {kind_display} (got {})", drops.join(", ")), false)
+    }
 }
 
 /// Items whose count rose between two inventory snapshots, as `"N Kind"` strings
@@ -4204,8 +4278,10 @@ pub fn abort(shared: &Shared, bot: &Client, reason: &str) {
 #[cfg(test)]
 mod tests {
     use super::{inv_gain, is_adjacent, notable_tier, rescan_due, roman_numeral};
-    use super::{Duration, Instant, Vec3, NEARBY_THROTTLE, REACH_DIST};
-    use azalea::registry::builtin::BlockKind;
+    use super::{drop_tally, got_delta, hunt_kill_report, hunt_lost_report, snap_entity_pos};
+    use super::{Duration, Instant, Snapshot, Vec3, ENGAGE_DIST, NEARBY_THROTTLE, REACH_DIST};
+    use crate::types::{AnimalSnap, MonsterSnap};
+    use azalea::registry::builtin::{BlockKind, EntityKind};
     use azalea::BlockPos;
 
     fn s(pairs: &[(&str, i32)]) -> Vec<(String, i32)> {
@@ -4273,6 +4349,104 @@ mod tests {
         let before = s(&[("Bone", 1)]);
         let after = s(&[("Bone", 1)]);
         assert!(inv_gain(&before, &after).is_empty());
+    }
+
+    /// C2: the hunt tracks its target through EVERY snapshot list, so a Cow
+    /// (in `animals`) is found and pursued — the monsters-only search never
+    /// saw it, no swing ever landed, and 15 s of standing still ended in
+    /// "Cow escaped". And "escaped" is a claim about a pursuit: a target the
+    /// activity never once saw did not escape.
+    #[test]
+    fn hunt_tracks_animals_and_villagers_and_escape_requires_a_pursuit() {
+        let mut world = azalea::ecs::world::World::new();
+        let cow = world.spawn_empty().id();
+        let villager = world.spawn_empty().id();
+        let zombie = world.spawn_empty().id();
+        let gone = world.spawn_empty().id();
+
+        let mut snap = Snapshot::default();
+        let cow_pos = Vec3::new(3.0, 64.0, 0.0);
+        snap.animals.push(AnimalSnap { entity: cow, kind: EntityKind::Cow, pos: cow_pos, dist: 3.0 });
+        snap.villagers.push(AnimalSnap {
+            entity: villager,
+            kind: EntityKind::Villager,
+            pos: Vec3::new(8.0, 64.0, 0.0),
+            dist: 8.0,
+        });
+        snap.monsters.push(MonsterSnap {
+            entity: zombie,
+            kind: EntityKind::Zombie,
+            pos: Vec3::new(10.0, 64.0, 0.0),
+            dist: 10.0,
+            vel: Vec3::default(),
+        });
+
+        // The unified lookup finds all three; the absent entity is None.
+        assert_eq!(snap_entity_pos(&snap, cow), Some((cow_pos, 3.0)));
+        assert_eq!(snap_entity_pos(&snap, villager), Some((Vec3::new(8.0, 64.0, 0.0), 8.0)));
+        assert_eq!(snap_entity_pos(&snap, zombie), Some((Vec3::new(10.0, 64.0, 0.0), 10.0)));
+        assert_eq!(snap_entity_pos(&snap, gone), None);
+        // At 3.0 blocks the cow is inside engage range: the tracked branch
+        // swings instead of idling into the lose timeout.
+        assert!(3.0 <= ENGAGE_DIST);
+
+        // Lost reports: pursued-and-lost is an escape; never-seen is not.
+        let (msg, err) = hunt_lost_report("Cow", true, 2);
+        assert!(err && msg.contains("escaped"), "{msg}");
+        let (msg, err) = hunt_lost_report("Cow", false, 0);
+        assert!(err && !msg.contains("escaped"), "never-pursued must not claim escape: {msg}");
+        assert_eq!(msg, "no Cow in sight");
+
+        // The kill completes the story: vanish-in-melee-range reports the
+        // kill, with the drop diff when one arrived.
+        assert_eq!(hunt_kill_report("Cow", &["2 Beef".to_string()]).0, "killed Cow (got 2 Beef)");
+        assert_eq!(hunt_kill_report("Cow", &[]).0, "killed Cow (no drops in reach)");
+        assert!(!hunt_kill_report("Cow", &[]).1);
+    }
+
+    /// C3: a coordinate/underfoot dig learns its kind from the first block it
+    /// reaches, so the "got N" baseline must WAIT for the kind — baselining
+    /// the whole inventory and then diffing a per-kind count against it is how
+    /// a full-inventory dig-down reported "got -158".
+    #[test]
+    fn dig_got_baseline_waits_for_the_kind_and_never_mixes_counters() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../data/mc/loot_tables.json");
+        let _ = crate::drops::init(path); // OnceLock: ok if another test won
+        let full_inv = s(&[("Bread", 64), ("Cobblestone", 64), ("OakLog", 37)]);
+
+        // Tick 1, kind unknown ("" — bare coordinates): NO baseline is taken
+        // (the arm's guard requires a non-empty kind), and with no baseline
+        // the diff is 0, not inventory-total garbage.
+        let kind = "";
+        let mut base: Option<i32> = None;
+        if base.is_none() && !kind.is_empty() {
+            base = Some(drop_tally(&full_inv, kind));
+        }
+        assert_eq!(base, None);
+        assert_eq!(got_delta(drop_tally(&full_inv, kind), base), 0);
+
+        // The kind becomes known from the block face: Stone. The baseline is
+        // the PER-KIND tally (stone drops cobblestone), not the 165-item total.
+        let kind = "Stone";
+        let base = Some(drop_tally(&full_inv, kind));
+        assert_eq!(base, Some(64));
+
+        // One block broken, one cobblestone picked up: got = 1. Under the old
+        // mixed counters this was 65 − 165 = −100.
+        let after = s(&[("Bread", 64), ("Cobblestone", 65), ("OakLog", 37)]);
+        assert_eq!(got_delta(drop_tally(&after, kind), base), 1);
+        // Unrelated stacks do not leak into the per-kind count.
+        let noisy = s(&[("Bread", 64), ("Cobblestone", 65), ("OakLog", 40), ("Stick", 2)]);
+        assert_eq!(got_delta(drop_tally(&noisy, kind), base), 1);
+    }
+
+    /// The ≥0 clamp is backed by a debug assert: a backwards tally is a
+    /// bookkeeping bug, never something to report to the model.
+    #[test]
+    #[should_panic(expected = "got tally went backwards")]
+    #[cfg(debug_assertions)]
+    fn a_backwards_got_tally_trips_the_debug_assert() {
+        let _ = got_delta(3, Some(10));
     }
 
     #[test]

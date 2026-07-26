@@ -415,6 +415,16 @@ pub struct Outcome {
     intent: Option<&'static str>,
     cause: Option<Cause>,
     hint: Option<String>,
+    /// A factual sentence with no machine field of its own — the prose the
+    /// not-yet-lifted activity families report, and precursor-work records
+    /// ("(first crafted 4x BirchPlanks)"). A first-class field rather than a
+    /// fact so late additions merge into the SAME key instead of gluing prose
+    /// after the closing brace (which nested the whole object inside a fresh
+    /// `note` string on re-shaping).
+    note: Option<String>,
+    /// The name-repair record ("(interpreted 'X' as Y)") — its own key so a
+    /// repair is machine-findable and never dilutes `note`'s sentence.
+    repair: Option<String>,
     /// Insertion-ordered on purpose: `serde_json::Map` is a `BTreeMap` here (no
     /// `preserve_order` feature), which would alphabetize the keys and put
     /// `at`/`broke` ahead of `ok`. A result the model reads dozens of times a
@@ -424,11 +434,19 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn ok() -> Self {
-        Self { ok: true, intent: None, cause: None, hint: None, facts: Vec::new() }
+        Self {
+            ok: true,
+            intent: None,
+            cause: None,
+            hint: None,
+            note: None,
+            repair: None,
+            facts: Vec::new(),
+        }
     }
 
     pub fn fail(cause: Cause) -> Self {
-        Self { ok: false, intent: None, cause: Some(cause), hint: None, facts: Vec::new() }
+        Self { cause: Some(cause), ok: false, ..Self::ok() }
     }
 
     /// A failure that has NOT classified itself. Used only where the outcome
@@ -438,7 +456,7 @@ impl Outcome {
     /// exactly these rows. Inventing a cause here would hand the bench a machine
     /// field with a guess inside it.
     pub fn unclassified_failure() -> Self {
-        Self { ok: false, intent: None, cause: None, hint: None, facts: Vec::new() }
+        Self { ok: false, ..Self::ok() }
     }
 
     pub fn intent(mut self, i: &'static str) -> Self {
@@ -459,9 +477,20 @@ impl Outcome {
         self
     }
 
+    pub fn note(mut self, n: impl Into<String>) -> Self {
+        self.note = Some(n.into());
+        self
+    }
+
+    pub fn repair(mut self, r: impl Into<String>) -> Self {
+        self.repair = Some(r.into());
+        self
+    }
+
     /// Fold into `(json, is_error)` — the pair every tool ultimately returns.
-    /// Key order is stable (`ok`, `intent`, facts, `cause`, `hint`) so results
-    /// read the same way every time, which matters for a small model.
+    /// Key order is stable (`ok`, `intent`, facts, `cause`, `hint`, `note`,
+    /// `repair`) so results read the same way every time, which matters for a
+    /// small model.
     pub fn render(self) -> (String, bool) {
         let mut fields: Vec<(String, serde_json::Value)> =
             vec![("ok".to_string(), self.ok.into())];
@@ -475,6 +504,12 @@ impl Outcome {
         if let Some(h) = self.hint {
             fields.push(("hint".to_string(), h.into()));
         }
+        if let Some(n) = self.note {
+            fields.push(("note".to_string(), n.into()));
+        }
+        if let Some(r) = self.repair {
+            fields.push(("repair".to_string(), r.into()));
+        }
         let body = fields
             .iter()
             .map(|(k, v)| format!("{}:{}", serde_json::Value::from(k.as_str()), v))
@@ -487,6 +522,63 @@ impl Outcome {
 /// A `[x,y,z]` JSON position — the one shape coordinates take in a result.
 pub fn pos_json(p: azalea::BlockPos) -> serde_json::Value {
     serde_json::json!([p.x, p.y, p.z])
+}
+
+/// Merge one more factual sentence into an already-rendered result, keeping it
+/// ONE flat JSON object. The pre-fix concat sites glued prose after the closing
+/// brace, so the next shaping pass no longer recognized the result and wrapped
+/// the whole object — quotes escaped — inside a fresh `note` string: JSON
+/// nested in JSON on the busiest paths, with `cause` unreadable to anything
+/// downstream.
+///
+/// A shaped result gains (or extends) its `note` field in place; prose is
+/// plainly concatenated and gets its single wrap later, at the `as_result`
+/// boundary.
+pub fn merge_note(content: String, text: &str) -> String {
+    merge_field(content, "note", text)
+}
+
+/// `merge_note` for the name-repair record — lands in `repair`, so a repair
+/// stays machine-findable instead of diluting `note`'s sentence.
+pub fn merge_repair(content: String, text: &str) -> String {
+    merge_field(content, "repair", text)
+}
+
+fn merge_field(content: String, key: &str, text: &str) -> String {
+    // The same shape test `as_result` applies: only something that verifiably
+    // is our rendered JSON gets spliced; everything else is prose.
+    let parsed = (content.starts_with('{') && content.ends_with('}') && content.contains("\"ok\":"))
+        .then(|| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .flatten();
+    let Some(serde_json::Value::Object(obj)) = parsed else {
+        return if content.is_empty() {
+            text.to_string()
+        } else {
+            format!("{content} {text}")
+        };
+    };
+    match obj.get(key) {
+        // Extend the existing sentence under the SAME key — a duplicate key is
+        // not JSON. Splicing by byte replacement (never a full re-serialize)
+        // keeps the insertion-ordered keys `render` chose; the needle bytes are
+        // exact because every shaped result was serde-rendered.
+        Some(serde_json::Value::String(old)) => {
+            let needle = format!("\"{key}\":{}", serde_json::Value::from(old.as_str()));
+            let repl =
+                format!("\"{key}\":{}", serde_json::Value::from(format!("{old} {text}")));
+            content.replacen(&needle, &repl, 1)
+        }
+        Some(_) => {
+            debug_assert!(false, "result field {key} is not a sentence: {content}");
+            content
+        }
+        None => format!(
+            "{},{}:{}}}",
+            &content[..content.len() - 1],
+            serde_json::Value::from(key),
+            serde_json::Value::from(text)
+        ),
+    }
 }
 
 #[cfg(test)]

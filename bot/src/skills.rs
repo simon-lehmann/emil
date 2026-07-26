@@ -900,7 +900,7 @@ impl SkillCx {
             Ok(activity::Ack::AlreadyQueued) => controls::Outcome::ok()
                 .fact("already_queued", label)
                 .hint("no need to repeat it; end your turn"),
-            Err(e) => controls::Outcome::unclassified_failure().fact("note", e),
+            Err(e) => controls::Outcome::unclassified_failure().note(e),
         };
         let (json, is_error) = out.render();
         if is_error { ToolResult::err(json) } else { ToolResult::ok(json) }
@@ -940,13 +940,12 @@ pub(crate) fn as_result(msg: String, is_error: bool) -> ToolResult {
     let body = if msg.starts_with('{') && msg.ends_with('}') && msg.contains("\"ok\":") {
         msg
     } else {
-        let mut out = if is_error {
+        let out = if is_error {
             controls::Outcome::unclassified_failure()
         } else {
             controls::Outcome::ok()
         };
-        out = out.fact("note", msg);
-        let (json, _) = out.render();
+        let (json, _) = out.note(msg).render();
         json
     };
     if is_error { ToolResult::err(body) } else { ToolResult::ok(body) }
@@ -1262,16 +1261,34 @@ fn spec(name: &str, description: &str, parameters: Value) -> ToolSpec {
     ToolSpec { name: name.into(), description: description.into(), parameters }
 }
 
-/// Append an auto-repair note ("(interpreted 'X' as Y)") to a finished tool
+/// Fold an auto-repair note ("(interpreted 'X' as Y)") into a finished tool
 /// result — success or error, the model should always learn the canonical name.
+/// The result stays ONE flat JSON object: a shaped result gains a `repair`
+/// field in place, and prose is shaped here with the repair alongside it —
+/// never glued after a closing brace (which re-wrapped the whole object as an
+/// escaped `note` string, JSON nested in JSON).
 fn with_note(mut res: ToolResult, note: Option<String>) -> ToolResult {
-    if let Some(n) = note {
-        if res.content.is_empty() {
-            res.content = n;
-        } else {
-            res.content = format!("{} {n}", res.content);
-        }
+    let Some(n) = note else { return res };
+    if res.content.starts_with('{') {
+        res.content = controls::merge_repair(res.content, &n);
+        return res;
     }
+    let mut out = if res.is_error {
+        controls::Outcome::unclassified_failure()
+    } else {
+        controls::Outcome::ok()
+    };
+    if !res.content.is_empty() {
+        out = out.note(std::mem::take(&mut res.content));
+    }
+    res.content = out.repair(n).render().0;
+    res
+}
+
+/// Fold a plain factual sentence into a finished result, same flatness rule as
+/// `with_note` but under `note` — for sentences that are not name repairs.
+fn with_plain_note(mut res: ToolResult, n: &str) -> ToolResult {
+    res.content = controls::merge_note(res.content, n);
     res
 }
 
@@ -1757,10 +1774,20 @@ fn resolve_object(cx: &SkillCx, raw: &str, count: Option<usize>) -> Result<Targe
     })
 }
 
-/// A player name (exact) or a mob/animal kind (nearest of that kind) the
+/// A player name (exact) or an entity kind (nearest of that kind) the
 /// observation listed.
 fn resolve_named_entity(cx: &SkillCx, raw: &str) -> Result<Target, String> {
     let snap = cx.shared.snapshot.lock();
+    named_entity_in(&snap, raw)
+}
+
+/// Pure core of `resolve_named_entity`: ONE lookup over every entity list the
+/// snapshot carries — players (exact name), then monsters, animals, villagers
+/// and vehicles by kind. The observation renders all five lists, so a name it
+/// showed must resolve from any of them: the old monsters+animals-only search
+/// refused "Villager" and "OakBoat" against a positive observation (D-trade),
+/// and never gave `hit`/`hunt` a Cow to swing at.
+pub(crate) fn named_entity_in(snap: &crate::types::Snapshot, raw: &str) -> Result<Target, String> {
     if let Some(p) = snap.players.iter().find(|p| p.name == raw) {
         return Ok(Target::Entity { entity: p.entity, display: p.name.clone() });
     }
@@ -1769,8 +1796,11 @@ fn resolve_named_entity(cx: &SkillCx, raw: &str) -> Result<Target, String> {
     if let Some(m) = snap.monsters.iter().find(|m| same(&m.kind)) {
         return Ok(Target::Entity { entity: m.entity, display: format!("{:?}", m.kind) });
     }
-    if let Some(a) = snap.animals.iter().find(|a| same(&a.kind)) {
-        return Ok(Target::Entity { entity: a.entity, display: format!("{:?}", a.kind) });
+    // Each list is nearest-first, so `find` is the nearest of the kind.
+    for group in [&snap.animals, &snap.villagers, &snap.vehicles] {
+        if let Some(a) = group.iter().find(|a| same(&a.kind)) {
+            return Ok(Target::Entity { entity: a.entity, display: format!("{:?}", a.kind) });
+        }
     }
     // Same rule as `resolve_object`: the miss is the whole answer.
     Err(format!("no '{raw}' in sight"))
@@ -1881,10 +1911,7 @@ impl Tool for Craft {
         // carries this note while the dump is missing, so the old silent-stale-
         // recipe-table failure mode can never return unnoticed.
         if fallback_recipes_active() {
-            with_note(
-                res,
-                Some("(using minimal fallback recipe table — server dump missing)".into()),
-            )
+            with_plain_note(res, "(using minimal fallback recipe table — server dump missing)")
         } else {
             res
         }
@@ -1919,7 +1946,7 @@ impl Tool for Smelt {
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
         let res = craft_impl(&self.0, input, "smelt").await;
         if fallback_recipes_active() {
-            with_note(res, Some("(using minimal fallback recipe table — server dump missing)".into()))
+            with_plain_note(res, "(using minimal fallback recipe table — server dump missing)")
         } else {
             res
         }
@@ -1991,12 +2018,25 @@ async fn place_station_nearby(cx: &SkillCx, station: ItemKind) -> Option<String>
             .await;
         if !res.is_error {
             return Some(format!(
-                "(placed your {station:?} at ({},{},{}) first) ",
+                "(placed your {station:?} at ({},{},{}) first)",
                 target.x, target.y, target.z
             ));
         }
     }
     None
+}
+
+/// The station a failed craft is blocked on, read STRUCTURALLY off the result
+/// (`cause:"missing_station"` + the `station` fact) — never off prose. The
+/// bootstrap used to key on "needs a crafting table", a sentence the result no
+/// longer contains, so the carried-table retry silently stopped firing when
+/// the failure became a machine cause.
+fn missing_station_of(content: &str) -> Option<ItemKind> {
+    let v: serde_json::Value = serde_json::from_str(content).ok()?;
+    (v["cause"] == "missing_station").then(|| match v["station"].as_str() {
+        Some("Furnace") => ItemKind::Furnace,
+        _ => ItemKind::CraftingTable,
+    })
 }
 
 async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
@@ -2046,17 +2086,17 @@ async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
                     let res = cx.run_action(craft_activity(k, n, st)).await;
                     if res.is_error {
                         return with_note(
-                            ToolResult::err(format!(
-                                "(while auto-crafting the {k:?} this needs) {}",
-                                res.content
-                            )),
+                            with_plain_note(
+                                res,
+                                &format!("(while auto-crafting the {k:?} this needs)"),
+                            ),
                             note,
                         );
                     }
                     made.push(format!("{n}x {k:?}"));
                 }
                 if !made.is_empty() {
-                    chain_note = format!("(first crafted {}) ", made.join(", "));
+                    chain_note = format!("(first crafted {})", made.join(", "));
                 }
             }
         }
@@ -2066,22 +2106,15 @@ async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
         // inventory (or the chain) can provide — place it beside us and retry
         // once. Mirrors what any player does; the model still chose the craft.
         if res.is_error {
-            let station_item = if res.content.contains("needs a crafting table") {
-                Some(ItemKind::CraftingTable)
-            } else if res.content.contains("no furnace within reach") {
-                Some(ItemKind::Furnace)
-            } else {
-                None
-            };
-            if let Some(si) = station_item {
+            if let Some(si) = missing_station_of(&res.content) {
                 if let Some(pnote) = place_station_nearby(cx, si).await {
                     res = cx.run_action(craft_activity(kind, wanted, recipe.station)).await;
-                    res.content = format!("{pnote}{}", res.content);
+                    res = with_plain_note(res, &pnote);
                 }
             }
         }
         if !chain_note.is_empty() {
-            res.content = format!("{chain_note}{}", res.content);
+            res = with_plain_note(res, &chain_note);
         }
         with_note(res, note)
     }
@@ -2202,7 +2235,7 @@ impl Tool for Use {
              fill/empty a bucket, till dirt with a hoe, bone-meal a crop, light a fire, draw a \
              bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — \
              open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, \
-             trade with a villager. Both take an optional target (\"#3\", \"x,y,z\", \
+             see a villager's trades. Both take an optional target (\"#3\", \"x,y,z\", \
              \"underfoot\" to build under your feet, or a mob/player name); with no target, \
              \"hand\" uses the item on yourself and \"focus\" uses whatever your observation's \
              `focus` line shows.",
@@ -2771,7 +2804,7 @@ mod tests {
     use super::{canon, resolve_name, NameHit, RepairKind};
     use super::{fallback_recipes, recipe_for, Ingredient};
     use crate::types::Station;
-    use azalea::registry::builtin::{BlockKind, ItemKind};
+    use azalea::registry::builtin::{BlockKind, EntityKind, ItemKind};
     use std::str::FromStr;
 
     /// `hit`/`use`/`hunt`/`transfer` all take ONE `target` string, so the whole
@@ -2867,6 +2900,153 @@ mod tests {
         // pass-through test is `ok` at the front, not a leading brace.
         let tricky = as_result("{not json}".into(), false);
         assert_eq!(tricky.content, r#"{"ok":true,"note":"{not json}"}"#);
+
+        // --- noted results (C1) ---
+        // A name-repaired failure stays ONE flat JSON object: the repair lands
+        // in a `repair` field INSIDE it, `cause` stays machine-readable. The
+        // pre-fix concat glued the note after the closing brace, so the next
+        // shaping pass wrapped the whole object — quotes escaped — inside a
+        // fresh `note` string.
+        let (failed, _) = crate::controls::Outcome::fail(crate::controls::Cause::MissingItem)
+            .fact("item", "OakPlanks")
+            .render();
+        let noted = super::with_note(
+            lc_core::ToolResult::err(failed),
+            Some("(interpreted 'OakPlank' as OakPlanks)".into()),
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&noted.content).expect("one flat JSON object");
+        assert_eq!(v["cause"], "missing_item", "cause intact: {}", noted.content);
+        assert_eq!(v["repair"], "(interpreted 'OakPlank' as OakPlanks)");
+        // …and re-shaping the noted result is still a no-op.
+        assert_eq!(as_result(noted.content.clone(), true).content, noted.content);
+
+        // A second sentence extends the SAME `note` key (a duplicate key is
+        // not JSON), still one flat object, still a fixed point.
+        let crafted = r#"{"ok":true,"note":"crafted 4x Stick from 2x OakPlanks"}"#;
+        let merged =
+            crate::controls::merge_note(crafted.into(), "(first crafted 2x BirchPlanks)");
+        assert_eq!(
+            merged,
+            r#"{"ok":true,"note":"crafted 4x Stick from 2x OakPlanks (first crafted 2x BirchPlanks)"}"#
+        );
+        assert_eq!(as_result(merged.clone(), false).content, merged);
+
+        // The plan-abandoned suffix merges the same way instead of un-shaping
+        // the result it rides on.
+        let (hit, _) = crate::controls::Outcome::fail(crate::controls::Cause::Unreachable)
+            .fact("broke", serde_json::json!([]))
+            .fact("got", 0)
+            .render();
+        let abandoned =
+            crate::controls::merge_note(hit, "— plan abandoned, 2 queued action(s) dropped");
+        let v: serde_json::Value = serde_json::from_str(&abandoned).expect("flat JSON");
+        assert_eq!(v["cause"], "unreachable");
+        assert_eq!(v["note"], "— plan abandoned, 2 queued action(s) dropped");
+        assert_eq!(as_result(abandoned.clone(), true).content, abandoned);
+
+        // Prose plus a repair is shaped ONCE, with the prose in `note` and the
+        // repair beside it — not concatenated into one sentence.
+        let noted = super::with_note(
+            lc_core::ToolResult::err("activity was dropped"),
+            Some("(interpreted 'Torches' as Torch)".into()),
+        );
+        assert_eq!(
+            noted.content,
+            r#"{"ok":false,"note":"activity was dropped","repair":"(interpreted 'Torches' as Torch)"}"#
+        );
+        assert_eq!(as_result(noted.content.clone(), true).content, noted.content);
+    }
+
+    /// C5: the station bootstrap keys on `cause:"missing_station"` + the
+    /// `station` fact — the structural failure the craft activity actually
+    /// emits — never on prose. The old keys ("needs a crafting table", "no
+    /// furnace within reach") matched sentences the results no longer contain,
+    /// so the carried-table retry had silently stopped firing.
+    #[test]
+    fn station_bootstrap_keys_on_the_structural_cause_not_prose() {
+        use super::missing_station_of;
+        use crate::controls::{Cause, Outcome};
+
+        // The exact bytes `activity::station_missing` renders.
+        let (table, _) =
+            Outcome::fail(Cause::MissingStation).fact("station", "CraftingTable").render();
+        assert_eq!(missing_station_of(&table), Some(ItemKind::CraftingTable));
+        let (furnace, _) =
+            Outcome::fail(Cause::MissingStation).fact("station", "Furnace").render();
+        assert_eq!(missing_station_of(&furnace), Some(ItemKind::Furnace));
+
+        // Prose — however station-shaped — no longer keys the retry.
+        assert_eq!(missing_station_of("crafting a WoodenPickaxe needs a crafting table"), None);
+        // Nor does a different cause that happens to carry a station fact.
+        let (other, _) =
+            Outcome::fail(Cause::MissingItem).fact("station", "CraftingTable").render();
+        assert_eq!(missing_station_of(&other), None);
+        // A repair merged into the failure (C1) does not break the key.
+        let noted = crate::controls::merge_repair(table, "(interpreted 'stick' as Stick)");
+        assert_eq!(missing_station_of(&noted), Some(ItemKind::CraftingTable));
+    }
+
+    /// C4 (D-trade): every entity list the snapshot renders is addressable by
+    /// the name it was rendered under — villagers and vehicles included. The
+    /// old monsters+animals-only search refused `use {intent:"focus",
+    /// target:"Villager"}` with "no 'Villager' in sight" against an observation
+    /// that listed one, so the wired trade-screen path could never start.
+    #[test]
+    fn villagers_and_vehicles_resolve_as_named_targets() {
+        use super::{named_entity_in, Target};
+        use crate::types::{AnimalSnap, MonsterSnap, PlayerSnap, Snapshot};
+        use azalea::Vec3;
+
+        let mut world = azalea::ecs::world::World::new();
+        let mut spawn = || world.spawn_empty().id();
+        let (cow, villager, boat, zombie, simon) =
+            (spawn(), spawn(), spawn(), spawn(), spawn());
+
+        let at = |d: f64| Vec3::new(d, 64.0, 0.0);
+        let mut snap = Snapshot::default();
+        snap.players.push(PlayerSnap {
+            name: "Simon".into(),
+            entity: simon,
+            pos: at(6.0),
+            dist: 6.0,
+            alive: true,
+            vel: None,
+            yaw: None,
+        });
+        snap.monsters.push(MonsterSnap {
+            entity: zombie,
+            kind: EntityKind::Zombie,
+            pos: at(10.0),
+            dist: 10.0,
+            vel: Vec3::default(),
+        });
+        snap.animals.push(AnimalSnap { entity: cow, kind: EntityKind::Cow, pos: at(3.0), dist: 3.0 });
+        snap.villagers.push(AnimalSnap {
+            entity: villager,
+            kind: EntityKind::Villager,
+            pos: at(4.0),
+            dist: 4.0,
+        });
+        snap.vehicles.push(AnimalSnap {
+            entity: boat,
+            kind: EntityKind::OakBoat,
+            pos: at(5.0),
+            dist: 5.0,
+        });
+
+        let resolve = |raw: &str| match named_entity_in(&snap, raw) {
+            Ok(Target::Entity { entity, display }) => Ok((entity, display)),
+            Ok(Target::Blocks { .. }) => panic!("{raw} resolved to blocks"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(resolve("Villager"), Ok((villager, "Villager".into())));
+        assert_eq!(resolve("OakBoat"), Ok((boat, "OakBoat".into())));
+        assert_eq!(resolve("Cow"), Ok((cow, "Cow".into())));
+        assert_eq!(resolve("Zombie"), Ok((zombie, "Zombie".into())));
+        assert_eq!(resolve("Simon"), Ok((simon, "Simon".into())));
+        // The miss is still the whole answer.
+        assert_eq!(resolve("Creeper"), Err("no 'Creeper' in sight".into()));
     }
 
     #[test]
