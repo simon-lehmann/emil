@@ -65,10 +65,17 @@ class StubTokenizer:
         return f"{IM_START}{role}\n{body}{IM_END}\n"
 
     def apply_chat_template(self, messages: list, tokenize: bool = False,
-                            add_generation_prompt: bool = False, **_kw) -> str:
+                            add_generation_prompt: bool = False,
+                            tools: list | None = None, **_kw) -> str:
         assert not tokenize, "stub renders text only"
         last = len(messages) - 1
         parts = []
+        if tools is not None:
+            # T4: a tools= argument must CHANGE the rendered bytes (real templates
+            # embed the tool specs in the prompt); a stub that swallowed the kwarg
+            # would let a dropped tools block pass every render test.
+            parts.append(f"{IM_START}tools\n"
+                         f"{json.dumps(tools, sort_keys=True)}{IM_END}\n")
         for i, m in enumerate(messages):
             expand = (not add_generation_prompt and i == last
                       and m.get("role") == "assistant")

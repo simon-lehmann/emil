@@ -59,6 +59,13 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lr", type=float,
                     default=float(os.environ.get("LEARNING_RATE", 2e-4)))
     ap.add_argument("--max-seq-len", type=int, default=4096)
+    # T4: the serve-time tools block rides in EVERY training render — the served
+    # model never sees a prompt without it. Loading is a hard requirement; there
+    # is no render-without-tools fallback (that was the finding).
+    ap.add_argument("--tools-file", default=collation.DEFAULT_TOOLS_PATH,
+                    help="tools dump passed to apply_chat_template(tools=...) "
+                         "(default: data/mc/tools_controls1.json — the exact "
+                         "body['tools'] bytes of a live request)")
     # batch 2 x accum 4 keeps the effective batch at 8 (unchanged training dynamics vs
     # the old 1x8) while halving optimizer-step count per sample pass.
     # Gradient checkpointing is ON by default: GRAD_CHECKPOINT=0 earlyoom'd a 9B run at
@@ -439,8 +446,13 @@ def main() -> int:
     # even that floor exceeds --max-seq-len. Counts land in the dataset MANIFEST.
     trunc_stats: dict[str, dict] = {}
 
+    # T4: the tools block in every render — measurement AND encoding, so the
+    # truncation budget counts the same bytes the loss render carries.
+    tools = collation.load_tools(args.tools_file)
+    print(f"tools block: {len(tools)} tool(s) from {args.tools_file}")
+
     def measure(msgs: list) -> int:
-        return len(collation.render_ids(tokenizer, msgs))
+        return len(collation.render_ids(tokenizer, msgs, tools=tools))
 
     def make_prepare(split: str):
         stats = trunc_stats.setdefault(
@@ -460,7 +472,7 @@ def main() -> int:
                           f"row excluded", file=sys.stderr)
                     continue
                 stats[status] += 1
-                enc = collation.encode_example(tokenizer, kept)
+                enc = collation.encode_example(tokenizer, kept, tools=tools)
                 # Belt over the policy: nothing over-length may leave this function.
                 # (compact_to_budget measured the same render encode_example uses.)
                 assert len(enc["input_ids"]) <= args.max_seq_len, \

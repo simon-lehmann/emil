@@ -23,16 +23,38 @@ responses); nested-with-JSON-STRING args (classic OpenAI wire) CRASHES the templ
 from __future__ import annotations
 
 import json
+import os
 
 # Label value the CE loss ignores (torch cross_entropy ignore_index). Assigned by
 # POSITION only — prompt region, padding — never by comparing token ids.
 PROMPT_LABEL = -100
 
+# The serve-time tools block: the exact body["tools"] bytes of a live request
+# (docs/INTERFACES.md §1). Every training render passes it to apply_chat_template
+# (T4) — the served model NEVER sees a prompt without it, so a render that omits
+# it trains on bytes the serve never produces.
+DEFAULT_TOOLS_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "data", "mc", "tools_controls1.json")
+
+
+def load_tools(path: str = DEFAULT_TOOLS_PATH) -> list:
+    """Parsed tools dump for apply_chat_template(tools=...). A missing or empty
+    dump is a hard error: rendering without the tools block is a silent
+    train/serve mismatch, never a fallback."""
+    with open(path, encoding="utf-8") as fh:
+        tools = json.load(fh)
+    if not isinstance(tools, list) or not tools:
+        raise ValueError(f"{path}: tools dump must be a non-empty JSON array "
+                         f"(regenerate: EMIL_DUMP_TOOLS=1 cargo test -p emil-bot "
+                         f"dump_tool_schemas)")
+    return tools
+
 
 def _render(tokenizer, messages: list, add_generation_prompt: bool = False,
             tools: list | None = None) -> str:
     kwargs = {"tokenize": False, "add_generation_prompt": add_generation_prompt}
-    if tools is not None:  # T4 seam: the serve-time tools block, once wired
+    if tools is not None:
         kwargs["tools"] = tools
     return tokenizer.apply_chat_template(messages, **kwargs)
 
