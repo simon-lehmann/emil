@@ -1404,17 +1404,16 @@ def split_into_target_turns(examples: list[Example]
 # --------------------------------------------------------------------------------------
 # Dedup gate (exact-duplicate collapse)
 # --------------------------------------------------------------------------------------
-def _dedup_key(messages: list) -> str:
-    """Canonical content key for an example's messages (meta is excluded by design).
+def _normalize_messages(messages: list) -> list:
+    """Canonical content form of an example's messages (meta excluded by design).
 
     Tool-call ids are synthesized (_synth_id hashes the episode/scenario id into them),
     so two examples with IDENTICAL content but different provenance would never collide
-    on a naive hash. Normalize first: deep-copy the messages, renumber each assistant
+    on a naive hash. Normalize: deep-copy the messages, renumber each assistant
     tool_calls[i].id to its 0-based sequence index within the example (as a string), and
     rewrite every tool message's tool_call_id through the same old->new mapping. Two
     passes so a tool message that references a call declared LATER (an ordering a future
-    source like replays could emit) still normalizes; unknown ids are left as-is. The key
-    is the sha256 of the normalized JSON."""
+    source like replays could emit) still normalizes; unknown ids are left as-is."""
     norm = copy.deepcopy(messages)
     # Pass 1: collect every assistant tool_call id in encounter order.
     id_map: dict = {}
@@ -1432,7 +1431,13 @@ def _dedup_key(messages: list) -> str:
             seq += 1
         if msg.get("role") == "tool" and "tool_call_id" in msg:
             msg["tool_call_id"] = id_map.get(msg["tool_call_id"], msg["tool_call_id"])
-    raw = json.dumps(norm, sort_keys=True, ensure_ascii=False)
+    return norm
+
+
+def _dedup_key(messages: list) -> str:
+    """sha256 of the normalized message JSON — the exact-duplicate key."""
+    raw = json.dumps(_normalize_messages(messages), sort_keys=True,
+                     ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -1452,6 +1457,117 @@ def dedup_examples(examples: list[Example]) -> tuple[list[Example], dict[str, in
         seen.add(key)
         kept.append(ex)
     return kept, drops
+
+
+# --------------------------------------------------------------------------------------
+# Near-duplicate clustering (split-leakage guard, T10)
+# --------------------------------------------------------------------------------------
+# Exact-hash dedup catches byte-identical content only; a scenario variant one
+# coordinate apart sails through and can land on the OTHER side of the id-keyed
+# split — val then scores the model on a paraphrase of a training row. Minhash
+# over word shingles finds those near-dups; their ex_ids are unioned and the
+# split keys on the cluster representative, so near-dups always share a split
+# bucket (grouped exactly like turns of one episode). Over-grouping merely
+# coarsens the split; under-grouping leaks — the threshold errs toward grouping.
+NEARDUP_NUM_HASHES = 64          # minhash signature length
+NEARDUP_BAND_ROWS = 4            # 16 bands x 4 rows: candidate recall ~0.99 at J=0.7
+NEARDUP_THRESHOLD = 0.7          # estimated Jaccard to union a candidate pair
+_NEARDUP_SHINGLE_K = 5           # word-shingle width
+_NEARDUP_MAX_SHINGLES = 512      # bottom-k cap keeps signatures O(1) per example
+_MERSENNE61 = (1 << 61) - 1
+
+
+def _shingle_hashes(messages: list) -> list[int]:
+    """Deterministic 64-bit hashes of the example's word shingles, over the
+    same normalized content the exact-dedup key uses (synthesized call ids
+    normalized away). Bottom-k capped: the smallest `_NEARDUP_MAX_SHINGLES`
+    survive, a min-wise sample that keeps Jaccard estimable."""
+    raw = json.dumps(_normalize_messages(messages), sort_keys=True,
+                     ensure_ascii=False)
+    tokens = re.findall(r"[A-Za-z0-9_#-]+", raw)
+    if not tokens:
+        return []
+    k = _NEARDUP_SHINGLE_K
+    grams = ([" ".join(tokens)] if len(tokens) < k
+             else [" ".join(tokens[i:i + k]) for i in range(len(tokens) - k + 1)])
+    hashes = {int.from_bytes(hashlib.blake2b(g.encode("utf-8"),
+                                             digest_size=8).digest(), "big")
+              for g in grams}
+    return sorted(hashes)[:_NEARDUP_MAX_SHINGLES]
+
+
+def _minhash_params() -> list[tuple[int, int]]:
+    import random
+    rng = random.Random("emil-neardup-v1")  # fixed seed: signatures reproducible
+    return [(rng.randrange(1, _MERSENNE61), rng.randrange(0, _MERSENNE61))
+            for _ in range(NEARDUP_NUM_HASHES)]
+
+
+def near_dup_clusters(examples: list[Example]
+                      ) -> tuple[dict[str, str], dict]:
+    """Union near-duplicate examples' ex_ids; return (key_map, stats).
+
+    key_map maps every ex_id in a multi-id cluster to its representative (the
+    lexicographically smallest member) — split_examples keys on it. stats land
+    in the MANIFEST (`near_dup`)."""
+    params = _minhash_params()
+    sigs: list[tuple[str, tuple[int, ...]]] = []  # (ex_id, signature)
+    for ex in examples:
+        sh = _shingle_hashes(ex.messages)
+        if not sh:
+            continue
+        sigs.append((ex.ex_id, tuple(
+            min(((a * x + b) % _MERSENNE61) for x in sh) for a, b in params)))
+
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(x: str, y: str) -> None:
+        rx, ry = find(x), find(y)
+        if rx != ry:
+            # min-root so the representative is stable across input order
+            lo, hi = sorted((rx, ry))
+            parent[hi] = lo
+
+    # LSH banding proposes candidates; the full-signature agreement fraction
+    # (an unbiased Jaccard estimate) decides.
+    checked: set[tuple[int, int]] = set()
+    n_bands = NEARDUP_NUM_HASHES // NEARDUP_BAND_ROWS
+    for band in range(n_bands):
+        lo, hi = band * NEARDUP_BAND_ROWS, (band + 1) * NEARDUP_BAND_ROWS
+        buckets: dict[tuple, list[int]] = {}
+        for i, (_ex_id, sig) in enumerate(sigs):
+            buckets.setdefault(sig[lo:hi], []).append(i)
+        for members in buckets.values():
+            for ai in range(len(members)):
+                for bi in range(ai + 1, len(members)):
+                    i, j = members[ai], members[bi]
+                    if sigs[i][0] == sigs[j][0] or (i, j) in checked:
+                        continue  # same episode/scenario id is already grouped
+                    checked.add((i, j))
+                    est = sum(a == b for a, b in zip(sigs[i][1], sigs[j][1])) \
+                        / NEARDUP_NUM_HASHES
+                    if est >= NEARDUP_THRESHOLD:
+                        union(sigs[i][0], sigs[j][0])
+
+    clusters: dict[str, set[str]] = {}
+    for ex_id, _sig in sigs:
+        clusters.setdefault(find(ex_id), set()).add(ex_id)
+    multi = {rep: ids for rep, ids in clusters.items() if len(ids) > 1}
+    key_map = {ex_id: rep for rep, ids in multi.items() for ex_id in ids}
+    stats = {"threshold": NEARDUP_THRESHOLD,
+             "num_hashes": NEARDUP_NUM_HASHES,
+             "band_rows": NEARDUP_BAND_ROWS,
+             "clusters": len(multi),
+             "ids_in_clusters": sum(len(ids) for ids in multi.values()),
+             "largest_cluster": max((len(ids) for ids in multi.values()),
+                                    default=0)}
+    return key_map, stats
 
 
 # --------------------------------------------------------------------------------------
@@ -1515,14 +1631,18 @@ def apply_real_floor(train: list[Example],
 # --------------------------------------------------------------------------------------
 # Deterministic split
 # --------------------------------------------------------------------------------------
-def split_examples(examples: list[Example], val_frac: float,
-                   seed: str) -> tuple[list[Example], list[Example]]:
+def split_examples(examples: list[Example], val_frac: float, seed: str,
+                   key_map: dict[str, str] | None = None
+                   ) -> tuple[list[Example], list[Example]]:
     """Deterministic split keyed by ex_id (episode/scenario id) so every turn from one
-    episode lands entirely in train OR entirely in val — no leakage. Uses a stable hash
+    episode lands entirely in train OR entirely in val — no leakage. `key_map`
+    (near_dup_clusters) redirects near-duplicate ids to one cluster representative,
+    so paraphrase variants share a split bucket the same way. Uses a stable hash
     (hashlib, NOT Python's salted hash()) so re-runs reproduce the exact same split."""
     train, val = [], []
     for ex in examples:
-        h = hashlib.sha256(f"{seed}:{ex.ex_id}".encode()).hexdigest()
+        key = (key_map or {}).get(ex.ex_id, ex.ex_id)
+        h = hashlib.sha256(f"{seed}:{key}".encode()).hexdigest()
         bucket = int(h[:8], 16) / 0xFFFFFFFF  # in [0,1]
         (val if bucket < val_frac else train).append(ex)
     return train, val
@@ -2063,7 +2183,16 @@ def main() -> int:
             print(f"  ... and {len(errors) - 50} more", file=sys.stderr)
         return 1
 
-    train, val = split_examples(all_examples, args.val_frac, args.split_seed)
+    # NEAR-DUP SPLIT GUARD (T10): union near-duplicate ex_ids so paraphrase
+    # variants land on one side of the split (exact-dedup above only catches
+    # byte-identical content).
+    key_map, near_stats = near_dup_clusters(all_examples)
+    print(f"near-dup: {near_stats['clusters']} cluster(s), "
+          f"{near_stats['ids_in_clusters']} id(s) sharing split buckets, "
+          f"largest {near_stats['largest_cluster']}")
+
+    train, val = split_examples(all_examples, args.val_frac, args.split_seed,
+                                key_map=key_map)
     # REAL-DATA FLOOR: train-side only, after the deterministic split (which is
     # untouched); val never sees a repeated copy.
     train, floor_stats = apply_real_floor(train, args.real_floor)
@@ -2085,7 +2214,7 @@ def main() -> int:
                                "knowledge_qa": dict(qa_drops),
                                "converted": dict(conv_drops), "dedup": dup_drops,
                                "target_split": target_split},
-                              floor_stats=floor_stats)
+                              floor_stats=floor_stats, near_dup=near_stats)
     if curation_stats:
         manifest["curation"] = curation_stats
     manifest_path = os.path.join(args.out_dir, "MANIFEST.json")
