@@ -324,17 +324,17 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         // stone/dirt plans in place for hours (live, 2026-07-22 — deforested
         // spawn area, nearest logs 26 blocks west and occluded).
         if imperatives && prog.contains("punch trees") {
-            let nearest_log = snap
-                .nearby_blocks
-                .iter()
-                .filter(|b| format!("{:?}", b.kind).ends_with("Log"))
-                .min_by(|a, b| {
-                    let (da, db) = match snap.pos {
-                        Some(p) => (p.distance_to(a.pos.center()), p.distance_to(b.pos.center())),
-                        None => (0.0, 0.0),
-                    };
-                    da.total_cmp(&db)
-                });
+            // Position-gated (P13): with no position there is no distance to
+            // state — the old fallback scored every log 0.0 and the hint went
+            // out claiming a log was "0m away" from a corpse.
+            let nearest_log = snap.pos.and_then(|p| {
+                snap.nearby_blocks
+                    .iter()
+                    .filter(|b| format!("{:?}", b.kind).ends_with("Log"))
+                    .min_by(|a, b| {
+                        p.distance_to(a.pos.center()).total_cmp(&p.distance_to(b.pos.center()))
+                    })
+            });
             let log_known = shared
                 .block_sightings
                 .lock()
@@ -352,7 +352,12 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                 // the model to make a call the tool surface no longer has
                 // (CONTROLS_OVERHAUL.md §4).
                 let kind = format!("{:?}", b.kind);
-                let dist = snap.pos.map(|p| p.distance_to(b.pos.center()).round() as i32).unwrap_or(0);
+                // `nearest_log` exists only with a position (P13), so the
+                // distance is always the real one.
+                let dist = snap
+                    .pos
+                    .map(|p| p.distance_to(b.pos.center()).round() as i32)
+                    .expect("nearest_log is position-gated");
                 let logs = crate::skills::logs_for_wood_stage();
                 let id = snap
                     .visible
@@ -1180,6 +1185,29 @@ mod tests {
         let places = obs.get("known_places").map(|p| p.to_string()).unwrap_or_default();
         assert!(!places.contains("(3,64,0)"), "chopped birch still advertised: {places}");
         assert!(places.contains("(-90,64,-90)"), "far memory still rendered: {places}");
+    }
+
+    /// P13: with no position the wood-rung imperative cannot state a distance.
+    /// The old fallback compared every log at 0.0 and told a corpse a log was
+    /// "0m away, breakable RIGHT NOW".
+    #[test]
+    fn no_position_means_no_fake_log_distance() {
+        use azalea::registry::builtin::BlockKind as K;
+        let shared = Shared::default();
+        shared.set_observation_config(false, true); // v1 with imperatives
+        *shared.snapshot.lock() = crate::types::Snapshot {
+            pos: None,
+            nearby_blocks: vec![crate::types::BlockSnap {
+                pos: BlockPos::new(4, 64, 0),
+                kind: K::SpruceLog,
+            }],
+            ..Default::default()
+        };
+        let obs = observation(&shared, &[], &scratch_log());
+        let prog = obs["progression"].as_str().unwrap();
+        assert!(prog.contains("punch trees"), "{prog}");
+        assert!(!prog.contains("0m away"), "a fake distance reached the prompt: {prog}");
+        assert!(!prog.contains("breakable RIGHT NOW"), "{prog}");
     }
 
     /// P12 (the sprint): an entity line's compass and distance come from the
