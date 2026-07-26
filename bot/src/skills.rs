@@ -2774,6 +2774,93 @@ mod tests {
     use azalea::registry::builtin::{BlockKind, ItemKind};
     use std::str::FromStr;
 
+    /// The live tool surface as request bytes (HARNESS_FIXPLAN T0): specs from
+    /// `all()`, in the order lc-agent sends them (its tool registry is a
+    /// BTreeMap keyed by spec name, so requests carry specs name-sorted, not in
+    /// registration order), serialized by lc-provider's own `tools_json` — the
+    /// function `build_body` itself uses for `body["tools"]`. One serialization
+    /// path, so the dump cannot drift from a live request.
+    ///
+    /// `all()` needs a `SkillCx`; specs never touch the world, so a headless
+    /// `Client` over an empty ECS and a throwaway episode log are enough.
+    fn render_live_tool_surface() -> String {
+        use lc_core::{MemoryWriter, NewMemory};
+        use std::sync::Arc;
+
+        struct NoDiary;
+        impl MemoryWriter for NoDiary {
+            fn remember(&self, _m: NewMemory) -> Option<String> {
+                None
+            }
+        }
+
+        let ecs = Arc::new(parking_lot::RwLock::new(azalea::ecs::world::World::new()));
+        let entity = ecs.write().spawn_empty().id();
+        let dir = std::env::temp_dir().join(format!("emil-tools-dump-{}", std::process::id()));
+        let log = crate::episode::EpisodeLog::create(
+            dir.to_str().unwrap(),
+            "Emil",
+            "none",
+            "",
+            true,
+            0,
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let cx = super::SkillCx {
+            bot: azalea::Client::new(entity, ecs),
+            shared: crate::types::Shared::default(),
+            log: Arc::new(log),
+        };
+        let tools = super::all(&cx, Arc::new(NoDiary));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Same map, same key, same last-wins semantics as Agent::new.
+        let by_name: std::collections::BTreeMap<String, lc_core::ToolSpec> =
+            tools.into_iter().map(|t| (t.spec().name, t.spec())).collect();
+        let specs: Vec<lc_core::ToolSpec> = by_name.into_values().collect();
+        let mut out = serde_json::to_string_pretty(&lc_provider::tools_json(&specs)).unwrap();
+        out.push('\n');
+        out
+    }
+
+    fn tool_dump_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/mc/tools_controls1.json")
+    }
+
+    /// T0: regenerates `data/mc/tools_controls1.json` when EMIL_DUMP_TOOLS=1
+    /// (never by default — a silent rewrite would let the lockstep test below
+    /// pass through any surface change unnoticed) and pins that regeneration
+    /// is deterministic: two independent constructions render identical bytes.
+    #[test]
+    fn dump_tool_schemas() {
+        let fresh = render_live_tool_surface();
+        assert_eq!(fresh, render_live_tool_surface(), "tool-surface dump is nondeterministic");
+        if std::env::var("EMIL_DUMP_TOOLS").is_ok_and(|v| v != "0") {
+            std::fs::write(tool_dump_path(), &fresh).unwrap();
+        }
+    }
+
+    /// Lockstep (T0/T5): the committed dump byte-equals a fresh dump of the
+    /// live surface. Fails on any tool added, removed, renamed, or reworded
+    /// until the dump is regenerated — the dump is the single source of truth
+    /// for the SFT builder and trainer, and a stale one is the "tool table an
+    /// era behind the bot" finding all over again.
+    #[test]
+    fn tools_controls1_dump_matches_live_surface() {
+        let on_disk = std::fs::read_to_string(tool_dump_path()).expect(
+            "data/mc/tools_controls1.json missing — regenerate: \
+             EMIL_DUMP_TOOLS=1 cargo test -p emil-bot dump_tool_schemas",
+        );
+        assert_eq!(
+            on_disk,
+            render_live_tool_surface(),
+            "data/mc/tools_controls1.json is stale: the live tool surface changed. \
+             Regenerate with EMIL_DUMP_TOOLS=1 cargo test -p emil-bot dump_tool_schemas — \
+             and remember this is a model-visible change (era-cut rules, HARNESS_FIXPLAN §0)"
+        );
+    }
+
     /// `hit`/`use`/`hunt`/`transfer` all take ONE `target` string, so the whole
     /// surface depends on these four syntaxes never overlapping. A silent
     /// reclassification — a coordinate read as a mob name, a player called

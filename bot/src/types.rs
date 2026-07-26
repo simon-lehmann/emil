@@ -1084,6 +1084,16 @@ pub enum Activity {
     },
 }
 
+/// THE failure-signature normalizer (HARNESS_FIXPLAN A8): digit-stripped
+/// result text, capped at 120 chars post-strip. Every layer that keys on a
+/// repeated failure — the turn fuse, the error breaker, the escalation
+/// streak — must derive its key through this one function, or the keys
+/// diverge and a loop one layer counts is invisible to the next ("no OakLog
+/// within 7m" vs "within 12m" hashing apart is exactly that bug).
+pub fn normalize_failure_key(content: &str) -> String {
+    content.chars().filter(|c| !c.is_ascii_digit()).take(120).collect()
+}
+
 impl Shared {
     /// Install the observation-shape flags (`EMIL_OBS_V2`,
     /// `EMIL_PROGRESSION_IMPERATIVES`) so `observe` can read them without a
@@ -1268,7 +1278,7 @@ impl Shared {
     /// Digit-stripped error text: "too far (14m)" and "too far (9m)" must
     /// collapse into one signature or per-attempt numbers defeat the breaker.
     fn err_sig(content: &str) -> String {
-        content.chars().filter(|c| !c.is_ascii_digit()).take(120).collect()
+        normalize_failure_key(content)
     }
 
     fn call_sig(name: &str, args: &serde_json::Value) -> u64 {
@@ -1477,6 +1487,23 @@ impl Shared {
             v.insert(0, (pos, now));
             v.truncate(PER_KIND_CAP);
         }
+    }
+
+    /// Remove one remembered sighting: the eye resolved `pos` and `kind` is no
+    /// longer there (disproof — HARNESS_FIXPLAN P4). Pure mutation hook; the
+    /// perception pass decides WHEN a memory counts as disproven. Returns
+    /// whether a sighting was actually removed; an empty kind entry is dropped
+    /// so "no sightings" and "kind never seen" stay the same state.
+    pub fn remove_block_sighting(&self, kind: BlockKind, pos: BlockPos) -> bool {
+        let mut mem = self.block_sightings.lock();
+        let Some(v) = mem.get_mut(&kind) else { return false };
+        let before = v.len();
+        v.retain(|(p, _)| *p != pos);
+        let removed = v.len() < before;
+        if v.is_empty() {
+            mem.remove(&kind);
+        }
+        removed
     }
 
     /// Drop surface-column memories far enough away that they can no longer
@@ -1784,6 +1811,50 @@ mod tests {
         assert_eq!(s.block_sightings.lock()[&BlockKind::BirchLog][1].0, b);
         // Unknown kind: nothing remembered.
         assert!(!s.block_sightings.lock().contains_key(&BlockKind::DiamondOre));
+    }
+
+    #[test]
+    fn remove_block_sighting_deletes_only_the_disproven_position() {
+        let s = Shared::default();
+        let gone = BlockPos::new(-16, 62, 20);
+        let still = BlockPos::new(-10, 63, 25);
+        s.note_block_sightings([(BlockKind::BirchLog, gone), (BlockKind::BirchLog, still)]);
+
+        assert!(s.remove_block_sighting(BlockKind::BirchLog, gone));
+        {
+            let mem = s.block_sightings.lock();
+            let v = &mem[&BlockKind::BirchLog];
+            assert_eq!(v.len(), 1);
+            assert_eq!(v[0].0, still);
+        }
+
+        // Removing what isn't remembered is a no-op, for kind and pos alike.
+        assert!(!s.remove_block_sighting(BlockKind::BirchLog, gone));
+        assert!(!s.remove_block_sighting(BlockKind::DiamondOre, gone));
+
+        // The last sighting of a kind takes the kind's entry with it —
+        // "empty vec" must not become a third state next to "never seen".
+        assert!(s.remove_block_sighting(BlockKind::BirchLog, still));
+        assert!(!s.block_sightings.lock().contains_key(&BlockKind::BirchLog));
+    }
+
+    /// Pins the shared failure-key normalizer every repeated-failure layer
+    /// derives its key through: digits stripped (per-attempt numbers collapse
+    /// into one signature), then capped at 120 chars.
+    #[test]
+    fn normalize_failure_key_strips_digits_and_caps_length() {
+        assert_eq!(normalize_failure_key("too far (14m)"), normalize_failure_key("too far (9m)"));
+        assert_eq!(normalize_failure_key("too far (14m)"), "too far (m)");
+        assert_ne!(
+            normalize_failure_key("no OakLog within reach"),
+            normalize_failure_key("no BirchLog within reach")
+        );
+        // Cap counts post-strip chars: 130 digits + 130 'a's keep all 120 'a's.
+        let long = format!("{}{}", "7".repeat(130), "a".repeat(130));
+        assert_eq!(normalize_failure_key(&long), "a".repeat(120));
+        // The error breaker's signature IS the normalizer (behavior unchanged
+        // by the A8 hook extraction).
+        assert_eq!(Shared::err_sig("you can't see (-11,62,23) from here"), normalize_failure_key("you can't see (-11,62,23) from here"));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 mod body;
 mod decode;
 
+pub use body::{messages_json, tools_json};
+
 use async_trait::async_trait;
 use futures::stream::StreamExt;
 use lc_core::{Error, EventStream, Model, Request};

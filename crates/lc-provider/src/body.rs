@@ -1,4 +1,4 @@
-use lc_core::{Message, Request, Role};
+use lc_core::{Message, Request, Role, ToolSpec};
 use serde_json::{json, Map, Value};
 
 fn role_str(r: Role) -> &'static str {
@@ -34,13 +34,43 @@ fn message_json(m: &Message) -> Value {
     Value::Object(obj)
 }
 
-pub(crate) fn build_body(model: &str, req: &Request) -> Value {
-    let mut messages = vec![json!({ "role": "system", "content": req.context.system })];
-    messages.extend(req.context.messages.iter().map(message_json));
+/// The exact `body["messages"]` value of an API request: the system prompt as
+/// `messages[0]`, then the history. Public because it defines the bytes other
+/// layers must agree with the wire about — the per-turn episode `context` row
+/// hashes `serde_json::to_string` of this value (docs/INTERFACES.md), and any
+/// rebuild that re-serializes messages itself would drift the moment this
+/// shape moves.
+pub fn messages_json(system: &str, messages: &[Message]) -> Value {
+    let mut out = vec![json!({ "role": "system", "content": system })];
+    out.extend(messages.iter().map(message_json));
+    Value::Array(out)
+}
 
+/// The exact `body["tools"]` value of an API request. Public for the same
+/// reason as `messages_json`: the tool-surface dump (`data/mc/
+/// tools_controls1.json`) and the SFT builder's tool table must be THIS
+/// serialization, not a parallel one.
+pub fn tools_json(tools: &[ToolSpec]) -> Value {
+    let out: Vec<Value> = tools
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters
+                }
+            })
+        })
+        .collect();
+    Value::Array(out)
+}
+
+pub(crate) fn build_body(model: &str, req: &Request) -> Value {
     let mut body = json!({
         "model": model,
-        "messages": messages,
+        "messages": messages_json(&req.context.system, &req.context.messages),
         "stream": true,
         "stream_options": { "include_usage": true },
         "temperature": req.params.temperature,
@@ -62,22 +92,7 @@ pub(crate) fn build_body(model: &str, req: &Request) -> Value {
     }
 
     if !req.context.tools.is_empty() {
-        let tools: Vec<Value> = req
-            .context
-            .tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters
-                    }
-                })
-            })
-            .collect();
-        body["tools"] = json!(tools);
+        body["tools"] = tools_json(&req.context.tools);
         // Only meaningful alongside tools: vLLM 400s on tool_choice without them.
         if let Some(tc) = &req.params.tool_choice {
             body["tool_choice"] = json!(tc);
@@ -192,6 +207,35 @@ mod tests {
         assert_eq!(tool_msg["role"], "tool");
         assert_eq!(tool_msg["tool_call_id"], "c1");
         assert_eq!(tool_msg["content"], "file contents");
+    }
+
+    /// `messages_json`/`tools_json` are the request body's own serializers,
+    /// exposed so the tools dump and the episode context hash reuse them —
+    /// this pins that `build_body` really does emit those exact values, so
+    /// anything built on the helpers cannot drift from the wire.
+    #[test]
+    fn body_messages_and_tools_are_the_shared_serializer_values() {
+        use lc_core::Call;
+
+        let mut assistant_msg = Message::assistant("");
+        assistant_msg.tool_calls =
+            vec![Call { id: "c1".into(), name: "hit".into(), arguments: json!({"target": "#3"}) }];
+        let req = Request {
+            context: Context {
+                system: "you are Emil".into(),
+                messages: vec![Message::user("obs"), assistant_msg, Message::tool_result("c1", "{\"ok\":true}")],
+                tools: vec![ToolSpec {
+                    name: "hit".into(),
+                    description: "left-click".into(),
+                    parameters: json!({"type":"object","properties":{"target":{"type":"string"}}}),
+                }],
+            },
+            params: SamplingParams::default(),
+            cache_key: None,
+        };
+        let body = build_body("m", &req);
+        assert_eq!(body["messages"], messages_json(&req.context.system, &req.context.messages));
+        assert_eq!(body["tools"], tools_json(&req.context.tools));
     }
 
     #[test]

@@ -1,0 +1,405 @@
+[
+  {
+    "function": {
+      "description": "Say something in game chat. Short, casual player-style messages.",
+      "name": "chat",
+      "parameters": {
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Make N of an item on the crafting grid (tools, planks, sticks, a furnace...) — uses a crafting table in reach when the recipe needs one. Furnace recipes (charcoal, ingots, cooked food) belong to smelt, though this tool forwards them.",
+      "name": "craft",
+      "parameters": {
+        "properties": {
+          "count": {
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "item": {
+            "description": "output item, e.g. Stick, WoodenPickaxe, Furnace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Toss items from your inventory onto the ground in front of you — to give them to a player, or to make room.",
+      "name": "drop",
+      "parameters": {
+        "properties": {
+          "count": {
+            "description": "default: the whole stack",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "item": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Nothing more to do right now — end your turn. Queued body work (walking, mining) keeps running; you wake on its result, on any event, or after ~45s anyway.",
+      "name": "end_turn",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Equip an item: hold a tool/weapon/block, wear an armor piece, or hold a shield — resolved to the right slot automatically. With no item, auto-equips the best armor you have. Also how you move an item from your backpack into your hotbar.",
+      "name": "equip",
+      "parameters": {
+        "properties": {
+          "item": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Walk to a player and stand near them (one-shot approach; call again to keep following).",
+      "name": "follow",
+      "parameters": {
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Walk to block coordinates (pathfinds around obstacles and cliffs). One call is enough: the walk continues after your turn ends and you wake on arrival — do NOT re-issue it while body.doing already shows the walk (that restarts it from scratch). Only reaches places you could walk to; a spot inside the ground is something to break with hit.",
+      "name": "goto",
+      "parameters": {
+        "properties": {
+          "allow_break": {
+            "description": "may break blocks in the way (default true)",
+            "type": "boolean"
+          },
+          "target": {
+            "description": "where to walk: \"#3\" | \"x,y,z\" | a player name you can see",
+            "type": "string"
+          },
+          "x": {
+            "type": "integer"
+          },
+          "y": {
+            "type": "integer"
+          },
+          "z": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Left-click: break a block, or strike a mob/player. Say WHAT to hit — target=\"#3\" for a numbered object in your observation (best: it's the exact thing you're looking at), target=\"underfoot\" with a count to dig straight down through the column your `underfoot` line describes, target=\"12,68,-4\" for a remembered spot, or a name you can see like target=\"Zombie\". The body equips the best tool you are CARRYING (backpack included) before swinging and picks up what drops. One call is enough — it continues after your turn ends; wait for the result.",
+      "name": "hit",
+      "parameters": {
+        "properties": {
+          "count": {
+            "description": "how many blocks to break (or swings to land); default: the whole object, or 1",
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "target": {
+            "description": "\"#3\" | \"underfoot\" | \"x,y,z\" | a mob kind or player name you can see",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Chase down a player or mob and fight it until it dies, escapes, or you are in danger. Name something your observation lists — a player username, or a mob kind like Zombie. Picks up drops in reach and reports the outcome. For one swing at something already next to you, use hit instead.",
+      "name": "hunt",
+      "parameters": {
+        "properties": {
+          "target": {
+            "description": "a player username or mob kind you can see",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Sweep your surroundings and report what is out there. Rays go out in every direction and stop at the first solid thing, so you learn what SURFACES are around you — not what is hidden behind or beneath them. Leaves, water and glass let the sweep pass and are reported too. Use it when you need something you cannot currently see; then act on what comes back. Costs nothing but the call.",
+      "name": "ping",
+      "parameters": {
+        "properties": {
+          "radius": {
+            "description": "how far to sweep, in blocks (default 48). Farther is coarser — small things slip between the rays at long range.",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Mark ONE numbered step of your standing plan as done. Much cheaper than rewriting the whole plan with set_plan — use it the moment a step completes. The next open step shows as [next] in your observation.",
+      "name": "plan_step_done",
+      "parameters": {
+        "properties": {
+          "step": {
+            "description": "the step number to check off",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "step"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Your memory of what HAPPENED, so you still have it later: what you tried and what the world did, what a player told you, what you found and where. Not plans, not intentions — those go in `plan`. `op` picks what to do with the memory called `name`: \"save\" stores a new one (default), \"replace\" overwrites the one you already have under that name — use it when you learn the old one was wrong — and \"forget\" drops it. Comes back to you when it is relevant.",
+      "name": "remember",
+      "parameters": {
+        "properties": {
+          "body": {
+            "description": "the memory itself, 1-3 sentences. Not needed to forget.",
+            "type": "string"
+          },
+          "name": {
+            "description": "short title, e.g. 'Simon's tower location'",
+            "type": "string"
+          },
+          "op": {
+            "description": "save (default), replace, or forget",
+            "enum": [
+              "save",
+              "replace",
+              "forget"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Replace your standing plan: a short numbered todo list (≤10 lines) of concrete next steps toward your current goal. It appears in every observation — keep it current: rewrite when a step completes, priorities shift, or the plan runs dry.",
+      "name": "set_plan",
+      "parameters": {
+        "properties": {
+          "plan": {
+            "description": "the full new plan, numbered lines",
+            "type": "string"
+          }
+        },
+        "required": [
+          "plan"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Smelt or cook N of an item in a furnace within reach: Charcoal from logs, IronIngot from RawIron, CookedBeef from Beef. Needs the furnace placed nearby and fuel (planks/sticks/coal) in your inventory. Call again to collect finished output.",
+      "name": "smelt",
+      "parameters": {
+        "properties": {
+          "count": {
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "item": {
+            "description": "the OUTPUT you want, e.g. Charcoal, IronIngot, CookedBeef",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Move whole stacks between you and a container you can see (chest, barrel, or a slot-driven station): put stores items in, take pulls items out, and either may be empty (just looking reports the contents). Both together is one trip. Reports what moved and what the container holds.",
+      "name": "transfer",
+      "parameters": {
+        "properties": {
+          "put": {
+            "items": {
+              "properties": {
+                "count": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "item": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "item"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "take": {
+            "items": {
+              "properties": {
+                "count": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "item": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "item"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "target": {
+            "description": "the container: \"#3\" | \"x,y,z\"; default: whatever is in focus",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Right-click. intent=\"hand\" uses what you are HOLDING — eat food, place a block, fill/empty a bucket, till dirt with a hoe, bone-meal a crop, light a fire, draw a bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, trade with a villager. Both take an optional target (\"#3\", \"x,y,z\", \"underfoot\" to build under your feet, or a mob/player name); with no target, \"hand\" uses the item on yourself and \"focus\" uses whatever your observation's `focus` line shows.",
+      "name": "use",
+      "parameters": {
+        "properties": {
+          "count": {
+            "description": "placing only: how many blocks (\"underfoot\" climbs you that many up)",
+            "maximum": 8,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "intent": {
+            "description": "\"hand\" = use the held item; \"focus\" = operate the thing you're aimed at",
+            "enum": [
+              "hand",
+              "focus"
+            ],
+            "type": "string"
+          },
+          "item": {
+            "description": "hand intent only; defaults to what you're already holding",
+            "type": "string"
+          },
+          "target": {
+            "description": "\"#3\" | \"x,y,z\" | \"underfoot\" | a mob/player name; default: whatever is in focus",
+            "type": "string"
+          }
+        },
+        "required": [
+          "intent"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Do nothing for up to N seconds (you wake early on any event). Use when there is nothing to do.",
+      "name": "wait",
+      "parameters": {
+        "properties": {
+          "seconds": {
+            "maximum": 60,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seconds"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  }
+]
