@@ -194,8 +194,16 @@ def stage_score(row: dict) -> dict:
         stall = sec - last
     else:
         stall = sec
+    # Pace against the oracle's par (calibrate.py --write-par): 1.0× is oracle
+    # pace, latency-normalized so a slow-but-correct run is distinguishable
+    # from a fast one across stages of very different length. Defined only for
+    # completed stages — a timed-out stage's seconds measure the timeout, not
+    # the agent.
+    par = row.get("par_s")
+    par_ratio = round(sec / par, 2) if (done and par and sec is not None) else None
     return {
         "score": round(0.5 * frac + 0.5 * done, 3),
+        "par_ratio": par_ratio,
         "milestones_hit": hit,
         "milestones_total": total,
         "first_milestone_s": min(hit_times) if hit_times else None,
@@ -296,9 +304,9 @@ def main() -> int:
               f"  ·  {passed}/{len(rows)} stages complete"
               f"  ·  {ms_hit}/{ms_total} milestones")
     md.append("")
-    md.append("| stage | score | progress | done at | stalled | turns | calls "
-              "| err | decide |")
-    md.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    md.append("| stage | score | progress | done at | vs par | stalled | turns "
+              "| calls | err | decide |")
+    md.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for r in rows:
         es = r["episode_stats"]
         rate = f"{es['error_rate']:.0%}" if es["error_rate"] is not None else "—"
@@ -311,11 +319,12 @@ def main() -> int:
         # not read like one in the table.
         done_at = (f"{r.get('seconds')}s" if r.get("pass")
                    else ("**died**" if r.get("bot_died") else "—"))
+        par_cell = f"{r['par_ratio']:.1f}×" if r.get("par_ratio") else "—"
         md.append(
             f"| {r['id']} | {r['score']:.2f} "
             f"| {bar(r['milestones_hit'], r['milestones_total'])} "
             f"{r['milestones_hit']}/{r['milestones_total']} "
-            f"| {done_at} | {stall} | {es['turns']} | {es['actions']} "
+            f"| {done_at} | {par_cell} | {stall} | {es['turns']} | {es['actions']} "
             f"| {rate} | {lat} |")
     md.append("")
     if summary["stages_bot_died"]:
