@@ -481,10 +481,6 @@ pub struct Object {
     pub label: String,
     /// The block a tool should act on first — nearest member to the eye.
     pub nearest: BlockPos,
-    /// Stable identity anchor (lowest member by coordinate order) — what keys
-    /// the id registry, so `#3` survives the bot walking around the tree.
-    #[allow(dead_code)]
-    pub anchor: BlockPos,
     pub kind: BlockKind,
     /// Visible member blocks. NOT the true size of the thing — the far side of
     /// a trunk is not perceived, and the observation must not pretend it is.
@@ -519,14 +515,15 @@ impl Object {
 ///
 /// Connectivity is 26-neighbour (Chebyshev ≤ 1) over the VISIBLE set only, so a
 /// trunk whose far side is hidden groups as the logs Emil can actually see.
-/// `ids` assigns each component a number, stable across turns via its anchor.
+/// `ids` numbers all of one pass's components in a single call, matching them
+/// to the previous pass by member overlap (P2).
 pub fn group(blocks: &mut [VisibleBlock], feet: Vec3, ids: &mut dyn IdRegistry) -> Vec<Object> {
     let n = blocks.len();
     let mut seen = vec![false; n];
     let index: HashMap<BlockPos, usize> =
         blocks.iter().enumerate().map(|(i, b)| (b.pos, i)).collect();
-    let mut objects: Vec<Object> = Vec::new();
-    let mut assign: Vec<(usize, u32)> = Vec::new();
+    // (family, member indices) per component, in discovery order.
+    let mut comps: Vec<(String, Vec<usize>)> = Vec::new();
 
     for start in 0..n {
         if seen[start] {
@@ -556,29 +553,33 @@ pub fn group(blocks: &mut [VisibleBlock], feet: Vec3, ids: &mut dyn IdRegistry) 
                 }
             }
         }
-        let anchor = members
-            .iter()
-            .map(|&i| blocks[i].pos)
-            .min_by_key(|p| (p.x, p.y, p.z))
-            .unwrap_or(blocks[start].pos);
+        comps.push((fam, members));
+    }
+
+    let inputs: Vec<(String, Vec<BlockPos>)> = comps
+        .iter()
+        .map(|(fam, members)| (fam.clone(), members.iter().map(|&i| blocks[i].pos).collect()))
+        .collect();
+    let assigned = ids.assign(&inputs);
+
+    let feet_bp: BlockPos = feet.into();
+    let mut objects: Vec<Object> = Vec::new();
+    for ((fam, members), id) in comps.into_iter().zip(assigned) {
         let nearest_i = *members
             .iter()
             .min_by(|&&a, &&b| blocks[a].dist.total_cmp(&blocks[b].dist))
-            .unwrap_or(&start);
+            .expect("a component has at least one member");
         let nearest = blocks[nearest_i].pos;
         let (ymin, ymax) = members.iter().fold((i32::MAX, i32::MIN), |(lo, hi), &i| {
             (lo.min(blocks[i].pos.y), hi.max(blocks[i].pos.y))
         });
-        let id = ids.id_for(anchor);
         for &i in &members {
-            assign.push((i, id));
+            blocks[i].object = id;
         }
-        let feet_bp: BlockPos = feet.into();
         objects.push(Object {
             id,
             label: fam,
             nearest,
-            anchor,
             kind: blocks[nearest_i].kind,
             count: members.len() as u32,
             height: ymax - ymin + 1,
@@ -590,50 +591,96 @@ pub fn group(blocks: &mut [VisibleBlock], feet: Vec3, ids: &mut dyn IdRegistry) 
             ),
         });
     }
-    for (i, id) in assign {
-        blocks[i].object = id;
-    }
     objects.sort_by(|a, b| a.dist.total_cmp(&b.dist));
     objects
 }
 
 /// Stable object numbering across turns. A tree must keep being `#3` while it
 /// is still there, or a reference the model wrote down last turn is a lie.
+///
+/// Identity is the OBJECT, not any single coordinate: components are matched
+/// to the previous pass by member-set overlap. Keying on the lowest visible
+/// member renumbered a tree the moment anything hid its trunk base (P2) —
+/// partial occlusion changes which members are visible, not which thing it is.
 pub trait IdRegistry {
-    fn id_for(&mut self, anchor: BlockPos) -> u32;
+    /// Number one pass's components, each given as (family label, visible
+    /// member positions). Called exactly once per pass with ALL components, so
+    /// matching is against the previous pass and never against a half-updated
+    /// one.
+    fn assign(&mut self, components: &[(String, Vec<BlockPos>)]) -> Vec<u32>;
 }
 
 /// In-memory id registry, pruned by the caller.
 #[derive(Debug, Default)]
 pub struct Ids {
-    map: HashMap<BlockPos, u32>,
+    /// id → (family, member set) as of the last pass that saw the object.
+    members: HashMap<u32, (String, HashSet<BlockPos>)>,
     next: u32,
-    /// Anchors touched since the last `keep_only` — the live set.
-    touched: HashSet<BlockPos>,
+    /// Ids assigned since the last prune — the live set.
+    touched: HashSet<u32>,
 }
 
 impl IdRegistry for Ids {
-    fn id_for(&mut self, anchor: BlockPos) -> u32 {
-        self.touched.insert(anchor);
-        if let Some(&id) = self.map.get(&anchor) {
-            return id;
+    fn assign(&mut self, components: &[(String, Vec<BlockPos>)]) -> Vec<u32> {
+        // Score every (remembered object, new component) pair of the same
+        // family by member overlap, then match greedily, biggest overlap
+        // first — a component that splits in two keeps its number on the
+        // larger remnant. Fully ordered sort keys make the assignment
+        // deterministic regardless of map iteration order.
+        let mut pairs: Vec<(usize, u32, usize)> = Vec::new();
+        for (ci, (fam, mem)) in components.iter().enumerate() {
+            for (&id, (ofam, oset)) in &self.members {
+                if ofam != fam {
+                    continue;
+                }
+                let overlap = mem.iter().filter(|p| oset.contains(p)).count();
+                if overlap > 0 {
+                    pairs.push((overlap, id, ci));
+                }
+            }
         }
-        self.next += 1;
-        self.map.insert(anchor, self.next);
-        self.next
+        pairs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+        let mut out: Vec<Option<u32>> = vec![None; components.len()];
+        let mut claimed: HashSet<u32> = HashSet::new();
+        for (_, id, ci) in pairs {
+            if out[ci].is_some() || claimed.contains(&id) {
+                continue;
+            }
+            out[ci] = Some(id);
+            claimed.insert(id);
+        }
+        let out: Vec<u32> = out
+            .into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| {
+                    self.next += 1;
+                    self.next
+                })
+            })
+            .collect();
+
+        // Fold this pass in: each assigned id now remembers its CURRENT
+        // members (an unseen object keeps its last-seen set until pruned, so
+        // it re-matches when it comes back into view).
+        for ((fam, mem), &id) in components.iter().zip(&out) {
+            self.members.insert(id, (fam.clone(), mem.iter().copied().collect()));
+            self.touched.insert(id);
+        }
+        out
     }
 }
 
 impl Ids {
-    /// Forget anchors not touched in the last `keep` passes. Bounds the map
-    /// without renumbering anything still on screen.
+    /// Forget objects not seen since the last prune. Bounds the map without
+    /// renumbering anything still on screen.
     pub fn prune(&mut self, keep: usize) {
-        if self.map.len() <= keep {
+        if self.members.len() <= keep {
             self.touched.clear();
             return;
         }
         let touched = std::mem::take(&mut self.touched);
-        self.map.retain(|k, _| touched.contains(k));
+        self.members.retain(|id, _| touched.contains(id));
     }
 }
 
@@ -1042,6 +1089,54 @@ mod tests {
         let mut blocks = VisiblePass::new(&w, feet2).notable(VIS_RADIUS);
         let again = group(&mut blocks, feet2, &mut ids)[0].id;
         assert_eq!(first, again, "a reference the model wrote down must survive");
+    }
+
+    /// P2 fixture: partial occlusion. A wall goes up that hides the trunk
+    /// base — the component's lowest member, which the old registry keyed on —
+    /// while the top of the trunk stays visible. The number the model wrote
+    /// down last turn must survive: occlusion changes which members are
+    /// visible, not which tree it is.
+    #[test]
+    fn object_id_survives_hiding_the_trunk_base() {
+        let (w, feet) = forest();
+        let mut ids = Ids::default();
+        let first = {
+            let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
+            group(&mut blocks, feet, &mut ids)[0].id
+        };
+        let (mut w, feet) = forest();
+        w.wall_x(3, 64, 66, -2, 2);
+        let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
+        let objs = group(&mut blocks, feet, &mut ids);
+        assert_eq!(objs.len(), 1, "{objs:?}");
+        assert!(
+            !blocks.iter().any(|b| b.pos == BlockPos::new(5, 64, 0)),
+            "the fixture must actually hide the base: {blocks:?}"
+        );
+        assert!(objs[0].count < 5, "…and shrink the visible member set: {objs:?}");
+        assert_eq!(objs[0].id, first, "partial occlusion renumbered the tree");
+    }
+
+    /// The overlap rule's negative half: a tree with no member in common with
+    /// anything remembered gets a fresh number, never an inherited one.
+    #[test]
+    fn a_disjoint_newcomer_never_inherits_an_id() {
+        let (w, feet) = forest();
+        let mut ids = Ids::default();
+        let first = {
+            let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
+            group(&mut blocks, feet, &mut ids)[0].id
+        };
+        // The spruce is gone next pass; a different spruce stands elsewhere.
+        let mut w2 = FakeWorld::new();
+        w2.ground(63, 20, BlockKind::GrassBlock);
+        for dy in 0..5 {
+            w2.set(BlockPos::new(-7, 64 + dy, 3), BlockKind::SpruceLog);
+        }
+        let mut blocks = VisiblePass::new(&w2, feet).notable(VIS_RADIUS);
+        let objs = group(&mut blocks, feet, &mut ids);
+        assert_eq!(objs.len(), 1, "{objs:?}");
+        assert_ne!(objs[0].id, first, "no shared member, no inheritance");
     }
 
     #[test]
