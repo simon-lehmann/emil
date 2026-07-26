@@ -9,6 +9,10 @@ then serve none of it. So after merging we recompute B@A*scale for sampled
 adapter modules — including EXPERT modules specifically — and require the merged
 weight to differ from base by exactly that delta.
 
+`attach_and_merge_verified` is THE sanctioned adapter-merge path: this CLI and
+quantize_nvfp4.py's ADAPTER env both go through it (T14) — nothing in the
+pipeline calls a bare merge_and_unload.
+
 Runs INSIDE the emil-train container (needs mamba_ssm for the remote code):
   python3 merge_lora.py --base <hf-id-or-path> --adapter <checkpoint dir> --out <dir>
 """
@@ -17,58 +21,40 @@ import json
 import os
 import random
 
-import torch
 
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--base", required=True)
-    ap.add_argument("--adapter", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--sample", type=int, default=12,
-                    help="adapter modules to verify (plus ALL name-distinct kinds)")
-    args = ap.parse_args()
-
-    from peft import PeftModel
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    # WHY: peft 0.19.1's transformers-v5 weight-conversion shim passes kwargs
-    # (e.g. distributed_operation) that transformers 5.6.0's WeightConverter
-    # doesn't accept -> TypeError on EVERY adapter load in the emil-train image.
-    # Our adapters are saved and loaded by the SAME peft+transformers in the same
-    # container, so key names already match and conversion is a no-op by
-    # construction — bypass it. Remove once peft/transformers agree again.
+def patch_peft_weight_conversion():
+    """WHY: peft 0.19.1's transformers-v5 weight-conversion shim passes kwargs
+    (e.g. distributed_operation) that transformers 5.6.0's WeightConverter
+    doesn't accept -> TypeError on EVERY adapter load in the emil-train image.
+    Our adapters are saved and loaded by the SAME peft+transformers in the same
+    container, so key names already match and conversion is a no-op by
+    construction — bypass it. Remove once peft/transformers agree again."""
     import peft.utils.transformers_weight_conversion as _twc
     # (peft from-imports this symbol INSIDE the calling function, so patching the
     # module attribute takes effect on every subsequent load)
     _twc.convert_peft_adapter_state_dict_for_transformers = (
         lambda model, peft_config, adapter_state_dict, adapter_name: adapter_state_dict)
 
-    print(f"loading base {args.base} (bf16)...")
-    model = AutoModelForCausalLM.from_pretrained(
-        args.base, torch_dtype=torch.bfloat16, trust_remote_code=True)
 
-    print(f"attaching adapter {args.adapter}...")
-    model = PeftModel.from_pretrained(model, args.adapter)
+def find_lora_modules(model) -> list:
+    mods = [(name, mod) for name, mod in model.named_modules()
+            if hasattr(mod, "lora_A") and "default" in getattr(mod, "lora_A", {})]
+    if not mods:
+        raise RuntimeError("no LoRA modules found on the loaded model")
+    return mods
 
-    # Snapshot pre-merge weights + adapter factors for the verification sample.
-    lora_mods = []
-    for name, mod in model.named_modules():
-        if hasattr(mod, "lora_A") and "default" in getattr(mod, "lora_A", {}):
-            lora_mods.append((name, mod))
-    if not lora_mods:
-        raise SystemExit("FATAL: no LoRA modules found on the loaded model")
-    print(f"adapter modules: {len(lora_mods)}")
 
-    rng = random.Random(0)
-    sample = rng.sample(lora_mods, min(args.sample, len(lora_mods)))
-    # make sure expert modules are represented — they're the known-risky ones
+def snapshot_sample(lora_mods: list, sample_n: int = 12, rng_seed: int = 0) -> list:
+    """(name, pre-merge base weight, expected delta B@A*scale) for a sample of
+    adapter modules — expert modules forced into the sample (the known-risky
+    ones)."""
+    rng = random.Random(rng_seed)
+    sample = rng.sample(lora_mods, min(sample_n, len(lora_mods)))
     experts = [t for t in lora_mods if ".experts." in t[0]]
     if experts and not any(".experts." in n for n, _ in sample):
         sample[0] = rng.choice(experts)
     print(f"verify sample: {sum('.experts.' in n for n, _ in sample)} expert / "
           f"{len(sample)} total")
-
     snap = []
     for name, mod in sample:
         a = mod.lora_A["default"].weight.detach().float()
@@ -76,12 +62,12 @@ def main():
         scale = mod.scaling["default"]
         snap.append((name, mod.base_layer.weight.detach().float().clone(),
                      (b @ a) * scale))
+    return snap
 
-    print("merging...")
-    model = model.merge_and_unload()
 
-    print("verifying merge deltas...")
-    merged_w = dict(model.named_parameters())
+def verify_merge_deltas(snap: list, merged_w: dict) -> int:
+    """Count sampled modules whose merged weight is NOT base + expected delta.
+    A no-op merge (post == pre, moved == 0) fails every sampled module."""
     failures = 0
     for name, pre_w, delta in snap:
         # peft strips its wrapper prefixes on unload
@@ -99,10 +85,70 @@ def main():
         print(f"  [{tag}] {key}: moved {moved:.2e}, err vs expected {err:.2e} "
               f"{'OK' if ok else 'FAIL'}")
         failures += (not ok)
+    return failures
 
+
+def merge_verified(peft_model, sample_n: int = 12):
+    """merge_and_unload with the delta proof; raises instead of returning a
+    model whose sampled weights did not move by exactly B@A*scale."""
+    lora_mods = find_lora_modules(peft_model)
+    print(f"adapter modules: {len(lora_mods)}")
+    snap = snapshot_sample(lora_mods, sample_n)
+    print("merging...")
+    model = peft_model.merge_and_unload()
+    print("verifying merge deltas...")
+    failures = verify_merge_deltas(snap, dict(model.named_parameters()))
     if failures:
-        raise SystemExit(f"MERGE VERIFICATION FAILED on {failures}/{len(snap)} modules "
-                         "— do NOT quantize/serve this output")
+        raise RuntimeError(
+            f"MERGE VERIFICATION FAILED on {failures}/{len(snap)} modules "
+            "— do NOT quantize/serve this output")
+    return model
+
+
+def attach_and_merge_verified(model, adapter_path: str, sample_n: int = 12):
+    """THE adapter-merge path: attach + merge + delta verification."""
+    from peft import PeftModel
+    patch_peft_weight_conversion()
+    print(f"attaching adapter {adapter_path}...")
+    return merge_verified(PeftModel.from_pretrained(model, adapter_path), sample_n)
+
+
+def adapter_lineage(adapter_path: str) -> dict:
+    """Dataset lineage recorded next to the adapter. The adapter arg is usually
+    <run>/checkpoint-<N>; the manifest sits at the run-dir level (stamped there
+    by sft_lora.sh)."""
+    manifest = None
+    for d in (adapter_path, os.path.dirname(os.path.normpath(adapter_path))):
+        p = os.path.join(d, "dataset_manifest.json")
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as fh:
+                manifest = json.load(fh)
+            break
+    base = os.path.basename(os.path.normpath(adapter_path))
+    train_run = os.path.basename(os.path.dirname(os.path.normpath(adapter_path))) \
+        if base.startswith("checkpoint-") else base
+    return {"train_run": train_run,
+            "dataset_id": (manifest or {}).get("dataset_id"),
+            "dataset_manifest": manifest}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", required=True)
+    ap.add_argument("--adapter", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--sample", type=int, default=12,
+                    help="adapter modules to verify (plus ALL name-distinct kinds)")
+    args = ap.parse_args()
+
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    print(f"loading base {args.base} (bf16)...")
+    model = AutoModelForCausalLM.from_pretrained(
+        args.base, torch_dtype=torch.bfloat16, trust_remote_code=True)
+
+    model = attach_and_merge_verified(model, args.adapter, args.sample)
 
     print(f"saving merged model to {args.out} ...")
     # WHY: NemotronH remote code declares _tied_weights_keys as a LIST (v4
@@ -137,34 +183,24 @@ def main():
 
     # Lineage: carry the training run's dataset manifest into the merged model dir so
     # the quantize step (and ultimately the bench scoreboard) can name the data this
-    # model was trained on. The adapter arg is usually <run>/checkpoint-<N>; the
-    # manifest sits at the run-dir level (stamped there by sft_lora.sh).
-    manifest = None
-    for d in (args.adapter, os.path.dirname(os.path.normpath(args.adapter))):
-        p = os.path.join(d, "dataset_manifest.json")
-        if os.path.isfile(p):
-            with open(p, encoding="utf-8") as fh:
-                manifest = json.load(fh)
-            break
-    train_run = os.path.basename(os.path.dirname(os.path.normpath(args.adapter))) \
-        if os.path.basename(os.path.normpath(args.adapter)).startswith("checkpoint-") \
-        else os.path.basename(os.path.normpath(args.adapter))
+    # model was trained on.
+    lin = adapter_lineage(args.adapter)
     lineage = {
         "stage": "merged",
         "base": args.base,
         "adapter": args.adapter,
-        "train_run": train_run,
-        "dataset_id": (manifest or {}).get("dataset_id"),
-        "dataset_manifest": manifest,
+        "train_run": lin["train_run"],
+        "dataset_id": lin["dataset_id"],
+        "dataset_manifest": lin["dataset_manifest"],
     }
     with open(os.path.join(args.out, "lineage.json"), "w", encoding="utf-8") as fh:
         json.dump(lineage, fh, indent=2, ensure_ascii=False)
         fh.write("\n")
-    if manifest is None:
+    if lin["dataset_manifest"] is None:
         print("WARN: no dataset_manifest.json next to the adapter — lineage.json has "
               "dataset_id=null (pre-lineage run?)")
     else:
-        print(f"lineage: {train_run} <- {manifest['dataset_id']}")
+        print(f"lineage: {lin['train_run']} <- {lin['dataset_id']}")
     print("done: merge verified on all sampled modules (experts included)")
 
 

@@ -1,0 +1,189 @@
+"""T14 — the quantizer's ADAPTER path is delta-verified and lineage-carrying:
+
+* a no-op merge (merged weight == base weight) fails verify_merge_deltas and
+  merge_verified raises — the quant aborts instead of serving BASE weights
+  labeled as tuned;
+* quantize_nvfp4's ADAPTER branch goes through merge_lora's verified path,
+  never a bare merge_and_unload;
+* ADAPTER-path lineage carries dataset_id from the adapter dir
+  (merge_lora.adapter_lineage -> build_lineage), not from the source model;
+* W4A4 calibration hard-fails when the chat template rejects a row — no
+  json.dumps fallback text ever calibrates activation scales.
+
+Stub tensors/modules stand in for torch (unavailable outside the container);
+the verification math is the same arithmetic either way.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _util import run_standalone  # noqa: E402
+
+import merge_lora  # noqa: E402
+import quantize_nvfp4 as qn  # noqa: E402
+
+
+class T:
+    """Minimal tensor stub: the ops verify_merge_deltas/snapshot_sample use."""
+
+    def __init__(self, vals):
+        self.v = [float(x) for x in vals]
+
+    def detach(self):
+        return self
+
+    def float(self):
+        return self
+
+    def clone(self):
+        return T(self.v)
+
+    def __add__(self, o):
+        return T([a + b for a, b in zip(self.v, o.v)])
+
+    def __sub__(self, o):
+        return T([a - b for a, b in zip(self.v, o.v)])
+
+    def __matmul__(self, o):
+        return T([a * b for a, b in zip(self.v, o.v)])
+
+    def __mul__(self, s):
+        return T([a * s for a in self.v])
+
+    def abs(self):
+        return T([abs(a) for a in self.v])
+
+    def max(self):
+        return T([max(self.v)])
+
+    def item(self):
+        return self.v[0]
+
+
+class _Weight:
+    def __init__(self, t):
+        self.weight = t
+
+
+class _LoraModule:
+    def __init__(self, base, a, b, scale=1.0):
+        self.base_layer = _Weight(base)
+        self.lora_A = {"default": _Weight(a)}
+        self.lora_B = {"default": _Weight(b)}
+        self.scaling = {"default": scale}
+
+
+class _StubPeft:
+    """One expert LoRA module; merge_and_unload applies the delta honestly or
+    not at all (the no-op bug under test)."""
+
+    def __init__(self, noop):
+        self.noop = noop
+        self.mod = _LoraModule(base=T([1.0, 2.0]), a=T([0.5, 0.5]),
+                               b=T([1.0, 1.0]), scale=1.0)
+
+    def named_modules(self):
+        return [("base_model.model.backbone.layers.0.mixer.experts.3.up",
+                 self.mod)]
+
+    def merge_and_unload(self):
+        outer = self
+
+        class _Merged:
+            def named_parameters(self):
+                pre = outer.mod.base_layer.weight
+                delta = (outer.mod.lora_B["default"].weight
+                         @ outer.mod.lora_A["default"].weight) * 1.0
+                post = pre if outer.noop else pre + delta
+                return [("backbone.layers.0.mixer.experts.3.up.weight", post)]
+
+        return _Merged()
+
+
+def test_a_noop_merge_fails_verification_and_aborts():
+    ok_model = merge_lora.merge_verified(_StubPeft(noop=False), sample_n=1)
+    assert ok_model is not None
+    try:
+        merge_lora.merge_verified(_StubPeft(noop=True), sample_n=1)
+    except RuntimeError as exc:
+        assert "MERGE VERIFICATION FAILED" in str(exc)
+    else:
+        raise AssertionError("no-op merge must raise, not return a model")
+
+
+def test_verify_merge_deltas_counts_missing_and_unmoved_modules():
+    snap = [("base_model.model.lin", T([1.0]), T([0.5]))]
+    assert merge_lora.verify_merge_deltas(snap, {"lin.weight": T([1.5])}) == 0
+    assert merge_lora.verify_merge_deltas(snap, {"lin.weight": T([1.0])}) == 1
+    assert merge_lora.verify_merge_deltas(snap, {}) == 1
+
+
+def test_quantizer_adapter_branch_uses_the_verified_path_only():
+    src = inspect.getsource(qn)
+    assert "attach_and_merge_verified" in src
+    assert "merge_and_unload" not in src, \
+        "quantize must never call a bare, unverified merge"
+
+
+def test_adapter_path_lineage_carries_dataset_id_from_the_adapter_dir():
+    with tempfile.TemporaryDirectory() as d:
+        run_dir = os.path.join(d, "npc-v9")
+        ckpt = os.path.join(run_dir, "checkpoint-120")
+        os.makedirs(ckpt)
+        with open(os.path.join(run_dir, "dataset_manifest.json"), "w") as fh:
+            json.dump({"dataset_id": "ds-adapterrun00"}, fh)
+        lin = merge_lora.adapter_lineage(ckpt)
+        assert lin["train_run"] == "npc-v9"
+        assert lin["dataset_id"] == "ds-adapterrun00"
+        lineage = qn.build_lineage(
+            "NVFP4A16", "/models/some-merged-base",
+            parent={"dataset_id": "ds-stalebase000", "train_run": "old-run"},
+            adapter=ckpt, adapter_lin=lin)
+        assert lineage["dataset_id"] == "ds-adapterrun00"
+        assert lineage["train_run"] == "npc-v9"
+        assert lineage["adapter"] == ckpt
+    # without an adapter the source model's own lineage carries through
+    base_lineage = qn.build_lineage("NVFP4A16", "/models/merged",
+                                    parent={"dataset_id": "ds-merged000000",
+                                            "train_run": "npc-v9"})
+    assert base_lineage["dataset_id"] == "ds-merged000000"
+    assert "adapter" not in base_lineage
+    hub = qn.build_lineage("NVFP4A16", "nvidia/some-base")
+    assert hub["dataset_id"] is None and hub["train_run"] is None
+
+
+class _RejectingTokenizer:
+    def apply_chat_template(self, msgs, **kw):
+        raise ValueError("unknown tool_calls shape")
+
+
+class _OkTokenizer:
+    def apply_chat_template(self, msgs, **kw):
+        return "rendered:" + json.dumps(msgs)
+
+
+def test_w4a4_calibration_hard_fails_on_template_exception():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "train.jsonl")
+        with open(path, "w") as fh:
+            fh.write(json.dumps({"messages": [{"role": "user", "content": "x"}]})
+                     + "\n")
+        texts = qn.calib_texts(_OkTokenizer(), path=path, max_n=8)
+        assert texts and texts[0].startswith("rendered:")
+        try:
+            qn.calib_texts(_RejectingTokenizer(), path=path, max_n=8)
+        except RuntimeError as exc:
+            assert "chat template rejected" in str(exc)
+        else:
+            raise AssertionError("template rejection must abort calibration, "
+                                 "not fall back to raw JSON")
+
+
+if __name__ == "__main__":
+    sys.exit(run_standalone(globals()))

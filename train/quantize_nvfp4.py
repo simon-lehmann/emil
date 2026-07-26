@@ -13,6 +13,9 @@ import json
 import os
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import merge_lora  # noqa: E402  (delta-verified ADAPTER path + lineage, T14)
+
 MODEL = os.environ.get("MODEL", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16")
 # Optional LoRA adapter to merge into the base weights BEFORE quantization.
 # Merging first means the quantizer calibrates against the weights we actually
@@ -43,11 +46,17 @@ def resolve_model_class(config):
     raise RuntimeError("no loadable model class found")
 
 
-def calib_texts(tokenizer):
-    """Render calibration prompts from our served-format SFT data via the chat template."""
+def calib_texts(tokenizer, path: str | None = None, max_n: int | None = None):
+    """Render calibration prompts from our served-format SFT data via the chat
+    template. A row the template rejects HARD-FAILS the quant (T14): the old
+    json.dumps fallback calibrated activation scales on raw JSON bytes the
+    served renderer never produces — a silent distribution shift in exactly
+    the samples that exist to match serving."""
+    path = CALIB_FILE if path is None else path
+    max_n = NUM_SAMPLES if max_n is None else max_n
     texts = []
-    with open(CALIB_FILE) as f:
-        for line in f:
+    with open(path) as f:
+        for li, line in enumerate(f):
             ex = json.loads(line)
             msgs = ex.get("messages", [])
             if not msgs:
@@ -55,14 +64,36 @@ def calib_texts(tokenizer):
             try:
                 texts.append(tokenizer.apply_chat_template(
                     msgs, tokenize=False, add_generation_prompt=False))
-            except Exception:
-                # tool-call shapes the template rejects still calibrate fine as JSON text
-                texts.append(json.dumps(msgs))
-            if len(texts) >= NUM_SAMPLES:
+            except Exception as exc:
+                raise RuntimeError(
+                    f"{path}:line{li}: chat template rejected a training row "
+                    f"({exc}); calibration must render the served format") from exc
+            if len(texts) >= max_n:
                 break
     if not texts:
-        raise RuntimeError(f"no calibration samples read from {CALIB_FILE}")
+        raise RuntimeError(f"no calibration samples read from {path}")
     return texts
+
+
+def build_lineage(scheme: str, model_path: str, parent: dict | None = None,
+                  adapter: str = "", adapter_lin: dict | None = None) -> dict:
+    """Quantized-dir lineage. On the ADAPTER path the adapter dir's recorded
+    lineage (merge_lora.adapter_lineage) is the source of every train field —
+    no mixing with the source model's lineage.json, which describes weights
+    the adapter just replaced. Without an adapter, the source model's own
+    lineage carries through; a plain hub base has none and stays null."""
+    src = (adapter_lin if adapter else parent) or {}
+    lineage = {
+        "stage": "quantized",
+        "quant_scheme": scheme,
+        "source_model": model_path,
+        "train_run": src.get("train_run"),
+        "dataset_id": src.get("dataset_id"),
+        "dataset_manifest": src.get("dataset_manifest"),
+    }
+    if adapter:
+        lineage["adapter"] = adapter
+    return lineage
 
 
 def build_ignore(config):
@@ -113,10 +144,12 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
 
     if ADAPTER:
-        from peft import PeftModel
-        print(f"[quant] merging adapter {ADAPTER}", flush=True)
-        model = PeftModel.from_pretrained(model, ADAPTER)
-        model = model.merge_and_unload()
+        # T14: the ADAPTER path goes through merge_lora's delta verification —
+        # a silent no-op merge (unsloth #3810 class) would quantize and serve
+        # BASE weights labeled as tuned. attach_and_merge_verified raises on
+        # any unmoved/mismatched sampled module, aborting the quant.
+        print(f"[quant] merging adapter {ADAPTER} (delta-verified)", flush=True)
+        model = merge_lora.attach_and_merge_verified(model, ADAPTER)
 
     # Same fix as merge_lora.py: NemotronH remote code declares _tied_weights_keys
     # as a LIST (v4 convention); transformers 5.6.0's save path calls .keys() on
@@ -124,9 +157,6 @@ def main():
     for m in model.modules():
         if isinstance(getattr(m, "_tied_weights_keys", None), list):
             m._tied_weights_keys = None
-
-    texts = calib_texts(tokenizer)
-    print(f"[quant] {len(texts)} calibration samples (seq_len {MAX_SEQ_LEN})", flush=True)
 
     # NVFP4A16 (weight-only) is the default: on this box vLLM serves NVFP4
     # through Marlin, a W4A16 dequant kernel — W4A4 activation scales are dead
@@ -147,6 +177,9 @@ def main():
         oneshot(model=model, recipe=recipe, output_dir=OUT_DIR)
     else:
         from datasets import Dataset
+        texts = calib_texts(tokenizer)
+        print(f"[quant] {len(texts)} calibration samples (seq_len {MAX_SEQ_LEN})",
+              flush=True)
         ds = Dataset.from_dict({"text": texts})
         oneshot(
             model=model,
@@ -159,21 +192,18 @@ def main():
     tokenizer.save_pretrained(OUT_DIR)
 
     # Lineage: wrap the merged model's lineage.json (written by merge_lora.py) so the
-    # served dir still knows its training run + dataset_id. A hub-id MODEL (plain base
-    # quant) has no lineage — that is recorded explicitly rather than omitted.
+    # served dir still knows its training run + dataset_id. On the ADAPTER path the
+    # adapter dir's recorded lineage wins wholesale (T14) — the quantized weights
+    # ARE that training run, whatever the source model dir says. A hub-id MODEL
+    # (plain base quant) has no lineage — recorded explicitly rather than omitted.
     parent = None
     parent_path = os.path.join(MODEL, "lineage.json")
     if os.path.isdir(MODEL) and os.path.isfile(parent_path):
         with open(parent_path, encoding="utf-8") as fh:
             parent = json.load(fh)
-    lineage = {
-        "stage": "quantized",
-        "quant_scheme": scheme,
-        "source_model": MODEL,
-        "train_run": (parent or {}).get("train_run"),
-        "dataset_id": (parent or {}).get("dataset_id"),
-        "dataset_manifest": (parent or {}).get("dataset_manifest"),
-    }
+    lineage = build_lineage(
+        scheme, MODEL, parent=parent, adapter=ADAPTER,
+        adapter_lin=merge_lora.adapter_lineage(ADAPTER) if ADAPTER else None)
     with open(os.path.join(OUT_DIR, "lineage.json"), "w", encoding="utf-8") as fh:
         json.dump(lineage, fh, indent=2, ensure_ascii=False)
         fh.write("\n")
