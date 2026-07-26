@@ -185,6 +185,15 @@ def stage_score(row: dict) -> dict:
     done = 1.0 if row.get("pass") else 0.0
     hit_times = [m["at_s"] for m in ms if m.get("hit") and m.get("at_s") is not None]
     last = max(hit_times) if hit_times else None
+    # A row can arrive without `seconds` (runner killed between the poll loop
+    # and the jq append) — everything derived from it goes None, never KeyError.
+    sec = row.get("seconds")
+    if sec is None:
+        stall = None
+    elif last is not None:
+        stall = sec - last
+    else:
+        stall = sec
     return {
         "score": round(0.5 * frac + 0.5 * done, 3),
         "milestones_hit": hit,
@@ -194,7 +203,7 @@ def stage_score(row: dict) -> dict:
         # How long the stage spun after its last bit of progress. A stage that
         # stalls at 30s and one that stalls at 500s fail identically under a
         # binary score but are completely different problems.
-        "stall_s": (row["seconds"] - last) if last is not None else row["seconds"],
+        "stall_s": stall,
     }
 
 
@@ -211,8 +220,22 @@ def main() -> int:
     run = pathlib.Path(args.run_dir)
 
     meta = json.loads((run / "meta.json").read_text())
-    rows = [json.loads(l) for l in (run / "results.jsonl").read_text().splitlines()
-            if l.strip()]
+    # Per-line parse: one truncated line (runner killed mid-append) used to
+    # throw the whole scoring run away. Malformed lines are counted, not
+    # silently dropped — the count is part of the run's honesty.
+    rows, malformed = [], 0
+    for line in (run / "results.jsonl").read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            malformed += 1
+            continue
+        if not isinstance(r, dict) or "id" not in r:
+            malformed += 1
+            continue
+        rows.append(r)
     for row in rows:
         row["episode_stats"] = episode_stats(row.get("episode", ""))
         row.update(stage_score(row))
@@ -238,7 +261,8 @@ def main() -> int:
         "stages_total": len(rows),
         "milestones_hit": ms_hit,
         "milestones_total": ms_total,
-        "total_seconds": sum(r["seconds"] for r in rows),
+        "malformed_rows": malformed,
+        "total_seconds": sum(r.get("seconds") or 0 for r in rows),
         "tool_calls": sum(r["episode_stats"]["actions"] for r in rows),
         "tool_results": results_total,
         "tool_errors": errors_total,
@@ -278,16 +302,20 @@ def main() -> int:
     for r in rows:
         es = r["episode_stats"]
         rate = f"{es['error_rate']:.0%}" if es["error_rate"] is not None else "—"
-        lat = f"{es['median_decision_s']}s" if es["median_decision_s"] else "—"
+        # `is not None`, not truthiness: a scripted stand-in decides in 0.0 s,
+        # and 0.0 rendering as "—" reads as "no data" instead of "instant".
+        lat = (f"{es['median_decision_s']}s"
+               if es["median_decision_s"] is not None else "—")
+        stall = f"{r['stall_s']}s" if r.get("stall_s") is not None else "—"
         # A stage the bot crashed out of is not a capability result, and must
         # not read like one in the table.
-        done_at = (f"{r['seconds']}s" if r["pass"]
+        done_at = (f"{r.get('seconds')}s" if r.get("pass")
                    else ("**died**" if r.get("bot_died") else "—"))
         md.append(
             f"| {r['id']} | {r['score']:.2f} "
             f"| {bar(r['milestones_hit'], r['milestones_total'])} "
             f"{r['milestones_hit']}/{r['milestones_total']} "
-            f"| {done_at} | {r['stall_s']}s | {es['turns']} | {es['actions']} "
+            f"| {done_at} | {stall} | {es['turns']} | {es['actions']} "
             f"| {rate} | {lat} |")
     md.append("")
     if summary["stages_bot_died"]:
