@@ -470,6 +470,55 @@ pub const SURFACE_LEGEND: &str =
      s sand  # rock  * ore  = station  ? unseen  · remembered";
 
 // ---------------------------------------------------------------------------
+// Disproof: when memory meets the eye again
+// ---------------------------------------------------------------------------
+
+/// Which remembered sightings this pass DISPROVED (P4): the eye resolved the
+/// position again and the remembered kind is no longer there — a visible
+/// block of a different kind sits exactly on it, or the position lies in the
+/// surface grid, its column was seen, and the remembered voxel turned out
+/// empty on the way down.
+///
+/// Everything else — occluded, out of range, above the probe band — is
+/// UNRESOLVED and keeps its memory: absence of evidence is not disproof. The
+/// caller applies the verdicts through `Shared::remove_block_sighting`; this
+/// function only decides (the perception pass owns the disproof decision,
+/// docs/INTERFACES.md §4).
+pub fn disproven_sightings(
+    set: &VisibleSet,
+    sightings: &[(BlockKind, BlockPos)],
+) -> Vec<(BlockKind, BlockPos)> {
+    sightings
+        .iter()
+        .copied()
+        .filter(|&(kind, pos)| match set.blocks.iter().find(|b| b.pos == pos) {
+            // Seen again: the same kind reconfirms, a different one disproves.
+            Some(b) => b.kind != kind,
+            None => surface_disproves(&set.surface, kind, pos),
+        })
+        .collect()
+}
+
+/// Did the surface probe resolve `pos` and find `kind` gone?
+fn surface_disproves(surface: &Surface, kind: BlockKind, pos: BlockPos) -> bool {
+    let (dx, dz) = (pos.x - surface.origin.x, pos.z - surface.origin.z);
+    let Some(cell) = surface.get(dx, dz) else { return false };
+    if !cell.seen || cell.kind.is_none() {
+        return false;
+    }
+    let top_y = surface.origin.y + cell.dy;
+    if pos.y == top_y {
+        // The eye saw this column's top block and it is something else.
+        return cell.kind != Some(kind);
+    }
+    // The probe walked down from the band top and found nothing above
+    // `top_y`, so a remembered block strictly inside (top_y, band top] held
+    // air. (`column()` still skips unloaded voxels on the way down — P9; on a
+    // loaded re-visit, the case that matters, the inference is exact.)
+    pos.y > top_y && pos.y <= surface.origin.y + SURFACE_UP
+}
+
+// ---------------------------------------------------------------------------
 // Objects: connected components of the visible set
 // ---------------------------------------------------------------------------
 
@@ -1155,6 +1204,41 @@ mod tests {
         assert_eq!(objs[0].label, "SpruceTree", "nearest first: {objs:?}");
         assert_eq!(objs[1].label, "BirchTree");
         assert_ne!(objs[0].id, objs[1].id);
+    }
+
+    // -- disproof ----------------------------------------------------------
+
+    /// P4: the decision rule. Disproof requires the eye to RESOLVE the
+    /// position — a seen column whose top is below the remembered block (the
+    /// voxel held air), a seen top of a different kind exactly there, or a
+    /// different visible block on the position. Occluded, out-of-grid and
+    /// above-band positions stay unresolved and keep their memory.
+    #[test]
+    fn disproof_requires_the_eye_to_resolve_the_position() {
+        let mut w = FakeWorld::new();
+        w.ground(63, 20, BlockKind::GrassBlock);
+        w.set(BlockPos::new(-3, 64, 1), BlockKind::IronOre);
+        w.wall_x(4, 64, 70, -3, 3);
+        let feet = v(0.5, 64.0, 0.5);
+        let mut ids = Ids::default();
+        let set = build(&w, feet, &mut ids, |_, _, _, _| {});
+
+        let gone_in_grid = (BlockKind::BirchLog, BlockPos::new(2, 64, 1));
+        let swapped_for_ground = (BlockKind::BirchLog, BlockPos::new(2, 63, -1));
+        let replaced = (BlockKind::CoalOre, BlockPos::new(-3, 64, 1));
+        let reconfirmed = (BlockKind::IronOre, BlockPos::new(-3, 64, 1));
+        let occluded = (BlockKind::BirchLog, BlockPos::new(6, 64, 0));
+        let out_of_grid = (BlockKind::BirchLog, BlockPos::new(30, 64, 0));
+        let above_band = (BlockKind::BirchLog, BlockPos::new(1, 72, 0));
+        let verdicts = disproven_sightings(
+            &set,
+            &[gone_in_grid, swapped_for_ground, replaced, reconfirmed, occluded, out_of_grid, above_band],
+        );
+        assert_eq!(
+            verdicts,
+            vec![gone_in_grid, swapped_for_ground, replaced],
+            "resolved-and-gone only — unresolved memories survive"
+        );
     }
 
     // -- audio -------------------------------------------------------------

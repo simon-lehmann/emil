@@ -158,6 +158,21 @@ fn progression_hint(inventory: &[(String, i32)]) -> String {
 pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Value {
     let snap = shared.snapshot.lock().clone();
 
+    // Memory hygiene (P4): where this pass's eye re-resolved a remembered
+    // position and the block is gone, the memory goes too. The decision is the
+    // perception pass's (`percept::disproven_sightings`); the store only
+    // executes it. Runs before `known_places` renders, so a disproven place
+    // never outlives the pass that disproved it.
+    {
+        let remembered: Vec<(azalea::registry::builtin::BlockKind, BlockPos)> = {
+            let mem = shared.block_sightings.lock();
+            mem.iter().flat_map(|(k, v)| v.iter().map(move |&(p, _)| (*k, p))).collect()
+        };
+        for (kind, pos) in crate::percept::disproven_sightings(&snap.visible, &remembered) {
+            shared.remove_block_sighting(kind, pos);
+        }
+    }
+
     let mut obs = json!({
         "you": {
             "pos": snap.pos.map(|p| [p.x.round(), p.y.round(), p.z.round()]),
@@ -685,9 +700,12 @@ fn render_focus(map: &mut serde_json::Map<String, Value>, snap: &crate::types::S
 
 /// Remembered landmarks: freshest sighting per kind from the block-sighting
 /// ledger, skipping anything currently visible in `nearby_blocks` (no
-/// duplication with live perception), rendered `"Kind DIR dist (x,y,z)"`,
-/// nearest first, capped. Coordinates are included because these are exactly
-/// the places the model may want to `goto`/`mine_block` at.
+/// duplication with live perception), rendered
+/// `"Kind DIR dist (x,y,z) seen ~20m ago"`, nearest first, capped.
+/// Coordinates are included because these are exactly the places the model
+/// may want to walk back to; the age is a fact OF the memory — a stale
+/// sighting and a fresh one are different facts, and without it they rendered
+/// identically (P4).
 fn render_known_places(
     shared: &Shared,
     bot_pos: azalea::Vec3,
@@ -697,7 +715,7 @@ fn render_known_places(
     let mem = shared.block_sightings.lock();
     let mut rows: Vec<(f64, String)> = Vec::new();
     for (kind, sightings) in mem.iter() {
-        let Some(&(pos, _)) = sightings.first() else { continue };
+        let Some(&(pos, at)) = sightings.first() else { continue };
         if visible.iter().any(|b| b.kind == *kind) {
             continue; // live perception already covers this kind
         }
@@ -708,16 +726,33 @@ fn render_known_places(
         rows.push((
             d,
             format!(
-                "{kind:?} {}{} ({},{},{})",
+                "{kind:?} {}{} ({},{},{}) seen {}",
                 compass(dx, dy, dz),
                 d.round() as i32,
-                pos.x, pos.y, pos.z
+                pos.x, pos.y, pos.z,
+                sighting_age(at.elapsed()),
             ),
         ));
     }
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
     rows.truncate(CAP);
     rows.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Coarse age of a memory. Bands, not seconds — the precision would be a lie
+/// (the sighting clock starts at the pass, not at the glance) and the token
+/// cost is per-observation.
+fn sighting_age(elapsed: std::time::Duration) -> String {
+    let s = elapsed.as_secs();
+    if s < 60 {
+        return "just now".into();
+    }
+    let m = (s + 30) / 60;
+    if m < 60 {
+        format!("~{m}m ago")
+    } else {
+        format!("~{}h ago", (m + 30) / 60)
+    }
 }
 
 /// Coverage summary over visited columns, per 8 compass sectors around the
@@ -1024,6 +1059,56 @@ mod tests {
         assert_eq!(rows.len(), 2, "visible Furnace skipped: {rows:?}");
         assert!(rows[0].starts_with("CraftingTable E21"), "nearest first: {rows:?}");
         assert!(rows[1].contains("(-40,64,0)"), "coords included: {rows:?}");
+    }
+
+    /// P4: every known_places row states how old the memory is, and the bands
+    /// are coarse on purpose (the sighting clock starts at the pass, not at
+    /// the glance).
+    #[test]
+    fn known_places_render_the_age_of_the_memory() {
+        use azalea::registry::builtin::BlockKind;
+        let shared = Shared::default();
+        shared.note_block_sightings([(BlockKind::CraftingTable, BlockPos::new(20, 64, 0))]);
+        let rows = render_known_places(&shared, v(0.0, 64.0, 0.0), &[]);
+        assert!(rows[0].ends_with("seen just now"), "{rows:?}");
+
+        use std::time::Duration;
+        assert_eq!(sighting_age(Duration::from_secs(5)), "just now");
+        assert_eq!(sighting_age(Duration::from_secs(20 * 60 + 10)), "~20m ago");
+        assert_eq!(sighting_age(Duration::from_secs(59 * 60 + 45)), "~1h ago");
+        assert_eq!(sighting_age(Duration::from_secs(2 * 3600 + 100)), "~2h ago");
+    }
+
+    /// P4 fixture (the chopped birch): a remembered tree is revisited and the
+    /// eye resolves the spot as empty — the sighting is deleted and
+    /// `known_places` stops advertising it, while an UNRESOLVED memory of the
+    /// same kind (far away, never re-seen) survives untouched.
+    #[test]
+    fn a_chopped_birch_sighting_is_dropped_on_revisit() {
+        use azalea::registry::builtin::BlockKind as K;
+        let shared = Shared::default();
+        shared.set_observation_config(true, false);
+        let near = BlockPos::new(3, 64, 0);
+        let far = BlockPos::new(-90, 64, -90);
+        shared.note_block_sightings([(K::BirchLog, far), (K::BirchLog, near)]);
+        // The revisit: same spot, tree chopped — plain grass where it stood.
+        let w = {
+            let mut w = crate::percept::fake::FakeWorld::new();
+            w.ground(63, 16, K::GrassBlock);
+            w
+        };
+        *shared.snapshot.lock() = snapshot_for(&shared, &w, v(0.5, 64.0, 0.5));
+        let obs = observation(&shared, &[], &scratch_log());
+
+        {
+            let mem = shared.block_sightings.lock();
+            let v = &mem[&K::BirchLog];
+            assert_eq!(v.len(), 1, "the resolved-empty sighting is gone: {v:?}");
+            assert_eq!(v[0].0, far, "the unresolved one survives");
+        }
+        let places = obs.get("known_places").map(|p| p.to_string()).unwrap_or_default();
+        assert!(!places.contains("(3,64,0)"), "chopped birch still advertised: {places}");
+        assert!(places.contains("(-90,64,-90)"), "far memory still rendered: {places}");
     }
 
     #[test]
