@@ -605,12 +605,20 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
 
         log_provenance(log, &ranked);
     } else {
-        // No position (spawning / dead): can't compass-tag or rank. Fall back to
-        // kind-only blocks; entity lists stay gated (as in Phase 1).
-        let blocks: Vec<String> =
-            snap.nearby_blocks.iter().map(|b| format!("{:?}", b.kind)).collect();
+        // No position (spawning / dead): can't compass-tag or rank. Nothing is
+        // perceived NOW — and the snapshot's cached pass (`snap.visible`) is
+        // from wherever the body last stood, so rendering it here would
+        // describe the world from a corpse's eye (P8). The stale cache is
+        // gated out: v2 renders its empty shape (the focus line, which is
+        // honestly `None` without a hit-result); v1 keeps its kind-only list.
         if let Some(map) = obs.as_object_mut() {
-            map.insert("nearby_blocks".to_string(), json!(blocks));
+            if shared.obs_v2() {
+                render_focus(map, &snap);
+            } else {
+                let blocks: Vec<String> =
+                    snap.nearby_blocks.iter().map(|b| format!("{:?}", b.kind)).collect();
+                map.insert("nearby_blocks".to_string(), json!(blocks));
+            }
         }
     }
     drop(ledger);
@@ -1185,6 +1193,31 @@ mod tests {
         let places = obs.get("known_places").map(|p| p.to_string()).unwrap_or_default();
         assert!(!places.contains("(3,64,0)"), "chopped birch still advertised: {places}");
         assert!(places.contains("(-90,64,-90)"), "far memory still rendered: {places}");
+    }
+
+    /// P8 (the respawn): dead/spawning means pos: None while `snap.visible`
+    /// still holds the pass from wherever the body last stood. Under v2 the
+    /// stale cache must not render, and no v1 key may leak in — the v2 empty
+    /// shape is the focus miss line and nothing else.
+    #[test]
+    fn a_dead_bot_renders_the_v2_empty_shape_not_the_stale_cache() {
+        let (world, feet) = scene();
+        let shared = Shared::default();
+        shared.set_observation_config(true, false);
+        let mut snap = snapshot_for(&shared, &world, feet); // built while alive
+        assert!(!snap.visible.blocks.is_empty(), "fixture: the cache is non-empty");
+        snap.pos = None;
+        snap.focus = None;
+        *shared.snapshot.lock() = snap;
+        let obs = observation(&shared, &[], &scratch_log());
+        assert!(obs.get("nearby_blocks").is_none(), "v1 key under v2: {obs}");
+        for stale in ["surface", "objects", "objects_more", "sounds", "known_places", "distant"] {
+            assert!(obs.get(stale).is_none(), "stale-cache layer {stale} rendered: {obs}");
+        }
+        assert!(
+            obs["focus"].as_str().unwrap().starts_with("none"),
+            "the v2 empty shape keeps its focus line: {obs}"
+        );
     }
 
     /// P13: with no position the wood-rung imperative cannot state a distance.
