@@ -19,11 +19,12 @@
   },
   {
     "function": {
-      "description": "Make N of an item on the crafting grid (tools, planks, sticks, a furnace...) — uses a crafting table in reach when the recipe needs one. Furnace recipes (charcoal, ingots, cooked food) belong to smelt, though this tool forwards them.",
+      "description": "Make N of an item on the crafting grid (tools, planks, sticks, a furnace...) — uses a crafting table in reach when the recipe needs one. Grid recipes only; furnace recipes belong to smelt.",
       "name": "craft",
       "parameters": {
         "properties": {
           "count": {
+            "description": "output items to make (default 1, cap 64)",
             "maximum": 64,
             "minimum": 1,
             "type": "integer"
@@ -48,7 +49,8 @@
       "parameters": {
         "properties": {
           "count": {
-            "description": "default: the whole stack",
+            "description": "items to toss (default: one stack of 64)",
+            "maximum": 2304,
             "minimum": 1,
             "type": "integer"
           },
@@ -92,16 +94,17 @@
   },
   {
     "function": {
-      "description": "Walk to a player and stand near them (one-shot approach; call again to keep following).",
+      "description": "Walk to a player you can see and stand near them (one-shot approach; call again to keep following).",
       "name": "follow",
       "parameters": {
         "properties": {
-          "name": {
+          "target": {
+            "description": "a player name you can see",
             "type": "string"
           }
         },
         "required": [
-          "name"
+          "target"
         ],
         "type": "object"
       }
@@ -110,7 +113,7 @@
   },
   {
     "function": {
-      "description": "Walk to block coordinates (pathfinds around obstacles and cliffs). One call is enough: the walk continues after your turn ends and you wake on arrival — do NOT re-issue it while body.doing already shows the walk (that restarts it from scratch). Only reaches places you could walk to; a spot inside the ground is something to break with hit.",
+      "description": "Walk to block coordinates (pathfinds around obstacles and cliffs). One call is enough: the walk continues after your turn ends and you wake on arrival; re-issuing the same destination is acknowledged, not restarted. Only reaches places you could walk to.",
       "name": "goto",
       "parameters": {
         "properties": {
@@ -126,6 +129,7 @@
             "type": "integer"
           },
           "y": {
+            "description": "required with x/z — the height is part of the destination",
             "type": "integer"
           },
           "z": {
@@ -139,12 +143,12 @@
   },
   {
     "function": {
-      "description": "Left-click: break a block, or strike a mob/player. Say WHAT to hit — target=\"#3\" for a numbered object in your observation (best: it's the exact thing you're looking at), target=\"underfoot\" with a count to dig straight down through the column your `underfoot` line describes, target=\"12,68,-4\" for a remembered spot, or a name you can see like target=\"Zombie\". The body equips the best tool you are CARRYING (backpack included) before swinging and picks up what drops. One call is enough — it continues after your turn ends; wait for the result.",
+      "description": "Left-click: break a block, or strike a mob/player. Say WHAT to hit — target=\"#3\" for a numbered object in your observation (best: it's the exact thing you're looking at), target=\"underfoot\" with a count to dig straight down through the column your `underfoot` line describes, target=\"12,68,-4\" for a remembered spot you can still see, or a name you can see like target=\"Zombie\". The body equips the best tool you are CARRYING (backpack included) before swinging and picks up what drops. On a mob or player it lands `count` swings (default 1) and only steps in from within ~6 m — farther is out_of_reach; chasing is hunt. One call is enough — it continues after your turn ends; wait for the result.",
       "name": "hit",
       "parameters": {
         "properties": {
           "count": {
-            "description": "how many blocks to break (or swings to land); default: the whole object, or 1",
+            "description": "blocks to break, or swings to land on a mob/player (cap 16); default: the whole object, or 1 swing",
             "maximum": 16,
             "minimum": 1,
             "type": "integer"
@@ -271,17 +275,18 @@
   },
   {
     "function": {
-      "description": "Smelt or cook N of an item in a furnace within reach: Charcoal from logs, IronIngot from RawIron, CookedBeef from Beef. Needs the furnace placed nearby and fuel (planks/sticks/coal) in your inventory. Call again to collect finished output.",
+      "description": "Smelt or cook N of an item in a furnace within reach, loading input and fuel from your inventory. Furnace recipes only; grid recipes belong to craft. Call again to collect finished output.",
       "name": "smelt",
       "parameters": {
         "properties": {
           "count": {
+            "description": "output items to smelt (default 1, cap 64)",
             "maximum": 64,
             "minimum": 1,
             "type": "integer"
           },
           "item": {
-            "description": "the OUTPUT you want, e.g. Charcoal, IronIngot, CookedBeef",
+            "description": "the OUTPUT you want, not the input",
             "type": "string"
           }
         },
@@ -303,6 +308,8 @@
             "items": {
               "properties": {
                 "count": {
+                  "description": "items to move (default: every one)",
+                  "maximum": 2304,
                   "minimum": 1,
                   "type": "integer"
                 },
@@ -321,6 +328,8 @@
             "items": {
               "properties": {
                 "count": {
+                  "description": "items to move (default: every one)",
+                  "maximum": 2304,
                   "minimum": 1,
                   "type": "integer"
                 },
@@ -347,12 +356,12 @@
   },
   {
     "function": {
-      "description": "Right-click. intent=\"hand\" uses what you are HOLDING — eat food, place a block, fill/empty a bucket, till dirt with a hoe, bone-meal a crop, light a fire, draw a bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, trade with a villager. Both take an optional target (\"#3\", \"x,y,z\", \"underfoot\" to build under your feet, or a mob/player name); with no target, \"hand\" uses the item on yourself and \"focus\" uses whatever your observation's `focus` line shows.",
+      "description": "Right-click. intent=\"hand\" uses what you are HOLDING — eat food, place a block, fill/empty a bucket, till dirt with a hoe, bone-meal a crop, light a fire, draw a bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, see a villager's trades. Both take an optional target (\"#3\", \"x,y,z\", \"underfoot\" to build under your feet, or a mob/player name); with no target, \"hand\" uses the item on yourself and \"focus\" uses whatever your observation's `focus` line shows.",
       "name": "use",
       "parameters": {
         "properties": {
           "count": {
-            "description": "placing only: how many blocks (\"underfoot\" climbs you that many up)",
+            "description": "placing only: blocks to place, default 1, cap 8 (\"underfoot\" climbs you that many up)",
             "maximum": 8,
             "minimum": 1,
             "type": "integer"
