@@ -471,6 +471,11 @@ pub struct Snapshot {
     /// (CONTROLS_OVERHAUL.md §6). `None` = the ray misses everything within
     /// reach, which is why a bare `use` falls through to the held item.
     pub focus: Option<crate::controls::Focus>,
+    /// The body's own look yaw (degrees, vanilla convention: 0 = south/+Z,
+    /// increasing clockwise), from the bot's `LookDirection`. Anchors the
+    /// entity sight cone (P15/D-cone). `None` before the first component read
+    /// — an absent yaw must never blind, so the cone stays open then.
+    pub yaw: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -589,6 +594,10 @@ pub struct PerceptFingerprint {
     /// Category-specific state byte (e.g. dropped-stack count band). 0 when the
     /// category has no extra state worth tracking.
     pub state: u8,
+    /// What the percept IS (`observe::kind_tag` of its kind label). The id says
+    /// WHERE (position/entity); without the kind here, dirt dug away to expose
+    /// stone at the same position never registered as surprise (P5).
+    pub kind: u64,
 }
 
 /// Per-percept cross-turn memory. Feeds recency (turns since first seen) and
@@ -1850,6 +1859,10 @@ mod tests {
         assert!(s.check_call_blocked("use_chest", &args).is_none());
     }
 
+    /// The name used to overclaim — nothing in here ever disproved anything
+    /// (the review's D6 finding). Now it does: the forget half runs the real
+    /// decision path (`percept::disproven_sightings` on a revisit pass) into
+    /// the removal hook.
     #[test]
     fn breaker_refusals_state_call_count_and_last_error_without_advice() {
         // A-O3: both breaker stages report facts — the call name, the
@@ -1881,8 +1894,8 @@ mod tests {
     #[test]
     fn block_sightings_remember_dedupe_and_forget_disproven() {
         let s = Shared::default();
-        let a = BlockPos::new(-16, 62, 20);
-        let b = BlockPos::new(-10, 63, 25);
+        let a = BlockPos::new(2, 64, 1);
+        let b = BlockPos::new(40, 64, 1);
         s.note_block_sightings([(BlockKind::BirchLog, a), (BlockKind::BirchLog, b)]);
         // Re-seeing `a` moves it to freshest, no duplicate.
         s.note_block_sightings([(BlockKind::BirchLog, a)]);
@@ -1892,6 +1905,30 @@ mod tests {
         assert_eq!(s.block_sightings.lock()[&BlockKind::BirchLog][1].0, b);
         // Unknown kind: nothing remembered.
         assert!(!s.block_sightings.lock().contains_key(&BlockKind::DiamondOre));
+
+        // Forget-disproven: revisit `a` in a world where the birch is gone.
+        // The pass resolves the position as empty and its verdict drives the
+        // hook; `b`, beyond resolving range, keeps its memory.
+        let w = {
+            let mut w = crate::percept::fake::FakeWorld::new();
+            w.ground(63, 10, BlockKind::GrassBlock);
+            w
+        };
+        let mut ids = crate::percept::Ids::default();
+        let set =
+            crate::percept::build(&w, Vec3 { x: 0.5, y: 64.0, z: 0.5 }, &mut ids, |_, _, _, _| {});
+        let remembered: Vec<(BlockKind, BlockPos)> = {
+            let mem = s.block_sightings.lock();
+            mem.iter().flat_map(|(k, v)| v.iter().map(move |&(p, _)| (*k, p))).collect()
+        };
+        let verdicts = crate::percept::disproven_sightings(&set, &remembered);
+        assert_eq!(verdicts, vec![(BlockKind::BirchLog, a)], "only `a` was resolved");
+        for (kind, pos) in verdicts {
+            assert!(s.remove_block_sighting(kind, pos));
+        }
+        let mem = s.block_sightings.lock();
+        assert_eq!(mem[&BlockKind::BirchLog].len(), 1);
+        assert_eq!(mem[&BlockKind::BirchLog][0].0, b, "unresolved memory survives");
     }
 
     #[test]

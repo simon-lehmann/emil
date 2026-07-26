@@ -2,9 +2,11 @@
 //!
 //! Everything the model perceives (blocks, mobs, animals, items, players) must
 //! pass a voxel raycast from Emil's eye — no x-ray, no through-wall targeting.
-//! Vision is omnidirectional (no FOV cone): a human turns their head freely,
-//! and a flickering cone tied to pathfinder-controlled yaw would be noise, not
-//! realism. What walls hide, Emil does not know.
+//! BLOCK vision is omnidirectional: a player scans terrain freely, and a
+//! flickering cone tied to pathfinder-controlled yaw would be noise. ENTITY
+//! sight additionally passes a yaw-anchored cone at render time
+//! (`observe::in_fov`, P15/D-cone) — a hostile behind the back is heard, not
+//! seen. What walls hide, Emil does not know.
 //!
 //! Occlusion rule: a voxel blocks sight iff its collision shape is a full
 //! 1×1×1 cube AND it is not see-through (glass, leaves, ice, ...). Water,
@@ -44,69 +46,114 @@ fn occludes(state: azalea::block::BlockState) -> bool {
     !see_through(state.as_block_kind())
 }
 
-/// Amanatides–Woo voxel traversal from `from` to `to`. Returns true when no
-/// voxel strictly between the endpoints' voxels occludes (per the closure).
-/// The start and end voxels themselves are never tested: the eye may sit in a
-/// non-full block, and a target block obviously occupies its own voxel.
+/// Why a [`walk_voxels`] traversal ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkEnd {
+    /// The next boundary crossing lies past `t_max`.
+    OutOfRange,
+    /// The visitor returned `false`.
+    Stopped,
+    /// The step backstop tripped (degenerate direction).
+    StepCap,
+}
+
+/// Amanatides–Woo voxel traversal — THE one ray implementation in the tree.
+/// The sight gate and the ping both drive their rays through it (P10), so
+/// there can never be a second idea of which voxels a ray crosses.
+///
+/// Walks from `from` along `dir`, visiting every voxel after the start voxel
+/// in crossing order with its entry parameter `t` (in units of `dir`'s
+/// length — pass a unit vector to get metres). The start voxel itself is never
+/// visited: the eye may sit in a non-full block.
+pub fn walk_voxels(
+    from: Vec3,
+    dir: Vec3,
+    t_max: f64,
+    max_steps: usize,
+    visit: &mut impl FnMut(BlockPos, f64) -> bool,
+) -> WalkEnd {
+    let start = from.to_block_pos_floor();
+    let (mut x, mut y, mut z) = (start.x, start.y, start.z);
+    let step = |v: f64| if v > 0.0 { 1i32 } else { -1i32 };
+    let (sx, sy, sz) = (step(dir.x), step(dir.y), step(dir.z));
+    // Parametric t to the first boundary crossing per axis, and per-voxel delta.
+    let bound = |p: f64, d: f64| -> f64 {
+        if d == 0.0 {
+            return f64::INFINITY;
+        }
+        let frac = p - p.floor();
+        let dist = if d > 0.0 { 1.0 - frac } else { frac };
+        dist / d.abs()
+    };
+    let (mut tx, mut ty, mut tz) = (bound(from.x, dir.x), bound(from.y, dir.y), bound(from.z, dir.z));
+    let inf = f64::INFINITY;
+    let (dtx, dty, dtz) = (
+        if dir.x == 0.0 { inf } else { 1.0 / dir.x.abs() },
+        if dir.y == 0.0 { inf } else { 1.0 / dir.y.abs() },
+        if dir.z == 0.0 { inf } else { 1.0 / dir.z.abs() },
+    );
+    for _ in 0..max_steps {
+        // Advance to the next voxel along the smallest t.
+        let t = if tx <= ty && tx <= tz {
+            let t = tx;
+            if t > t_max {
+                return WalkEnd::OutOfRange;
+            }
+            x += sx;
+            tx += dtx;
+            t
+        } else if ty <= tz {
+            let t = ty;
+            if t > t_max {
+                return WalkEnd::OutOfRange;
+            }
+            y += sy;
+            ty += dty;
+            t
+        } else {
+            let t = tz;
+            if t > t_max {
+                return WalkEnd::OutOfRange;
+            }
+            z += sz;
+            tz += dtz;
+            t
+        };
+        if !visit(BlockPos::new(x, y, z), t) {
+            return WalkEnd::Stopped;
+        }
+    }
+    WalkEnd::StepCap
+}
+
+/// Sight ray from `from` to `to`. Returns true when no voxel strictly between
+/// the endpoints' voxels occludes (per the closure). The start and end voxels
+/// themselves are never tested: the eye may sit in a non-full block, and a
+/// target block obviously occupies its own voxel.
 pub fn ray_clear_with(mut occ: impl FnMut(BlockPos) -> bool, from: Vec3, to: Vec3) -> bool {
     let d = to - from;
     let len = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
     if len < 1e-9 {
         return true;
     }
-    let start = from.to_block_pos_floor();
     let end = to.to_block_pos_floor();
-
-    let (mut x, mut y, mut z) = (start.x, start.y, start.z);
-    let step = |v: f64| if v > 0.0 { 1i32 } else { -1i32 };
-    let (sx, sy, sz) = (step(d.x), step(d.y), step(d.z));
-    // Parametric t to the first boundary crossing per axis, and per-voxel delta.
-    let bound = |p: f64, dir: f64| -> f64 {
-        if dir == 0.0 {
-            return f64::INFINITY;
-        }
-        let frac = p - p.floor();
-        let dist = if dir > 0.0 { 1.0 - frac } else { frac };
-        dist / dir.abs()
-    };
-    let (mut tx, mut ty, mut tz) = (bound(from.x, d.x), bound(from.y, d.y), bound(from.z, d.z));
-    let (dtx, dty, dtz) = (
-        if d.x == 0.0 { f64::INFINITY } else { 1.0 / d.x.abs() },
-        if d.y == 0.0 { f64::INFINITY } else { 1.0 / d.y.abs() },
-        if d.z == 0.0 { f64::INFINITY } else { 1.0 / d.z.abs() },
-    );
-
+    let mut verdict: Option<bool> = None;
+    // `dir` is the full segment, so t is parametric with t_max = 1.0 at `to`.
     // Worst case (64 m player range) is ~200 voxels; 512 is a hard backstop.
-    for _ in 0..512 {
-        // Advance to the next voxel along the smallest t.
-        if tx <= ty && tx <= tz {
-            if tx > 1.0 {
-                return true;
-            }
-            x += sx;
-            tx += dtx;
-        } else if ty <= tz {
-            if ty > 1.0 {
-                return true;
-            }
-            y += sy;
-            ty += dty;
-        } else {
-            if tz > 1.0 {
-                return true;
-            }
-            z += sz;
-            tz += dtz;
-        }
-        let here = BlockPos::new(x, y, z);
-        if here == end {
-            return true;
-        }
-        if occ(here) {
+    let ended = walk_voxels(from, d, 1.0, 512, &mut |bp, _t| {
+        if bp == end {
+            verdict = Some(true);
             return false;
         }
-    }
-    false
+        if occ(bp) {
+            verdict = Some(false);
+            return false;
+        }
+        true
+    });
+    // Running out of range before meeting the end voxel is clear (endpoint
+    // rounding); exhausting the step backstop is not.
+    verdict.unwrap_or(ended == WalkEnd::OutOfRange)
 }
 
 /// Ray test against the live world. Unloaded chunks occlude.
@@ -170,12 +217,17 @@ pub fn sees_block_with(mut occ: impl FnMut(BlockPos) -> bool, eye: Vec3, target:
     // standing on a flat plain perceives nothing but his own feet, which is how
     // the first render of the surface map came out ~90% `?`.
     //
-    // This cannot x-ray anything: a buried block's top face is still covered by
-    // whatever is on top of it, and that is what the ray hits.
-    if d.y <= 0.0 {
+    // Mirrored downward (P3): with the eye BELOW the block — ore in a cave
+    // ceiling — the visible face is its BOTTOM, and the same horizontal
+    // dominant axis buries the side face in the neighbouring ceiling stone.
+    //
+    // Neither direction can x-ray anything: a buried block's top face is still
+    // covered by whatever sits on it and its bottom face by whatever hangs
+    // under it, and that cover is what the ray hits.
+    if d.y == 0.0 {
         return false;
     }
-    ray_clear_with(&mut occ, eye, Vec3::new(center.x, center.y + 0.499, center.z))
+    ray_clear_with(&mut occ, eye, Vec3::new(center.x, center.y + 0.499 * d.y.signum(), center.z))
 }
 
 /// Does this block state block sight? Public so a `WorldView` adapter over the
@@ -251,5 +303,26 @@ mod tests {
     fn diagonal_wall_blocks() {
         // Solid plane x=3 with no holes; diagonal ray must be caught crossing it.
         assert!(!ray_clear_with(wall_at_x(3), Vec3::new(0.5, 1.6, 0.5), Vec3::new(7.3, 4.2, 6.8)));
+    }
+
+    /// P3: a block in a solid ceiling plane, eye below it a few blocks away
+    /// horizontally. Center and side-face rays die in the neighbouring ceiling
+    /// voxels; only the bottom-face graze — the face a player in the cave is
+    /// actually looking at — reaches it, exactly mirroring the top-face case
+    /// for ground seen from above.
+    #[test]
+    fn bottom_face_grazing_mirrors_the_top_face_case() {
+        let target = BlockPos::new(5, 67, 0);
+        let ceiling = move |bp: BlockPos| bp.y == 67 && bp != target;
+        let eye = Vec3::new(0.5, 65.62, 0.5);
+        assert!(
+            sees_block_with(ceiling, eye, target),
+            "a ceiling block's bottom face is visible from below"
+        );
+        // The unmirrored halves still hold: the same geometry flipped (floor
+        // plane seen from above) was already visible via the top-face graze.
+        let floor_target = BlockPos::new(5, 63, 0);
+        let floor = move |bp: BlockPos| bp.y == 63 && bp != floor_target;
+        assert!(sees_block_with(floor, eye, floor_target));
     }
 }

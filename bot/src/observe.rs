@@ -100,12 +100,69 @@ fn dist_band(dist: f64) -> u8 {
     (dist / DIST_BAND).min(255.0) as u8
 }
 
+/// Kind tag for a fingerprint: a stable hash of the percept's kind label
+/// (P5). `DefaultHasher::new()` is unkeyed, so the tag is stable for the
+/// ledger's in-memory lifetime — which is all a fingerprint ever compares
+/// across.
+fn kind_tag(label: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    label.hash(&mut h);
+    h.finish()
+}
+
 /// Which snapshot list a ranked percept came from, and its index there.
 #[derive(Clone, Copy)]
 enum Slot {
     Animal(usize),
     Item(usize),
     Block(usize),
+}
+
+/// Score one decision's opportunity percepts through the ledger, ranked by
+/// priority. `rank_blocks` is false under obs_v2: the flat block list is never
+/// rendered there, and a percept that is never shown must neither habituate
+/// nor leave provenance rows (P5) — the object layer is v2's block surface,
+/// and it is not ledger-ranked.
+fn ranked_percepts(
+    snap: &crate::types::Snapshot,
+    ledger: &mut SalienceLedger,
+    bot_pos: Vec3,
+    rank_blocks: bool,
+) -> Vec<(Slot, Provenance, String)> {
+    // (Slot, priority, provenance, kind-label for the log).
+    let mut ranked: Vec<(Slot, Provenance, String)> = Vec::new();
+
+    for (i, a) in snap.animals.iter().enumerate() {
+        let label = format!("{:?}", a.kind);
+        let d = bot_pos.distance_to(a.pos);
+        let fp = PerceptFingerprint { dist_band: dist_band(d), state: 0, kind: kind_tag(&label) };
+        let prov = ledger.score(PerceptId::Animal(a.entity), d, fp);
+        ranked.push((Slot::Animal(i), prov, label));
+    }
+    for (i, it) in snap.items.iter().enumerate() {
+        let label = format!("{:?}", it.kind);
+        let d = bot_pos.distance_to(it.pos);
+        // Count band is fingerprint state — a growing dropped stack is novel.
+        let state = it.count.clamp(0, 255) as u8;
+        let fp = PerceptFingerprint { dist_band: dist_band(d), state, kind: kind_tag(&label) };
+        let prov = ledger.score(PerceptId::Item(it.entity), d, fp);
+        ranked.push((Slot::Item(i), prov, label));
+    }
+    if rank_blocks {
+        for (i, b) in snap.nearby_blocks.iter().enumerate() {
+            let label = format!("{:?}", b.kind);
+            let dist = bot_pos.distance_to(b.pos.center());
+            let fp =
+                PerceptFingerprint { dist_band: dist_band(dist), state: 0, kind: kind_tag(&label) };
+            let prov = ledger.score(PerceptId::Block(b.pos), dist, fp);
+            ranked.push((Slot::Block(i), prov, label));
+        }
+    }
+
+    // Stable sort by priority desc — ties keep insertion (nearest-ish) order.
+    ranked.sort_by(|a, b| b.1.priority.total_cmp(&a.1.priority));
+    ranked
 }
 
 /// Compact JSON observation — the model's entire view of the world, built
@@ -119,12 +176,46 @@ enum Slot {
 /// weight); players stay social-first. Membership is unchanged from Phase 1 —
 /// only the order within each list moves — so the ranking can be validated in
 /// eval before it is allowed to trim what the model sees.
-/// Coarse tech-tree pointer from inventory alone: the earliest milestone not
-/// yet reached, phrased as "have X — next: Y". Deliberately dumb and
-/// deterministic (substring checks on the aggregated inventory) — it is a
-/// compass for the planner, not a quest system, and it must never block
-/// anything. Item names include enchant/durability suffixes, hence
-/// starts-with/contains matching on the base name.
+/// World-truth stage pointer (P-O1): the highest tech-tree milestone the
+/// inventory witnesses, named, plus the item counts that witness it — e.g.
+/// `"wood (OakLog x3, OakPlanks x8)"`, or `"start"` with nothing on the tree
+/// yet. A fact about what he holds and nothing more: what a stage unlocks,
+/// what comes after it and how to get there is his knowledge (weights +
+/// diary + RAG), not the harness's. Substring matching because item names
+/// carry enchant/durability suffixes.
+fn progression_stage(inventory: &[(String, i32)]) -> String {
+    // (milestone name, witness items) — scanned top-down, highest reached wins.
+    const STAGES: [(&str, &[&str]); 12] = [
+        ("ender", &["EnderPearl", "EnderEye"]),
+        ("nether", &["BlazeRod", "BlazePowder"]),
+        ("obsidian", &["Obsidian"]),
+        ("diamond tools", &["DiamondPickaxe"]),
+        ("diamond", &["Diamond"]),
+        ("iron tools", &["IronPickaxe"]),
+        ("iron", &["IronIngot"]),
+        ("farm", &["Hoe", "Seeds", "Wheat", "Bread"]),
+        ("bed", &["Bed"]),
+        ("stone tools", &["StonePickaxe"]),
+        ("wooden tools", &["Pickaxe"]),
+        ("wood", &["Planks", "CraftingTable", "Log"]),
+    ];
+    for (name, witnesses) in STAGES {
+        let held: Vec<String> = inventory
+            .iter()
+            .filter(|(item, n)| *n > 0 && witnesses.iter().any(|w| item.contains(w)))
+            .map(|(item, n)| format!("{item} x{n}"))
+            .collect();
+        if !held.is_empty() {
+            return format!("{name} ({})", held.join(", "));
+        }
+    }
+    "start".into()
+}
+
+/// The RETIRED imperative ladder (P-O1): earliest milestone not yet reached,
+/// phrased as marching orders. Alive only under `EMIL_PROGRESSION_IMPERATIVES=1`
+/// for a final A/B against `progression_stage` + the v2 layers, then it dies —
+/// every line below is the harness teaching the game.
 fn progression_hint(inventory: &[(String, i32)]) -> String {
     let has = |name: &str| inventory.iter().any(|(item, n)| *n > 0 && item.starts_with(name));
     let any = |suffix: &str| inventory.iter().any(|(item, n)| *n > 0 && item.contains(suffix));
@@ -158,6 +249,21 @@ fn progression_hint(inventory: &[(String, i32)]) -> String {
 pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Value {
     let snap = shared.snapshot.lock().clone();
 
+    // Memory hygiene (P4): where this pass's eye re-resolved a remembered
+    // position and the block is gone, the memory goes too. The decision is the
+    // perception pass's (`percept::disproven_sightings`); the store only
+    // executes it. Runs before `known_places` renders, so a disproven place
+    // never outlives the pass that disproved it.
+    {
+        let remembered: Vec<(azalea::registry::builtin::BlockKind, BlockPos)> = {
+            let mem = shared.block_sightings.lock();
+            mem.iter().flat_map(|(k, v)| v.iter().map(move |&(p, _)| (*k, p))).collect()
+        };
+        for (kind, pos) in crate::percept::disproven_sightings(&snap.visible, &remembered) {
+            shared.remove_block_sighting(kind, pos);
+        }
+    }
+
     let mut obs = json!({
         "you": {
             "pos": snap.pos.map(|p| [p.x.round(), p.y.round(), p.z.round()]),
@@ -178,7 +284,9 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             // when known — no null noise (TOOLS.md §3).
             let mut m = serde_json::Map::new();
             m.insert("name".into(), json!(p.name));
-            m.insert("dist".into(), json!(p.dist.round()));
+            // One epoch (P12): dist from the same pair as the rendered pos.
+            let d = snap.pos.map_or(p.dist, |bp| bp.distance_to(p.pos));
+            m.insert("dist".into(), json!(d.round()));
             m.insert("pos".into(), json!([p.pos.x.round(), p.pos.y.round(), p.pos.z.round()]));
             m.insert("alive".into(), json!(p.alive));
             if let Some(yaw) = p.yaw {
@@ -197,11 +305,19 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         // read a kind directly and the scenario bank / dataset renderer line up
         // with live observations. `pos` dropped: direction+dist replaces it.
         // Visibility floor: not ledger-ranked — a threat is always shown.
-        "hostile_mobs": snap.pos.map(|bot_pos| snap.monsters.iter().map(|m| {
+        // One epoch per line (P12): direction AND distance both come from
+        // (snap.pos, m.pos) — the captured `dist` field is the sweep's epoch
+        // and can disagree with the pair after a sprint.
+        // Sight is a cone under v2 (P15/D-cone): a hostile behind the back is
+        // not SEEN — within earshot it surfaces in `sounds` instead.
+        "hostile_mobs": snap.pos.map(|bot_pos| snap.monsters.iter()
+            .filter(|m| !shared.obs_v2() || in_fov(bot_pos, snap.yaw, m.pos))
+            .map(|m| {
             let dx = (m.pos.x - bot_pos.x).round() as i32;
             let dy = (m.pos.y - bot_pos.y).round() as i32;
             let dz = (m.pos.z - bot_pos.z).round() as i32;
-            let mut s = format!("{:?} {}{}", m.kind, compass(dx, dy, dz), m.dist.round() as i32);
+            let d = bot_pos.distance_to(m.pos);
+            let mut s = format!("{:?} {}{}", m.kind, compass(dx, dy, dz), d.round() as i32);
             // Coarse looming hint (capture-level, not the Phase-4 score).
             if approach(bot_pos, m.pos, m.vel) == "closing" {
                 s.push_str(" closing");
@@ -219,44 +335,36 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         if !plan.is_empty() {
             obs["plan"] = json!(plan);
         }
-        // Deterministic tech-tree pointer: keeps the plan aimed at game
-        // progression instead of orbiting the current biome forever. At night
-        // with no bed the pointer leads with survival — three deaths in one
-        // evening (Phantom, 2× Drowned) came from grinding the tech tree in
-        // the open after dark (2026-07-21).
-        let mut prog = progression_hint(&snap.inventory);
-        // AFFORDANCE IMPERATIVES (P4 of OBSERVATION_OVERHAUL.md).
-        //
-        // Each of the three blocks below locates the resource, picks the goal
-        // and writes the call — three violations of "the harness may improve
-        // what Emil can SEE, it must never say what he should DO" in one
-        // sentence. Every one of them was added because the model failed
-        // without it, and each fixed a symptom while deepening the dependence.
-        // With the v2 layers the information is in the observation instead, so
-        // `EMIL_OBS_V2=1` retires them (`EMIL_PROGRESSION_IMPERATIVES=1` forces
-        // them back for an A/B). Expect the score to drop before it rises —
-        // that number is exactly the measurement of how much of v10's behaviour
-        // was hint-driven.
-        //
-        // The recipe/tech-tree knowledge itself stays: that is the Knowledge
-        // tier, not a directive.
+        // World-truth stage pointer: where the inventory stands on the tech
+        // tree, as fact. The imperative ladder plus the three affordance
+        // blocks below it are the retired oracle (P-O1) — each located the
+        // resource, picked the goal and wrote the call, teaching the model to
+        // wait to be told. They survive only under
+        // `EMIL_PROGRESSION_IMPERATIVES=1` for a final A/B, then die. Expect
+        // the score to drop before it rises — that number is exactly the
+        // measurement of how much of v10's behaviour was hint-driven.
         let imperatives = shared.progression_imperatives();
+        let mut prog = if imperatives {
+            progression_hint(&snap.inventory)
+        } else {
+            progression_stage(&snap.inventory)
+        };
         // The wood rung with no tree in sight OR memory is the one milestone
         // that needs explicit exploration pressure: the model otherwise grinds
         // stone/dirt plans in place for hours (live, 2026-07-22 — deforested
         // spawn area, nearest logs 26 blocks west and occluded).
         if imperatives && prog.contains("punch trees") {
-            let nearest_log = snap
-                .nearby_blocks
-                .iter()
-                .filter(|b| format!("{:?}", b.kind).ends_with("Log"))
-                .min_by(|a, b| {
-                    let (da, db) = match snap.pos {
-                        Some(p) => (p.distance_to(a.pos.center()), p.distance_to(b.pos.center())),
-                        None => (0.0, 0.0),
-                    };
-                    da.total_cmp(&db)
-                });
+            // Position-gated (P13): with no position there is no distance to
+            // state — the old fallback scored every log 0.0 and the hint went
+            // out claiming a log was "0m away" from a corpse.
+            let nearest_log = snap.pos.and_then(|p| {
+                snap.nearby_blocks
+                    .iter()
+                    .filter(|b| format!("{:?}", b.kind).ends_with("Log"))
+                    .min_by(|a, b| {
+                        p.distance_to(a.pos.center()).total_cmp(&p.distance_to(b.pos.center()))
+                    })
+            });
             let log_known = shared
                 .block_sightings
                 .lock()
@@ -274,7 +382,12 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                 // the model to make a call the tool surface no longer has
                 // (CONTROLS_OVERHAUL.md §4).
                 let kind = format!("{:?}", b.kind);
-                let dist = snap.pos.map(|p| p.distance_to(b.pos.center()).round() as i32).unwrap_or(0);
+                // `nearest_log` exists only with a position (P13), so the
+                // distance is always the real one.
+                let dist = snap
+                    .pos
+                    .map(|p| p.distance_to(b.pos.center()).round() as i32)
+                    .expect("nearest_log is position-gated");
                 let logs = crate::skills::logs_for_wood_stage();
                 let id = snap
                     .visible
@@ -360,29 +473,17 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                 ));
             }
         }
-        // An unrecovered death site outranks the tech tree: everything the NPC
-        // owned is lying on the ground there on a despawn clock. Without this,
-        // "cut another tree" scores as progress while the whole inventory rots
-        // (live, 2026-07-22). Cleared on arrival or after 15 min (types.rs).
+        // An unrecovered death is world truth the respawn cannot see, so the
+        // observation states it: where, how long ago (P-O3). What is lying
+        // there is for his eyes when he arrives — anything the eye does see
+        // renders in `items` — and despawn mechanics are his knowledge, not
+        // the harness's. Cleared on arrival or after 15 min (types.rs).
         if let Some((dpos, age_s)) = shared.active_death_site(snap.pos) {
             let (x, y, z) = (dpos.x.round() as i64, dpos.y.round() as i64, dpos.z.round() as i64);
             obs["death"] = json!(format!(
-                "you died at ({x},{y},{z}) about {} min ago — everything you were carrying \
-                 dropped there and despawns minutes after the spot is loaded",
-                (age_s / 60).max(1)
+                "you died at ({x},{y},{z}) {}",
+                sighting_age(std::time::Duration::from_secs(age_s))
             ));
-            prog = format!(
-                "FIRST recover your dropped items at ({x},{y},{z}) — goto there and pick them \
-                 up before they despawn; then {prog}"
-            );
-        }
-        let is_night = snap.day_time.is_some_and(|t| (13000..23000).contains(&(t % 24000)));
-        let has_bed = snap.inventory.iter().any(|(item, n)| *n > 0 && item.ends_with("Bed"));
-        if is_night && !has_bed {
-            prog = format!(
-                "survive the night first: stay out of water and away from mobs, dig into a \
-                 hillside or hole and seal yourself in until dawn — then {prog}"
-            );
         }
         obs["progression"] = json!(prog);
     }
@@ -429,33 +530,13 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
 
     if let Some(bot_pos) = snap.pos {
         let origin: BlockPos = bot_pos.into();
-        // (Slot, priority, provenance, kind-label for the log).
-        let mut ranked: Vec<(Slot, Provenance, String)> = Vec::new();
-
-        for (i, a) in snap.animals.iter().enumerate() {
-            let fp = PerceptFingerprint { dist_band: dist_band(a.dist), state: 0 };
-            let prov = ledger.score(PerceptId::Animal(a.entity), a.dist, fp);
-            ranked.push((Slot::Animal(i), prov, format!("{:?}", a.kind)));
-        }
-        for (i, it) in snap.items.iter().enumerate() {
-            // Count band is fingerprint state — a growing dropped stack is novel.
-            let state = it.count.clamp(0, 255) as u8;
-            let fp = PerceptFingerprint { dist_band: dist_band(it.dist), state };
-            let prov = ledger.score(PerceptId::Item(it.entity), it.dist, fp);
-            ranked.push((Slot::Item(i), prov, format!("{:?}", it.kind)));
-        }
-        for (i, b) in snap.nearby_blocks.iter().enumerate() {
-            let dist = bot_pos.distance_to(b.pos.center());
-            let fp = PerceptFingerprint { dist_band: dist_band(dist), state: 0 };
-            let prov = ledger.score(PerceptId::Block(b.pos), dist, fp);
-            ranked.push((Slot::Block(i), prov, format!("{:?}", b.kind)));
-        }
-
-        // Stable sort by priority desc — ties keep insertion (nearest-ish) order.
-        ranked.sort_by(|a, b| b.1.priority.total_cmp(&a.1.priority));
+        let ranked = ranked_percepts(&snap, &mut ledger, bot_pos, !shared.obs_v2());
 
         // Render each list in the ranked order, preserving the identity of the
         // "+N far" tails from Phase 1 (membership unchanged; only order moves).
+        // One epoch per line (P12): every direction and distance below comes
+        // from the same (snap.pos, entity.pos) pair — never the captured
+        // `dist` field, which is the sweep's epoch and goes stale mid-sprint.
         let mut animals: Vec<String> = Vec::new();
         let mut items: Vec<String> = Vec::new();
         let mut blocks: Vec<String> = Vec::new();
@@ -466,14 +547,16 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                     let dx = (a.pos.x - bot_pos.x).round() as i32;
                     let dy = (a.pos.y - bot_pos.y).round() as i32;
                     let dz = (a.pos.z - bot_pos.z).round() as i32;
-                    animals.push(format!("{:?} {}{}", a.kind, compass(dx, dy, dz), a.dist.round() as i32));
+                    let d = bot_pos.distance_to(a.pos);
+                    animals.push(format!("{:?} {}{}", a.kind, compass(dx, dy, dz), d.round() as i32));
                 }
                 Slot::Item(i) => {
                     let it = &snap.items[i];
                     let dx = (it.pos.x - bot_pos.x).round() as i32;
                     let dy = (it.pos.y - bot_pos.y).round() as i32;
                     let dz = (it.pos.z - bot_pos.z).round() as i32;
-                    let base = format!("{:?} {}{}", it.kind, compass(dx, dy, dz), it.dist.round() as i32);
+                    let d = bot_pos.distance_to(it.pos);
+                    let base = format!("{:?} {}{}", it.kind, compass(dx, dy, dz), d.round() as i32);
                     items.push(if it.count > 1 { format!("{base} x{}", it.count) } else { base });
                 }
                 Slot::Block(i) => {
@@ -500,7 +583,8 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             let dx = (v.pos.x - bot_pos.x).round() as i32;
             let dy = (v.pos.y - bot_pos.y).round() as i32;
             let dz = (v.pos.z - bot_pos.z).round() as i32;
-            format!("{:?} {}{}", v.kind, compass(dx, dy, dz), v.dist.round() as i32)
+            let d = bot_pos.distance_to(v.pos);
+            format!("{:?} {}{}", v.kind, compass(dx, dy, dz), d.round() as i32)
         }).collect();
         if snap.villagers_more > 0 {
             villagers.push(format!("+{} far", snap.villagers_more));
@@ -509,7 +593,8 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             let dx = (v.pos.x - bot_pos.x).round() as i32;
             let dy = (v.pos.y - bot_pos.y).round() as i32;
             let dz = (v.pos.z - bot_pos.z).round() as i32;
-            format!("{:?} {}{}", v.kind, compass(dx, dy, dz), v.dist.round() as i32)
+            let d = bot_pos.distance_to(v.pos);
+            format!("{:?} {}{}", v.kind, compass(dx, dy, dz), d.round() as i32)
         }).collect();
         if snap.vehicles_more > 0 {
             vehicles.push(format!("+{} far", snap.vehicles_more));
@@ -517,7 +602,28 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
 
         if let Some(map) = obs.as_object_mut() {
             if shared.obs_v2() {
-                render_layers(map, shared, &snap.visible);
+                // Hostiles outside the sight cone but within earshot are HEARD
+                // (P15): direction and a loudness band, never a position.
+                let heard: Vec<String> = snap
+                    .monsters
+                    .iter()
+                    .filter(|m| !in_fov(bot_pos, snap.yaw, m.pos))
+                    .filter_map(|m| {
+                        let d = bot_pos.distance_to(m.pos);
+                        (d <= HOSTILE_EARSHOT).then(|| {
+                            let dx = (m.pos.x - bot_pos.x).round() as i32;
+                            let dy = (m.pos.y - bot_pos.y).round() as i32;
+                            let dz = (m.pos.z - bot_pos.z).round() as i32;
+                            format!(
+                                "{:?} noises {} {}",
+                                m.kind,
+                                crate::percept::loudness(d),
+                                crate::percept::heard_where(&compass(dx, dy, dz))
+                            )
+                        })
+                    })
+                    .collect();
+                render_layers(map, shared, &snap.visible, &heard);
                 render_focus(map, &snap);
             } else {
                 map.insert("nearby_blocks".to_string(), json!(blocks));
@@ -538,12 +644,20 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
 
         log_provenance(log, &ranked);
     } else {
-        // No position (spawning / dead): can't compass-tag or rank. Fall back to
-        // kind-only blocks; entity lists stay gated (as in Phase 1).
-        let blocks: Vec<String> =
-            snap.nearby_blocks.iter().map(|b| format!("{:?}", b.kind)).collect();
+        // No position (spawning / dead): can't compass-tag or rank. Nothing is
+        // perceived NOW — and the snapshot's cached pass (`snap.visible`) is
+        // from wherever the body last stood, so rendering it here would
+        // describe the world from a corpse's eye (P8). The stale cache is
+        // gated out: v2 renders its empty shape (the focus line, which is
+        // honestly `None` without a hit-result); v1 keeps its kind-only list.
         if let Some(map) = obs.as_object_mut() {
-            map.insert("nearby_blocks".to_string(), json!(blocks));
+            if shared.obs_v2() {
+                render_focus(map, &snap);
+            } else {
+                let blocks: Vec<String> =
+                    snap.nearby_blocks.iter().map(|b| format!("{:?}", b.kind)).collect();
+                map.insert("nearby_blocks".to_string(), json!(blocks));
+            }
         }
     }
     drop(ledger);
@@ -573,7 +687,17 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
     // sector coverage from visited columns, so exploring has a frontier to aim
     // at instead of a random walk.
     if let Some(bot_pos) = snap.pos {
-        let places = render_known_places(shared, bot_pos, &snap.nearby_blocks);
+        // Dedupe against what is actually RENDERED (P11): under v2 that is the
+        // visibility pass (`objects` come from it), not the v1 nearby list —
+        // a tree at 28 m is in the pass but past the nearby radius, and it
+        // must not show up as both an object and a known place.
+        let visible_kinds: std::collections::HashSet<azalea::registry::builtin::BlockKind> =
+            if shared.obs_v2() {
+                snap.visible.blocks.iter().map(|b| b.kind).collect()
+            } else {
+                snap.nearby_blocks.iter().map(|b| b.kind).collect()
+            };
+        let places = render_known_places(shared, bot_pos, &visible_kinds);
         if !places.is_empty() {
             obs["known_places"] = json!(places);
         }
@@ -627,6 +751,7 @@ fn render_layers(
     map: &mut serde_json::Map<String, Value>,
     shared: &Shared,
     vis: &crate::percept::VisibleSet,
+    heard: &[String],
 ) {
     let origin = vis.surface.origin;
     let rows = vis.surface.rows(|dx, dz| shared.remembered_column(origin.x + dx, origin.z + dz));
@@ -656,9 +781,12 @@ fn render_layers(
     }
 
     // Restoring a channel the game gives players and Emil never had. Direction
-    // and loudness only — never a position.
-    if !vis.sounds.is_empty() {
-        map.insert("sounds".into(), json!(vis.sounds));
+    // and loudness only — never a position. World audio from the pass, plus
+    // hostiles heard outside the sight cone (P15).
+    let mut sounds = vis.sounds.clone();
+    sounds.extend_from_slice(heard);
+    if !sounds.is_empty() {
+        map.insert("sounds".into(), json!(sounds));
     }
 }
 
@@ -684,21 +812,25 @@ fn render_focus(map: &mut serde_json::Map<String, Value>, snap: &crate::types::S
 }
 
 /// Remembered landmarks: freshest sighting per kind from the block-sighting
-/// ledger, skipping anything currently visible in `nearby_blocks` (no
-/// duplication with live perception), rendered `"Kind DIR dist (x,y,z)"`,
-/// nearest first, capped. Coordinates are included because these are exactly
-/// the places the model may want to `goto`/`mine_block` at.
+/// ledger, skipping any kind in `visible_kinds` — the RENDERED live truth
+/// (P11: `VisibleSet.blocks` under v2, the nearby list under v1), so a kind
+/// appears in exactly one section. Rendered
+/// `"Kind DIR dist (x,y,z) seen ~20m ago"`, nearest first, capped.
+/// Coordinates are included because these are exactly the places the model
+/// may want to walk back to; the age is a fact OF the memory — a stale
+/// sighting and a fresh one are different facts, and without it they rendered
+/// identically (P4).
 fn render_known_places(
     shared: &Shared,
     bot_pos: azalea::Vec3,
-    visible: &[crate::types::BlockSnap],
+    visible_kinds: &std::collections::HashSet<azalea::registry::builtin::BlockKind>,
 ) -> Vec<String> {
     const CAP: usize = 8;
     let mem = shared.block_sightings.lock();
     let mut rows: Vec<(f64, String)> = Vec::new();
     for (kind, sightings) in mem.iter() {
-        let Some(&(pos, _)) = sightings.first() else { continue };
-        if visible.iter().any(|b| b.kind == *kind) {
+        let Some(&(pos, at)) = sightings.first() else { continue };
+        if visible_kinds.contains(kind) {
             continue; // live perception already covers this kind
         }
         let d = bot_pos.distance_to(pos.center());
@@ -708,16 +840,36 @@ fn render_known_places(
         rows.push((
             d,
             format!(
-                "{kind:?} {}{} ({},{},{})",
+                "{kind:?} {}{} ({},{},{}) seen {}",
                 compass(dx, dy, dz),
                 d.round() as i32,
-                pos.x, pos.y, pos.z
+                pos.x, pos.y, pos.z,
+                sighting_age(at.elapsed()),
             ),
         ));
     }
-    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Total order (P7): the sightings map iterates in hash order, and two
+    // kinds can sit at exactly the same distance — the rendered line is the
+    // tie-break, so the list (and the CAP cut) never depends on map order.
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     rows.truncate(CAP);
     rows.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Coarse age of a memory. Bands, not seconds — the precision would be a lie
+/// (the sighting clock starts at the pass, not at the glance) and the token
+/// cost is per-observation.
+fn sighting_age(elapsed: std::time::Duration) -> String {
+    let s = elapsed.as_secs();
+    if s < 60 {
+        return "just now".into();
+    }
+    let m = (s + 30) / 60;
+    if m < 60 {
+        format!("~{m}m ago")
+    } else {
+        format!("~{}h ago", (m + 30) / 60)
+    }
 }
 
 /// Coverage summary over visited columns, per 8 compass sectors around the
@@ -782,6 +934,31 @@ fn log_provenance(log: &EpisodeLog, ranked: &[(Slot, Provenance, String)]) {
     );
 }
 
+/// Half-angle of the entity sight cone (P15/D-cone). Generous — a player's
+/// effective FOV plus ordinary head glances — but a cone: what is BEHIND is
+/// not seen.
+const FOV_HALF_ANGLE_DEG: f64 = 60.0;
+/// How far hostile noise carries (footsteps/idle sounds). An out-of-cone
+/// hostile inside this range is heard, not seen.
+const HOSTILE_EARSHOT: f64 = 8.0;
+
+/// Is `target` inside the horizontal sight cone around the body's `yaw`?
+/// `None` yaw (no look data yet) keeps the gate open — absent data must not
+/// blind. Nearly-vertical offsets count as in-cone: there is no facing to
+/// argue about for something directly above or below.
+fn in_fov(bot_pos: Vec3, yaw: Option<f32>, target: Vec3) -> bool {
+    let Some(yaw) = yaw else { return true };
+    let (dx, dz) = (target.x - bot_pos.x, target.z - bot_pos.z);
+    let horiz = (dx * dx + dz * dz).sqrt();
+    if horiz < 1.5 {
+        return true;
+    }
+    // Vanilla yaw: 0 = +Z (south), 90 = -X (west).
+    let rad = (yaw as f64).to_radians();
+    let (fx, fz) = (-rad.sin(), rad.cos());
+    (fx * dx + fz * dz) / horiz >= FOV_HALF_ANGLE_DEG.to_radians().cos()
+}
+
 /// Map a Minecraft yaw (degrees; 0 = +Z/South, increasing clockwise) to an
 /// 8-way compass heading matching `compass()`'s N/S/E/W convention. The `& 7`
 /// wraps negative and past-360 yaw correctly.
@@ -810,21 +987,19 @@ fn approach(from: Vec3, to: Vec3, vel: Vec3) -> &'static str {
     }
 }
 
-/// Render the day-time tick (0..24000) as a model-facing phase string, e.g.
-/// `"night (tick 14200/24000 — hostile mobs spawn in the dark, beds work)"`.
-/// Vanilla boundaries: day 0–11999, dusk 12000–12999, night 13000–22999,
-/// dawn 23000–23999 (beds are usable ~12542–23459; "night" is the actionable
-/// approximation the model needs, not a bed-tick table).
+/// Render the day-time tick (0..24000) as phase + tick, e.g.
+/// `"night (tick 14200/24000)"`. Vanilla boundaries: day 0–11999, dusk
+/// 12000–12999, night 13000–22999, dawn 23000–23999. What a phase means —
+/// spawns, beds, sunrise — is his knowledge, not the harness's (P-O4).
 fn time_of_day(t: u64) -> String {
     let t = t % 24000;
-    match t {
-        0..=11999 => format!("day (tick {t}/24000)"),
-        12000..=12999 => format!("dusk (tick {t}/24000 — night is coming; beds work soon)"),
-        13000..=22999 => {
-            format!("night (tick {t}/24000 — hostile mobs spawn in the dark, beds work)")
-        }
-        _ => format!("dawn (tick {t}/24000 — sunrise soon)"),
-    }
+    let phase = match t {
+        0..=11999 => "day",
+        12000..=12999 => "dusk",
+        13000..=22999 => "night",
+        _ => "dawn",
+    };
+    format!("{phase} (tick {t}/24000)")
 }
 
 #[cfg(test)]
@@ -941,7 +1116,10 @@ mod tests {
         let prog = new["progression"].as_str().unwrap();
         assert!(!prog.contains("hit{"), "P4: no pre-written call: {prog}");
         assert!(!prog.contains("RIGHT NOW"), "P4: no imperative: {prog}");
-        assert!(prog.contains("punch trees"), "…but the tech-tree knowledge stays: {prog}");
+        // Inverted at P-O1: the ladder's lesson is gone too — the pointer
+        // states the stage the inventory witnesses, nothing more.
+        assert!(!prog.contains("punch trees"), "P-O1: no lesson: {prog}");
+        assert_eq!(prog, "start", "empty inventory = the start of the tree");
 
         // The tree is a numbered object the model can act on.
         let objects = new["objects"].as_array().unwrap();
@@ -1016,14 +1194,255 @@ mod tests {
             (BlockKind::BirchLog, BlockPos::new(-40, 64, 0)),
             (BlockKind::Furnace, BlockPos::new(5, 64, 0)),
         ]);
-        let visible = vec![crate::types::BlockSnap {
-            pos: BlockPos::new(5, 64, 0),
-            kind: BlockKind::Furnace,
-        }];
+        let visible = std::collections::HashSet::from([BlockKind::Furnace]);
         let rows = render_known_places(&shared, v(0.0, 64.0, 0.0), &visible);
         assert_eq!(rows.len(), 2, "visible Furnace skipped: {rows:?}");
         assert!(rows[0].starts_with("CraftingTable E21"), "nearest first: {rows:?}");
         assert!(rows[1].contains("(-40,64,0)"), "coords included: {rows:?}");
+    }
+
+    /// P11 (the 28 m tree): under v2 the dedupe set is the VisibleSet — the
+    /// rendered truth. A trunk at 28 m is inside the pass radius (32) but past
+    /// the v1 nearby list, and with a remembered sighting on the same spot it
+    /// used to render as BOTH an object and a known place. Exactly one section.
+    #[test]
+    fn a_kind_visible_at_28m_is_not_also_a_known_place() {
+        use azalea::registry::builtin::BlockKind as K;
+        let shared = Shared::default();
+        shared.set_observation_config(true, false);
+        let mut w = crate::percept::fake::FakeWorld::new();
+        w.ground(63, 16, K::GrassBlock);
+        for dy in 0..4 {
+            w.set(BlockPos::new(28, 64 + dy, 0), K::BirchLog);
+        }
+        shared.note_block_sightings([(K::BirchLog, BlockPos::new(28, 64, 0))]);
+        *shared.snapshot.lock() = {
+            let mut s = snapshot_for(&shared, &w, v(0.5, 64.0, 0.5));
+            // The v1 nearby list never carried it (24 m radius) — the old
+            // dedupe read exactly this and missed.
+            s.nearby_blocks.clear();
+            s
+        };
+        let obs = observation(&shared, &[], &scratch_log());
+        let objects = obs["objects"].to_string();
+        assert!(objects.contains("BirchTree"), "the tree renders as an object: {obs}");
+        let places = obs.get("known_places").map(|p| p.to_string()).unwrap_or_default();
+        assert!(
+            !places.contains("BirchLog"),
+            "a rendered kind must not double as a known place: {places}"
+        );
+    }
+
+    /// P7: two kinds remembered at exactly the same distance render in a
+    /// stable order across rebuilt stores — the sightings map's hash order
+    /// never reaches the prompt.
+    #[test]
+    fn known_places_order_is_total_across_rebuilt_stores() {
+        use azalea::registry::builtin::BlockKind as K;
+        fn rows() -> Vec<String> {
+            let shared = Shared::default();
+            shared.note_block_sightings([
+                (K::CraftingTable, BlockPos::new(20, 64, 0)),
+                (K::Furnace, BlockPos::new(0, 64, 20)), // same distance, other axis
+            ]);
+            render_known_places(&shared, v(0.0, 64.0, 0.0), &Default::default())
+        }
+        let first = rows();
+        assert_eq!(first.len(), 2, "{first:?}");
+        for _ in 0..8 {
+            assert_eq!(rows(), first, "same memories, different order");
+        }
+    }
+
+    /// P4: every known_places row states how old the memory is, and the bands
+    /// are coarse on purpose (the sighting clock starts at the pass, not at
+    /// the glance).
+    #[test]
+    fn known_places_render_the_age_of_the_memory() {
+        use azalea::registry::builtin::BlockKind;
+        let shared = Shared::default();
+        shared.note_block_sightings([(BlockKind::CraftingTable, BlockPos::new(20, 64, 0))]);
+        let rows = render_known_places(&shared, v(0.0, 64.0, 0.0), &Default::default());
+        assert!(rows[0].ends_with("seen just now"), "{rows:?}");
+
+        use std::time::Duration;
+        assert_eq!(sighting_age(Duration::from_secs(5)), "just now");
+        assert_eq!(sighting_age(Duration::from_secs(20 * 60 + 10)), "~20m ago");
+        assert_eq!(sighting_age(Duration::from_secs(59 * 60 + 45)), "~1h ago");
+        assert_eq!(sighting_age(Duration::from_secs(2 * 3600 + 100)), "~2h ago");
+    }
+
+    /// P4 fixture (the chopped birch): a remembered tree is revisited and the
+    /// eye resolves the spot as empty — the sighting is deleted and
+    /// `known_places` stops advertising it, while an UNRESOLVED memory of the
+    /// same kind (far away, never re-seen) survives untouched.
+    #[test]
+    fn a_chopped_birch_sighting_is_dropped_on_revisit() {
+        use azalea::registry::builtin::BlockKind as K;
+        let shared = Shared::default();
+        shared.set_observation_config(true, false);
+        let near = BlockPos::new(3, 64, 0);
+        let far = BlockPos::new(-90, 64, -90);
+        shared.note_block_sightings([(K::BirchLog, far), (K::BirchLog, near)]);
+        // The revisit: same spot, tree chopped — plain grass where it stood.
+        let w = {
+            let mut w = crate::percept::fake::FakeWorld::new();
+            w.ground(63, 16, K::GrassBlock);
+            w
+        };
+        *shared.snapshot.lock() = snapshot_for(&shared, &w, v(0.5, 64.0, 0.5));
+        let obs = observation(&shared, &[], &scratch_log());
+
+        {
+            let mem = shared.block_sightings.lock();
+            let v = &mem[&K::BirchLog];
+            assert_eq!(v.len(), 1, "the resolved-empty sighting is gone: {v:?}");
+            assert_eq!(v[0].0, far, "the unresolved one survives");
+        }
+        let places = obs.get("known_places").map(|p| p.to_string()).unwrap_or_default();
+        assert!(!places.contains("(3,64,0)"), "chopped birch still advertised: {places}");
+        assert!(places.contains("(-90,64,-90)"), "far memory still rendered: {places}");
+    }
+
+    /// P8 (the respawn): dead/spawning means pos: None while `snap.visible`
+    /// still holds the pass from wherever the body last stood. Under v2 the
+    /// stale cache must not render, and no v1 key may leak in — the v2 empty
+    /// shape is the focus miss line and nothing else.
+    #[test]
+    fn a_dead_bot_renders_the_v2_empty_shape_not_the_stale_cache() {
+        let (world, feet) = scene();
+        let shared = Shared::default();
+        shared.set_observation_config(true, false);
+        let mut snap = snapshot_for(&shared, &world, feet); // built while alive
+        assert!(!snap.visible.blocks.is_empty(), "fixture: the cache is non-empty");
+        snap.pos = None;
+        snap.focus = None;
+        *shared.snapshot.lock() = snap;
+        let obs = observation(&shared, &[], &scratch_log());
+        assert!(obs.get("nearby_blocks").is_none(), "v1 key under v2: {obs}");
+        for stale in ["surface", "objects", "objects_more", "sounds", "known_places", "distant"] {
+            assert!(obs.get(stale).is_none(), "stale-cache layer {stale} rendered: {obs}");
+        }
+        assert!(
+            obs["focus"].as_str().unwrap().starts_with("none"),
+            "the v2 empty shape keeps its focus line: {obs}"
+        );
+    }
+
+    /// P15/D-cone: sight is a cone. A creeper 3 m BEHIND the bot never enters
+    /// `hostile_mobs`; being within earshot it surfaces in `sounds` — a kind,
+    /// a direction and a loudness band, no coordinates. Turning around moves
+    /// it back into sight. Beyond earshot, an out-of-cone hostile is nothing.
+    #[test]
+    fn a_behind_the_back_creeper_is_heard_not_seen() {
+        use azalea::ecs::entity::Entity;
+        use azalea::registry::builtin::EntityKind;
+        let (world, feet) = scene();
+        let creeper = |z: f64| crate::types::MonsterSnap {
+            entity: Entity::PLACEHOLDER,
+            kind: EntityKind::Creeper,
+            pos: v(0.5, 64.0, z),
+            dist: 3.0,
+            vel: v(0.0, 0.0, 0.0),
+        };
+        let obs_with = |yaw: f32, z: f64| {
+            let shared = Shared::default();
+            shared.set_observation_config(true, false);
+            let mut snap = snapshot_for(&shared, &world, feet);
+            snap.yaw = Some(yaw);
+            snap.monsters = vec![creeper(z)];
+            *shared.snapshot.lock() = snap;
+            observation(&shared, &[], &scratch_log())
+        };
+
+        // Facing south (yaw 0), creeper due north = squarely behind.
+        let behind = obs_with(0.0, -2.5);
+        assert!(behind["hostile_mobs"].as_array().unwrap().is_empty(), "{behind}");
+        let sounds = behind["sounds"].as_array().unwrap().clone();
+        let heard = sounds.iter().filter_map(|s| s.as_str()).find(|s| s.contains("Creeper"));
+        let heard = heard.expect("within earshot the creeper is heard");
+        assert!(heard.contains("close by"), "loudness band: {heard}");
+        assert!(heard.contains("to the N"), "direction: {heard}");
+        assert!(
+            !heard.contains(|c: char| c.is_ascii_digit()),
+            "no coordinates in a sound: {heard}"
+        );
+
+        // Turned around (yaw 180 = facing north): the same creeper is seen.
+        let facing = obs_with(180.0, -2.5);
+        let hostiles = facing["hostile_mobs"].as_array().unwrap().clone();
+        assert!(
+            hostiles.iter().any(|h| h.as_str().unwrap().starts_with("Creeper N3")),
+            "{hostiles:?}"
+        );
+        assert!(
+            facing.get("sounds").map_or(true, |s| !s.to_string().contains("Creeper")),
+            "seen means not also narrated: {facing}"
+        );
+
+        // Behind AND beyond earshot: neither seen nor heard.
+        let silent = obs_with(0.0, -12.5);
+        assert!(silent["hostile_mobs"].as_array().unwrap().is_empty(), "{silent}");
+        assert!(
+            silent.get("sounds").map_or(true, |s| !s.to_string().contains("Creeper")),
+            "{silent}"
+        );
+    }
+
+    /// P13: with no position the wood-rung imperative cannot state a distance.
+    /// The old fallback compared every log at 0.0 and told a corpse a log was
+    /// "0m away, breakable RIGHT NOW".
+    #[test]
+    fn no_position_means_no_fake_log_distance() {
+        use azalea::registry::builtin::BlockKind as K;
+        let shared = Shared::default();
+        shared.set_observation_config(false, true); // v1 with imperatives
+        *shared.snapshot.lock() = crate::types::Snapshot {
+            pos: None,
+            nearby_blocks: vec![crate::types::BlockSnap {
+                pos: BlockPos::new(4, 64, 0),
+                kind: K::SpruceLog,
+            }],
+            ..Default::default()
+        };
+        let obs = observation(&shared, &[], &scratch_log());
+        let prog = obs["progression"].as_str().unwrap();
+        assert!(prog.contains("punch trees"), "{prog}");
+        assert!(!prog.contains("0m away"), "a fake distance reached the prompt: {prog}");
+        assert!(!prog.contains("breakable RIGHT NOW"), "{prog}");
+    }
+
+    /// P12 (the sprint): an entity line's compass and distance come from the
+    /// SAME snapshot pair (snap.pos, entity.pos). The captured `dist` field
+    /// belongs to the sweep's epoch — here it still says 3 (and 2) from before
+    /// the sprint while the pair says 10 (and 8) — and it must not reach the
+    /// rendered line.
+    #[test]
+    fn entity_lines_use_one_epoch_for_compass_and_distance() {
+        use azalea::ecs::entity::Entity;
+        use azalea::registry::builtin::EntityKind;
+        let shared = Shared::default();
+        shared.set_observation_config(false, false);
+        *shared.snapshot.lock() = crate::types::Snapshot {
+            pos: Some(v(0.0, 64.0, 0.0)),
+            monsters: vec![crate::types::MonsterSnap {
+                entity: Entity::PLACEHOLDER,
+                kind: EntityKind::Zombie,
+                pos: v(10.0, 64.0, 0.0),
+                dist: 3.0, // stale: captured before the sprint
+                vel: v(0.0, 0.0, 0.0),
+            }],
+            animals: vec![crate::types::AnimalSnap {
+                entity: Entity::PLACEHOLDER,
+                kind: EntityKind::Cow,
+                pos: v(0.0, 64.0, 8.0),
+                dist: 2.0, // stale
+            }],
+            ..Default::default()
+        };
+        let obs = observation(&shared, &[], &scratch_log());
+        assert_eq!(obs["hostile_mobs"][0], "Zombie E10", "{obs}");
+        assert_eq!(obs["animals"][0], "Cow S8", "{obs}");
     }
 
     #[test]
@@ -1036,8 +1455,131 @@ mod tests {
         assert!(time_of_day(24000 + 100).starts_with("day"));
     }
 
+    /// P-O4: phase + tick is the WHOLE string — the spawn/bed/sunrise lessons
+    /// are gone. Exact equality so a mechanics clause can't creep back in.
+    #[test]
+    fn time_of_day_is_phase_and_tick_only() {
+        assert_eq!(time_of_day(14200), "night (tick 14200/24000)");
+        assert_eq!(time_of_day(6000), "day (tick 6000/24000)");
+        assert_eq!(time_of_day(12500), "dusk (tick 12500/24000)");
+        assert_eq!(time_of_day(23500), "dawn (tick 23500/24000)");
+    }
+
+    /// P-O1: `progression` names the stage the inventory witnesses plus the
+    /// counts that witness it — never a recipe, a y-level, or an instruction.
+    #[test]
+    fn progression_is_a_stage_pointer_with_counts_not_a_lesson() {
+        fn inv(items: &[(&str, i32)]) -> Vec<(String, i32)> {
+            items.iter().map(|(s, n)| (s.to_string(), *n)).collect()
+        }
+        assert_eq!(progression_stage(&[]), "start");
+        assert_eq!(progression_stage(&inv(&[("Dirt", 7)])), "start");
+        assert_eq!(progression_stage(&inv(&[("OakLog", 3), ("Dirt", 7)])), "wood (OakLog x3)");
+        assert_eq!(
+            progression_stage(&inv(&[("OakPlanks", 8), ("WoodenPickaxe", 1)])),
+            "wooden tools (WoodenPickaxe x1)"
+        );
+        assert_eq!(
+            progression_stage(&inv(&[("StonePickaxe", 1), ("Cobblestone", 30)])),
+            "stone tools (StonePickaxe x1)"
+        );
+        assert_eq!(
+            progression_stage(&inv(&[("IronIngot", 2), ("StonePickaxe", 1)])),
+            "iron (IronIngot x2)"
+        );
+        // A depleted stack (x0) witnesses nothing.
+        assert_eq!(progression_stage(&inv(&[("OakPlanks", 0)])), "start");
+        // The retired ladder's prose never rides along, whatever the stage.
+        for items in [
+            vec![],
+            inv(&[("OakLog", 3)]),
+            inv(&[("StonePickaxe", 1)]),
+            inv(&[("Diamond", 2), ("IronPickaxe", 1)]),
+        ] {
+            let s = progression_stage(&items);
+            for lesson in ["punch", "craft a", "mine ", "dig ", "smelt", "next:", "y≈"] {
+                assert!(!s.contains(lesson), "lesson {lesson:?} in stage pointer: {s}");
+            }
+        }
+    }
+
+    /// P-O1: the imperative ladder answers only to
+    /// `EMIL_PROGRESSION_IMPERATIVES=1` — the same world renders the stage
+    /// pointer without the flag (v1 AND v2) and the old marching orders under
+    /// it, until the A/B retires it for good.
+    #[test]
+    fn the_ladder_lives_only_under_the_imperatives_flag() {
+        let (world, feet) = scene();
+        for obs_v2 in [false, true] {
+            let off = Shared::default();
+            off.set_observation_config(obs_v2, false);
+            *off.snapshot.lock() = snapshot_for(&off, &world, feet);
+            let obs = observation(&off, &[], &scratch_log());
+            assert_eq!(obs["progression"], "start", "obs_v2={obs_v2}: {obs}");
+        }
+        let on = Shared::default();
+        on.set_observation_config(false, true);
+        *on.snapshot.lock() = snapshot_for(&on, &world, feet);
+        let prog = observation(&on, &[], &scratch_log())["progression"].to_string();
+        assert!(prog.contains("punch trees"), "the A/B flag resurrects the ladder: {prog}");
+    }
+
+    /// P-O2: night with no bed adds NO tutorial — `time` states the phase and
+    /// that is the harness's whole contribution. Pinned on both sides of the
+    /// imperatives flag: the tutorial is deleted, not gated.
+    #[test]
+    fn night_without_a_bed_is_a_time_fact_not_a_tutorial() {
+        let (world, feet) = scene();
+        for imperatives in [false, true] {
+            let shared = Shared::default();
+            shared.set_observation_config(false, imperatives);
+            *shared.snapshot.lock() = {
+                let mut s = snapshot_for(&shared, &world, feet);
+                s.day_time = Some(18000); // no bed in the (empty) inventory
+                s
+            };
+            let obs = observation(&shared, &[], &scratch_log());
+            assert_eq!(obs["you"]["time"], "night (tick 18000/24000)", "{obs}");
+            let all = obs.to_string();
+            assert!(!all.contains("survive the night"), "imperatives={imperatives}: {all}");
+            assert!(!all.contains("seal yourself"), "imperatives={imperatives}: {all}");
+        }
+    }
+
+    /// P-O3: an unrecovered death renders as facts — where, how long ago —
+    /// with no marching orders and no despawn clock, and the progression
+    /// pointer is not hijacked into a recovery order.
+    #[test]
+    fn a_death_site_is_stated_not_ordered_recovered() {
+        let (world, feet) = scene();
+        let shared = Shared::default();
+        shared.set_observation_config(true, false);
+        shared.set_death_site(v(200.0, 64.0, -30.0));
+        *shared.snapshot.lock() = snapshot_for(&shared, &world, feet);
+        let obs = observation(&shared, &[], &scratch_log());
+        let death = obs["death"].as_str().unwrap();
+        assert!(death.contains("(200,64,-30)"), "where he died: {death}");
+        assert!(death.contains("just now"), "how long ago is a fact of the memory: {death}");
+        for order in ["FIRST", "goto", "despawn", "recover", "pick them up"] {
+            assert!(!death.contains(order), "marching order {order:?}: {death}");
+        }
+        assert_eq!(obs["progression"], "start", "the pointer is not hijacked: {obs}");
+    }
+
+    /// P-O5: the words the model reads describe what a player sees, never
+    /// engine state. Pins the three phrases the review found (horizon's
+    /// "unloaded terrain", ping's "chunks are not loaded", the pre-spawn "no
+    /// world loaded") as gone from activity.rs — the file that rendered them.
+    #[test]
+    fn the_reviewed_engine_speak_is_gone_from_activity_rs() {
+        let activity = include_str!("activity.rs");
+        assert!(!activity.contains("\"unloaded terrain\""));
+        assert!(!activity.contains("chunks are not loaded"));
+        assert!(!activity.contains("no world loaded"));
+    }
+
     fn fp(band: u8) -> PerceptFingerprint {
-        PerceptFingerprint { dist_band: band, state: 0 }
+        PerceptFingerprint { dist_band: band, ..Default::default() }
     }
 
     // A stand-in PerceptId::Block using an arbitrary position — the ledger is
@@ -1070,6 +1612,51 @@ mod tests {
         assert_eq!(approach(from, to, v(0.0, 0.0, 0.0)), "static");
         assert_eq!(approach(from, from, v(1.0, 0.0, 0.0)), "static");
         assert_eq!(approach(from, to, v(-0.02, 0.0, 0.0)), "static");
+    }
+
+    /// P5: the fingerprint carries WHAT the percept is, not only where and how
+    /// far. Digging dirt away to expose stone keeps the id (same position) and
+    /// the distance band — only the kind changes, and that must be surprise.
+    #[test]
+    fn a_kind_change_at_the_same_position_scores_surprise() {
+        let mut led = SalienceLedger::default();
+        let id = block(4);
+        let dirt = PerceptFingerprint { dist_band: 2, state: 0, kind: kind_tag("Dirt") };
+        for _ in 0..6 {
+            led.advance();
+            led.score(id, 9.0, dirt);
+        }
+        led.advance();
+        let p =
+            led.score(id, 9.0, PerceptFingerprint { dist_band: 2, state: 0, kind: kind_tag("Stone") });
+        assert_eq!(p.surprise, SURPRISE_CHANGED, "same place, different block = surprise");
+        assert_eq!(p.habituation, 1.0, "…and the stale streak resets");
+    }
+
+    /// P5: under obs_v2 the flat block list is never rendered, so the block
+    /// ranking arm is skipped whole — no scoring, no habituation, no
+    /// provenance rows for percepts the model was never shown.
+    #[test]
+    fn v2_never_scores_or_logs_the_unrendered_block_arm() {
+        use azalea::registry::builtin::BlockKind as K;
+        let snap = crate::types::Snapshot {
+            pos: Some(v(0.0, 64.0, 0.0)),
+            nearby_blocks: vec![crate::types::BlockSnap {
+                pos: BlockPos::new(3, 64, 0),
+                kind: K::IronOre,
+            }],
+            ..Default::default()
+        };
+        let mut ledger = SalienceLedger::default();
+        ledger.advance();
+        let ranked = ranked_percepts(&snap, &mut ledger, v(0.0, 64.0, 0.0), false);
+        assert!(ranked.is_empty(), "v2: nothing ranked, so nothing logged: {:?}", ranked.len());
+        assert!(ledger.records.is_empty(), "no habituation for a percept never rendered");
+        // v1 still ranks the same snapshot's blocks.
+        ledger.advance();
+        let ranked = ranked_percepts(&snap, &mut ledger, v(0.0, 64.0, 0.0), true);
+        assert_eq!(ranked.len(), 1);
+        assert!(ledger.records.contains_key(&PerceptId::Block(BlockPos::new(3, 64, 0))));
     }
 
     #[test]

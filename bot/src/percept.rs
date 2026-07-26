@@ -30,8 +30,14 @@ use crate::visibility::{eye, sees_block_with};
 /// `mine_block` radius ceiling: the tool can never ask about something the
 /// observation did not consider.
 pub const VIS_RADIUS: f64 = 32.0;
-/// Candidate budget for the notable sweep (raycasts are not free).
+/// Candidate budget for the notable sweep (raycasts are not free). Solids
+/// only: bulk fluids have their own budget below.
 pub const NOTABLE_BUDGET: usize = 256;
+/// Candidate budget for bulk fluids (water/lava). A pond is hundreds of
+/// blocks of one substance — letting them compete with solids starved the
+/// whole notable budget (256 nearest all water; the forest behind the pond
+/// vanished from perception, P1). Fluids come in through their own channel.
+pub const FLUID_BUDGET: usize = 64;
 /// Half-extent of the surface grid: `2*SURFACE_HALF+1` columns per side.
 pub const SURFACE_HALF: i32 = 7;
 /// How far above/below the feet a surface column is probed for its top block.
@@ -57,8 +63,22 @@ pub trait WorldView {
     /// candidates examined. This is the world's spatial index (x-ray!) — every
     /// result still has to pass the sight gate.
     fn find_kind(&self, origin: BlockPos, kind: BlockKind, budget: usize) -> Vec<BlockPos>;
-    /// Positions of any notable kind near `origin` (same contract as above).
+    /// Positions of any notable SOLID kind near `origin` (same contract as
+    /// above). Bulk fluids never count against this budget — they are fetched
+    /// per kind via [`WorldView::find_kind`] with [`FLUID_BUDGET`] (P1).
     fn find_notable(&self, origin: BlockPos, budget: usize) -> Vec<BlockPos>;
+}
+
+/// Bulk fluids: excluded from the solid notable budget, perceived through
+/// their own capped channel.
+pub fn is_bulk_fluid(kind: BlockKind) -> bool {
+    matches!(kind, BlockKind::Water | BlockKind::Lava)
+}
+
+/// Position as a totally ordered sort key — the distance tie-break every
+/// rendered ordering uses (P7).
+fn pos_key(p: BlockPos) -> (i32, i32, i32) {
+    (p.x, p.y, p.z)
 }
 
 /// [`WorldView`] over azalea's live chunk storage. The ONLY adapter used in the
@@ -83,8 +103,11 @@ impl WorldView for LiveWorld<'_> {
     }
 
     fn find_notable(&self, origin: BlockPos, budget: usize) -> Vec<BlockPos> {
+        // NOTABLE_STATES includes water/lava (v1's nearby list wants them);
+        // filter them out BEFORE the budget bites, or a pond eats every slot.
         self.0
             .find_blocks(origin, &crate::activity::NOTABLE_STATES)
+            .filter(|&bp| !self.kind_at(bp).is_some_and(is_bulk_fluid))
             .take(budget)
             .collect()
     }
@@ -128,23 +151,44 @@ impl<'w, W: WorldView + ?Sized> VisiblePass<'w, W> {
         self.feet.distance_to(bp.center())
     }
 
-    /// Every notable block the eye can reach, nearest-first.
+    /// Every notable block the eye can reach, nearest-first. Solids and bulk
+    /// fluids draw on separate candidate budgets (P1): a pond is hundreds of
+    /// blocks of one substance, and when they shared one budget the 256
+    /// nearest candidates could all be water while the forest on the far bank
+    /// never even reached the sight gate.
     pub fn notable(&mut self, radius: f64) -> Vec<VisibleBlock> {
         let origin: BlockPos = self.feet.into();
         let mut out: Vec<VisibleBlock> = Vec::new();
         for bp in self.world.find_notable(origin, NOTABLE_BUDGET) {
-            let d = self.dist(bp);
-            if d > radius {
-                continue;
+            if let Some(vb) = self.gate(bp, radius) {
+                out.push(vb);
             }
-            let Some(kind) = self.world.kind_at(bp) else { continue };
-            if !self.sees(bp) {
-                continue;
-            }
-            out.push(VisibleBlock { pos: bp, kind, dist: d, object: 0 });
         }
-        out.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+        for kind in [BlockKind::Water, BlockKind::Lava] {
+            for bp in self.world.find_kind(origin, kind, FLUID_BUDGET) {
+                if let Some(vb) = self.gate(bp, radius) {
+                    out.push(vb);
+                }
+            }
+        }
+        // Total order (P7): equal distances tie-break on position, so the
+        // candidate index's iteration order can never reach the model (block
+        // order decides component discovery order, hence object numbering).
+        out.sort_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| pos_key(a.pos).cmp(&pos_key(b.pos))));
         out
+    }
+
+    /// The per-candidate gate both sweeps share: range, loaded, line of sight.
+    fn gate(&mut self, bp: BlockPos, radius: f64) -> Option<VisibleBlock> {
+        let d = self.dist(bp);
+        if d > radius {
+            return None;
+        }
+        let kind = self.world.kind_at(bp)?;
+        if !self.sees(bp) {
+            return None;
+        }
+        Some(VisibleBlock { pos: bp, kind, dist: d, object: 0 })
     }
 
     /// The 15×15 top-down surface map. One column probe per cell plus one sight
@@ -168,7 +212,13 @@ impl<'w, W: WorldView + ?Sized> VisiblePass<'w, W> {
     fn column(&mut self, at: BlockPos) -> Cell {
         for dy in (-SURFACE_DOWN..=SURFACE_UP).rev() {
             let bp = BlockPos::new(at.x, at.y + dy, at.z);
-            let Some(kind) = self.world.kind_at(bp) else { continue };
+            let Some(kind) = self.world.kind_at(bp) else {
+                // Unloaded occludes (module rule, P9): the probe cannot see
+                // into or past terrain we do not have, so the column is
+                // unknown — not whatever loaded block happens to sit below
+                // the gap.
+                return Cell { kind: None, dy: 0, seen: false };
+            };
             if kind == BlockKind::Air {
                 continue;
             }
@@ -190,34 +240,50 @@ impl<'w, W: WorldView + ?Sized> VisiblePass<'w, W> {
         let origin: BlockPos = self.feet.into();
         let mut out = Vec::new();
         for (kind, noise) in [(BlockKind::Lava, "lava crackling"), (BlockKind::Water, "running water")] {
-            let nearest = self
-                .world
-                .find_kind(origin, kind, 64)
-                .into_iter()
-                .map(|bp| (self.dist(bp), bp))
-                .filter(|(d, _)| *d <= HEARING_RADIUS)
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((d, bp)) = nearest {
-                // Only report what sight does NOT already give you, so the
-                // channel adds information instead of duplicating the map.
-                if self.sees(bp) {
+            // Candidate = nearest UNSEEN instance of the kind (P6). The
+            // channel only reports what sight does not already give you — but
+            // a pond in plain sight must not silence the hidden flow behind
+            // the hill, so visible instances are skipped, never the kind.
+            let mut nearest: Option<(f64, BlockPos)> = None;
+            for bp in self.world.find_kind(origin, kind, 64) {
+                let d = self.dist(bp);
+                if d > HEARING_RADIUS || self.sees(bp) {
                     continue;
                 }
-                let dir = crate::activity::compass(bp.x - origin.x, bp.y - origin.y, bp.z - origin.z);
-                let where_ = match dir.as_str() {
-                    "up" => "above you".to_string(),
-                    "down" => "below you".to_string(),
-                    d => format!("to the {d}"),
+                // Total order (P7): equal distances tie-break on position so
+                // the pick never depends on the world index's order.
+                let better = match nearest {
+                    None => true,
+                    Some((bd, bbp)) => {
+                        d < bd || (d == bd && (bp.x, bp.y, bp.z) < (bbp.x, bbp.y, bbp.z))
+                    }
                 };
-                out.push(format!("{noise} {} {where_}", loudness(d)));
+                if better {
+                    nearest = Some((d, bp));
+                }
+            }
+            if let Some((d, bp)) = nearest {
+                let dir = crate::activity::compass(bp.x - origin.x, bp.y - origin.y, bp.z - origin.z);
+                out.push(format!("{noise} {} {}", loudness(d), heard_where(&dir)));
             }
         }
         out
     }
 }
 
+/// Render a compass tag as a hearing direction ("above you", "to the NE").
+/// Shared with the entity audio channel in `observe` (P15).
+pub(crate) fn heard_where(dir: &str) -> String {
+    match dir {
+        "up" => "above you".to_string(),
+        "down" => "below you".to_string(),
+        d => format!("to the {d}"),
+    }
+}
+
 /// Coarse loudness band — hearing localises direction well and distance badly.
-fn loudness(d: f64) -> &'static str {
+/// Shared with the entity audio channel in `observe` (P15).
+pub(crate) fn loudness(d: f64) -> &'static str {
     if d <= 6.0 {
         "close by"
     } else if d <= 12.0 {
@@ -435,6 +501,55 @@ pub const SURFACE_LEGEND: &str =
      s sand  # rock  * ore  = station  ? unseen  · remembered";
 
 // ---------------------------------------------------------------------------
+// Disproof: when memory meets the eye again
+// ---------------------------------------------------------------------------
+
+/// Which remembered sightings this pass DISPROVED (P4): the eye resolved the
+/// position again and the remembered kind is no longer there — a visible
+/// block of a different kind sits exactly on it, or the position lies in the
+/// surface grid, its column was seen, and the remembered voxel turned out
+/// empty on the way down.
+///
+/// Everything else — occluded, out of range, above the probe band — is
+/// UNRESOLVED and keeps its memory: absence of evidence is not disproof. The
+/// caller applies the verdicts through `Shared::remove_block_sighting`; this
+/// function only decides (the perception pass owns the disproof decision,
+/// docs/INTERFACES.md §4).
+pub fn disproven_sightings(
+    set: &VisibleSet,
+    sightings: &[(BlockKind, BlockPos)],
+) -> Vec<(BlockKind, BlockPos)> {
+    sightings
+        .iter()
+        .copied()
+        .filter(|&(kind, pos)| match set.blocks.iter().find(|b| b.pos == pos) {
+            // Seen again: the same kind reconfirms, a different one disproves.
+            Some(b) => b.kind != kind,
+            None => surface_disproves(&set.surface, kind, pos),
+        })
+        .collect()
+}
+
+/// Did the surface probe resolve `pos` and find `kind` gone?
+fn surface_disproves(surface: &Surface, kind: BlockKind, pos: BlockPos) -> bool {
+    let (dx, dz) = (pos.x - surface.origin.x, pos.z - surface.origin.z);
+    let Some(cell) = surface.get(dx, dz) else { return false };
+    if !cell.seen || cell.kind.is_none() {
+        return false;
+    }
+    let top_y = surface.origin.y + cell.dy;
+    if pos.y == top_y {
+        // The eye saw this column's top block and it is something else.
+        return cell.kind != Some(kind);
+    }
+    // The probe walked down from the band top and found nothing above
+    // `top_y`, so a remembered block strictly inside (top_y, band top] held
+    // air. Exact: `column()` stops at unloaded voxels (P9), so a seen cell's
+    // walk really probed every voxel above its top.
+    pos.y > top_y && pos.y <= surface.origin.y + SURFACE_UP
+}
+
+// ---------------------------------------------------------------------------
 // Objects: connected components of the visible set
 // ---------------------------------------------------------------------------
 
@@ -446,10 +561,6 @@ pub struct Object {
     pub label: String,
     /// The block a tool should act on first — nearest member to the eye.
     pub nearest: BlockPos,
-    /// Stable identity anchor (lowest member by coordinate order) — what keys
-    /// the id registry, so `#3` survives the bot walking around the tree.
-    #[allow(dead_code)]
-    pub anchor: BlockPos,
     pub kind: BlockKind,
     /// Visible member blocks. NOT the true size of the thing — the far side of
     /// a trunk is not perceived, and the observation must not pretend it is.
@@ -484,14 +595,15 @@ impl Object {
 ///
 /// Connectivity is 26-neighbour (Chebyshev ≤ 1) over the VISIBLE set only, so a
 /// trunk whose far side is hidden groups as the logs Emil can actually see.
-/// `ids` assigns each component a number, stable across turns via its anchor.
+/// `ids` numbers all of one pass's components in a single call, matching them
+/// to the previous pass by member overlap (P2).
 pub fn group(blocks: &mut [VisibleBlock], feet: Vec3, ids: &mut dyn IdRegistry) -> Vec<Object> {
     let n = blocks.len();
     let mut seen = vec![false; n];
     let index: HashMap<BlockPos, usize> =
         blocks.iter().enumerate().map(|(i, b)| (b.pos, i)).collect();
-    let mut objects: Vec<Object> = Vec::new();
-    let mut assign: Vec<(usize, u32)> = Vec::new();
+    // (family, member indices) per component, in discovery order.
+    let mut comps: Vec<(String, Vec<usize>)> = Vec::new();
 
     for start in 0..n {
         if seen[start] {
@@ -521,29 +633,33 @@ pub fn group(blocks: &mut [VisibleBlock], feet: Vec3, ids: &mut dyn IdRegistry) 
                 }
             }
         }
-        let anchor = members
-            .iter()
-            .map(|&i| blocks[i].pos)
-            .min_by_key(|p| (p.x, p.y, p.z))
-            .unwrap_or(blocks[start].pos);
+        comps.push((fam, members));
+    }
+
+    let inputs: Vec<(String, Vec<BlockPos>)> = comps
+        .iter()
+        .map(|(fam, members)| (fam.clone(), members.iter().map(|&i| blocks[i].pos).collect()))
+        .collect();
+    let assigned = ids.assign(&inputs);
+
+    let feet_bp: BlockPos = feet.into();
+    let mut objects: Vec<Object> = Vec::new();
+    for ((fam, members), id) in comps.into_iter().zip(assigned) {
         let nearest_i = *members
             .iter()
             .min_by(|&&a, &&b| blocks[a].dist.total_cmp(&blocks[b].dist))
-            .unwrap_or(&start);
+            .expect("a component has at least one member");
         let nearest = blocks[nearest_i].pos;
         let (ymin, ymax) = members.iter().fold((i32::MAX, i32::MIN), |(lo, hi), &i| {
             (lo.min(blocks[i].pos.y), hi.max(blocks[i].pos.y))
         });
-        let id = ids.id_for(anchor);
         for &i in &members {
-            assign.push((i, id));
+            blocks[i].object = id;
         }
-        let feet_bp: BlockPos = feet.into();
         objects.push(Object {
             id,
             label: fam,
             nearest,
-            anchor,
             kind: blocks[nearest_i].kind,
             count: members.len() as u32,
             height: ymax - ymin + 1,
@@ -555,50 +671,103 @@ pub fn group(blocks: &mut [VisibleBlock], feet: Vec3, ids: &mut dyn IdRegistry) 
             ),
         });
     }
-    for (i, id) in assign {
-        blocks[i].object = id;
-    }
-    objects.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+    // Total order (P7): two objects at the same distance sort by label then
+    // anchor position, never by discovery accident.
+    objects.sort_by(|a, b| {
+        a.dist
+            .total_cmp(&b.dist)
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| pos_key(a.nearest).cmp(&pos_key(b.nearest)))
+    });
     objects
 }
 
 /// Stable object numbering across turns. A tree must keep being `#3` while it
 /// is still there, or a reference the model wrote down last turn is a lie.
+///
+/// Identity is the OBJECT, not any single coordinate: components are matched
+/// to the previous pass by member-set overlap. Keying on the lowest visible
+/// member renumbered a tree the moment anything hid its trunk base (P2) —
+/// partial occlusion changes which members are visible, not which thing it is.
 pub trait IdRegistry {
-    fn id_for(&mut self, anchor: BlockPos) -> u32;
+    /// Number one pass's components, each given as (family label, visible
+    /// member positions). Called exactly once per pass with ALL components, so
+    /// matching is against the previous pass and never against a half-updated
+    /// one.
+    fn assign(&mut self, components: &[(String, Vec<BlockPos>)]) -> Vec<u32>;
 }
 
 /// In-memory id registry, pruned by the caller.
 #[derive(Debug, Default)]
 pub struct Ids {
-    map: HashMap<BlockPos, u32>,
+    /// id → (family, member set) as of the last pass that saw the object.
+    members: HashMap<u32, (String, HashSet<BlockPos>)>,
     next: u32,
-    /// Anchors touched since the last `keep_only` — the live set.
-    touched: HashSet<BlockPos>,
+    /// Ids assigned since the last prune — the live set.
+    touched: HashSet<u32>,
 }
 
 impl IdRegistry for Ids {
-    fn id_for(&mut self, anchor: BlockPos) -> u32 {
-        self.touched.insert(anchor);
-        if let Some(&id) = self.map.get(&anchor) {
-            return id;
+    fn assign(&mut self, components: &[(String, Vec<BlockPos>)]) -> Vec<u32> {
+        // Score every (remembered object, new component) pair of the same
+        // family by member overlap, then match greedily, biggest overlap
+        // first — a component that splits in two keeps its number on the
+        // larger remnant. Fully ordered sort keys make the assignment
+        // deterministic regardless of map iteration order.
+        let mut pairs: Vec<(usize, u32, usize)> = Vec::new();
+        for (ci, (fam, mem)) in components.iter().enumerate() {
+            for (&id, (ofam, oset)) in &self.members {
+                if ofam != fam {
+                    continue;
+                }
+                let overlap = mem.iter().filter(|p| oset.contains(p)).count();
+                if overlap > 0 {
+                    pairs.push((overlap, id, ci));
+                }
+            }
         }
-        self.next += 1;
-        self.map.insert(anchor, self.next);
-        self.next
+        pairs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+        let mut out: Vec<Option<u32>> = vec![None; components.len()];
+        let mut claimed: HashSet<u32> = HashSet::new();
+        for (_, id, ci) in pairs {
+            if out[ci].is_some() || claimed.contains(&id) {
+                continue;
+            }
+            out[ci] = Some(id);
+            claimed.insert(id);
+        }
+        let out: Vec<u32> = out
+            .into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| {
+                    self.next += 1;
+                    self.next
+                })
+            })
+            .collect();
+
+        // Fold this pass in: each assigned id now remembers its CURRENT
+        // members (an unseen object keeps its last-seen set until pruned, so
+        // it re-matches when it comes back into view).
+        for ((fam, mem), &id) in components.iter().zip(&out) {
+            self.members.insert(id, (fam.clone(), mem.iter().copied().collect()));
+            self.touched.insert(id);
+        }
+        out
     }
 }
 
 impl Ids {
-    /// Forget anchors not touched in the last `keep` passes. Bounds the map
-    /// without renumbering anything still on screen.
+    /// Forget objects not seen since the last prune. Bounds the map without
+    /// renumbering anything still on screen.
     pub fn prune(&mut self, keep: usize) {
-        if self.map.len() <= keep {
+        if self.members.len() <= keep {
             self.touched.clear();
             return;
         }
         let touched = std::mem::take(&mut self.touched);
-        self.map.retain(|k, _| touched.contains(k));
+        self.members.retain(|id, _| touched.contains(id));
     }
 }
 
@@ -755,23 +924,26 @@ pub mod fake {
                 .filter(|&(_, &k)| k == kind)
                 .map(|(&p, _)| p)
                 .collect();
+            // Total order under the budget cut too (P7): a tie at the budget
+            // boundary must not let map order pick which candidate survives.
             v.sort_by_key(|p| {
                 let (dx, dy, dz) = (p.x - origin.x, p.y - origin.y, p.z - origin.z);
-                dx * dx + dy * dy + dz * dz
+                (dx * dx + dy * dy + dz * dz, p.x, p.y, p.z)
             });
             v.truncate(budget);
             v
         }
         fn find_notable(&self, origin: BlockPos, budget: usize) -> Vec<BlockPos> {
+            // Solids only, per the trait contract — fluids go through find_kind.
             let mut v: Vec<BlockPos> = self
                 .blocks
                 .iter()
-                .filter(|&(_, &k)| is_tree(k) || is_ore_kind(k) || k == BlockKind::Water)
+                .filter(|&(_, &k)| is_tree(k) || is_ore_kind(k))
                 .map(|(&p, _)| p)
                 .collect();
             v.sort_by_key(|p| {
                 let (dx, dy, dz) = (p.x - origin.x, p.y - origin.y, p.z - origin.z);
-                dx * dx + dy * dy + dz * dz
+                (dx * dx + dy * dy + dz * dz, p.x, p.y, p.z)
             });
             v.truncate(budget);
             v
@@ -830,6 +1002,68 @@ mod tests {
         assert!(pass.notable(VIS_RADIUS).is_empty(), "a wall hides the trunk");
     }
 
+    /// P1 fixture: a pond of more water blocks than the whole notable budget
+    /// sits between the bot and a tree. Fluids draw on their own budget, so
+    /// the tree still reaches the sight gate — and the pond itself is still
+    /// perceived through the fluid channel.
+    #[test]
+    fn a_pond_cannot_starve_the_forest_out_of_the_notable_budget() {
+        let mut w = FakeWorld::new();
+        w.ground(63, 24, BlockKind::GrassBlock);
+        // 17×17 = 289 water blocks (> NOTABLE_BUDGET = 256), every one of them
+        // nearer than the trunk at x=19.
+        for x in 1..=17 {
+            for z in -8..=8 {
+                w.set(BlockPos::new(x, 63, z), BlockKind::Water);
+            }
+        }
+        for dy in 0..5 {
+            w.set(BlockPos::new(19, 64 + dy, 0), BlockKind::SpruceLog);
+        }
+        let feet = v(0.5, 64.0, 0.5);
+        let mut pass = VisiblePass::new(&w, feet);
+        let mut blocks = pass.notable(VIS_RADIUS);
+        assert!(
+            blocks.iter().any(|b| b.kind == BlockKind::SpruceLog),
+            "the tree across the pond must render"
+        );
+        assert!(
+            blocks.iter().any(|b| b.kind == BlockKind::Water),
+            "the pond is still perceived through the fluid channel"
+        );
+        let mut ids = Ids::default();
+        let objs = group(&mut blocks, feet, &mut ids);
+        assert!(objs.iter().any(|o| o.label == "SpruceTree"), "{objs:?}");
+    }
+
+    /// P3 fixture: standing in a cave, ore embedded in the ceiling a few blocks
+    /// away. Its only exposed face is the BOTTOM one — before the downward
+    /// graze mirror, every ceiling block but the one overhead rendered unseen.
+    #[test]
+    fn ceiling_ore_is_perceived_from_below() {
+        let mut w = FakeWorld::new();
+        w.ground(63, 8, BlockKind::GrassBlock);
+        for x in -8..=8 {
+            for z in -8..=8 {
+                w.set(BlockPos::new(x, 67, z), BlockKind::Stone);
+            }
+        }
+        w.set(BlockPos::new(4, 67, 0), BlockKind::IronOre);
+        // One layer higher, covered from below by the ceiling itself: the
+        // mirror must not x-ray through it.
+        w.set(BlockPos::new(4, 68, 0), BlockKind::DiamondOre);
+        let mut pass = VisiblePass::new(&w, v(0.5, 64.0, 0.5));
+        let seen = pass.notable(VIS_RADIUS);
+        assert!(
+            seen.iter().any(|b| b.kind == BlockKind::IronOre),
+            "ceiling ore is exposed on its bottom face: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|b| b.kind == BlockKind::DiamondOre),
+            "ore buried above the ceiling stays unperceived"
+        );
+    }
+
     #[test]
     fn buried_ore_is_not_perceived() {
         let mut w = FakeWorld::new();
@@ -865,6 +1099,22 @@ mod tests {
                 assert!(!c.seen, "({dx},{dz}) is behind a wall but marked seen");
             }
         }
+    }
+
+    /// P9: the surface probe obeys the module's occlusion rule — an unloaded
+    /// voxel makes the column UNKNOWN instead of being skipped so the probe
+    /// could report the loaded block underneath it.
+    #[test]
+    fn a_column_with_an_unloaded_voxel_is_unknown_not_probed_through() {
+        let (mut w, feet) = forest();
+        // Ground at y=63 is loaded, but a voxel above it in this column is not.
+        w.unloaded.insert(BlockPos::new(3, 66, 2));
+        let surf = VisiblePass::new(&w, feet).surface(SURFACE_HALF);
+        let c = surf.get(3, 2).unwrap();
+        assert_eq!(c.kind, None, "unknown terrain, not the grass under the gap");
+        assert!(!c.seen, "an unprobed column is never 'seen'");
+        // A neighbouring fully-loaded column still probes normally.
+        assert_eq!(surf.get(2, 2).unwrap().kind, Some(BlockKind::GrassBlock));
     }
 
     #[test]
@@ -946,6 +1196,54 @@ mod tests {
         assert_eq!(first, again, "a reference the model wrote down must survive");
     }
 
+    /// P2 fixture: partial occlusion. A wall goes up that hides the trunk
+    /// base — the component's lowest member, which the old registry keyed on —
+    /// while the top of the trunk stays visible. The number the model wrote
+    /// down last turn must survive: occlusion changes which members are
+    /// visible, not which tree it is.
+    #[test]
+    fn object_id_survives_hiding_the_trunk_base() {
+        let (w, feet) = forest();
+        let mut ids = Ids::default();
+        let first = {
+            let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
+            group(&mut blocks, feet, &mut ids)[0].id
+        };
+        let (mut w, feet) = forest();
+        w.wall_x(3, 64, 66, -2, 2);
+        let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
+        let objs = group(&mut blocks, feet, &mut ids);
+        assert_eq!(objs.len(), 1, "{objs:?}");
+        assert!(
+            !blocks.iter().any(|b| b.pos == BlockPos::new(5, 64, 0)),
+            "the fixture must actually hide the base: {blocks:?}"
+        );
+        assert!(objs[0].count < 5, "…and shrink the visible member set: {objs:?}");
+        assert_eq!(objs[0].id, first, "partial occlusion renumbered the tree");
+    }
+
+    /// The overlap rule's negative half: a tree with no member in common with
+    /// anything remembered gets a fresh number, never an inherited one.
+    #[test]
+    fn a_disjoint_newcomer_never_inherits_an_id() {
+        let (w, feet) = forest();
+        let mut ids = Ids::default();
+        let first = {
+            let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
+            group(&mut blocks, feet, &mut ids)[0].id
+        };
+        // The spruce is gone next pass; a different spruce stands elsewhere.
+        let mut w2 = FakeWorld::new();
+        w2.ground(63, 20, BlockKind::GrassBlock);
+        for dy in 0..5 {
+            w2.set(BlockPos::new(-7, 64 + dy, 3), BlockKind::SpruceLog);
+        }
+        let mut blocks = VisiblePass::new(&w2, feet).notable(VIS_RADIUS);
+        let objs = group(&mut blocks, feet, &mut ids);
+        assert_eq!(objs.len(), 1, "{objs:?}");
+        assert_ne!(objs[0].id, first, "no shared member, no inheritance");
+    }
+
     #[test]
     fn two_separate_trees_are_two_objects() {
         let mut w = FakeWorld::new();
@@ -962,6 +1260,41 @@ mod tests {
         assert_eq!(objs[0].label, "SpruceTree", "nearest first: {objs:?}");
         assert_eq!(objs[1].label, "BirchTree");
         assert_ne!(objs[0].id, objs[1].id);
+    }
+
+    // -- disproof ----------------------------------------------------------
+
+    /// P4: the decision rule. Disproof requires the eye to RESOLVE the
+    /// position — a seen column whose top is below the remembered block (the
+    /// voxel held air), a seen top of a different kind exactly there, or a
+    /// different visible block on the position. Occluded, out-of-grid and
+    /// above-band positions stay unresolved and keep their memory.
+    #[test]
+    fn disproof_requires_the_eye_to_resolve_the_position() {
+        let mut w = FakeWorld::new();
+        w.ground(63, 20, BlockKind::GrassBlock);
+        w.set(BlockPos::new(-3, 64, 1), BlockKind::IronOre);
+        w.wall_x(4, 64, 70, -3, 3);
+        let feet = v(0.5, 64.0, 0.5);
+        let mut ids = Ids::default();
+        let set = build(&w, feet, &mut ids, |_, _, _, _| {});
+
+        let gone_in_grid = (BlockKind::BirchLog, BlockPos::new(2, 64, 1));
+        let swapped_for_ground = (BlockKind::BirchLog, BlockPos::new(2, 63, -1));
+        let replaced = (BlockKind::CoalOre, BlockPos::new(-3, 64, 1));
+        let reconfirmed = (BlockKind::IronOre, BlockPos::new(-3, 64, 1));
+        let occluded = (BlockKind::BirchLog, BlockPos::new(6, 64, 0));
+        let out_of_grid = (BlockKind::BirchLog, BlockPos::new(30, 64, 0));
+        let above_band = (BlockKind::BirchLog, BlockPos::new(1, 72, 0));
+        let verdicts = disproven_sightings(
+            &set,
+            &[gone_in_grid, swapped_for_ground, replaced, reconfirmed, occluded, out_of_grid, above_band],
+        );
+        assert_eq!(
+            verdicts,
+            vec![gone_in_grid, swapped_for_ground, replaced],
+            "resolved-and-gone only — unresolved memories survive"
+        );
     }
 
     // -- audio -------------------------------------------------------------
@@ -987,6 +1320,81 @@ mod tests {
         w.set(BlockPos::new(3, 64, 0), BlockKind::Water);
         let sounds = VisiblePass::new(&w, v(0.5, 64.0, 0.5)).sounds();
         assert!(sounds.is_empty(), "sight already covers it: {sounds:?}");
+    }
+
+    /// P6: the candidate is the nearest UNSEEN instance of the kind. Before,
+    /// the nearest instance being visible skipped the whole kind — a pond in
+    /// plain sight silenced the water running behind the hill.
+    #[test]
+    fn a_visible_pond_does_not_silence_hidden_water() {
+        let mut w = FakeWorld::new();
+        w.ground(63, 20, BlockKind::GrassBlock);
+        // Water in plain sight, three blocks east.
+        w.set(BlockPos::new(3, 64, 0), BlockKind::Water);
+        // A stone hill west, with water behind it.
+        for x in -8..=-6 {
+            for y in 64..=68 {
+                for z in -4..=4 {
+                    w.set(BlockPos::new(x, y, z), BlockKind::Stone);
+                }
+            }
+        }
+        w.set(BlockPos::new(-10, 64, 0), BlockKind::Water);
+        let mut pass = VisiblePass::new(&w, v(0.5, 64.0, 0.5));
+        assert!(pass.sees(BlockPos::new(3, 64, 0)), "fixture: the pond is visible");
+        assert!(!pass.sees(BlockPos::new(-10, 64, 0)), "fixture: the far water is hidden");
+        let sounds = pass.sounds();
+        assert!(
+            sounds.iter().any(|s| s.starts_with("running water") && s.contains("to the W")),
+            "the hidden instance is narrated: {sounds:?}"
+        );
+        assert!(
+            sounds.iter().all(|s| !s.contains(|c: char| c.is_ascii_digit())),
+            "no coordinates in a sound: {sounds:?}"
+        );
+    }
+
+    // -- determinism ---------------------------------------------------------
+
+    /// P7: the same world renders the same bytes, every time. Each call builds
+    /// the world FRESH, so every backing HashMap gets its own iteration order —
+    /// and the fixture is deliberately full of exact distance ties (mirrored
+    /// trunks, mirrored ore, mirrored hidden water) so any ordering that leans
+    /// on map order instead of the (dist, pos) total order fails here.
+    #[test]
+    fn identical_worlds_render_identical_bytes() {
+        fn build_render() -> String {
+            let mut w = FakeWorld::new();
+            w.ground(63, 20, BlockKind::GrassBlock);
+            for dy in 0..4 {
+                w.set(BlockPos::new(5, 64 + dy, 0), BlockKind::SpruceLog);
+                w.set(BlockPos::new(-5, 64 + dy, 0), BlockKind::SpruceLog);
+            }
+            w.set(BlockPos::new(0, 64, 7), BlockKind::IronOre);
+            w.set(BlockPos::new(0, 64, -7), BlockKind::IronOre);
+            // Buried (unseen) water, mirrored north/south — sounds ties.
+            w.set(BlockPos::new(2, 62, 3), BlockKind::Water);
+            w.set(BlockPos::new(2, 62, -3), BlockKind::Water);
+            let feet = v(0.5, 64.0, 0.5);
+            let mut ids = Ids::default();
+            let set = build(&w, feet, &mut ids, |_, _, _, _| {});
+            let mut s = String::new();
+            for b in &set.blocks {
+                s.push_str(&format!("{:?}@{:?}#{} ", b.kind, b.pos, b.object));
+            }
+            for o in &set.objects {
+                s.push_str(&o.render());
+                s.push('|');
+            }
+            s.push_str(&set.surface.rows(|_, _| None).join("\n"));
+            s.push_str(&set.sounds.join(";"));
+            s
+        }
+        let first = build_render();
+        assert!(first.contains("SpruceTree"), "fixture renders something: {first}");
+        for _ in 0..12 {
+            assert_eq!(build_render(), first, "same world, different bytes");
+        }
     }
 
     // -- the pass is cheap enough to run every observation -----------------

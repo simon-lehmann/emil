@@ -80,7 +80,11 @@ pub fn ping<W: WorldView + ?Sized>(world: &W, eye: Vec3, radius: f64) -> Vec<Pin
             found
                 .entry(hit.pos)
                 .and_modify(|e| {
-                    if hit.surface && !e.surface || hit.dist < e.dist {
+                    // `surface` is a property of the voxel, not of the ray that
+                    // reached it, so two rays can never disagree about it —
+                    // only the distance moves, and the shortest ray carries the
+                    // honest one.
+                    if hit.dist < e.dist {
                         *e = hit.clone();
                     }
                 })
@@ -88,7 +92,13 @@ pub fn ping<W: WorldView + ?Sized>(world: &W, eye: Vec3, radius: f64) -> Vec<Pin
         });
     }
     let mut out: Vec<PingHit> = found.into_values().collect();
-    out.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+    // Total order (P7): the map's iteration order must never reach the model —
+    // equal distances (symmetric terrain) tie-break on position.
+    out.sort_by(|a, b| {
+        a.dist
+            .total_cmp(&b.dist)
+            .then_with(|| (a.pos.x, a.pos.y, a.pos.z).cmp(&(b.pos.x, b.pos.y, b.pos.z)))
+    });
     out
 }
 
@@ -111,8 +121,9 @@ fn directions(n: usize) -> impl Iterator<Item = Vec3> {
 /// Walk one ray voxel by voxel, reporting what it meets, until it is stopped or
 /// runs out of range.
 ///
-/// Amanatides–Woo DDA, the same traversal the sight gate uses — there must not
-/// be a second idea in this process of which voxels a ray crosses.
+/// `visibility::walk_voxels` IS the traversal — the same function the sight
+/// gate steps through (P10), so ping and sight cannot disagree about which
+/// voxels a ray crosses or where it dies.
 fn march<W: WorldView + ?Sized>(
     world: &W,
     eye: Vec3,
@@ -120,65 +131,21 @@ fn march<W: WorldView + ?Sized>(
     radius: f64,
     emit: &mut impl FnMut(PingHit),
 ) {
-    let (mut x, mut y, mut z) = (
-        eye.x.floor() as i32,
-        eye.y.floor() as i32,
-        eye.z.floor() as i32,
-    );
-    let step = |v: f64| if v > 0.0 { 1i32 } else { -1i32 };
-    let (sx, sy, sz) = (step(dir.x), step(dir.y), step(dir.z));
-    let bound = |p: f64, d: f64| -> f64 {
-        if d == 0.0 {
-            return f64::INFINITY;
-        }
-        let frac = p - p.floor();
-        let dist = if d > 0.0 { 1.0 - frac } else { frac };
-        dist / d.abs()
-    };
-    let (mut tx, mut ty, mut tz) = (bound(eye.x, dir.x), bound(eye.y, dir.y), bound(eye.z, dir.z));
-    let inf = f64::INFINITY;
-    let (dtx, dty, dtz) = (
-        if dir.x == 0.0 { inf } else { 1.0 / dir.x.abs() },
-        if dir.y == 0.0 { inf } else { 1.0 / dir.y.abs() },
-        if dir.z == 0.0 { inf } else { 1.0 / dir.z.abs() },
-    );
-    // `t` is distance along a unit direction, so it is metres directly. The step
-    // cap is a backstop against a degenerate direction, never the real bound.
+    // `dir` is unit length, so the walk's `t` is metres directly. The step cap
+    // is a backstop against a degenerate direction, never the real bound.
     let cap = (radius * 3.0) as usize + 8;
-    for _ in 0..cap {
-        let t = if tx <= ty && tx <= tz {
-            x += sx;
-            let t = tx;
-            tx += dtx;
-            t
-        } else if ty <= tz {
-            y += sy;
-            let t = ty;
-            ty += dty;
-            t
-        } else {
-            z += sz;
-            let t = tz;
-            tz += dtz;
-            t
-        };
-        if t > radius {
-            return;
-        }
-        let pos = BlockPos::new(x, y, z);
+    crate::visibility::walk_voxels(eye, dir, radius, cap, &mut |pos, t| {
         let Some(kind) = world.kind_at(pos) else {
             // Unloaded: unknown terrain stops the ray and reports nothing.
-            return;
+            return false;
         };
         if kind == BlockKind::Air || kind == BlockKind::CaveAir || kind == BlockKind::VoidAir {
-            continue;
+            return true;
         }
         let solid = world.occludes_at(pos);
         emit(PingHit { pos, kind, dist: t, surface: solid });
-        if solid {
-            return;
-        }
-    }
+        !solid
+    });
 }
 
 #[cfg(test)]
@@ -295,6 +262,70 @@ mod tests {
         // Over the ceiling clamps rather than refusing.
         let huge = ping(&w, v(0.5, 64.6, 0.5), 10_000.0);
         assert!(huge.iter().all(|h| h.dist <= MAX_RADIUS));
+    }
+
+    /// P10: sight and ping share ONE traversal (`visibility::walk_voxels`), so
+    /// they cannot disagree about where a diagonal ray dies. The first
+    /// occluding voxel the shared walk meets is exactly the surface the ping's
+    /// march reports last, and the sight gate calls the same ray blocked.
+    #[test]
+    fn sight_and_ping_stop_on_the_same_voxel() {
+        let mut w = FakeWorld::new();
+        w.ground(63, 24, BlockKind::GrassBlock);
+        for y in 64..75 {
+            for z in -12..=12 {
+                w.set(BlockPos::new(5, y, z), BlockKind::Stone);
+            }
+        }
+        let eye = v(0.5, 65.62, 0.5);
+        let target = v(14.3, 68.4, 6.9); // beyond the wall, off every axis
+        let d = target - eye;
+        let len = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
+        let dir = Vec3::new(d.x / len, d.y / len, d.z / len);
+
+        let mut first_solid = None;
+        crate::visibility::walk_voxels(eye, dir, 64.0, 512, &mut |bp, _| {
+            if w.occludes_at(bp) {
+                first_solid = Some(bp);
+                return false;
+            }
+            true
+        });
+        let wall_voxel = first_solid.expect("the wall stops the walk");
+        assert_eq!(wall_voxel.x, 5, "it dies IN the wall plane: {wall_voxel:?}");
+
+        let mut hits: Vec<PingHit> = Vec::new();
+        march(&w, eye, dir, 64.0, &mut |h| hits.push(h));
+        let last = hits.last().expect("the march reports the surface");
+        assert_eq!(last.pos, wall_voxel, "ping and sight stop on the same voxel");
+        assert!(last.surface);
+        assert!(
+            !crate::visibility::ray_clear_with(|bp| w.occludes_at(bp), eye, target),
+            "the sight gate agrees the ray is blocked"
+        );
+    }
+
+    /// P7: a ping over the same world is byte-deterministic. Each sweep
+    /// rebuilds the world (fresh HashMaps, fresh iteration order) and the
+    /// fixture has mirrored walls so exact distance ties exist — only the
+    /// (dist, pos) total order keeps the output stable.
+    #[test]
+    fn a_ping_renders_identically_across_rebuilt_worlds() {
+        fn sweep() -> String {
+            let mut w = FakeWorld::new();
+            w.ground(63, 24, BlockKind::GrassBlock);
+            for z in [-6, 6] {
+                for y in 64..67 {
+                    w.set(BlockPos::new(6, y, z), BlockKind::Stone);
+                    w.set(BlockPos::new(-6, y, z), BlockKind::Stone);
+                }
+            }
+            format!("{:?}", ping(&w, v(0.5, 64.6, 0.5), 32.0))
+        }
+        let first = sweep();
+        for _ in 0..8 {
+            assert_eq!(sweep(), first, "same world, different bytes");
+        }
     }
 
     /// Unloaded terrain stops a ray, exactly like stone. A ping must never
