@@ -17,8 +17,13 @@ const MAX_ROUNDS: usize = 50;
 /// before the turn ends with the empty answer. Some providers occasionally emit an
 /// empty message; accepting the first one silently ends the turn with no output.
 const MAX_EMPTY_RESPONSES: usize = 2;
-pub const DENY_MSG: &str = "permission denied — this action is blocked and will not be allowed if retried. Do not request it again; either continue without it or stop and tell the user what you need and why.";
-const RECALL_BUDGET: usize = 2000;
+/// The paired result of a policy/user-denied call: the fact of the denial and
+/// its permanence, nothing more (A20 — the old string coached the model on
+/// what to do next).
+pub const DENY_MSG: &str = "permission denied — the call did not run and will not be allowed if retried";
+/// Default recall token budget when the embedder never calls
+/// [`Agent::set_recall_budget`].
+const DEFAULT_RECALL_BUDGET: usize = 2000;
 const EVICTED_PREFIX: &str = "[evicted:";
 /// Window-backstop trim (stage 3) keeps at least this many recent messages so
 /// the current exchange survives; the hard reset (stage 5) may go below it.
@@ -34,6 +39,16 @@ const EMPTY_RETRY_NOTE: &str =
 
 fn estimate(system: &str, snippets: &[Snippet], history: &[Message], specs: &[lc_core::ToolSpec]) -> usize {
     assemble::assemble(system, snippets, history, specs).token_estimate()
+}
+
+/// THE repeated-failure key (HARNESS_FIXPLAN A8): digits stripped, then capped
+/// at 120 chars, so per-attempt numbers ("within 7m" / "within 12m") count as
+/// one signature. The turn fuse counts through it, and embedders derive their
+/// own repeated-failure keys (escalation streaks, breakers) from this same
+/// function — two layers keying the same loop differently is how a fixation
+/// one layer counts stays invisible to the next.
+pub fn failure_signature_key(content: &str) -> String {
+    content.chars().filter(|c| !c.is_ascii_digit()).take(120).collect()
 }
 
 pub struct Outcome {
@@ -56,7 +71,9 @@ pub struct Agent {
     params: SamplingParams,
     context_window: Option<u32>,
     limits: Limits,
-    turn_read_bytes: usize,
+    /// Token budget handed to `memory.recall` each round (A11 — plumbed from
+    /// the embedder's config; a const here silently beat the env knob).
+    recall_budget: usize,
     session: StatsSnapshot,
     cache_key: Option<String>,
     max_rounds: usize,
@@ -129,7 +146,7 @@ impl Agent {
             params: SamplingParams::default(),
             context_window: None,
             limits: Limits::default(),
-            turn_read_bytes: 0,
+            recall_budget: DEFAULT_RECALL_BUDGET,
             session: StatsSnapshot::default(),
             cache_key: None,
             max_rounds: MAX_ROUNDS,
@@ -167,12 +184,21 @@ impl Agent {
 
     pub async fn turn(&mut self, input: &str, sink: &mut dyn EventSink) -> Result<Outcome, Error> {
         self.history.push(Message::user(input));
-        self.turn_read_bytes = 0;
+        // A7: the observation is provisional until a request carrying it was
+        // actually delivered AND the turn recorded a response after it. A
+        // failed send otherwise banks one dead observation per failed turn
+        // (an LLM outage stacked ≤10 of them), and the recovery turn then
+        // serves the model a pile of stale worlds. Counts the input plus any
+        // empty-retry nudges pushed before the first real response lands.
+        let mut provisional_users = 1usize;
         let mut total = Usage::default();
         let mut final_text = String::new();
 
         let mut completed = false;
         let mut rejected_stop = false;
+        // Round-1 window refusal — its own stop reason (A13), never labeled
+        // as a max-rounds exhaustion.
+        let mut window_stop = false;
         let mut rounds = 0usize;
         let mut empty_streak = 0usize;
         // Turn-fuse bookkeeping: digit-stripped tool-result text → repeats this
@@ -194,8 +220,11 @@ impl Agent {
             // snippets into the request, so the guard must count them —
             // an uncounted recall block can push an otherwise-fitting
             // context over the model window (a guaranteed 400).
-            let mut snippets = self.memory.recall(input, TokenBudget(RECALL_BUDGET));
-            if !self.enforce_window(&mut snippets, sink) { break; }
+            let mut snippets = self.memory.recall(input, TokenBudget(self.recall_budget));
+            if !self.enforce_window(&mut snippets, sink) {
+                window_stop = true;
+                break;
+            }
             rounds += 1;
             let specs: Vec<_> = self.tools.values().map(|t| t.spec()).collect();
             let ctx = assemble::assemble(&self.system, &snippets, &self.history, &specs);
@@ -248,10 +277,20 @@ impl Agent {
                     None => boosted,
                 };
             }
-            let mut stream = self
+            let mut stream = match self
                 .model
                 .complete(Request { context: ctx, params, cache_key: self.cache_key.clone() })
-                .await?;
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    // Failed send (A7): the request never went out, so the
+                    // provisional user messages must not stay banked — the
+                    // embedder's retry builds a FRESH observation instead.
+                    self.discard_provisional_input(&mut provisional_users, input, sink);
+                    return Err(e);
+                }
+            };
 
             let mut text = String::new();
             let mut reasoning = String::new();
@@ -429,7 +468,11 @@ impl Agent {
                 // rows. Dropping it from history would make the next turn's
                 // context disagree with both (A4) — record what ran, persist
                 // the session, then fail the turn.
-                self.record_partial_round(&text, &calls, &mut results);
+                // A salvaged prefix anchors the observation in history; only
+                // an unanchored obs is discarded (A7).
+                if !self.record_partial_round(&text, &calls, &mut results) {
+                    self.discard_provisional_input(&mut provisional_users, input, sink);
+                }
                 if let Some(p) = &self.session_path {
                     let _ = session::save(p, &self.history);
                 }
@@ -485,6 +528,7 @@ impl Agent {
                         // The retry itself still runs no-think with a boosted
                         // budget (the params block above keys on empty_streak).
                         self.history.push(Message::user(EMPTY_RETRY_NOTE));
+                        provisional_users += 1;
                         sink.nudge(EMPTY_RETRY_NOTE);
                         let kind = if reasoning.is_empty() { "empty" } else { "reasoning-only" };
                         sink.notice(&format!(
@@ -499,6 +543,9 @@ impl Agent {
                 break;
             }
             empty_streak = 0;
+            // A real response is recorded after the observation: it is no
+            // longer provisional (A7).
+            provisional_users = 0;
 
             // Truncated calls: feed back an error, never execute — the model retries.
             for (id, name, raw, reason) in &bad_calls {
@@ -561,8 +608,7 @@ impl Agent {
             for (idx, (call, slot)) in calls.iter().zip(results.iter_mut()).enumerate() {
                 if let Some(fuse) = self.turn_fuse {
                     if let Some(Dispatch::Ran(r) | Dispatch::Denied(r)) = slot.as_ref() {
-                        let key: String =
-                            r.content.chars().filter(|c| !c.is_ascii_digit()).take(120).collect();
+                        let key = failure_signature_key(&r.content);
                         let n = fuse_counts.entry(key).or_insert(0);
                         *n += 1;
                         if *n >= fuse {
@@ -650,7 +696,14 @@ impl Agent {
             }
         }
         if !completed && !rejected_stop {
-            sink.notice(&format!("stopped after {} tool rounds", self.max_rounds));
+            if window_stop {
+                // A13: a window-backstop refusal is its own stop reason —
+                // labeling it "after N tool rounds" pointed every debugging
+                // session at max_rounds, including round-1 refusals.
+                sink.notice("stopped: the context window backstop refused the round");
+            } else {
+                sink.notice(&format!("stopped after {} tool rounds", self.max_rounds));
+            }
         }
 
         self.session.turns += 1;
@@ -672,6 +725,10 @@ impl Agent {
     pub fn set_cwd(&mut self, cwd: PathBuf) { self.cwd = cwd; }
 
     pub fn set_limits(&mut self, l: Limits) { self.limits = l; }
+
+    /// Token budget for each round's memory recall (A11). Replaces the old
+    /// crate-local const, which silently beat the embedder's env knob.
+    pub fn set_recall_budget(&mut self, budget: usize) { self.recall_budget = budget; }
 
     /// Per-turn tool-round cap. `None` restores the default (50).
     pub fn set_max_rounds(&mut self, n: Option<usize>) {
@@ -745,22 +802,31 @@ impl Agent {
             estimate(system, snips, history, specs) as f32 > limit
         };
 
-        // 1. mechanical eviction of oldest non-stub tool outputs
+        // 1. mechanical eviction of oldest non-stub tool outputs. The context
+        // is assembled ONCE and the char total then updated by exact
+        // per-eviction deltas (only the stubbed message's content changes) —
+        // re-assembling per candidate made this loop quadratic in history
+        // size, and each iteration also re-scanned from the front (A20).
+        let mut chars =
+            assemble::assemble(&self.system, snippets, &self.history, &specs).char_estimate();
+        let over_chars = |chars: usize| (chars / 4) as f32 > limit;
         let mut evicted: Vec<(usize, String)> = vec![];
-        while over(&self.system, snippets, &self.history, &specs) {
-            let next = self.history.iter_mut().enumerate().find(|(_, m)| {
-                m.role == Role::Tool && !m.content.starts_with(EVICTED_PREFIX)
-            });
-            match next {
-                Some((i, m)) => {
-                    let kb = m.content.len() / 1024;
-                    m.content = format!("{EVICTED_PREFIX} {kb} KB tool output dropped to fit context]");
-                    // The op carries the exact replacement bytes: replay must
-                    // never depend on a stub-format constant shared across
-                    // languages (docs/INTERFACES.md §2).
-                    evicted.push((i, m.content.clone()));
+        if over_chars(chars) {
+            for (i, m) in self.history.iter_mut().enumerate() {
+                if m.role != Role::Tool || m.content.starts_with(EVICTED_PREFIX) {
+                    continue;
                 }
-                None => break, // nothing left to evict
+                let before = m.content.chars().count();
+                let kb = m.content.len() / 1024;
+                m.content = format!("{EVICTED_PREFIX} {kb} KB tool output dropped to fit context]");
+                // The op carries the exact replacement bytes: replay must
+                // never depend on a stub-format constant shared across
+                // languages (docs/INTERFACES.md §2).
+                evicted.push((i, m.content.clone()));
+                chars = chars - before + m.content.chars().count();
+                if !over_chars(chars) {
+                    break;
+                }
             }
         }
         if !evicted.is_empty() {
@@ -834,21 +900,12 @@ impl Agent {
         false
     }
 
-    /// The exact history entry a Ran result gets (read cap + read-budget note)
-    /// — one implementation, so the stream-error salvage path stores rows
+    /// The exact history entry a Ran result gets (the read cap) — one
+    /// implementation, so the stream-error salvage path stores rows
     /// byte-identical to the normal replay loop's.
     fn stored_tool_content(&mut self, content: &str) -> String {
         let (capped, _) = truncate(content, self.limits.read_cap_bytes, TruncateHint::HeadTail);
-        self.turn_read_bytes += capped.len();
-        let budget = self.limits.turn_read_budget_bytes;
-        if budget > 0 && self.turn_read_bytes > budget {
-            format!(
-                "[note: ~{} KB read this turn; prefer grep/targeted reads]\n{capped}",
-                self.turn_read_bytes / 1024
-            )
-        } else {
-            capped
-        }
+        capped
     }
 
     /// Stream-error salvage (A4): push the round's partial assistant message —
@@ -856,16 +913,16 @@ impl Agent {
     /// the error left undispatched are dropped: nothing ran, so there is no
     /// result to pair and no world effect to remember. Truncated-call stubs
     /// are dropped for the same reason (their paired error results are only
-    /// fed on the normal path).
+    /// fed on the normal path). Returns whether anything was recorded.
     fn record_partial_round(
         &mut self,
         text: &str,
         calls: &[Call],
         results: &mut [Option<Dispatch>],
-    ) {
+    ) -> bool {
         let executed: Vec<usize> = (0..calls.len()).filter(|&i| results[i].is_some()).collect();
         if executed.is_empty() && text.is_empty() {
-            return;
+            return false;
         }
         let mut assistant = Message::assistant(text);
         assistant.tool_calls = executed.iter().map(|&i| calls[i].clone()).collect();
@@ -879,6 +936,39 @@ impl Agent {
                     let stored = self.stored_tool_content(&r.content);
                     self.history.push(Message::tool_result(&calls[i].id, stored));
                 }
+            }
+        }
+        true
+    }
+
+    /// A7: drop this turn's still-provisional trailing user messages (the
+    /// observation, plus any empty-retry nudges) after a send that failed
+    /// before anything was recorded. Content-checked so a reset marker or any
+    /// older user message can never be popped by mistake.
+    fn discard_provisional_input(
+        &mut self,
+        provisional_users: &mut usize,
+        input: &str,
+        sink: &mut dyn EventSink,
+    ) {
+        let mut popped = 0usize;
+        while *provisional_users > 0 {
+            let ours = self.history.last().is_some_and(|m| {
+                m.role == Role::User && (m.content == input || m.content == EMPTY_RETRY_NOTE)
+            });
+            if !ours {
+                break;
+            }
+            self.history.pop();
+            *provisional_users -= 1;
+            popped += 1;
+        }
+        if popped > 0 {
+            sink.notice(&format!(
+                "discarded {popped} undelivered user message(s) after the failed send"
+            ));
+            if let Some(p) = &self.session_path {
+                let _ = session::save(p, &self.history);
             }
         }
     }
@@ -1198,24 +1288,6 @@ mod tests {
             Box::new(AllowAll), "sys".into(), None,
         );
         assert_eq!(a.debug_tool_spec_names(), vec!["alpha", "mango", "zebra"]);
-    }
-
-    #[tokio::test]
-    async fn turn_budget_prepends_nudge_after_threshold() {
-        let call = Call { id: "f".into(), name: "flood".into(), arguments: json!({}) };
-        let model = ScriptModel { scripts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
-            vec![Event::ToolCall(call.clone()), Event::Done { usage: Usage::default() }],
-            vec![Event::ToolCall(call), Event::Done { usage: Usage::default() }],
-            vec![Event::TextDelta("done".into()), Event::Done { usage: Usage::default() }],
-        ])) };
-        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
-            vec![Box::new(FloodTool)], Box::new(AllowAll), "sys".into(), None);
-        a.set_limits(lc_core::Limits { read_cap_bytes: 50_000, turn_read_budget_bytes: 10_000, ..Default::default() });
-        let mut sink = CollectSink::default();
-        a.turn("go", &mut sink).await.unwrap();
-        let tool_msgs: Vec<_> = a.debug_history().iter().filter(|m| m.role == lc_core::Role::Tool).collect();
-        assert!(tool_msgs.last().unwrap().content.contains("read this turn"),
-            "second read should carry the nudge");
     }
 
     // Records each request's SamplingParams so retry-path adjustments are
@@ -2624,5 +2696,167 @@ mod tests {
         let tool_msg = a.debug_history().iter().find(|m| m.role == Role::Tool).unwrap();
         let rebuilt = format!("{}{}", sink.finished[0].2, sink.injected[0]);
         assert_eq!(tool_msg.content, rebuilt, "result row + injection row == served bytes");
+    }
+
+    // ---- loop correctness (HARNESS_FIXPLAN.md §2, lane A chunk 2) ----
+
+    /// Errs `fails` sends, then answers "back". The A7 outage shape: the
+    /// request never goes out at all.
+    struct OutageModel { fails: Mutex<usize> }
+    #[async_trait]
+    impl Model for OutageModel {
+        async fn complete(&self, _req: Request) -> Result<EventStream, Error> {
+            let mut f = self.fails.lock().unwrap();
+            if *f > 0 {
+                *f -= 1;
+                return Err(Error::Provider(
+                    "error sending request: tcp connect error: Connection refused".into(),
+                ));
+            }
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Event::TextDelta("back".into())),
+                Ok(Event::Done { usage: Usage::default() }),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_sends_never_bank_stale_observations() {
+        // A7: an LLM outage banked one dead observation per failed turn (≤10
+        // with the exit-42 watchdog), and the recovery turn served the model a
+        // stack of stale worlds. A failed send must leave no trace: each retry
+        // is a FRESH observation, and only the delivered one stays.
+        let mut a = Agent::new(
+            Box::new(OutageModel { fails: Mutex::new(3) }),
+            Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(AllowAll), "sys".into(), None,
+        );
+        let mut sink = CollectSink::default();
+        for i in 0..3 {
+            assert!(a.turn(&format!("obs{}", i + 1), &mut sink).await.is_err());
+        }
+        let out = a.turn("obs4", &mut sink).await.unwrap();
+        assert_eq!(out.text, "back");
+        let users: Vec<&str> = a.debug_history().iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(users, vec!["obs4"], "exactly one, fresh observation survives the outage");
+    }
+
+    #[tokio::test]
+    async fn midstream_error_with_nothing_recorded_discards_the_observation() {
+        // A7, body-phase flavor: the send succeeded but the stream died before
+        // any text or executed call — nothing anchors the observation, so it
+        // must not stay banked. (With an executed prefix the A4 salvage keeps
+        // it: stream_error_preserves_executed_calls_in_history.)
+        struct DiesImmediately { round: Mutex<usize> }
+        #[async_trait]
+        impl Model for DiesImmediately {
+            async fn complete(&self, _req: Request) -> Result<EventStream, Error> {
+                let mut r = self.round.lock().unwrap();
+                *r += 1;
+                if *r == 1 {
+                    Ok(Box::pin(futures::stream::iter(vec![Err(Error::Provider(
+                        "error decoding response body".into(),
+                    ))])))
+                } else {
+                    Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(Event::TextDelta("back".into())),
+                        Ok(Event::Done { usage: Usage::default() }),
+                    ])))
+                }
+            }
+        }
+        let mut a = Agent::new(
+            Box::new(DiesImmediately { round: Mutex::new(0) }),
+            Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(AllowAll), "sys".into(), None,
+        );
+        let mut sink = CollectSink::default();
+        assert!(a.turn("obs1", &mut sink).await.is_err());
+        a.turn("obs2", &mut sink).await.unwrap();
+        let users: Vec<&str> = a.debug_history().iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(users, vec!["obs2"], "the undelivered obs1 must not linger");
+    }
+
+    #[tokio::test]
+    async fn configured_recall_budget_reaches_memory_not_a_const() {
+        // A11: the crate-local RECALL_BUDGET const silently beat the
+        // EMIL_MEMORY_RECALL_BUDGET knob — the configured budget must be the
+        // one recall actually receives.
+        struct BudgetMem { seen: std::sync::Arc<Mutex<Vec<usize>>> }
+        impl Memory for BudgetMem {
+            fn recall(&self, _q: &str, b: TokenBudget) -> Vec<Snippet> {
+                self.seen.lock().unwrap().push(b.0);
+                vec![]
+            }
+        }
+        let seen = std::sync::Arc::new(Mutex::new(vec![]));
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor),
+            Box::new(BudgetMem { seen: seen.clone() }),
+            vec![Box::new(EchoTool)], Box::new(AllowAll), "sys".into(), None);
+        a.set_recall_budget(123);
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![123], "recall must see the configured budget");
+    }
+
+    #[tokio::test]
+    async fn round1_window_stop_is_not_labeled_max_rounds() {
+        // A13: a round-1 window refusal ended the turn with "stopped after 50
+        // tool rounds" — a stop reason about a limit that was never reached.
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::new()) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![], Box::new(AllowAll), "S".repeat(4000), None); // fixed overhead alone overflows
+        a.set_context_window(Some(10));
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert!(
+            sink.notices.iter().any(|n| n.contains("window backstop refused")),
+            "distinct window-stop reason missing: {:?}", sink.notices
+        );
+        assert!(
+            !sink.notices.iter().any(|n| n.contains("tool rounds")),
+            "must not claim a max-rounds stop: {:?}", sink.notices
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_stubs_oldest_outputs_until_the_estimate_fits() {
+        // A20 (hoisted eviction loop): the incremental char accounting must
+        // stop at the same point the full re-estimate would — oldest outputs
+        // stubbed first, newer ones untouched once the estimate fits.
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![], Box::new(AllowAll), "sys".into(), None);
+        // ~1128 estimated tokens seeded against a 630-token guard: stubbing
+        // c1 alone leaves ~641 (still over), c1+c2 leaves ~153 (fits) — so the
+        // loop must stub exactly the two oldest and stop.
+        a.set_context_window(Some(700));
+        a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
+        a.seed_history_for_test(vec![
+            Message::tool_result("c1", &"A".repeat(2000)),
+            Message::tool_result("c2", &"B".repeat(2000)),
+            Message::tool_result("c3", &"C".repeat(500)),
+            Message::user("now answer"),
+        ]);
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let h = a.debug_history();
+        assert!(h[0].content.starts_with("[evicted:"), "oldest stubbed: {}", h[0].content);
+        assert!(h[1].content.starts_with("[evicted:"), "second stubbed: {}", h[1].content);
+        assert!(h[2].content.starts_with("CCC"), "fit reached — newer output kept");
+        // the estimate the incremental accounting converged on really fits
+        let est = estimate(a.debug_system(), &[], h, &[]);
+        assert!((est as f32) <= 0.9 * 700.0, "estimate {est} still over the guard");
     }
 }
