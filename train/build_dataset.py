@@ -1025,28 +1025,6 @@ def _movement_ack(label: str, step: int) -> str:
     return f"queued: {label} (step {step + 1} of the plan)"
 
 
-def _bodydone_obs(obs_str: str, done: list[tuple[str, dict, str]]) -> str | None:
-    """Synthesize the follow-up observation after a queued plan completes:
-    the original obs with events replaced by `{tool} done: {result}` lines and
-    `you.pos` moved to the last goto target. Returns None when the obs JSON
-    can't be parsed (the caller falls back to a single-turn render)."""
-    try:
-        obs = json.loads(obs_str)
-        if not isinstance(obs, dict):
-            return None
-    except json.JSONDecodeError:
-        return None
-    obs["events"] = [f"{tool} done: {result}" for (tool, _args, result) in done]
-    for (tool, args, _result) in reversed(done):
-        if tool == "goto" and all(k in (args or {}) for k in ("x", "y", "z")):
-            you = obs.get("you")
-            if isinstance(you, dict):
-                you["pos"] = [float(args["x"]), float(args["y"]), float(args["z"])]
-            break
-    obs.pop("body", None)  # plan finished — body is idle in the follow-up
-    return json.dumps(obs, sort_keys=True, separators=(",", ":"))
-
-
 def build_from_scenarios(scenarios_dir: str,
                          system_prompt: str,
                          scenario_thinks: dict | None = None
@@ -1068,7 +1046,6 @@ def build_from_scenarios(scenarios_dir: str,
     """
     examples: list[Example] = []
     drops = {"meta_chat_actions": 0, "scenario_ack_rewrites": 0,
-             "scenario_followup_turns": 0, "scenario_followup_unparseable": 0,
              "scenario_thinks_attached": 0,
              "scenario_unstamped": 0, "scenario_surface_mismatch": 0}
     if not os.path.isdir(scenarios_dir):
@@ -1154,82 +1131,49 @@ def build_from_scenarios(scenarios_dir: str,
 
             # PHASE 6 ASYNC CONTRACT (TOOLS.md amendment 2026-07-20): movement
             # results in the authored scenario are OUTCOMES ("arrived"), but at
-            # serve time movement returns an ACK and the outcome arrives as a
-            # BodyDone wake event. Re-render each scenario as the contract the
-            # model actually lives:
-            #   * segment the ideal plan into TURNS — a quick action after a
-            #     movement needs that movement DONE, so it opens a new turn;
-            #   * within a turn, movement results become the exact ack strings;
-            #   * between turns, synthesize the follow-up observation carrying
-            #     `{tool} done: {authored result}` events (pos moved to the last
-            #     goto target) — teaching queue → yield → wake → continue.
-            # Falls back to the flat single-turn ack render (no follow-up obs)
-            # when the obs JSON can't be parsed.
-            segments: list[list] = [[]]
-            for pair in pairs:
-                seg = segments[-1]
-                seg_has_movement = any(p[0] in MOVEMENT_TOOLS for p in seg)
-                if seg_has_movement and pair[0] not in MOVEMENT_TOOLS:
-                    segments.append([pair])
+            # serve time movement returns an ACK — render the acks the model
+            # actually sees. D-followup (T11): scenarios are SINGLE-turn
+            # examples. The retired _bodydone_obs synthesis fabricated a wake
+            # observation (stale inventory frozen at the pre-plan state, pos
+            # teleported to the last goto arg) — invented world state must
+            # never be a training context, so the authored plan renders flat
+            # in ONE turn and the per-target-turn split downstream makes each
+            # call its own example.
+            move_step = 0
+            rendered = []
+            for (name, args, result, err) in pairs:
+                if name in MOVEMENT_TOOLS:
+                    ack = _movement_ack(_movement_label(name, args), move_step)
+                    move_step += 1
+                    rendered.append((name, args, ack, False))
+                    drops["scenario_ack_rewrites"] += 1
                 else:
-                    seg.append(pair)
+                    rendered.append((name, args, result, err))
 
+            # Scenarios carry NO recorded round boundaries, so one call per
+            # assistant message is the only honest grouping — a synthesized
+            # multi-call round would fabricate a commit shape no serve produced
+            # (the retired _merge_runs heuristic did exactly that).
             ci = 0
             first_asst = True
-            for si, seg in enumerate(segments):
-                # Movement results -> acks; remember the authored outcomes for
-                # the synthetic follow-up observation.
-                move_step = 0
-                rendered_seg = []
-                done: list[tuple[str, dict, str]] = []
-                for (name, args, result, err) in seg:
-                    if name in MOVEMENT_TOOLS:
-                        ack = _movement_ack(_movement_label(name, args), move_step)
-                        move_step += 1
-                        done.append((name, args, result))
-                        rendered_seg.append((name, args, ack, False))
-                        drops["scenario_ack_rewrites"] += 1
-                    else:
-                        rendered_seg.append((name, args, result, err))
-
-                # Scenarios carry NO recorded round boundaries, so one call per
-                # assistant message is the only honest grouping — a synthesized
-                # multi-call round would fabricate a commit shape no serve produced
-                # (the retired _merge_runs heuristic did exactly that).
-                runs = [[p] for p in rendered_seg]
-                for run in runs:
-                    calls, results_msgs = [], []
-                    for (name, args, result, _err) in run:
-                        call_id = _synth_id(scn_id, ci, name or "?", args)
-                        ci += 1
-                        calls.append(_tool_call(name, args, call_id))
-                        results_msgs.append(_tool_msg(result, call_id))
-                    amsg = _assistant_msg("", calls)
-                    # SCENARIO DECISION THINK: the authored `why`, rewritten first-person
-                    # (train/scenario_thinks.py), on the scenario's FIRST assistant message
-                    # — replaces the _fallback_think "Next: {action}" restatement this
-                    # builder used to fall back to after dropping the why. Mirrors the
-                    # episode think-attach; later same-scenario turns get the coverage-gate
-                    # fallback (never empty).
-                    if first_asst:
-                        th = (scenario_thinks or {}).get(scn_id)
-                        if th:
-                            amsg["reasoning_content"] = th
-                            drops["scenario_thinks_attached"] += 1
-                        first_asst = False
-                    msgs.append(amsg)
-                    msgs.extend(results_msgs)
-
-                # More turns follow: wake the model with the plan's outcomes.
-                if si + 1 < len(segments):
-                    follow = _bodydone_obs(obs_str, done) if done else None
-                    if follow is None:
-                        # Un-parseable obs (or no movement): can't fake a wake —
-                        # render the rest flat in this same turn.
-                        drops["scenario_followup_unparseable"] += 1
-                        continue
-                    msgs.append({"role": "user", "content": follow})
-                    drops["scenario_followup_turns"] += 1
+            for (name, args, result, _err) in rendered:
+                call_id = _synth_id(scn_id, ci, name or "?", args)
+                ci += 1
+                amsg = _assistant_msg("", [_tool_call(name, args, call_id)])
+                # SCENARIO DECISION THINK: the authored `why`, rewritten
+                # first-person (train/scenario_thinks.py), on the scenario's
+                # FIRST assistant message — replaces the _fallback_think
+                # "Next: {action}" restatement this builder used to fall back
+                # to after dropping the why. Later assistant messages get the
+                # coverage-gate fallback (never empty).
+                if first_asst:
+                    th = (scenario_thinks or {}).get(scn_id)
+                    if th:
+                        amsg["reasoning_content"] = th
+                        drops["scenario_thinks_attached"] += 1
+                    first_asst = False
+                msgs.append(amsg)
+                msgs.append(_tool_msg(result, call_id))
             examples.append(Example(ex_id=scn_id, source="scenarios",
                                     messages=msgs, score=1.0))
     return examples, drops
@@ -1515,24 +1459,33 @@ def dedup_examples(examples: list[Example]) -> tuple[list[Example], dict[str, in
 # --------------------------------------------------------------------------------------
 # Curated scenarios now outnumber real episode turns; without a floor the adapter can
 # drift toward scenario-only style. The floor repeats REAL (episode-sourced) train
-# examples until they make up at least --real-floor of the train split. Each example may
-# appear at most 10x total (the original + REAL_FLOOR_MAX_REPEATS copies).
-REAL_FLOOR_MAX_REPEATS = 9
+# examples until they make up at least --real-floor of the train split. Each example
+# may appear at most 2x total (the original + REAL_FLOOR_MAX_REPEATS copies): the old
+# 10x cap multiplied memorization of individual turns (T13) — completion masking and
+# per-source weighting are the balance levers, not repetition.
+REAL_FLOOR_MAX_REPEATS = 1
 
 
-def apply_real_floor(train: list[Example], real_floor: float) -> list[Example]:
+def apply_real_floor(train: list[Example],
+                     real_floor: float) -> tuple[list[Example], dict]:
     """Enforce a minimum fraction of episode-sourced examples in the TRAIN split by
     appending repeated copies round-robin. Runs AFTER the split, on train only — val is
     never touched — and a real_floor of 0 disables it entirely (the split itself is
-    unchanged either way). Copies carry meta {"repeat": k} for auditing."""
+    unchanged either way). Copies carry meta {"repeat": k} for auditing.
+
+    Returns (train, stats); stats land in the MANIFEST (`real_floor_repetition`)
+    so a checkpoint's repetition factor is auditable months later."""
+    stats = {"floor": real_floor, "real_examples": 0, "repeats_added": 0,
+             "max_copies_per_example": 1, "capped": False}
     if real_floor <= 0 or not train:
-        return train
+        return train, stats
     real = [ex for ex in train if ex.source == "episodes"]
     n_real, n_train = len(real), len(train)
+    stats["real_examples"] = n_real
     if not real:
         print(f"real-data floor: 0 episode examples in train — floor {real_floor} "
               f"unreachable, 0 repeats added")
-        return train
+        return train, stats
 
     def frac(r: int) -> float:
         return (n_real + r) / (n_train + r)
@@ -1546,13 +1499,17 @@ def apply_real_floor(train: list[Example], real_floor: float) -> list[Example]:
         repeats.append(Example(ex_id=src.ex_id, source=src.source,
                                messages=src.messages, score=src.score,
                                meta={"repeat": k}))
-    capped = " [10x repetition cap hit]" if (repeats and len(repeats) == cap
-                                             and frac(cap) < real_floor) else ""
+    stats["repeats_added"] = len(repeats)
+    stats["max_copies_per_example"] = \
+        1 + ((len(repeats) - 1) // len(real) + 1 if repeats else 0)
+    stats["capped"] = bool(repeats and len(repeats) == cap
+                           and frac(cap) < real_floor)
+    capped = " [2x repetition cap hit]" if stats["capped"] else ""
     print(f"real-data floor: floor={real_floor} real={n_real}/{n_train} "
           f"(frac {frac(0):.3f}) -> repeats_added={len(repeats)}, final "
           f"{n_real + len(repeats)}/{n_train + len(repeats)} "
           f"(frac {frac(len(repeats)):.3f}){capped}")
-    return train + repeats
+    return train + repeats, stats
 
 
 # --------------------------------------------------------------------------------------
@@ -1694,7 +1651,9 @@ def _sha256_file(path: str) -> str:
 
 def build_manifest(args, train_path: str, val_path: str,
                    train: list[Example], val: list[Example],
-                   drops: dict[str, dict]) -> dict:
+                   drops: dict[str, dict],
+                   floor_stats: dict | None = None,
+                   near_dup: dict | None = None) -> dict:
     """Everything needed to say, months later, WHAT a checkpoint was trained on.
 
     dataset_id is derived purely from the emitted file contents, so rebuilding the
@@ -1722,7 +1681,7 @@ def build_manifest(args, train_path: str, val_path: str,
         except Exception:
             return ""
 
-    return {
+    manifest = {
         "dataset_id": dataset_id,
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "builder_rev": git("rev-parse", "--short", "HEAD") or "unknown",
@@ -1733,9 +1692,21 @@ def build_manifest(args, train_path: str, val_path: str,
             "episode_min_epoch": args.episode_min_epoch,
             "keep_error_context": args.keep_error_context,
             "val_frac": args.val_frac,
+            "include_knowledge_qa": bool(args.include_knowledge_qa),
             "max_knowledge_qa": args.max_knowledge_qa,
             "max_converted": args.max_converted, "real_floor": args.real_floor,
             "split_seed": args.split_seed,
+        },
+        # D-qa (T12): knowledge-QA rows train a channel shape serve never
+        # produces (bare-English user turn, tool-free assistant prose); the
+        # corpus is RAG-first. The manifest states the cut explicitly so a
+        # mix without qa rows reads as a decision, not a missing dir.
+        "knowledge_qa": {
+            "included": bool(args.include_knowledge_qa),
+            "note": ("included via --include-knowledge-qa (experiment build)"
+                     if args.include_knowledge_qa else
+                     "cut from the default SFT mix (D-qa 2026-07-26); "
+                     "the corpus stays in RAG"),
         },
         "files": {
             "train": {"sha256": train_sha, "examples": len(train)},
@@ -1744,6 +1715,11 @@ def build_manifest(args, train_path: str, val_path: str,
         "mix": {"train": by_source(train), "val": by_source(val)},
         "drops": drops,
     }
+    if floor_stats is not None:
+        manifest["real_floor_repetition"] = floor_stats
+    if near_dup is not None:
+        manifest["near_dup"] = near_dup
+    return manifest
 
 
 # --------------------------------------------------------------------------------------
@@ -1824,9 +1800,16 @@ def main() -> int:
                          "short reasoning_content to episode assistant messages")
     ap.add_argument("--val-frac", type=float, default=0.1,
                     help="fraction of ids routed to the validation split")
+    # D-qa (T12): knowledge-QA leaves the default mix — its system+question+
+    # answer shape (bare-English user row, tool-free assistant prose) is a
+    # channel the serve loop never produces, and the corpus is RAG-first.
+    ap.add_argument("--include-knowledge-qa", action="store_true", default=False,
+                    help="EXPERIMENT opt-in: put knowledge-Q/A rows back into the "
+                         "SFT mix (cut by default — D-qa; the corpus stays in RAG)")
     ap.add_argument("--max-knowledge-qa", type=int, default=2000,
-                    help="cap on knowledge-Q/A examples, taken stratified round-robin "
-                         "across `bucket` values so no topic swamps the mix")
+                    help="cap on knowledge-Q/A examples when --include-knowledge-qa "
+                         "is set, taken stratified round-robin across `bucket` "
+                         "values so no topic swamps the mix")
     ap.add_argument("--max-converted", type=int, default=4000,
                     help="cap on converted-corpus examples (deterministic take in "
                          "sorted-path/line order)")
@@ -1908,8 +1891,14 @@ def main() -> int:
         print("ERROR: observation schema gate failed; refusing to emit.", file=sys.stderr)
         print("  - " + str(exc), file=sys.stderr)
         return 1
-    knowledge, qa_drops = build_from_knowledge_qa(args.qa_dir, system_prompt,
-                                                  args.max_knowledge_qa)
+    if args.include_knowledge_qa:
+        knowledge, qa_drops = build_from_knowledge_qa(args.qa_dir, system_prompt,
+                                                      args.max_knowledge_qa)
+    else:
+        # D-qa (T12): the default mix carries zero bare-English user rows.
+        knowledge, qa_drops = [], {}
+        print("knowledge_qa: cut from the default mix (D-qa; "
+              "--include-knowledge-qa is the experiment opt-in)")
     converted, conv_drops = build_from_converted(args.conv_dir, args.max_converted)
 
     # --sources ablation filter. A token keeps a whole bucket; for `converted` it may
@@ -1919,6 +1908,11 @@ def main() -> int:
     sources_filter = None
     if args.sources.strip().lower() not in ("", "all"):
         sources_filter = {t.strip() for t in args.sources.split(",") if t.strip()}
+        if "knowledge_qa" in sources_filter and not args.include_knowledge_qa:
+            print("ERROR: --sources knowledge_qa without --include-knowledge-qa: "
+                  "knowledge-QA is cut from the default mix (D-qa).",
+                  file=sys.stderr)
+            return 1
         buckets = {"episodes": episodes, "scenarios": scenarios, "replays": replays,
                    "knowledge_qa": knowledge, "converted": converted}
         known = set(buckets) | {ex.source for ex in converted}
@@ -2072,7 +2066,7 @@ def main() -> int:
     train, val = split_examples(all_examples, args.val_frac, args.split_seed)
     # REAL-DATA FLOOR: train-side only, after the deterministic split (which is
     # untouched); val never sees a repeated copy.
-    train = apply_real_floor(train, args.real_floor)
+    train, floor_stats = apply_real_floor(train, args.real_floor)
     print_stats(train, val)
 
     train_path = os.path.join(args.out_dir, "train.jsonl")
@@ -2090,7 +2084,8 @@ def main() -> int:
                               {"episodes": ep_drops, "scenarios": scn_drops,
                                "knowledge_qa": dict(qa_drops),
                                "converted": dict(conv_drops), "dedup": dup_drops,
-                               "target_split": target_split})
+                               "target_split": target_split},
+                              floor_stats=floor_stats)
     if curation_stats:
         manifest["curation"] = curation_stats
     manifest_path = os.path.join(args.out_dir, "MANIFEST.json")
