@@ -9,13 +9,14 @@ poorly with MoE routing anyway. Target discovery is arch-agnostic (meta-device w
 MoE routers are excluded; remote-code checkpoints resolve through auto_map.
 
 Chat rendering: examples are served-format {"messages":[...]} with tool_calls on the
-assistant turns and `tool`-role results. We render each to a training string via the
-tokenizer's chat template.
+assistant turns and `tool`-role results. Each example ENDS with its target assistant
+message (build_dataset.py split_into_target_turns); the loss is completion-only —
+labels cover the target message alone, including its <|im_end|> (see collation.py).
   FORMAT-VERIFY: whether the base tokenizer's chat template renders our flat
   {"id","name","arguments":<dict>} tool_calls + `tool` role the way vLLM's tool parser
   serves them is the one thing only a live serve can confirm (verified for Nemotron 3
   Nano + qwen3_coder 2026-07-20). If the template rejects the flat shape, convert in
-  `messages_to_text` BEFORE training — otherwise the model learns a tool-call surface
+  `collation.py` BEFORE training — otherwise the model learns a tool-call surface
   the serve-time parser can't read and eval will regress. Verify by diffing one
   rendered training string against a real data/sessions/*.jsonl exchange.
 """
@@ -26,6 +27,8 @@ import argparse
 import json
 import os
 import sys
+
+import collation
 
 
 def parse_args() -> argparse.Namespace:
@@ -115,40 +118,22 @@ LORA_TARGET_REGEX_ENV = "LORA_TARGET_REGEX"
 MIN_LAYER_COVERAGE = 0.5
 
 
-def messages_to_text(tokenizer, messages: list) -> str:
-    """Render served-format messages to a single training string via the chat template.
+# Rendering + span math live in collation.py (encode_example): the prompt region is
+# messages[:-1] + generation prompt, labeled -100; loss falls on the target completion
+# only, including its <|im_end|>. The EMPTY-THINK TRIPWIRE (2026-07-24; see
+# emil-empty-think-lobotomy) moved there too, scoped to the TARGET message — with
+# completion-only masking, a history turn's collapsed "<think></think>" (template
+# truncate_history_thinking) is masked context, exactly what serve shows, and only an
+# empty-think TARGET can train the lobotomy.
 
-    Kept as a seam so the FORMAT-VERIFY reconciliation (flat vs nested tool_calls,
-    arguments dict vs JSON string) lives in exactly one place.
 
-    VERIFIED 2026-07-20 against the Nemotron template: the flat logged shape
-    {id,name,arguments:<dict>} renders correctly (including MULTI-call assistant
-    messages + consecutive tool responses), nested-with-dict-args also works, but
-    nested-with-JSON-STRING args (classic OpenAI wire, what _to_openai_toolcalls
-    emits) CRASHES the template ("Can only get item pairs from a mapping") — its
-    jinja iterates arguments|items. Do NOT enable _to_openai_toolcalls for this
-    template family; arguments must stay dicts.
-    """
-    # EMPTY-THINK TRIPWIRE (2026-07-24, refined same day): the lobotomy is an
-    # assistant TARGET rendered as a literal empty "<think></think>", which happens
-    # iff an assistant message carries no reasoning_content (the template then emits
-    # "<think></think>"; see emil-empty-think-lobotomy). Enforce THAT invariant at the
-    # MESSAGE level — do NOT substring-scan the rendered text. The template also emits
-    # a legitimate "<think></think>" when truncate_history_thinking (the base default)
-    # collapses a PAST turn's thinking; that is serve-faithful history (emil keeps no
-    # past reasoning in the served context either), not an empty target. A naive
-    # `"<think></think>" in text` check false-fires on every multi-turn example.
-    for m in messages:
-        if m.get("role") == "assistant" and not str(m.get("reasoning_content") or "").strip():
-            raise ValueError(
-                "empty-think training target — an assistant message is missing "
-                "reasoning_content. Rebuild with train/prepare_data.sh (coverage gate)."
-            )
-    return tokenizer.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=False,
-    )
+def _meta_id(meta) -> str:
+    """Example id out of the meta column (a JSON *string* — see build_dataset.py
+    _write_jsonl WHY) for truncation-drop logging."""
+    try:
+        return str(json.loads(meta).get("id"))
+    except (TypeError, ValueError, AttributeError):
+        return "<unknown>"
 
 
 def _to_openai_toolcalls(messages: list) -> list:
@@ -372,14 +357,16 @@ def main() -> int:
     import transformers
     from datasets import load_dataset
     from peft import LoraConfig, get_peft_model
-    from transformers import (AutoConfig, AutoTokenizer,
-                              DataCollatorForLanguageModeling, Trainer,
+    from transformers import (AutoConfig, AutoTokenizer, Trainer,
                               TrainingArguments)
 
     torch.manual_seed(args.seed)
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     if tokenizer.pad_token is None:
+        # pad==eos is safe here: the pad id only fills attention-masked positions
+        # (collation.pad_batch); labels are assigned by position, never by token id,
+        # so a real <|im_end|> inside a sequence is never mistaken for padding.
         tokenizer.pad_token = tokenizer.eos_token
 
     # Resolve the arch from config (fix #2: AutoModelForCausalLM is wrong for this
@@ -437,19 +424,85 @@ def main() -> int:
         data_files["validation"] = args.val_file
     raw = load_dataset("json", data_files=data_files)
 
-    def tokenize_fn(batch: dict) -> dict:
-        texts = [messages_to_text(tokenizer, msgs) for msgs in batch["messages"]]
-        enc = tokenizer(texts, truncation=True, max_length=args.max_seq_len,
-                        padding=False)
-        return enc
+    # COMPLETION-ONLY MASKING (T1): every example ends with its target assistant
+    # message (builder guarantee, hard-checked by collation.encode_example); the
+    # prompt region — everything the served model had consumed when it started
+    # emitting the target, i.e. messages[:-1] + generation prompt — is labeled -100
+    # and the loss falls on the completion alone, INCLUDING its <|im_end|>. History
+    # thinks collapse to "<think></think>" inside the masked prompt (template
+    # truncate_history_thinking): context, never target, matching serve. eval_loss
+    # therefore moves on assistant target tokens only, never on obs JSON.
+    #
+    # TRUNCATION POLICY (T3): no tokenizer truncation anywhere. Overlong rows are
+    # LEFT-compacted — oldest non-system context units dropped first, system + the
+    # target kept (the live window backstop's shape) — or excluded entirely when
+    # even that floor exceeds --max-seq-len. Counts land in the dataset MANIFEST.
+    trunc_stats: dict[str, dict] = {}
 
-    tokenized = raw.map(tokenize_fn, batched=True,
-                        remove_columns=raw["train"].column_names)
+    def measure(msgs: list) -> int:
+        return len(collation.render_ids(tokenizer, msgs))
 
-    # Full-sequence causal LM loss (labels == input_ids). Completion-only masking (train
-    # only on assistant/tool spans) is a quality TODO — needs template-offset bookkeeping;
-    # full-sequence loss is correct and safe for v1.
-    collator = DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False)
+    def make_prepare(split: str):
+        stats = trunc_stats.setdefault(
+            split, {"ok": 0, "compacted": 0, "dropped": 0, "dropped_ids": []})
+
+        def prepare(batch: dict) -> dict:
+            out: dict = {"input_ids": [], "labels": []}
+            metas = batch.get("meta") or [None] * len(batch["messages"])
+            for msgs, meta in zip(batch["messages"], metas):
+                kept, status = collation.compact_to_budget(
+                    msgs, measure, args.max_seq_len)
+                if status == "dropped":
+                    stats["dropped"] += 1
+                    stats["dropped_ids"].append(_meta_id(meta))
+                    print(f"WARN: {split} example {_meta_id(meta)}: system+target "
+                          f"alone exceed --max-seq-len={args.max_seq_len}; "
+                          f"row excluded", file=sys.stderr)
+                    continue
+                stats[status] += 1
+                enc = collation.encode_example(tokenizer, kept)
+                # Belt over the policy: nothing over-length may leave this function.
+                # (compact_to_budget measured the same render encode_example uses.)
+                assert len(enc["input_ids"]) <= args.max_seq_len, \
+                    f"{split} example {_meta_id(meta)}: encoded past max_seq_len"
+                out["input_ids"].append(enc["input_ids"])
+                out["labels"].append(enc["labels"])
+            return out
+
+        return prepare
+
+    tokenized: dict = {}
+    for split in raw:
+        # load_from_cache_file=False: a cache replay would skip prepare() and leave
+        # the truncation counters (written to the MANIFEST below) silently zero.
+        ds = raw[split].map(make_prepare(split), batched=True,
+                            remove_columns=raw[split].column_names,
+                            load_from_cache_file=False)
+        if len(ds) == 0:
+            raise RuntimeError(
+                f"{split} split is empty after the truncation policy — every row "
+                f"exceeded --max-seq-len={args.max_seq_len}")
+        tokenized[split] = ds
+
+    manifest_path = os.path.join(os.path.dirname(os.path.abspath(args.train_file)),
+                                 "MANIFEST.json")
+    collation.record_truncation_stats(manifest_path, args.run_name,
+                                      args.max_seq_len, trunc_stats)
+    for split, s in sorted(trunc_stats.items()):
+        print(f"truncation policy [{split}]: ok={s['ok']} "
+              f"compacted={s['compacted']} dropped={s['dropped']}"
+              + (f" dropped_ids={s['dropped_ids']}" if s["dropped_ids"] else ""))
+    print(f"truncation counts recorded -> {manifest_path}")
+
+    # PAD BY ATTENTION MASK, NOT TOKEN ID (T2): pad_batch assigns pad labels
+    # positionally, so a real <|im_end|> mid-sequence keeps its label even with
+    # pad==eos, and raises on any over-length row instead of truncating (T3).
+    pad_id = tokenizer.pad_token_id
+
+    def collator(features: list) -> dict:
+        batch = collation.pad_batch(features, pad_token_id=pad_id,
+                                    max_seq_len=args.max_seq_len)
+        return {k: torch.tensor(v, dtype=torch.long) for k, v in batch.items()}
 
     # WHY (dgx-spark runbook — bandwidth ceiling 273 GB/s): this is a single-user,
     # small-batch box; throughput saturates fast. batch_size=1 + grad_accum keeps the

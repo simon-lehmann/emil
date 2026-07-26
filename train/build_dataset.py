@@ -1339,6 +1339,47 @@ def build_from_converted(conv_dir: str,
 
 
 # --------------------------------------------------------------------------------------
+# Per-target-turn splitting (completion-only masking, builder side)
+# --------------------------------------------------------------------------------------
+def split_into_target_turns(examples: list[Example]
+                            ) -> tuple[list[Example], dict[str, int]]:
+    """Split every example into one example per target assistant message.
+
+    The trainer's completion-only masking (train/collation.py) labels exactly the
+    LAST message of an example, so the builder must guarantee every emitted example
+    ENDS with its target assistant message. A multi-round example [system, obs,
+    recall?, asst1, results1, asst2, results2, asst3] becomes three examples, each
+    messages[:i+1] up to one assistant message — context is everything before it.
+    Trailing non-assistant messages (the final round's tool results, which the model
+    had not seen when it produced the target) are excluded from every example by
+    construction. Single-target sources (knowledge_qa) pass through as one example.
+
+    ex_id is preserved, so all targets of one episode/scenario stay on one side of
+    the id-keyed split; meta gains {"target": k, "targets": n} for provenance.
+    Examples with no assistant message at all cannot carry a target and are dropped
+    (counted)."""
+    out: list[Example] = []
+    stats = {"examples_in": 0, "examples_out": 0, "multi_target_split": 0,
+             "no_assistant_dropped": 0}
+    for ex in examples:
+        stats["examples_in"] += 1
+        idxs = [i for i, m in enumerate(ex.messages)
+                if m.get("role") == "assistant"]
+        if not idxs:
+            stats["no_assistant_dropped"] += 1
+            continue
+        if len(idxs) > 1:
+            stats["multi_target_split"] += 1
+        for k, i in enumerate(idxs):
+            out.append(Example(ex_id=ex.ex_id, source=ex.source,
+                               messages=ex.messages[:i + 1], score=ex.score,
+                               meta={**ex.meta, "target": k,
+                                     "targets": len(idxs)}))
+        stats["examples_out"] += len(idxs)
+    return out, stats
+
+
+# --------------------------------------------------------------------------------------
 # Dedup gate (exact-duplicate collapse)
 # --------------------------------------------------------------------------------------
 def _dedup_key(messages: list) -> str:
@@ -1942,6 +1983,13 @@ def main() -> int:
               file=sys.stderr)
         return 1
 
+    # PER-TARGET-TURN SPLIT: after the coverage gate (every target must carry its
+    # think), before dedup (prefix examples of duplicate sources still collapse).
+    # From here on, "example" means ONE target assistant message + its context.
+    all_examples, target_split = split_into_target_turns(all_examples)
+    print("target-turn split: "
+          + " ".join(f"{k}={v}" for k, v in sorted(target_split.items())))
+
     # DEDUP GATE: collapse exact duplicates (same canonical message content, tool-call
     # ids normalized away) before the split, keeping the first occurrence in input order.
     all_examples, dup_drops = dedup_examples(all_examples)
@@ -2000,7 +2048,8 @@ def main() -> int:
     manifest = build_manifest(args, train_path, val_path, train, val,
                               {"episodes": ep_drops, "scenarios": scn_drops,
                                "knowledge_qa": dict(qa_drops),
-                               "converted": dict(conv_drops), "dedup": dup_drops})
+                               "converted": dict(conv_drops), "dedup": dup_drops,
+                               "target_split": target_split})
     if curation_stats:
         manifest["curation"] = curation_stats
     manifest_path = os.path.join(args.out_dir, "MANIFEST.json")
