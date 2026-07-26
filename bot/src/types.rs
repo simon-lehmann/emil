@@ -68,8 +68,10 @@ pub struct Shared {
     /// loop interleaves the failing craft with successful gotos and a
     /// consecutive counter never reaches the threshold (observed same night).
     /// Three failures of any one signature escalate the next safe turn into a
-    /// forced full-reasoning plan turn, which clears the map.
-    pub failure_counts: Arc<Mutex<std::collections::HashMap<u64, u32>>>,
+    /// forced full-reasoning plan turn, which clears the map. Values carry the
+    /// last raw error alongside the count so the escalation event can state it
+    /// verbatim (A-O1) — the signature hash is one-way.
+    pub failure_counts: Arc<Mutex<std::collections::HashMap<u64, (u32, String)>>>,
     /// Set by reflexes to preempt the currently running skill.
     pub interrupt: Arc<AtomicBool>,
     /// Health at the previous tick, for damage detection.
@@ -1270,13 +1272,15 @@ impl Shared {
         if counts.len() > 32 {
             counts.clear();
         }
-        let c = counts.entry(sig).or_insert(0);
-        *c += 1;
-        *c
+        let e = counts.entry(sig).or_insert((0, String::new()));
+        e.0 += 1;
+        e.1 = content.chars().take(160).collect();
+        e.0
     }
 
     /// Consume the failure record if any signature warrants escalation (≥3).
-    pub fn take_failure_escalation(&self) -> Option<u32> {
+    /// Returns the count and the streak's last raw error text.
+    pub fn take_failure_escalation(&self) -> Option<(u32, String)> {
         self.take_failure_escalation_at(3)
     }
 
@@ -1284,14 +1288,15 @@ impl Shared {
     /// times. Unsafe turns use a higher threshold than safe ones: reasoning
     /// with a mob nearby is a risk, but a night-long identical-failure loop is
     /// how the bot dies to a Phantom mid-loop (live, 2026-07-22).
-    pub fn take_failure_escalation_at(&self, threshold: u32) -> Option<u32> {
+    pub fn take_failure_escalation_at(&self, threshold: u32) -> Option<(u32, String)> {
         let mut counts = self.failure_counts.lock();
-        let max = counts.values().copied().max().unwrap_or(0);
-        if max >= threshold {
-            counts.clear();
-            Some(max)
-        } else {
-            None
+        let max = counts.values().max_by_key(|(c, _)| *c).cloned();
+        match max {
+            Some((c, last)) if c >= threshold => {
+                counts.clear();
+                Some((c, last))
+            }
+            _ => None,
         }
     }
 
@@ -1356,10 +1361,8 @@ impl Shared {
             return None; // premises changed — let it try again
         }
         Some(format!(
-            "not executed — you've made this exact call {} times and it failed the same way \
-             every time: \"{}\". Nothing about you has changed, so it WILL fail again. Do \
-             something different: fix the missing prerequisite first, pick a different \
-             target, or update your plan with set_plan",
+            "not executed — this exact {name} call has failed {} times with position and \
+             inventory unchanged; last error: \"{}\"",
             f.count, f.last_error
         ))
     }
@@ -1386,10 +1389,8 @@ impl Shared {
         }
         let subject = if key.1.is_empty() { String::new() } else { format!(" with {}", key.1) };
         Some(format!(
-            "not executed — {name}{subject} has now failed {} times with the same error no \
-             matter the target: \"{}\". Changing the coordinates does not change the error — \
-             the missing prerequisite does. Do that first (get the item, reach the station), \
-             or update your plan with set_plan",
+            "not executed — {name}{subject} has failed {} times with the same error across \
+             different targets; last error: \"{}\"",
             f.count, f.last_error
         ))
     }
@@ -1793,7 +1794,7 @@ mod tests {
         }
         let next = serde_json::json!({"item": "Torch", "x": -16, "y": 61, "z": 22});
         let msg = s.check_error_blocked("place_block", &next).expect("4 same-error failures block");
-        assert!(msg.contains("Torch") && msg.contains("coordinates"), "{msg}");
+        assert!(msg.contains("Torch") && msg.contains("4 times"), "{msg}");
         // A different item is a different subject — allowed.
         let dirt = serde_json::json!({"item": "Dirt", "x": -16, "y": 61, "z": 22});
         assert!(s.check_error_blocked("place_block", &dirt).is_none());
@@ -1833,6 +1834,34 @@ mod tests {
         // Moving >2 blocks invalidates reach/visibility premises.
         s.snapshot.lock().pos = Some(Vec3 { x: 5.0, y: 64.0, z: 0.0 });
         assert!(s.check_call_blocked("use_chest", &args).is_none());
+    }
+
+    #[test]
+    fn breaker_refusals_state_call_count_and_last_error_without_advice() {
+        // A-O3: both breaker stages report facts — the call name, the
+        // identical-failure count, and the last error verbatim. The old
+        // paragraphs went on to prescribe what to do about it ("fix the
+        // missing prerequisite", "update your plan with set_plan").
+        let advice = ["set_plan", "prerequisite", "Do something", "WILL fail", "first"];
+        let s = Shared::default();
+        let args = serde_json::json!({"item": "Stick"});
+        let err = "not enough OakPlanks — have 0, need 2";
+        for _ in 0..3 {
+            s.note_call_outcome("craft", &args, err, true);
+        }
+        let msg = s.check_call_blocked("craft", &args).expect("exact breaker trips at 3");
+        assert!(msg.contains("craft") && msg.contains("3 times") && msg.contains(err), "{msg}");
+        for a in advice {
+            assert!(!msg.contains(a), "advice residue {a:?} in: {msg}");
+        }
+        // one more failure reaches the error-signature stage's bar of 4
+        s.note_call_outcome("craft", &args, err, true);
+        let other = serde_json::json!({"item": "Stick", "count": 2});
+        let msg = s.check_error_blocked("craft", &other).expect("error breaker trips at 4");
+        assert!(msg.contains("craft") && msg.contains("4 times") && msg.contains(err), "{msg}");
+        for a in advice {
+            assert!(!msg.contains(a), "advice residue {a:?} in: {msg}");
+        }
     }
 
     #[test]
@@ -1921,7 +1950,11 @@ mod tests {
         assert_eq!(s.note_tool_result("mine", "no OakLog within 7m", true), 1);
         assert_eq!(s.note_tool_result("mine", "no OakLog within 12m", true), 2);
         assert_eq!(s.note_tool_result("mine", "no OakLog within 9m", true), 3);
-        assert_eq!(s.take_failure_escalation(), Some(3), "escalates at 3, before the fuse's 4");
+        assert_eq!(
+            s.take_failure_escalation(),
+            Some((3, "no OakLog within 9m".to_string())),
+            "escalates at 3, before the fuse's 4 — carrying the streak's last raw error"
+        );
     }
 
     #[test]
@@ -1958,7 +1991,11 @@ mod tests {
         }
         // 4 identical failures: below the unsafe bar, above the safe one.
         assert!(s.take_failure_escalation_at(6).is_none(), "unsafe bar (6) not met");
-        assert_eq!(s.take_failure_escalation_at(3), Some(4), "safe bar (3) met");
+        assert_eq!(
+            s.take_failure_escalation_at(3),
+            Some((4, "not enough Stick — have 0, need 2".to_string())),
+            "safe bar (3) met"
+        );
         assert!(s.take_failure_escalation_at(3).is_none(), "consumed");
     }
 

@@ -273,6 +273,13 @@ fn parse_death(line: &str) -> Option<String> {
     None
 }
 
+/// Rejoin notice (A-O1): what the disconnect ended — the in-flight body work
+/// from the handoff note — stated as the loss it was. Whether that work still
+/// matters is his judgment, not the harness's.
+fn disconnect_notice(note: &str) -> String {
+    format!("you just rejoined after a disconnect — it ended what your body was doing: {note}")
+}
+
 fn start_brain(bot: Client, shared: Shared) {
     let cfg = Config::from_env();
     shared.set_move_config(cfg.goto_timeout_cap_s);
@@ -301,10 +308,7 @@ fn start_brain(bot: Client, shared: Shared) {
             let _ = std::fs::remove_file(&handoff);
             let note = note.trim().to_string();
             if !note.is_empty() {
-                shared.send(GameEvent::Notice(format!(
-                    "you just rejoined after a disconnect — it killed what your body was doing: \
-                     {note}. Re-queue it if it still matters"
-                )));
+                shared.send(GameEvent::Notice(disconnect_notice(&note)));
             }
         }
     }
@@ -583,5 +587,17 @@ mod tests {
         ] {
             assert_eq!(parse_death(msg), None, "false positive: {msg:?}");
         }
+    }
+
+    #[test]
+    fn disconnect_notice_states_what_was_lost_without_instruction() {
+        // A-O1: the rejoin notice reports the loss (the handoff note's
+        // in-flight work) and nothing else — the old wording appended
+        // "Re-queue it if it still matters".
+        assert_eq!(
+            super::disconnect_notice("mine OakLog x4 (2 done)"),
+            "you just rejoined after a disconnect — it ended what your body was doing: \
+             mine OakLog x4 (2 done)"
+        );
     }
 }

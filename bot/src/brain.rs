@@ -32,6 +32,20 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// restart loop and its LLM preflight (curl .../models) gate a restart on the
 /// server actually coming back, instead of respawning into the same wall.
 pub const LLM_UNREACHABLE_EXIT_CODE: i32 = 42;
+/// Event line for a timer-driven wake (A-O1): the fact that nothing prompted
+/// this turn. What to do with a quiet moment is his call.
+const IDLE_WAKE_NOTE: &str = "(idle wake)";
+/// Event line for a plan-mode turn (A-O1): why this turn is unhurried —
+/// stated as world truth, not as instructions for spending it.
+const PLAN_NUDGE: &str = "safe moment — nothing urgent is happening.";
+
+/// Event line for the forced-reasoning escalation (A-O1): the streak as
+/// facts — how many, that the premises never changed, and the last error
+/// verbatim. The old wording diagnosed the loop for him and prescribed the
+/// set_plan fix.
+fn escalation_note(n: u32, last_error: &str) -> String {
+    format!("the last {n} calls failed with the same premises; last error: {last_error}")
+}
 
 /// Layer 3: the deliberation loop. Event-driven and perpetual; each wake is
 /// one lc-agent turn in which the model may chain several tool calls.
@@ -164,9 +178,7 @@ impl Brain {
             // and directed player speech must survive to the top ("players first").
             let mut events = summarize_events(&raw, &self.bot.username());
             if idle && events.is_empty() {
-                events.push(
-                    "nothing has happened for a while (idle wake) — check on your goals".into(),
-                );
+                events.push(IDLE_WAKE_NOTE.into());
             }
             // Two-speed mode pick. Safety comes from the same snapshot the
             // observation renders: any visible hostile, low vitals, or damage
@@ -203,18 +215,10 @@ impl Brain {
                     self.agent.set_params(self.plan_params.clone());
                     self.shared.clear_failure_counts();
                     self.log.event("turn_mode", "plan");
-                    if let Some(n) = stuck {
-                        events.push(format!(
-                            "you've repeated the same failing action {n} times — it will keep \
-                             failing. Stop, work out the missing prerequisite, fix your plan \
-                             with set_plan, then do the prerequisite first"
-                        ));
+                    if let Some((n, last_error)) = stuck {
+                        events.push(escalation_note(n, &last_error));
                     }
-                    events.push(
-                        "safe moment — think ahead: review the plan against your progression, \
-                         update it with set_plan, then keep acting on it"
-                            .into(),
-                    );
+                    events.push(PLAN_NUDGE.into());
                 } else {
                     self.agent.set_params(self.act_params.clone());
                     self.log.event("turn_mode", if safe { "act" } else { "act (unsafe)" });
@@ -871,6 +875,20 @@ mod tests {
         assert!(
             !src.to_lowercase().contains(needle),
             "brain.rs must not touch the NPC's memory store"
+        );
+    }
+
+    #[test]
+    fn turn_mode_lines_state_facts_without_instructions() {
+        // A-O1: the harness reports WHY a turn is what it is — timer wake,
+        // safe moment, a failure streak — and stops there. Pinned verbatim:
+        // any wording drift back toward coaching ("check on your goals",
+        // "fix your plan with set_plan") must fail here, not slide through.
+        assert_eq!(IDLE_WAKE_NOTE, "(idle wake)");
+        assert_eq!(PLAN_NUDGE, "safe moment — nothing urgent is happening.");
+        assert_eq!(
+            escalation_note(3, "no OakLog within 9m"),
+            "the last 3 calls failed with the same premises; last error: no OakLog within 9m"
         );
     }
 

@@ -28,9 +28,11 @@ const EVICTED_PREFIX: &str = "[evicted:";
 /// Window-backstop trim (stage 3) keeps at least this many recent messages so
 /// the current exchange survives; the hard reset (stage 5) may go below it.
 const TRIM_FLOOR_MESSAGES: usize = 8;
-/// Sole surviving context marker after a hard reset (stage 5): the model must
-/// know its past was dropped, not lost — durable memory lives outside context.
-const RESET_NOTE: &str = "[context reset: the earlier conversation no longer fit the model window and was dropped. Recent chat is gone from view — rely on memory recall for anything older, and re-check the world before acting on stale assumptions.]";
+/// Sole surviving context marker after a hard reset (stage 5): the fact of
+/// the loss, nothing more (A-O1 — the old note went on to instruct "rely on
+/// memory recall … re-check the world").
+const RESET_NOTE: &str =
+    "[your conversation history overflowed and was reset; older context is gone]";
 /// Recorded empty-retry nudge (D-nudge): a real user message in history stating
 /// the fact of the discarded response — never a phantom on a cloned message
 /// list that only the wire saw. Fact-worded, no instruction.
@@ -547,12 +549,13 @@ impl Agent {
             // longer provisional (A7).
             provisional_users = 0;
 
-            // Truncated calls: feed back an error, never execute — the model retries.
+            // Truncated calls: feed back an error, never execute. The reason
+            // stays in the result as a fact — the episode's truncated_call row
+            // keeps only the raw fragment (A10), so this is its sole record —
+            // but what to do about the failed call is the model's (A-O2).
             for (id, name, raw, reason) in &bad_calls {
                 sink.truncated_call(id, name, raw, reason);
-                let msg = format!(
-                    "error: tool-call arguments for '{name}' were truncated or invalid ({reason}); resend the call with complete JSON arguments"
-                );
+                let msg = format!("the response ended mid-call; the call did not run ({reason})");
                 sink.tool_finished(name, &ToolResult::err(msg.clone()));
                 self.history.push(Message::tool_result(id, msg));
             }
@@ -1555,7 +1558,7 @@ mod tests {
         let out = a.turn("go", &mut sink).await.unwrap();
         assert!(sink.notices.iter().any(|n| n.contains("context hard reset")),
             "expected a hard-reset notice: {:?}", sink.notices);
-        assert!(a.debug_history()[0].content.starts_with("[context reset:"),
+        assert_eq!(a.debug_history()[0].content, RESET_NOTE,
             "reset marker must lead the history");
         assert!(a.debug_history().iter().any(|m| m.content == "go"),
             "current input must survive the reset");
@@ -2517,7 +2520,7 @@ mod tests {
         assert_eq!(removed, vec![0, 1], "only history before the newest user message is removed");
         assert_eq!(note, RESET_NOTE);
         let h = a.debug_history();
-        assert!(h[0].content.starts_with("[context reset:"), "marker leads: {}", h[0].content);
+        assert_eq!(h[0].content, RESET_NOTE, "marker leads: {}", h[0].content);
         assert_eq!(h[1].content, obs, "the observation survives");
         assert!(h.iter().any(|m| m.role == Role::Assistant && m.content.starts_with("r1")),
             "round 1 survives the reset");
@@ -2676,6 +2679,45 @@ mod tests {
             .expect("the truncated call's id must still pair in history");
         let stub = stub_owner.tool_calls.iter().find(|c| c.id == "bad1").unwrap();
         assert_eq!(stub.arguments, json!({}), "history keeps `{{}}`, never the raw fragment");
+    }
+
+    #[tokio::test]
+    async fn truncated_call_result_states_the_fact_without_a_resend_instruction() {
+        // A-O2: what happened (the response ended mid-call, with the decoder's
+        // reason) and what it means (the call did not run) — pinned verbatim.
+        // The old string instructed "resend the call with complete JSON
+        // arguments".
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![
+                Event::ToolCallError {
+                    id: "bad1".into(), name: "echo".into(),
+                    raw_args: "{\"msg\":\"tru".into(),
+                    reason: "response truncated at max_tokens (finish_reason=length)".into(),
+                },
+                Event::Done { usage: Usage::default() },
+            ],
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = agent_with(model);
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let tool_msg = a.debug_history().iter().find(|m| m.role == lc_core::Role::Tool).unwrap();
+        assert_eq!(
+            tool_msg.content,
+            "the response ended mid-call; the call did not run \
+             (response truncated at max_tokens (finish_reason=length))"
+        );
+    }
+
+    #[test]
+    fn reset_note_states_the_loss_without_instruction() {
+        // A-O1: the sole post-reset marker reports what happened to the
+        // context — pinned verbatim so instructions ("rely on memory recall",
+        // "re-check the world") can't creep back in.
+        assert_eq!(
+            RESET_NOTE,
+            "[your conversation history overflowed and was reset; older context is gone]"
+        );
     }
 
     #[tokio::test]
