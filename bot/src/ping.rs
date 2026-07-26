@@ -305,6 +305,29 @@ mod tests {
         );
     }
 
+    /// P7: a ping over the same world is byte-deterministic. Each sweep
+    /// rebuilds the world (fresh HashMaps, fresh iteration order) and the
+    /// fixture has mirrored walls so exact distance ties exist — only the
+    /// (dist, pos) total order keeps the output stable.
+    #[test]
+    fn a_ping_renders_identically_across_rebuilt_worlds() {
+        fn sweep() -> String {
+            let mut w = FakeWorld::new();
+            w.ground(63, 24, BlockKind::GrassBlock);
+            for z in [-6, 6] {
+                for y in 64..67 {
+                    w.set(BlockPos::new(6, y, z), BlockKind::Stone);
+                    w.set(BlockPos::new(-6, y, z), BlockKind::Stone);
+                }
+            }
+            format!("{:?}", ping(&w, v(0.5, 64.6, 0.5), 32.0))
+        }
+        let first = sweep();
+        for _ in 0..8 {
+            assert_eq!(sweep(), first, "same world, different bytes");
+        }
+    }
+
     /// Unloaded terrain stops a ray, exactly like stone. A ping must never
     /// report across a chunk we do not have.
     #[test]

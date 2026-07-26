@@ -75,6 +75,12 @@ pub fn is_bulk_fluid(kind: BlockKind) -> bool {
     matches!(kind, BlockKind::Water | BlockKind::Lava)
 }
 
+/// Position as a totally ordered sort key — the distance tie-break every
+/// rendered ordering uses (P7).
+fn pos_key(p: BlockPos) -> (i32, i32, i32) {
+    (p.x, p.y, p.z)
+}
+
 /// [`WorldView`] over azalea's live chunk storage. The ONLY adapter used in the
 /// running bot — every sight question in the process funnels through it.
 pub struct LiveWorld<'a>(pub &'a azalea::world::World);
@@ -165,7 +171,10 @@ impl<'w, W: WorldView + ?Sized> VisiblePass<'w, W> {
                 }
             }
         }
-        out.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+        // Total order (P7): equal distances tie-break on position, so the
+        // candidate index's iteration order can never reach the model (block
+        // order decides component discovery order, hence object numbering).
+        out.sort_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| pos_key(a.pos).cmp(&pos_key(b.pos))));
         out
     }
 
@@ -662,7 +671,14 @@ pub fn group(blocks: &mut [VisibleBlock], feet: Vec3, ids: &mut dyn IdRegistry) 
             ),
         });
     }
-    objects.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+    // Total order (P7): two objects at the same distance sort by label then
+    // anchor position, never by discovery accident.
+    objects.sort_by(|a, b| {
+        a.dist
+            .total_cmp(&b.dist)
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| pos_key(a.nearest).cmp(&pos_key(b.nearest)))
+    });
     objects
 }
 
@@ -908,9 +924,11 @@ pub mod fake {
                 .filter(|&(_, &k)| k == kind)
                 .map(|(&p, _)| p)
                 .collect();
+            // Total order under the budget cut too (P7): a tie at the budget
+            // boundary must not let map order pick which candidate survives.
             v.sort_by_key(|p| {
                 let (dx, dy, dz) = (p.x - origin.x, p.y - origin.y, p.z - origin.z);
-                dx * dx + dy * dy + dz * dz
+                (dx * dx + dy * dy + dz * dz, p.x, p.y, p.z)
             });
             v.truncate(budget);
             v
@@ -925,7 +943,7 @@ pub mod fake {
                 .collect();
             v.sort_by_key(|p| {
                 let (dx, dy, dz) = (p.x - origin.x, p.y - origin.y, p.z - origin.z);
-                dx * dx + dy * dy + dz * dz
+                (dx * dx + dy * dy + dz * dz, p.x, p.y, p.z)
             });
             v.truncate(budget);
             v
@@ -1334,6 +1352,49 @@ mod tests {
             sounds.iter().all(|s| !s.contains(|c: char| c.is_ascii_digit())),
             "no coordinates in a sound: {sounds:?}"
         );
+    }
+
+    // -- determinism ---------------------------------------------------------
+
+    /// P7: the same world renders the same bytes, every time. Each call builds
+    /// the world FRESH, so every backing HashMap gets its own iteration order —
+    /// and the fixture is deliberately full of exact distance ties (mirrored
+    /// trunks, mirrored ore, mirrored hidden water) so any ordering that leans
+    /// on map order instead of the (dist, pos) total order fails here.
+    #[test]
+    fn identical_worlds_render_identical_bytes() {
+        fn build_render() -> String {
+            let mut w = FakeWorld::new();
+            w.ground(63, 20, BlockKind::GrassBlock);
+            for dy in 0..4 {
+                w.set(BlockPos::new(5, 64 + dy, 0), BlockKind::SpruceLog);
+                w.set(BlockPos::new(-5, 64 + dy, 0), BlockKind::SpruceLog);
+            }
+            w.set(BlockPos::new(0, 64, 7), BlockKind::IronOre);
+            w.set(BlockPos::new(0, 64, -7), BlockKind::IronOre);
+            // Buried (unseen) water, mirrored north/south — sounds ties.
+            w.set(BlockPos::new(2, 62, 3), BlockKind::Water);
+            w.set(BlockPos::new(2, 62, -3), BlockKind::Water);
+            let feet = v(0.5, 64.0, 0.5);
+            let mut ids = Ids::default();
+            let set = build(&w, feet, &mut ids, |_, _, _, _| {});
+            let mut s = String::new();
+            for b in &set.blocks {
+                s.push_str(&format!("{:?}@{:?}#{} ", b.kind, b.pos, b.object));
+            }
+            for o in &set.objects {
+                s.push_str(&o.render());
+                s.push('|');
+            }
+            s.push_str(&set.surface.rows(|_, _| None).join("\n"));
+            s.push_str(&set.sounds.join(";"));
+            s
+        }
+        let first = build_render();
+        assert!(first.contains("SpruceTree"), "fixture renders something: {first}");
+        for _ in 0..12 {
+            assert_eq!(build_render(), first, "same world, different bytes");
+        }
     }
 
     // -- the pass is cheap enough to run every observation -----------------

@@ -734,7 +734,10 @@ fn render_known_places(
             ),
         ));
     }
-    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Total order (P7): the sightings map iterates in hash order, and two
+    // kinds can sit at exactly the same distance — the rendered line is the
+    // tie-break, so the list (and the CAP cut) never depends on map order.
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     rows.truncate(CAP);
     rows.into_iter().map(|(_, s)| s).collect()
 }
@@ -1059,6 +1062,27 @@ mod tests {
         assert_eq!(rows.len(), 2, "visible Furnace skipped: {rows:?}");
         assert!(rows[0].starts_with("CraftingTable E21"), "nearest first: {rows:?}");
         assert!(rows[1].contains("(-40,64,0)"), "coords included: {rows:?}");
+    }
+
+    /// P7: two kinds remembered at exactly the same distance render in a
+    /// stable order across rebuilt stores — the sightings map's hash order
+    /// never reaches the prompt.
+    #[test]
+    fn known_places_order_is_total_across_rebuilt_stores() {
+        use azalea::registry::builtin::BlockKind as K;
+        fn rows() -> Vec<String> {
+            let shared = Shared::default();
+            shared.note_block_sightings([
+                (K::CraftingTable, BlockPos::new(20, 64, 0)),
+                (K::Furnace, BlockPos::new(0, 64, 20)), // same distance, other axis
+            ]);
+            render_known_places(&shared, v(0.0, 64.0, 0.0), &[])
+        }
+        let first = rows();
+        assert_eq!(first.len(), 2, "{first:?}");
+        for _ in 0..8 {
+            assert_eq!(rows(), first, "same memories, different order");
+        }
     }
 
     /// P4: every known_places row states how old the memory is, and the bands
