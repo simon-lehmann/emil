@@ -323,6 +323,25 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision { Allow, Deny, Ask }
 
+/// One history mutation the agent's window backstop performed, reported through
+/// [`EventSink::window_op`] so an episode journal can replay the exact
+/// operation (docs/INTERFACES.md §2, `window` rows). Indices are 0-based
+/// positions in the agent's in-memory history at the moment the operation ran;
+/// the system prompt is not part of that vec.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowOp {
+    /// Tool messages whose content was replaced in place. Each target carries
+    /// the exact replacement string so replay never depends on a stub-format
+    /// constant shared across languages.
+    Evict { targets: Vec<(usize, String)> },
+    /// The first `n` messages were dropped from the front (always a contiguous
+    /// front run, whole tool-call groups).
+    Trim { n: usize },
+    /// Hard reset: `removed` are the dropped indices; `note` is the exact
+    /// marker user-message text inserted in front of what was kept.
+    Reset { removed: Vec<usize>, note: String },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TokenBudget(pub usize);
 
@@ -488,6 +507,31 @@ pub trait EventSink: Send {
     fn block(&mut self, text: &str) {
         for line in text.lines() { self.notice(line); }
     }
+    /// A model round is starting: `n` is 1-based and resets each turn, reported
+    /// before the round's request is assembled. Episode journals write these as
+    /// the structural round boundaries (docs/INTERFACES.md §2, `round` rows).
+    fn round_started(&mut self, _n: usize) {}
+    /// The window backstop mutated history; the op carries everything a replay
+    /// needs (docs/INTERFACES.md §2, `window` rows).
+    fn window_op(&mut self, _op: &WindowOp) {}
+    /// The turn's FIRST request is being sent; `ctx` is the exact assembled
+    /// context it carries (post-recall, post-window-enforcement, post-compress).
+    /// The recorded=served anchor: journals hash its request-body bytes
+    /// (docs/INTERFACES.md §2, `context` rows).
+    fn context_sent(&mut self, _ctx: &Context) {}
+    /// Mid-turn context was appended to the round's last tool-result message
+    /// (the agent's midturn injector). `text` is the exact appended bytes, so a
+    /// rebuild concatenates it onto that result byte-for-byte
+    /// (docs/INTERFACES.md §2, `injection` rows).
+    fn injected(&mut self, _text: &str) {}
+    /// The empty-retry nudge was appended to history as a real user message
+    /// (D-nudge): recorded=served by construction, so journals log it like any
+    /// other user turn content.
+    fn nudge(&mut self, _text: &str) {}
+    /// A tool call arrived with truncated/unparsable argument JSON. History
+    /// records the call with `{}` args for API validity; `raw_args` is the
+    /// actual partial fragment, preserved for the episode record (A10).
+    fn truncated_call(&mut self, _id: &str, _name: &str, _raw_args: &str, _reason: &str) {}
     /// Decide whether to allow the action. Called only when Policy returns Ask.
     async fn ask_permission(&mut self, action: &Action) -> PermissionChoice;
 }
