@@ -21,6 +21,7 @@ The episode numbers (turns, calls, error mix, latency) explain *why* a stage
 went the way it did. They are never the score.
 """
 import argparse
+import hashlib
 import json
 import pathlib
 import re
@@ -176,6 +177,40 @@ def episode_stats(path: str) -> dict:
     return out
 
 
+def episode_era_stamps(path: str) -> dict:
+    """Era stamps from an episode's `session` header (docs/INTERFACES.md §3).
+
+    `prompt_rev` is DERIVED — sha256 over the exact system_prompt string,
+    first 12 hex — so pre-A12 headers still yield one; a header that carries
+    its own claim is checked against the derivation (the prompt bytes are the
+    ground truth, so the derived value wins on mismatch). `harness_rev` /
+    `result_shape` are read when the header (or its config) has them.
+    """
+    out = {"prompt_rev": None, "harness_rev": None, "result_shape": None,
+           "prompt_rev_mismatch": False}
+    if not path or not pathlib.Path(path).exists():
+        return out
+    for line in open(path, encoding="utf-8", errors="replace"):
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(r, dict) or r.get("kind") != "session":
+            continue
+        sp = r.get("system_prompt")
+        derived = (hashlib.sha256(sp.encode("utf-8")).hexdigest()[:12]
+                   if isinstance(sp, str) else None)
+        claimed = r.get("prompt_rev")
+        out["prompt_rev"] = derived or claimed
+        out["prompt_rev_mismatch"] = bool(claimed and derived
+                                          and claimed != derived)
+        out["harness_rev"] = r.get("harness_rev")
+        cfg = r.get("config") if isinstance(r.get("config"), dict) else {}
+        out["result_shape"] = r.get("result_shape") or cfg.get("result_shape")
+        return out
+    return out
+
+
 def stage_score(row: dict) -> dict:
     """Partial-credit score plus the progress-shape numbers that explain it."""
     ms = row.get("milestones", [])
@@ -283,6 +318,28 @@ def main() -> int:
 
     died_stages = [r["id"] for r in rows if r.get("bot_died") or r.get("died")]
 
+    # Era stamps (docs/INTERFACES.md §3): prompt_rev/result_shape come from
+    # the stage episodes' session headers; harness_rev from bench.sh's meta,
+    # falling back to the header's build-time value once A12 stamps it. A run
+    # whose stages disagree gets null — one run, one prompt.
+    stamp_sets: dict[str, set] = {"prompt_rev": set(), "harness_rev": set(),
+                                  "result_shape": set()}
+    prompt_rev_mismatches = 0
+    for r in rows:
+        st = episode_era_stamps(r.get("episode") or "")
+        prompt_rev_mismatches += 1 if st.pop("prompt_rev_mismatch") else 0
+        for k, v in st.items():
+            if v:
+                stamp_sets[k].add(v)
+
+    def _sole(vals: set):
+        return next(iter(vals)) if len(vals) == 1 else None
+
+    if not meta.get("harness_rev"):
+        meta["harness_rev"] = _sole(stamp_sets["harness_rev"])
+    meta["prompt_rev"] = _sole(stamp_sets["prompt_rev"])
+    meta["result_shape"] = _sole(stamp_sets["result_shape"])
+
     summary = {
         "suite_score": suite,
         "stages_passed": passed,
@@ -305,6 +362,9 @@ def main() -> int:
         "stages_bot_died": len(died_stages),
         "died_stages": died_stages,
     }
+    if prompt_rev_mismatches:
+        # A header claiming a prompt_rev its own system_prompt doesn't hash to.
+        summary["prompt_rev_mismatches"] = prompt_rev_mismatches
     bench = {"meta": meta, "summary": summary, "scenarios": rows}
     (run / "bench.json").write_text(json.dumps(bench, indent=2) + "\n")
 
@@ -410,6 +470,11 @@ def main() -> int:
                 "dataset_id": meta.get("dataset_id"),
                 "bot_rev": meta["bot_rev"],
                 "bot_dirty": meta.get("bot_dirty"),
+                # Era stamps (docs/INTERFACES.md §3) — what surface produced
+                # this point, so a trend row is auditable across the cut.
+                "harness_rev": meta.get("harness_rev"),
+                "prompt_rev": meta.get("prompt_rev"),
+                "result_shape": meta.get("result_shape"),
                 "suite_score": suite,
                 "stages_passed": passed,
                 "stages_total": len(rows),

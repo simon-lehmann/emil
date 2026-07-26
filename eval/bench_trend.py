@@ -36,7 +36,26 @@ def load(path: pathlib.Path) -> list[dict]:
     return rows
 
 
+def ensure_single_suite_version(rows: list[dict]) -> None:
+    """Refuse to trend across suite versions.
+
+    Scores are void across an era cut (HARNESS_FIXPLAN.md §0) — a table
+    mixing v2 and v3 points is not a trend but a category error, so any path
+    that would print one dies here rather than rendering it. Grouping
+    normally keeps versions apart; this is the backstop that makes the
+    refusal a property of rendering, not of the grouping that happens to
+    precede it.
+    """
+    versions = {r.get("suite_version") for r in rows}
+    if len(versions) > 1:
+        raise SystemExit(
+            f"refusing to trend across suite versions "
+            f"{sorted(str(v) for v in versions)}: scores are only comparable "
+            f"within one suite_version (era cuts void older scores)")
+
+
 def render(group: tuple[str, int, bool, bool], rows: list[dict], last: int) -> None:
+    ensure_single_suite_version(rows)
     seed, suite, obs_v2, imperatives = group
     shape = "obs v2" if obs_v2 else "obs v1"
     if not imperatives:
