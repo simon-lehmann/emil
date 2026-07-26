@@ -20,22 +20,27 @@ runs only pay for new episodes.
       [--out train/data/thinks.jsonl] [--base http://127.0.0.1:8000/v1]
 """
 import argparse
-import glob
-import gzip
 import json
 import os
 import re
 import sys
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# THE shared segmentation (T8): the sidecar's (ep_id, turn) keys MUST come
+# from episode_turns.segment — this script used to count only `turn` rows, so
+# on episodes with `step` records it keyed different turns than
+# build_dataset attached the thinks to.
+import episode_turns  # noqa: E402
 
-def _open_episode(path: str):
-    """Open a `.jsonl` episode, transparently decompressing a rotated
-    `.jsonl.gz` twin (scripts/rotate_logs.sh gzips episodes untouched 48h+ in
-    place; episodes are never deleted)."""
-    if path.endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8")
-    return open(path, encoding="utf-8")
+
+def turn_reasonings(records: list[dict]) -> list[tuple[int, str]]:
+    """(turn_index, reasoning_text) for every turn with a logged reasoning
+    block, keyed by the shared segmentation. First block per turn only (the
+    renderer contract — episode_turns keeps only that one)."""
+    turns, _meta = episode_turns.segment(records)
+    return [(ti, t["reasoning"]) for ti, t in enumerate(turns)
+            if t["reasoning"].strip()]
 
 
 PROMPT = (
@@ -90,61 +95,30 @@ def main():
 
     n_new = n_skip = 0
     with open(args.out, "a") as out_f:
-        plain = glob.glob(os.path.join(args.episodes_dir, "ep-*.jsonl"))
-        # Skip a .gz whose uncompressed twin survives (interrupted rotation —
-        # the .gz may be truncated; the original is complete and processing
-        # both would double-count the episode id).
-        plain_set = set(plain)
-        episode_paths = sorted(
-            plain
-            + [g for g in glob.glob(os.path.join(args.episodes_dir, "ep-*.jsonl.gz"))
-               if g[:-len(".gz")] not in plain_set]
-        )
-        for path in episode_paths:
-            base = os.path.basename(path)
-            ep_id = base[:-len(".jsonl.gz")] if base.endswith(".jsonl.gz") else os.path.splitext(base)[0]
-            turn_idx = -1
-            got_reasoning = False
-            lines = []
-            try:
-                with _open_episode(path) as fh:
-                    for line in fh:
-                        lines.append(line)
-            except (EOFError, gzip.BadGzipFile, OSError) as exc:
-                # Truncated .gz raises mid-iteration — keep the readable prefix.
-                print(f"WARN: {path}: unreadable/truncated ({exc}) — using the "
-                      f"readable prefix only", file=sys.stderr)
-            for line in lines:
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
+        for path in episode_turns.episode_paths(args.episodes_dir):
+            ep_id = episode_turns.episode_id(path)
+            records = episode_turns.read_records(path)
+            for turn_idx, text in turn_reasonings(records):
+                if (ep_id, turn_idx) in done:
+                    n_skip += 1
                     continue
-                kind = rec.get("kind")
-                if kind == "turn":
-                    turn_idx += 1
-                    got_reasoning = False
-                elif kind == "reasoning" and turn_idx >= 0 and not got_reasoning:
-                    got_reasoning = True  # first block per turn only (renderer contract)
-                    if (ep_id, turn_idx) in done:
-                        n_skip += 1
-                        continue
-                    text = (rec.get("text") or "").strip()
-                    if len(text) < args.min_chars:
-                        continue
-                    try:
-                        think = llm(args.base, args.model, text)
-                    except Exception as exc:
-                        print(f"WARN {ep_id}:t{turn_idx}: {exc}", file=sys.stderr)
-                        continue
-                    if len(think) > args.max_out_chars:
-                        cut = think[:args.max_out_chars]
-                        think = cut[:cut.rfind(".") + 1] or cut
-                    if not think:
-                        continue
-                    out_f.write(json.dumps(
-                        {"ep_id": ep_id, "turn": turn_idx, "think": think}) + "\n")
-                    out_f.flush()
-                    n_new += 1
+                text = text.strip()
+                if len(text) < args.min_chars:
+                    continue
+                try:
+                    think = llm(args.base, args.model, text)
+                except Exception as exc:
+                    print(f"WARN {ep_id}:t{turn_idx}: {exc}", file=sys.stderr)
+                    continue
+                if len(think) > args.max_out_chars:
+                    cut = think[:args.max_out_chars]
+                    think = cut[:cut.rfind(".") + 1] or cut
+                if not think:
+                    continue
+                out_f.write(json.dumps(
+                    {"ep_id": ep_id, "turn": turn_idx, "think": think}) + "\n")
+                out_f.flush()
+                n_new += 1
     print(f"distilled {n_new} thinks ({n_skip} already present) -> {args.out}")
 
 

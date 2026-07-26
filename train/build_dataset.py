@@ -53,7 +53,6 @@ from __future__ import annotations
 import argparse
 import copy
 import glob
-import gzip
 import hashlib
 import json
 import os
@@ -62,6 +61,11 @@ import sys
 from dataclasses import dataclass, field
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_REPO_ROOT, "train"))
+# THE episode segmentation — (ep_id, turn) is defined in episode_turns and
+# nowhere else, so the thinks sidecars (distill/synthesize) key the exact
+# turns build_from_episodes attaches them to (T8).
+import episode_turns  # noqa: E402
 
 # --------------------------------------------------------------------------------------
 # Tool vocabulary — GENERATED from the live tool-surface dump (T5).
@@ -701,100 +705,29 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                           if r.get("kind") == "session" and r.get("system_prompt")),
                          system_prompt)
 
-        # Split the flat record stream into turns. A `turn` or a `step` record opens a
-        # turn; `session`/`event`/`text` records are boundaries/noise.
-        # pairs are (name, args, result, is_error, round) — `round` is the recorded
-        # model-round number (docs/INTERFACES.md `round` rows; None before they
-        # existed), the structural boundary _round_groups rebuilds from.
-        turns: list[dict] = []  # {"obs":str, "text":str, "pairs":[(n,a,r,e,round)]}
-        cur: dict | None = None
-
-        def _flush():
-            nonlocal cur
-            if cur is not None:
-                turns.append(cur)
-                cur = None
-
-        for rec in records:
-            kind = rec.get("kind")
-            if kind == "session":
-                _flush()
-            elif kind == "turn":
-                _flush()
-                cur = {"obs": rec.get("obs", ""), "text": "", "pairs": []}
-            elif kind == "round":
-                # Structural round marker: calls logged from here to the next
-                # marker were ONE assistant message (1-based, resets per turn).
-                if cur is not None:
-                    cur["_round"] = rec.get("n")
-            elif kind == "reasoning":
-                # First reasoning block of the turn only — the distilled-thinks
-                # sidecar keys on it (later rounds' reasoning stays out of SFT).
-                if cur is not None and "reasoning" not in cur:
-                    cur["reasoning"] = rec.get("text", "")
-            elif kind == "step":
-                # self-contained obs+action+result: emit as its own single-action turn
-                _flush()
-                act = rec.get("action") or {}
-                cur = {"obs": rec.get("obs", ""), "text": rec.get("text", ""),
-                       "pairs": [(act.get("name"), act.get("arguments") or {},
-                                  rec.get("result", ""), bool(rec.get("is_error")),
-                                  None)]}
-                _flush()
-            elif kind == "action":
-                if cur is not None:
-                    # The pair's round is the round current when its ACTION row
-                    # was written (results always land in the same round).
-                    rec = dict(rec)
-                    rec["_round"] = cur.get("_round")
-                    cur.setdefault("_pending", []).append(rec)
-            elif kind == "result":
-                if cur is not None and cur.get("_pending"):
-                    act = cur["_pending"].pop(0)
-                    args = _apply_repairs(act.get("name"), act.get("arguments") or {},
-                                          act.get("_repairs") or [], drops)
-                    cur["pairs"].append((act.get("name"), args,
-                                         rec.get("content", ""),
-                                         bool(rec.get("is_error")),
-                                         act.get("_round")))
-            elif kind == "injection":
-                # Mid-turn event text lc-agent appended to the round's last tool
-                # message via raw push_str — splice it onto the result the model
-                # actually saw it in, byte-for-byte (docs/INTERFACES.md §2).
-                if cur is not None and cur["pairs"]:
-                    n, a, r, e, rid = cur["pairs"][-1]
-                    cur["pairs"][-1] = (n, a, (r or "") + rec.get("text", ""), e, rid)
-            elif kind == "repair":
-                # Emitted by the running tool, i.e. after its `action` row and
-                # before its `result` row — attach to the most recent action.
-                if cur is not None and cur.get("_pending"):
-                    cur["_pending"][-1].setdefault("_repairs", []).append(rec)
-            elif kind == "speculation":
-                spec["mentions"] += 1
-                if rec.get("resolve_ok"):
-                    spec["resolve_ok"] += 1
-                if rec.get("matched"):
-                    spec["matched"] += 1
-                    if rec.get("headstart_ms") is not None:
-                        spec["headstarts_ms"].append(rec["headstart_ms"])
-            elif kind == "recall":
-                # MEMORY GROUNDING (rewritten 2026-07-21): keep the FIRST round's
-                # snippets so the rebuilt example carries the exact retrieved-context
-                # block the model saw (lc-agent assemble.rs shape). The old guard
-                # DROPPED any diary-fed turn — but with the diary in daily use that
-                # was every live turn (episodes=0 in the v6.0 build), and omitting
-                # the block was itself a train/serve surface mismatch: the served
-                # model always sees recall. World facts stay out of the loss-free
-                # context; the assistant tokens that reference them are grounded.
-                if cur is not None and cur.get("recall_snippets") is None:
-                    snips = rec.get("snippets", [])
-                    if snips:
-                        cur["recall_snippets"] = snips
-            elif kind == "text":
-                if cur is not None and not cur["text"]:
-                    cur["text"] = rec.get("text", "")
-            # kind == "event": ignore (turn-boundary notice noise)
-        _flush()
+        # Split the flat record stream into turns — the SHARED segmentation
+        # (train/episode_turns.py): (ep_id, ti) below is the same key the
+        # thinks sidecars are written under (T8). Repairs stay raw on the
+        # shared pairs; applying them (with drop counting) is this builder's
+        # concern, so it happens here at consumption. pairs become
+        # (name, args, result, is_error, round) — `round` is the recorded
+        # model-round number (None before `round` rows existed), the
+        # structural boundary _round_groups rebuilds from.
+        turns, seg_meta = episode_turns.segment(records)
+        for turn in turns:
+            turn["pairs"] = [
+                (p["name"],
+                 _apply_repairs(p["name"], p["arguments"], p["repairs"], drops),
+                 p["result"], p["is_error"], p["round"])
+                for p in turn["pairs"]]
+        for rec in seg_meta["speculation"]:
+            spec["mentions"] += 1
+            if rec.get("resolve_ok"):
+                spec["resolve_ok"] += 1
+            if rec.get("matched"):
+                spec["matched"] += 1
+                if rec.get("headstart_ms") is not None:
+                    spec["headstarts_ms"].append(rec["headstart_ms"])
 
         # Turn each accepted turn into a chat example.
         for ti, turn in enumerate(turns):
@@ -1641,14 +1574,10 @@ def split_examples(examples: list[Example], val_frac: float,
 # --------------------------------------------------------------------------------------
 # IO helpers
 # --------------------------------------------------------------------------------------
-def _open_episode(path: str):
-    """Open a `.jsonl` episode file, transparently decompressing a rotated
-    `.jsonl.gz` twin (scripts/rotate_logs.sh gzips episodes untouched 48h+ in
-    place; episodes are never deleted, so a reader that ignores `.gz` silently
-    starves on old data instead of erroring loudly)."""
-    if str(path).endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8")
-    return open(path, encoding="utf-8")
+# Episode open/id are the shared module's (one definition — the sidecar keys
+# depend on _episode_id matching episode_turns.episode_id exactly).
+_open_episode = episode_turns.open_episode
+_episode_id = episode_turns.episode_id
 
 
 def _episode_glob(episodes_dir: str, pattern: str = "ep-*.jsonl") -> list[str]:
@@ -1666,31 +1595,9 @@ def _episode_glob(episodes_dir: str, pattern: str = "ep-*.jsonl") -> list[str]:
     return plain + gz
 
 
-def _episode_id(path: str) -> str:
-    """`ep-<epoch>-<name>` id from a `.jsonl` or `.jsonl.gz` episode path."""
-    base = os.path.basename(str(path))
-    return base[:-len(".jsonl.gz")] if base.endswith(".jsonl.gz") else os.path.splitext(base)[0]
-
-
-def _read_jsonl(path: str) -> list[dict]:
-    out = []
-    try:
-        with _open_episode(path) as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    out.append(json.loads(line))
-                except json.JSONDecodeError as exc:
-                    print(f"WARN: {path}: bad json line skipped ({exc})", file=sys.stderr)
-    except (EOFError, gzip.BadGzipFile, OSError) as exc:
-        # A truncated .gz (interrupted rotation) raises EOFError/BadGzipFile
-        # MID-iteration, not JSONDecodeError — one damaged file must degrade
-        # to a warning + partial read, never crash the whole dataset build.
-        print(f"WARN: {path}: unreadable/truncated ({exc}) — keeping the "
-              f"{len(out)} record(s) read before the error", file=sys.stderr)
-    return out
+# Tolerant JSONL read (also the shared module's; scenario/QA/converted files
+# ride the same reader — a damaged file degrades to a warning + partial read).
+_read_jsonl = episode_turns.read_records
 
 
 def _read_scenario_objects(path: str):
