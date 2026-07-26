@@ -250,7 +250,9 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             // when known — no null noise (TOOLS.md §3).
             let mut m = serde_json::Map::new();
             m.insert("name".into(), json!(p.name));
-            m.insert("dist".into(), json!(p.dist.round()));
+            // One epoch (P12): dist from the same pair as the rendered pos.
+            let d = snap.pos.map_or(p.dist, |bp| bp.distance_to(p.pos));
+            m.insert("dist".into(), json!(d.round()));
             m.insert("pos".into(), json!([p.pos.x.round(), p.pos.y.round(), p.pos.z.round()]));
             m.insert("alive".into(), json!(p.alive));
             if let Some(yaw) = p.yaw {
@@ -269,11 +271,15 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         // read a kind directly and the scenario bank / dataset renderer line up
         // with live observations. `pos` dropped: direction+dist replaces it.
         // Visibility floor: not ledger-ranked — a threat is always shown.
+        // One epoch per line (P12): direction AND distance both come from
+        // (snap.pos, m.pos) — the captured `dist` field is the sweep's epoch
+        // and can disagree with the pair after a sprint.
         "hostile_mobs": snap.pos.map(|bot_pos| snap.monsters.iter().map(|m| {
             let dx = (m.pos.x - bot_pos.x).round() as i32;
             let dy = (m.pos.y - bot_pos.y).round() as i32;
             let dz = (m.pos.z - bot_pos.z).round() as i32;
-            let mut s = format!("{:?} {}{}", m.kind, compass(dx, dy, dz), m.dist.round() as i32);
+            let d = bot_pos.distance_to(m.pos);
+            let mut s = format!("{:?} {}{}", m.kind, compass(dx, dy, dz), d.round() as i32);
             // Coarse looming hint (capture-level, not the Phase-4 score).
             if approach(bot_pos, m.pos, m.vel) == "closing" {
                 s.push_str(" closing");
@@ -505,6 +511,9 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
 
         // Render each list in the ranked order, preserving the identity of the
         // "+N far" tails from Phase 1 (membership unchanged; only order moves).
+        // One epoch per line (P12): every direction and distance below comes
+        // from the same (snap.pos, entity.pos) pair — never the captured
+        // `dist` field, which is the sweep's epoch and goes stale mid-sprint.
         let mut animals: Vec<String> = Vec::new();
         let mut items: Vec<String> = Vec::new();
         let mut blocks: Vec<String> = Vec::new();
@@ -515,14 +524,16 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                     let dx = (a.pos.x - bot_pos.x).round() as i32;
                     let dy = (a.pos.y - bot_pos.y).round() as i32;
                     let dz = (a.pos.z - bot_pos.z).round() as i32;
-                    animals.push(format!("{:?} {}{}", a.kind, compass(dx, dy, dz), a.dist.round() as i32));
+                    let d = bot_pos.distance_to(a.pos);
+                    animals.push(format!("{:?} {}{}", a.kind, compass(dx, dy, dz), d.round() as i32));
                 }
                 Slot::Item(i) => {
                     let it = &snap.items[i];
                     let dx = (it.pos.x - bot_pos.x).round() as i32;
                     let dy = (it.pos.y - bot_pos.y).round() as i32;
                     let dz = (it.pos.z - bot_pos.z).round() as i32;
-                    let base = format!("{:?} {}{}", it.kind, compass(dx, dy, dz), it.dist.round() as i32);
+                    let d = bot_pos.distance_to(it.pos);
+                    let base = format!("{:?} {}{}", it.kind, compass(dx, dy, dz), d.round() as i32);
                     items.push(if it.count > 1 { format!("{base} x{}", it.count) } else { base });
                 }
                 Slot::Block(i) => {
@@ -549,7 +560,8 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             let dx = (v.pos.x - bot_pos.x).round() as i32;
             let dy = (v.pos.y - bot_pos.y).round() as i32;
             let dz = (v.pos.z - bot_pos.z).round() as i32;
-            format!("{:?} {}{}", v.kind, compass(dx, dy, dz), v.dist.round() as i32)
+            let d = bot_pos.distance_to(v.pos);
+            format!("{:?} {}{}", v.kind, compass(dx, dy, dz), d.round() as i32)
         }).collect();
         if snap.villagers_more > 0 {
             villagers.push(format!("+{} far", snap.villagers_more));
@@ -558,7 +570,8 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             let dx = (v.pos.x - bot_pos.x).round() as i32;
             let dy = (v.pos.y - bot_pos.y).round() as i32;
             let dz = (v.pos.z - bot_pos.z).round() as i32;
-            format!("{:?} {}{}", v.kind, compass(dx, dy, dz), v.dist.round() as i32)
+            let d = bot_pos.distance_to(v.pos);
+            format!("{:?} {}{}", v.kind, compass(dx, dy, dz), d.round() as i32)
         }).collect();
         if snap.vehicles_more > 0 {
             vehicles.push(format!("+{} far", snap.vehicles_more));
@@ -1167,6 +1180,39 @@ mod tests {
         let places = obs.get("known_places").map(|p| p.to_string()).unwrap_or_default();
         assert!(!places.contains("(3,64,0)"), "chopped birch still advertised: {places}");
         assert!(places.contains("(-90,64,-90)"), "far memory still rendered: {places}");
+    }
+
+    /// P12 (the sprint): an entity line's compass and distance come from the
+    /// SAME snapshot pair (snap.pos, entity.pos). The captured `dist` field
+    /// belongs to the sweep's epoch — here it still says 3 (and 2) from before
+    /// the sprint while the pair says 10 (and 8) — and it must not reach the
+    /// rendered line.
+    #[test]
+    fn entity_lines_use_one_epoch_for_compass_and_distance() {
+        use azalea::ecs::entity::Entity;
+        use azalea::registry::builtin::EntityKind;
+        let shared = Shared::default();
+        shared.set_observation_config(false, false);
+        *shared.snapshot.lock() = crate::types::Snapshot {
+            pos: Some(v(0.0, 64.0, 0.0)),
+            monsters: vec![crate::types::MonsterSnap {
+                entity: Entity::PLACEHOLDER,
+                kind: EntityKind::Zombie,
+                pos: v(10.0, 64.0, 0.0),
+                dist: 3.0, // stale: captured before the sprint
+                vel: v(0.0, 0.0, 0.0),
+            }],
+            animals: vec![crate::types::AnimalSnap {
+                entity: Entity::PLACEHOLDER,
+                kind: EntityKind::Cow,
+                pos: v(0.0, 64.0, 8.0),
+                dist: 2.0, // stale
+            }],
+            ..Default::default()
+        };
+        let obs = observation(&shared, &[], &scratch_log());
+        assert_eq!(obs["hostile_mobs"][0], "Zombie E10", "{obs}");
+        assert_eq!(obs["animals"][0], "Cow S8", "{obs}");
     }
 
     #[test]
