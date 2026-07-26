@@ -1717,6 +1717,57 @@ def _write_jsonl(path: str, examples: list[Example]) -> None:
 
 
 # --------------------------------------------------------------------------------------
+# Review-queue sampling + curation verdicts (T15)
+# --------------------------------------------------------------------------------------
+def review_sample(exs: list[Example], budget: int = 6000,
+                  max_turns: int = 5) -> str:
+    """Reviewer sample for one id: turns spread evenly across the id's
+    examples — first, last, and evenly between — never just the head. A flail
+    episode's repeated errors live in its LATER turns, which head-only
+    sampling kept off the reviewer's desk entirely (T15). System messages are
+    dropped from each pick (identical across picks; the rubric doesn't need
+    the persona prompt five times)."""
+    if len(exs) <= max_turns:
+        picks = list(enumerate(exs))
+    else:
+        idxs = sorted({round(i * (len(exs) - 1) / (max_turns - 1))
+                       for i in range(max_turns)})
+        picks = [(i, exs[i]) for i in idxs]
+    per = max(1, budget // len(picks))
+    parts = []
+    for i, ex in picks:
+        msgs = [m for m in ex.messages if m.get("role") != "system"]
+        parts.append(f"[turn {i + 1}/{len(exs)}] "
+                     + json.dumps(msgs, ensure_ascii=False, default=str)[:per])
+    return "\n".join(parts)
+
+
+def load_curation_verdicts(path: str) -> dict[str, dict]:
+    """id -> verdict row. The curation file is append-only across review runs,
+    so repeated identical verdicts are normal; a keep AND a drop for one id is
+    corrupted review state and fails the build loudly — the old last-writer-
+    wins load silently resolved it (T15)."""
+    verdicts: dict[str, dict] = {}
+    with open(path, encoding="utf-8") as fh:
+        for ln, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                v = json.loads(line)
+                vid, verdict = v["id"], v["verdict"]
+            except (json.JSONDecodeError, KeyError) as exc:
+                raise ValueError(f"{path}:{ln}: bad verdict line ({exc})") from exc
+            prev = verdicts.get(vid)
+            if prev is not None and prev["verdict"] != verdict:
+                raise ValueError(
+                    f"{path}:{ln}: conflicting verdicts for id {vid!r}: "
+                    f"{prev['verdict']!r} vs {verdict!r}")
+            verdicts[vid] = v
+    return verdicts
+
+
+# --------------------------------------------------------------------------------------
 # Validation gate over ALL assembled examples (refuse to emit on any failure)
 # --------------------------------------------------------------------------------------
 def validate_all(examples: list[Example]) -> list[str]:
@@ -2053,24 +2104,19 @@ def main() -> int:
     all_examples = episodes + scenarios + replays + knowledge + converted
 
     # Curation verdicts (reviewed keep/drop + tags), applied before dedup/split.
+    # Conflicting verdicts for one id are an ERROR (T15), never last-writer-wins.
     curation_stats = None
     verdicts: dict[str, dict] = {}
     if args.curation:
-        with open(args.curation, encoding="utf-8") as fh:
-            for ln, line in enumerate(fh, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    v = json.loads(line)
-                    verdicts[v["id"]] = v
-                except (json.JSONDecodeError, KeyError) as exc:
-                    print(f"ERROR: {args.curation}:{ln}: bad verdict line ({exc})",
-                          file=sys.stderr)
-                    return 1
+        try:
+            verdicts = load_curation_verdicts(args.curation)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     # Review queue: ids with no verdict yet, one line each with a content sample
-    # for the reviewer model. Emitted BEFORE drops are applied so a re-run after
+    # for the reviewer model — turns spread across the id (review_sample), not
+    # the episode head. Emitted BEFORE drops are applied so a re-run after
     # review sees full coverage and emits an empty queue (the pipeline's
     # convergence signal).
     if args.emit_review_queue:
@@ -2081,10 +2127,9 @@ def main() -> int:
         with open(args.emit_review_queue, "w", encoding="utf-8") as fh:
             for ex_id in pending:
                 exs = by_id[ex_id]
-                sample = json.dumps(exs[0].messages, ensure_ascii=False,
-                                    default=str)[:6000]
                 fh.write(json.dumps({"id": ex_id, "source": exs[0].source,
-                                     "n_examples": len(exs), "sample": sample},
+                                     "n_examples": len(exs),
+                                     "sample": review_sample(exs)},
                                     ensure_ascii=False) + "\n")
         print(f"review queue: {len(pending)} unreviewed id(s) "
               f"-> {args.emit_review_queue}")
