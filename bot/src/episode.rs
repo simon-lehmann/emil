@@ -8,9 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Append-only JSONL episode log — the training-data flywheel.
 /// One file per bot session: a `session` line first, then per agent turn a
 /// `turn` line (the observation), `action`/`result` lines for every tool call
-/// the model chained, and a `text` line for the turn's final text. The
-/// authoritative message-shaped history lives in the agent's session file;
-/// this log is the immutable record (the session file gets trimmed/compacted).
+/// the model chained, and a `text` line for the turn's final text. This log is
+/// the authoritative rebuild source (docs/INTERFACES.md §2): `window` rows
+/// record every history mutation the agent's backstop performs and each turn's
+/// `context` row hashes the exact served request bytes — the agent's session
+/// file is only a live working copy, rewritten in place by evict/trim/reset.
 pub struct EpisodeLog {
     file: Mutex<File>,
     pub path: PathBuf,
@@ -55,15 +57,105 @@ impl EpisodeLog {
     }
 
     fn line(&self, v: Value) {
-        if let Ok(json) = serde_json::to_string(&v) {
+        if let Ok(mut json) = serde_json::to_string(&v) {
+            json.push('\n');
             let mut f = self.file.lock();
-            let _ = writeln!(f, "{json}");
+            // One write_all per row (A14): writeln! issues separate writes for
+            // the row and its newline, widening the window in which a dying
+            // process tears the file mid-line.
+            let _ = f.write_all(json.as_bytes());
         }
+    }
+
+    /// SIGTERM support (A14): take the writer lock — waiting out any in-flight
+    /// `line()` — and flush, returning the guard. The exit handler holds it
+    /// until `exit(143)`, so no row can be half-written when the process dies
+    /// and the file's last JSONL line is always whole.
+    pub fn flush_and_lock(&self) -> parking_lot::MutexGuard<'_, File> {
+        let mut f = self.file.lock();
+        let _ = f.flush();
+        f
     }
 
     /// A new agent turn: the observation sent as the user message.
     pub fn turn(&self, obs: &str) {
         self.line(json!({"kind": "turn", "ts": now_ts(), "ts_ms": now_ts_ms(), "obs": obs}));
+    }
+
+    /// The empty-retry nudge (D-nudge, A2): a real user message the agent
+    /// appended to history, recorded as a `turn` row variant so a rebuild
+    /// carries it exactly where it was served. `nudge:true` separates it from
+    /// an observation turn.
+    pub fn turn_nudge(&self, text: &str) {
+        self.line(json!({
+            "kind": "turn", "ts": now_ts(), "ts_ms": now_ts_ms(),
+            "obs": text, "nudge": true,
+        }));
+    }
+
+    /// A model round is starting (docs/INTERFACES.md §2, `round` rows): the
+    /// structural boundary consumers use instead of substring heuristics.
+    /// `n` is 1-based and resets each turn.
+    pub fn round(&self, n: usize) {
+        self.line(json!({"kind": "round", "ts": now_ts(), "n": n}));
+    }
+
+    /// One history mutation the agent's window backstop performed
+    /// (docs/INTERFACES.md §2, `window` rows). The builder replays these ops
+    /// against its rebuilt history and verifies the turn's context hash; a
+    /// turn whose replay cannot reproduce the hash is dropped with a counted
+    /// reason — never patched.
+    pub fn window(&self, op: &lc_core::WindowOp) {
+        let row = match op {
+            lc_core::WindowOp::Evict { targets } => json!({
+                "kind": "window", "ts": now_ts(), "op": "evict",
+                "targets": targets
+                    .iter()
+                    .map(|(i, stub)| json!({"i": i, "stub": stub}))
+                    .collect::<Vec<_>>(),
+            }),
+            lc_core::WindowOp::Trim { n } => json!({
+                "kind": "window", "ts": now_ts(), "op": "trim",
+                "targets": (0..*n).collect::<Vec<_>>(),
+            }),
+            lc_core::WindowOp::Reset { removed, note } => json!({
+                "kind": "window", "ts": now_ts(), "op": "reset",
+                "targets": removed, "note": note,
+            }),
+        };
+        self.line(row);
+    }
+
+    /// The per-turn recorded=served anchor (docs/INTERFACES.md §2, `context`
+    /// rows): sha256 (64 hex chars) over the request body's `"messages"`
+    /// bytes for the turn's first request, plus the assembled context's token
+    /// estimate.
+    pub fn context(&self, hash: &str, est_tokens: usize) {
+        self.line(json!({
+            "kind": "context", "ts": now_ts(), "hash": hash, "est_tokens": est_tokens,
+        }));
+    }
+
+    /// Mid-turn context appended to the round's last tool-result message
+    /// (docs/INTERFACES.md §2, `injection` rows): written after that round's
+    /// result rows; rebuild concatenates `text` byte-for-byte onto the round's
+    /// LAST tool-result message in rebuilt-history order (the same message the
+    /// agent appended to — truncated-call error results precede executed
+    /// results there, so "last" is the last executed call's result whenever
+    /// the round had one).
+    pub fn injection(&self, text: &str) {
+        self.line(json!({"kind": "injection", "ts": now_ts(), "ts_ms": now_ts_ms(), "text": text}));
+    }
+
+    /// A tool call whose argument JSON arrived truncated/invalid (A10): the
+    /// raw partial fragment, kept verbatim. History records the call with `{}`
+    /// args for API validity; this row preserves what was actually emitted so
+    /// a rebuild can drop the pair instead of training on fabricated args.
+    pub fn truncated_call(&self, id: &str, name: &str, raw: &str) {
+        self.line(json!({
+            "kind": "event", "ts": now_ts(), "event": "truncated_call",
+            "id": id, "name": name, "raw": raw,
+        }));
     }
 
     /// A tool call the model made within the current turn.
@@ -153,7 +245,11 @@ impl EpisodeLog {
         self.line(json!({"kind": "reasoning", "ts": now_ts(), "text": text}));
     }
 
-    /// Final assistant text that ended the turn (also sent to game chat).
+    /// Assistant text spoken to game chat when its round completed (D-text,
+    /// A16): one row per round that produced text, in stream order — the
+    /// turn's final text is the last such row of its turn. Recorded speech is
+    /// actual speech; suppressed near-repeats still get their row plus a
+    /// `chat_suppressed` event.
     pub fn text(&self, text: &str) {
         self.line(json!({"kind": "text", "ts": now_ts(), "text": text}));
     }
@@ -163,5 +259,132 @@ impl EpisodeLog {
     /// decisions.
     pub fn event(&self, event: &str, detail: &str) {
         self.line(json!({"kind": "event", "ts": now_ts(), "event": event, "detail": detail}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lc_core::WindowOp;
+
+    fn temp_log() -> EpisodeLog {
+        // Unique dir per call: the log file name is second-granular, and
+        // `create` opens in append mode — a shared dir would interleave tests.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "emil-episode-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        EpisodeLog::create(dir.to_str().unwrap(), "Test", "m", "sys", true, 0, json!({})).unwrap()
+    }
+
+    fn rows(log: &EpisodeLog) -> Vec<Value> {
+        std::fs::read_to_string(&log.path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// Pins the new journal rows to the exact field names and value shapes
+    /// docs/INTERFACES.md §2 defines — the builder replays these; a renamed
+    /// field is a silently-broken rebuild.
+    #[test]
+    fn journal_rows_match_interfaces_md_shapes() {
+        let log = temp_log();
+        log.round(1);
+        log.window(&WindowOp::Evict {
+            targets: vec![(3, "[evicted: 2 KB tool output dropped to fit context]".into())],
+        });
+        log.window(&WindowOp::Trim { n: 3 });
+        log.window(&WindowOp::Reset { removed: vec![0, 1], note: "[context reset: gone]".into() });
+        log.context(&"ab".repeat(32), 1234);
+        log.injection("\n[meanwhile] creeper NE7");
+        log.turn_nudge("[the last response contained no tool call and no text — it was discarded]");
+        log.truncated_call("bad1", "craft", "{\"item\":\"Stic");
+        let rows = rows(&log);
+        assert_eq!(rows[0]["kind"], "session");
+
+        assert_eq!(rows[1]["kind"], "round");
+        assert_eq!(rows[1]["n"], 1);
+        assert!(rows[1]["ts"].is_u64());
+
+        assert_eq!(rows[2]["kind"], "window");
+        assert_eq!(rows[2]["op"], "evict");
+        assert_eq!(rows[2]["targets"][0]["i"], 3);
+        assert_eq!(
+            rows[2]["targets"][0]["stub"],
+            "[evicted: 2 KB tool output dropped to fit context]"
+        );
+
+        assert_eq!(rows[3]["op"], "trim");
+        assert_eq!(rows[3]["targets"], json!([0, 1, 2]), "trim targets are [0..n-1] explicit");
+
+        assert_eq!(rows[4]["op"], "reset");
+        assert_eq!(rows[4]["targets"], json!([0, 1]));
+        assert_eq!(rows[4]["note"], "[context reset: gone]");
+
+        assert_eq!(rows[5]["kind"], "context");
+        assert_eq!(rows[5]["hash"].as_str().unwrap().len(), 64);
+        assert_eq!(rows[5]["est_tokens"], 1234);
+
+        assert_eq!(rows[6]["kind"], "injection");
+        assert_eq!(rows[6]["text"], "\n[meanwhile] creeper NE7");
+        assert!(rows[6]["ts_ms"].is_u64());
+
+        assert_eq!(rows[7]["kind"], "turn", "the nudge is a turn-row variant");
+        assert_eq!(rows[7]["nudge"], true);
+        assert_eq!(
+            rows[7]["obs"],
+            "[the last response contained no tool call and no text — it was discarded]"
+        );
+
+        assert_eq!(rows[8]["kind"], "event");
+        assert_eq!(rows[8]["event"], "truncated_call");
+        assert_eq!(rows[8]["id"], "bad1");
+        assert_eq!(rows[8]["name"], "craft");
+        assert_eq!(rows[8]["raw"], "{\"item\":\"Stic", "the raw fragment survives verbatim");
+    }
+
+    /// A10 round-trip: the raw fragment written is the raw fragment read back,
+    /// including characters JSON must escape.
+    #[test]
+    fn truncated_call_raw_fragment_round_trips() {
+        let log = temp_log();
+        let raw = "{\"msg\":\"say \\\"hi\\\", then";
+        log.truncated_call("x1", "chat", raw);
+        let rows = rows(&log);
+        assert_eq!(rows[1]["raw"].as_str().unwrap(), raw);
+    }
+
+    /// A14: what the SIGTERM handler does before `exit(143)` — take the
+    /// writer lock (waiting out any in-flight row) and flush. Under the
+    /// guard, the file must contain only whole rows: that is the state the
+    /// process dies in.
+    #[test]
+    fn flush_and_lock_waits_out_inflight_writes_leaving_only_whole_rows() {
+        let log = std::sync::Arc::new(temp_log());
+        let writer = log.clone();
+        let hammer = std::thread::spawn(move || {
+            for i in 0..300 {
+                writer.event("spam", &format!("row {i} {}", "x".repeat(256)));
+            }
+        });
+        for _ in 0..10 {
+            {
+                let _guard = log.flush_and_lock();
+                let content = std::fs::read_to_string(&log.path).unwrap();
+                assert!(
+                    content.is_empty() || content.ends_with('\n'),
+                    "torn trailing row under the exit guard"
+                );
+                for line in content.lines() {
+                    serde_json::from_str::<Value>(line).expect("torn row under the exit guard");
+                }
+            }
+            std::thread::yield_now();
+        }
+        hammer.join().unwrap();
     }
 }

@@ -68,17 +68,24 @@ pub struct Shared {
     /// loop interleaves the failing craft with successful gotos and a
     /// consecutive counter never reaches the threshold (observed same night).
     /// Three failures of any one signature escalate the next safe turn into a
-    /// forced full-reasoning plan turn, which clears the map.
-    pub failure_counts: Arc<Mutex<std::collections::HashMap<u64, u32>>>,
+    /// forced full-reasoning plan turn, which clears the map. Values carry the
+    /// last raw error alongside the count so the escalation event can state it
+    /// verbatim (A-O1) — the signature hash is one-way.
+    pub failure_counts: Arc<Mutex<std::collections::HashMap<u64, (u32, String)>>>,
     /// Set by reflexes to preempt the currently running skill.
     pub interrupt: Arc<AtomicBool>,
     /// Health at the previous tick, for damage detection.
     pub last_health: Arc<Mutex<f32>>,
     /// Ensures the brain task is only spawned once across respawns.
     pub brain_started: Arc<AtomicBool>,
-    /// True while events are queued that the brain hasn't seen yet — lets
-    /// idle skills (wait) end early instead of sleeping through a chat.
-    pub event_pending: Arc<AtomicBool>,
+    /// Monotonic count of events pushed into `event_buf`, bumped under the
+    /// buffer lock. Paired with `event_drained_epoch` (its value at the last
+    /// drain, snapshotted under the same lock) it answers "is anything queued
+    /// the brain hasn't seen?" — see `events_pending`. An epoch pair instead
+    /// of a clearable bool (A9): the old flag was cleared unconditionally
+    /// after drains, and a send racing that clear vanished from `wait`'s view.
+    pub event_epoch: Arc<AtomicU64>,
+    pub event_drained_epoch: Arc<AtomicU64>,
     /// Rolling log of recent chat lines (for the observation).
     pub recent_chat: Arc<Mutex<Vec<String>>>,
     /// Per-target cooldown for LostSight events, keyed by the rendered name —
@@ -139,6 +146,10 @@ pub struct Shared {
     /// the all-false `Default` is the v1 behaviour.
     pub obs_v2: Arc<AtomicBool>,
     pub no_imperatives: Arc<AtomicBool>,
+    /// Craft prerequisite chain (`Config::craft_chain`, A12) — stored inverted
+    /// so the all-false `Default` keeps the chain on, matching the config
+    /// default.
+    pub craft_chain_off: Arc<AtomicBool>,
     /// The frozen per-turn perception (`percept::build`) behind the same
     /// throttle. `nearby_blocks` is a *view* of this, not a parallel scan.
     pub visible_cache: Arc<Mutex<Arc<crate::percept::VisibleSet>>>,
@@ -1089,9 +1100,10 @@ pub enum Activity {
 /// repeated failure — the turn fuse, the error breaker, the escalation
 /// streak — must derive its key through this one function, or the keys
 /// diverge and a loop one layer counts is invisible to the next ("no OakLog
-/// within 7m" vs "within 12m" hashing apart is exactly that bug).
+/// within 7m" vs "within 12m" hashing apart is exactly that bug). Delegates
+/// to the turn fuse's own key derivation so bot and agent can never drift.
 pub fn normalize_failure_key(content: &str) -> String {
-    content.chars().filter(|c| !c.is_ascii_digit()).take(120).collect()
+    lc_agent::failure_signature_key(content)
 }
 
 impl Shared {
@@ -1135,22 +1147,46 @@ impl Shared {
         !self.no_imperatives.load(Ordering::Relaxed)
     }
 
+    /// Install the craft prerequisite-chain flag from `Config` (A12 — the
+    /// knob used to be an env read inside the craft tool, invisible to the
+    /// episode header's provenance stamp).
+    pub fn set_craft_chain(&self, on: bool) {
+        self.craft_chain_off.store(!on, Ordering::Relaxed);
+    }
+
+    pub fn craft_chain(&self) -> bool {
+        !self.craft_chain_off.load(Ordering::Relaxed)
+    }
+
     pub fn send(&self, ev: GameEvent) {
         if let Some(tx) = self.tx.lock().as_ref() {
-            self.event_buf.lock().push(ev);
-            self.event_pending.store(true, Ordering::Relaxed);
+            {
+                // Epoch bumped under the buffer lock (A9): a drain holding the
+                // same lock can never observe the event without its bump, and
+                // a send can never land invisibly between take and snapshot.
+                let mut buf = self.event_buf.lock();
+                buf.push(ev);
+                self.event_epoch.fetch_add(1, Ordering::SeqCst);
+            }
             let _ = tx.send(());
         }
     }
 
-    /// Take every pending event (turn start or mid-turn injection). Clears the
-    /// pending flag — a send racing the drain re-sets it, so nothing is lost.
+    /// Take every pending event (turn start or mid-turn injection) and mark
+    /// them seen by snapshotting the epoch — under the same lock sends bump
+    /// it, so a send racing the drain stays pending (A9). There is no other
+    /// way to mark events seen: the old post-drain flag clear is gone.
     pub fn drain_events(&self) -> Vec<GameEvent> {
-        let drained = std::mem::take(&mut *self.event_buf.lock());
-        if !drained.is_empty() {
-            self.event_pending.store(false, Ordering::Relaxed);
-        }
+        let mut buf = self.event_buf.lock();
+        let drained = std::mem::take(&mut *buf);
+        self.event_drained_epoch.store(self.event_epoch.load(Ordering::SeqCst), Ordering::SeqCst);
         drained
+    }
+
+    /// True while events are queued that no drain has consumed yet — cuts
+    /// `wait` short on epoch change instead of a clearable flag (A9).
+    pub fn events_pending(&self) -> bool {
+        self.event_epoch.load(Ordering::SeqCst) != self.event_drained_epoch.load(Ordering::SeqCst)
     }
 
     /// Stash our own death message (from the chat handler) as the cause the
@@ -1209,7 +1245,11 @@ impl Shared {
     /// of OTHER tools don't erase evidence of a stuck one; a success only
     /// clears its own tool's failure signatures (the craft that finally works
     /// forgives the craft that kept failing). Returns the updated count for
-    /// this failure signature (0 on success).
+    /// this failure signature (0 on success). Signatures hash the NORMALIZED
+    /// content (A8): the turn fuse counts "no OakLog within 7m/12m" as one
+    /// loop, so the escalation streak must too — hashing the raw text let
+    /// per-attempt numbers hide a fixation from this layer while the fuse
+    /// burned the turn on it.
     pub fn note_tool_result(&self, name: &str, content: &str, is_error: bool) -> u32 {
         use std::hash::{Hash, Hasher};
         let sig_of = |name: &str, content: &str| {
@@ -1227,18 +1267,20 @@ impl Shared {
             // succeeded stops adding counts naturally.)
             return 0;
         }
-        let sig = sig_of(name, content);
+        let sig = sig_of(name, &normalize_failure_key(content));
         // Bound the map — a chaotic turn can't grow it without limit.
         if counts.len() > 32 {
             counts.clear();
         }
-        let c = counts.entry(sig).or_insert(0);
-        *c += 1;
-        *c
+        let e = counts.entry(sig).or_insert((0, String::new()));
+        e.0 += 1;
+        e.1 = content.chars().take(160).collect();
+        e.0
     }
 
     /// Consume the failure record if any signature warrants escalation (≥3).
-    pub fn take_failure_escalation(&self) -> Option<u32> {
+    /// Returns the count and the streak's last raw error text.
+    pub fn take_failure_escalation(&self) -> Option<(u32, String)> {
         self.take_failure_escalation_at(3)
     }
 
@@ -1246,14 +1288,15 @@ impl Shared {
     /// times. Unsafe turns use a higher threshold than safe ones: reasoning
     /// with a mob nearby is a risk, but a night-long identical-failure loop is
     /// how the bot dies to a Phantom mid-loop (live, 2026-07-22).
-    pub fn take_failure_escalation_at(&self, threshold: u32) -> Option<u32> {
+    pub fn take_failure_escalation_at(&self, threshold: u32) -> Option<(u32, String)> {
         let mut counts = self.failure_counts.lock();
-        let max = counts.values().copied().max().unwrap_or(0);
-        if max >= threshold {
-            counts.clear();
-            Some(max)
-        } else {
-            None
+        let max = counts.values().max_by_key(|(c, _)| *c).cloned();
+        match max {
+            Some((c, last)) if c >= threshold => {
+                counts.clear();
+                Some((c, last))
+            }
+            _ => None,
         }
     }
 
@@ -1318,10 +1361,8 @@ impl Shared {
             return None; // premises changed — let it try again
         }
         Some(format!(
-            "not executed — you've made this exact call {} times and it failed the same way \
-             every time: \"{}\". Nothing about you has changed, so it WILL fail again. Do \
-             something different: fix the missing prerequisite first, pick a different \
-             target, or update your plan with set_plan",
+            "not executed — this exact {name} call has failed {} times with position and \
+             inventory unchanged; last error: \"{}\"",
             f.count, f.last_error
         ))
     }
@@ -1348,10 +1389,8 @@ impl Shared {
         }
         let subject = if key.1.is_empty() { String::new() } else { format!(" with {}", key.1) };
         Some(format!(
-            "not executed — {name}{subject} has now failed {} times with the same error no \
-             matter the target: \"{}\". Changing the coordinates does not change the error — \
-             the missing prerequisite does. Do that first (get the item, reach the station), \
-             or update your plan with set_plan",
+            "not executed — {name}{subject} has failed {} times with the same error across \
+             different targets; last error: \"{}\"",
             f.count, f.last_error
         ))
     }
@@ -1755,7 +1794,7 @@ mod tests {
         }
         let next = serde_json::json!({"item": "Torch", "x": -16, "y": 61, "z": 22});
         let msg = s.check_error_blocked("place_block", &next).expect("4 same-error failures block");
-        assert!(msg.contains("Torch") && msg.contains("coordinates"), "{msg}");
+        assert!(msg.contains("Torch") && msg.contains("4 times"), "{msg}");
         // A different item is a different subject — allowed.
         let dirt = serde_json::json!({"item": "Dirt", "x": -16, "y": 61, "z": 22});
         assert!(s.check_error_blocked("place_block", &dirt).is_none());
@@ -1795,6 +1834,34 @@ mod tests {
         // Moving >2 blocks invalidates reach/visibility premises.
         s.snapshot.lock().pos = Some(Vec3 { x: 5.0, y: 64.0, z: 0.0 });
         assert!(s.check_call_blocked("use_chest", &args).is_none());
+    }
+
+    #[test]
+    fn breaker_refusals_state_call_count_and_last_error_without_advice() {
+        // A-O3: both breaker stages report facts — the call name, the
+        // identical-failure count, and the last error verbatim. The old
+        // paragraphs went on to prescribe what to do about it ("fix the
+        // missing prerequisite", "update your plan with set_plan").
+        let advice = ["set_plan", "prerequisite", "Do something", "WILL fail", "first"];
+        let s = Shared::default();
+        let args = serde_json::json!({"item": "Stick"});
+        let err = "not enough OakPlanks — have 0, need 2";
+        for _ in 0..3 {
+            s.note_call_outcome("craft", &args, err, true);
+        }
+        let msg = s.check_call_blocked("craft", &args).expect("exact breaker trips at 3");
+        assert!(msg.contains("craft") && msg.contains("3 times") && msg.contains(err), "{msg}");
+        for a in advice {
+            assert!(!msg.contains(a), "advice residue {a:?} in: {msg}");
+        }
+        // one more failure reaches the error-signature stage's bar of 4
+        s.note_call_outcome("craft", &args, err, true);
+        let other = serde_json::json!({"item": "Stick", "count": 2});
+        let msg = s.check_error_blocked("craft", &other).expect("error breaker trips at 4");
+        assert!(msg.contains("craft") && msg.contains("4 times") && msg.contains(err), "{msg}");
+        for a in advice {
+            assert!(!msg.contains(a), "advice residue {a:?} in: {msg}");
+        }
     }
 
     #[test]
@@ -1872,6 +1939,51 @@ mod tests {
     }
 
     #[test]
+    fn digit_varying_failures_escalate_before_the_default_fuse() {
+        // A8: the escalation streak keys through normalize_failure_key,
+        // exactly like the turn fuse — "no OakLog within 7m/12m/9m" is ONE
+        // failure repeating. It must reach the escalation threshold (3)
+        // before the default turn fuse (4, config.rs `turn_fuse`) would end
+        // the turn; with raw-content hashing these three hashed apart and the
+        // fuse burned the turn on a loop this layer never saw.
+        let s = Shared::default();
+        assert_eq!(s.note_tool_result("mine", "no OakLog within 7m", true), 1);
+        assert_eq!(s.note_tool_result("mine", "no OakLog within 12m", true), 2);
+        assert_eq!(s.note_tool_result("mine", "no OakLog within 9m", true), 3);
+        assert_eq!(
+            s.take_failure_escalation(),
+            Some((3, "no OakLog within 9m".to_string())),
+            "escalates at 3, before the fuse's 4 — carrying the streak's last raw error"
+        );
+    }
+
+    #[test]
+    fn send_racing_the_post_drain_window_still_reads_pending_for_wait() {
+        // A9: the old bool flag was cleared unconditionally by the brain
+        // AFTER draining; a send landing between the drain and that clear
+        // vanished and `wait` slept through the event. The epoch pair has no
+        // clear to race: only a drain (which consumes the buffer) marks
+        // events seen, so the interleaving drain → send → (former clear
+        // point) leaves the event visible.
+        let s = Shared::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        *s.tx.lock() = Some(tx);
+        s.send(GameEvent::Spawned);
+        assert!(s.events_pending());
+        assert_eq!(s.drain_events().len(), 1);
+        assert!(!s.events_pending(), "drained — nothing pending");
+        // the racing send, after the drain returned
+        s.send(GameEvent::Spawned);
+        assert!(s.events_pending(), "a post-drain send must stay visible to wait");
+        assert_eq!(s.drain_events().len(), 1);
+        assert!(!s.events_pending());
+        // an empty drain marks nothing extra as seen
+        assert_eq!(s.drain_events().len(), 0);
+        s.send(GameEvent::Spawned);
+        assert!(s.events_pending());
+    }
+
+    #[test]
     fn escalation_thresholds_scale_with_safety() {
         let s = Shared::default();
         for _ in 0..4 {
@@ -1879,7 +1991,11 @@ mod tests {
         }
         // 4 identical failures: below the unsafe bar, above the safe one.
         assert!(s.take_failure_escalation_at(6).is_none(), "unsafe bar (6) not met");
-        assert_eq!(s.take_failure_escalation_at(3), Some(4), "safe bar (3) met");
+        assert_eq!(
+            s.take_failure_escalation_at(3),
+            Some((4, "not enough Stick — have 0, need 2".to_string())),
+            "safe bar (3) met"
+        );
         assert!(s.take_failure_escalation_at(3).is_none(), "consumed");
     }
 

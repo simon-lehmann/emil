@@ -2,7 +2,45 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
-#[derive(Debug, Clone)]
+/// Parse an env knob, WARNING on malformed input instead of silently falling
+/// back (A12): the log line names the variable, the rejected value, and the
+/// default that will be used — a typo'd `LLM_CONTEXT_WINDOW=20k48` otherwise
+/// runs the whole session under a value nobody chose, invisibly.
+fn parse_env<T>(key: &str, default: T) -> T
+where
+    T: std::str::FromStr + std::fmt::Display + Copy,
+{
+    let raw = std::env::var(key).ok();
+    let (v, warn) = parse_with_warning(key, raw.as_deref(), default);
+    if let Some(w) = warn {
+        tracing::warn!("{w}");
+    }
+    v
+}
+
+/// The pure half of `parse_env`, split out so the warning contract is
+/// testable without touching process env.
+fn parse_with_warning<T>(key: &str, raw: Option<&str>, default: T) -> (T, Option<String>)
+where
+    T: std::str::FromStr + std::fmt::Display + Copy,
+{
+    match raw {
+        None => (default, None),
+        Some(raw) => match raw.parse::<T>() {
+            Ok(v) => (v, None),
+            Err(_) => (
+                default,
+                Some(format!("{key}={raw:?} did not parse; using the default {default}")),
+            ),
+        },
+    }
+}
+
+/// Serialized in FULL into the episode header (A12): every field except the
+/// API key is provenance. A knob that bypasses `Config` is invisible to that
+/// stamp — which is why `turn_fuse` and `craft_chain` live here now instead
+/// of ad-hoc `std::env::var` reads in main.rs/skills.rs.
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Config {
     pub mc_host: String,
     pub mc_port: u16,
@@ -11,6 +49,8 @@ pub struct Config {
     pub mc_auth: String,
     pub llm_base_url: String,
     pub llm_model: String,
+    /// Secret — never serialized into the episode header.
+    #[serde(skip_serializing)]
     pub llm_api_key: String,
     /// Model context window (tokens) — the agent's window backstop compacts
     /// history to stay under it. Must be the serve's max_model_len MINUS
@@ -107,11 +147,19 @@ pub struct Config {
     /// layers are what replace them; `EMIL_PROGRESSION_IMPERATIVES=1` forces
     /// them back on for an A/B.
     pub progression_imperatives: bool,
+    /// Turn fuse (`EMIL_TURN_FUSE`, 0 disables): after this many repeats of
+    /// the same (digit-stripped) tool result within one turn, the turn ends —
+    /// fixation costs one turn, not a stage.
+    pub turn_fuse: u32,
+    /// Craft prerequisite chain (`EMIL_CRAFT_CHAIN=0` disables): the recipe
+    /// book's auto-fill as a body skill — "craft WoodenPickaxe" with only
+    /// logs held runs logs→planks→sticks first and says so.
+    pub craft_chain: bool,
 }
 
 impl Config {
     pub fn from_env() -> Self {
-        let mc_port: u16 = env_or("MC_PORT", "25566").parse().unwrap_or(25566);
+        let mc_port: u16 = parse_env("MC_PORT", 25566);
         let obs_v2 = env_or("EMIL_OBS_V2", "0") != "0";
         // Persistent memory (session + diary) follows the NPC across restarts,
         // so anything a test run plants in it surfaces in the live NPC forever
@@ -133,18 +181,18 @@ impl Config {
             // token-estimate error (proven live 2026-07-17: estimate 13.9k = real 15.9k).
             // 20480 estimated ≈ 23.6k real + 4096 output ≤ 32768 with ~5k slack.
             // Legacy 16384 serves (ornith/gemma): export LLM_CONTEXT_WINDOW=10240.
-            llm_context_window: env_or("LLM_CONTEXT_WINDOW", "20480").parse().unwrap_or(20480),
+            llm_context_window: parse_env("LLM_CONTEXT_WINDOW", 20480),
             // Reasoning models need output headroom: at 512 the base burned the whole
             // budget thinking and never reached a tool call (eval 20260720-103004,
             // 75 rounds, 0 actions). Raise/lower together with LLM_CONTEXT_WINDOW.
-            llm_max_tokens: env_or("LLM_MAX_TOKENS", "2048").parse().unwrap_or(2048),
+            llm_max_tokens: parse_env("LLM_MAX_TOKENS", 2048),
             episode_dir: env_or("EPISODE_DIR", "../data/episodes"),
             session_dir: env_or(
                 "SESSION_DIR",
                 if live { "../data/sessions" } else { "../data/sandbox/sessions" },
             ),
-            goto_timeout_cap_s: env_or("EMIL_GOTO_TIMEOUT_CAP_S", "120").parse().unwrap_or(120),
-            turn_round_cap: env_or("EMIL_TURN_ROUND_CAP", "6").parse().unwrap_or(6),
+            goto_timeout_cap_s: parse_env("EMIL_GOTO_TIMEOUT_CAP_S", 120),
+            turn_round_cap: parse_env("EMIL_TURN_ROUND_CAP", 6),
             mc_data_path: env_or("EMIL_MC_DATA", "../data/mc/recipes.json"),
             mc_drops_path: env_or("EMIL_MC_DROPS", "../data/mc/loot_tables.json"),
             mc_block_tags_path: env_or("EMIL_MC_BLOCK_TAGS", "../data/mc/block_tags.json"),
@@ -153,20 +201,18 @@ impl Config {
                 "EMIL_DIARY_DIR",
                 if live { "../data/diary" } else { "../data/sandbox/diary" },
             ),
-            memory_top_k: env_or("EMIL_MEMORY_TOP_K", "5").parse().unwrap_or(5),
-            memory_recall_budget: env_or("EMIL_MEMORY_RECALL_BUDGET", "2000").parse().unwrap_or(2000),
-            memory_index_max: env_or("EMIL_MEMORY_INDEX_MAX", "12").parse().unwrap_or(12),
-            memory_index_chars: env_or("EMIL_MEMORY_INDEX_CHARS", "72").parse().unwrap_or(72),
+            memory_top_k: parse_env("EMIL_MEMORY_TOP_K", 5),
+            memory_recall_budget: parse_env("EMIL_MEMORY_RECALL_BUDGET", 2000),
+            memory_index_max: parse_env("EMIL_MEMORY_INDEX_MAX", 12),
+            memory_index_chars: parse_env("EMIL_MEMORY_INDEX_CHARS", 72),
             live,
             stream_dispatch: env_or("EMIL_STREAM_DISPATCH", "1") != "0",
             speculate: env_or("EMIL_SPECULATE", "1") != "0",
             abort_on_error: env_or("EMIL_ABORT_ON_ERROR", "1") != "0",
-            transport_fail_threshold: env_or("EMIL_TRANSPORT_FAIL_THRESHOLD", "10")
-                .parse()
-                .unwrap_or(10),
+            transport_fail_threshold: parse_env("EMIL_TRANSPORT_FAIL_THRESHOLD", 10),
             two_speed: env_or("EMIL_TWO_SPEED", "1") != "0",
-            act_max_tokens: env_or("EMIL_ACT_MAX_TOKENS", "1024").parse().unwrap_or(1024),
-            plan_every: env_or("EMIL_PLAN_EVERY", "12").parse().unwrap_or(12),
+            act_max_tokens: parse_env("EMIL_ACT_MAX_TOKENS", 1024),
+            plan_every: parse_env("EMIL_PLAN_EVERY", 12),
             tool_choice: match env_or("EMIL_TOOL_CHOICE", "required").as_str() {
                 "auto" | "" => None,
                 other => Some(other.to_string()),
@@ -176,6 +222,124 @@ impl Config {
                 "EMIL_PROGRESSION_IMPERATIVES",
                 if obs_v2 { "0" } else { "1" },
             ) != "0",
+            turn_fuse: parse_env("EMIL_TURN_FUSE", 4),
+            craft_chain: env_or("EMIL_CRAFT_CHAIN", "1") != "0",
+        }
+    }
+
+    /// The episode-header `config` value (A12): the FULL serialized `Config`
+    /// (snake_case, `llm_api_key` omitted), plus the era stamps that are not
+    /// config — `tool_surface`, `result_shape`, `bot_built` (running binary's
+    /// mtime; a stale-binary episode is identifiable from the header alone).
+    /// `tool_choice` keeps its established header shape ("auto" instead of
+    /// null) so existing header readers keep their meaning. Episodes become
+    /// SFT data: `build_dataset.py` filters on `obs_v2`/`tool_surface`, and a
+    /// knob missing here is a provenance hole (the EMIL_TURN_FUSE /
+    /// EMIL_CRAFT_CHAIN hole this closes).
+    pub fn header(&self, bot_built: u64) -> serde_json::Value {
+        let mut v = serde_json::to_value(self).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(o) = v.as_object_mut() {
+            o.insert(
+                "tool_choice".into(),
+                serde_json::json!(self.tool_choice.as_deref().unwrap_or("auto")),
+            );
+            o.insert("tool_surface".into(), serde_json::json!("controls-1"));
+            o.insert("result_shape".into(), serde_json::json!("json-1"));
+            o.insert("bot_built".into(), serde_json::json!(bot_built));
+        }
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_llm_context_window_warns_naming_var_and_both_values() {
+        // A12: a malformed knob must not fall back silently — the warning has
+        // to name the variable, the rejected value, and the default used.
+        let (v, warn) = parse_with_warning::<u32>("LLM_CONTEXT_WINDOW", Some("20k48"), 20480);
+        assert_eq!(v, 20480);
+        let warn = warn.expect("malformed value must warn");
+        assert!(warn.contains("LLM_CONTEXT_WINDOW"), "{warn}");
+        assert!(warn.contains("20k48"), "{warn}");
+        assert!(warn.contains("20480"), "{warn}");
+        // valid and unset values stay silent
+        assert_eq!(parse_with_warning::<u32>("LLM_CONTEXT_WINDOW", Some("8192"), 20480), (8192, None));
+        assert_eq!(parse_with_warning::<u32>("LLM_CONTEXT_WINDOW", None, 20480), (20480, None));
+    }
+
+    #[test]
+    fn episode_header_serializes_every_config_knob_and_omits_the_api_key() {
+        // A12: the header's `config` is the FULL Config — a knob missing here
+        // is invisible provenance (the EMIL_TURN_FUSE / EMIL_CRAFT_CHAIN hole).
+        let cfg = Config::from_env();
+        let header = cfg.header(1234);
+        let obj = header.as_object().expect("header config is an object");
+        for key in [
+            // connection + serve
+            "mc_host", "mc_port", "mc_username", "mc_auth", "llm_base_url", "llm_model",
+            "llm_context_window", "llm_max_tokens",
+            // paths
+            "episode_dir", "session_dir", "mc_data_path", "mc_drops_path",
+            "mc_block_tags_path", "knowledge_dir", "diary_dir",
+            // behavior knobs
+            "goto_timeout_cap_s", "turn_round_cap", "memory_top_k", "memory_recall_budget",
+            "memory_index_max", "memory_index_chars", "live", "stream_dispatch", "speculate",
+            "abort_on_error", "transport_fail_threshold", "two_speed", "act_max_tokens",
+            "plan_every", "tool_choice", "obs_v2", "progression_imperatives",
+            "turn_fuse", "craft_chain",
+            // era stamps riding beside the config fields
+            "tool_surface", "result_shape", "bot_built",
+        ] {
+            assert!(obj.contains_key(key), "header config missing knob {key:?}");
+        }
+        assert!(!obj.contains_key("llm_api_key"), "the API key must never be serialized");
+        assert_eq!(obj["result_shape"], "json-1");
+        assert_eq!(obj["bot_built"], 1234);
+        // pre-A12 header shape kept: tool_choice is a string, never null
+        assert!(obj["tool_choice"].is_string(), "tool_choice: {:?}", obj["tool_choice"]);
+    }
+
+    #[test]
+    fn memory_recall_budget_env_knob_reaches_config() {
+        // A11's env end: EMIL_MEMORY_RECALL_BUDGET must land in Config (the
+        // agent side is pinned by lc-agent's
+        // configured_recall_budget_reaches_memory_not_a_const).
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap();
+        unsafe { std::env::set_var("EMIL_MEMORY_RECALL_BUDGET", "777") };
+        let cfg = Config::from_env();
+        unsafe { std::env::remove_var("EMIL_MEMORY_RECALL_BUDGET") };
+        assert_eq!(cfg.memory_recall_budget, 777);
+    }
+
+    #[test]
+    fn env_knobs_are_read_only_in_config() {
+        // A12: a knob read outside Config is invisible to the episode
+        // header's provenance stamp. Test-only reads (behind #[cfg(test)],
+        // e.g. the EMIL_DUMP_TOOLS regeneration gate) are opt-in harness
+        // switches, not session-shaping knobs.
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(&src_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some("config.rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            let runtime = match src.find("#[cfg(test)]") {
+                Some(i) => &src[..i],
+                None => &src[..],
+            };
+            assert!(
+                !runtime.contains("std::env::var"),
+                "{} reads an env var outside Config (A12)",
+                path.display()
+            );
         }
     }
 }

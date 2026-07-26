@@ -2,10 +2,8 @@ use async_trait::async_trait;
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -99,27 +97,35 @@ pub struct Context {
 }
 
 impl Context {
-    /// Cheap ~4-chars-per-token heuristic over everything the provider is billed
-    /// for: `system`, each message's `content`, the assistant `tool_calls`
-    /// argument JSON (+ tool name), and the `tools` spec vector (name +
-    /// description + JSON-Schema). Tool specs can dominate a coding-agent prompt,
-    /// so omitting them under-counts; counting them keeps the 95% compaction
-    /// trigger and the SP4 window backstop honest. Empty `tool_calls`/`tools`
-    /// add nothing, so a plain text-only context is unchanged.
-    pub fn token_estimate(&self) -> usize {
+    /// Char count of everything the provider is billed for: `system`, each
+    /// message's `content`, the assistant `tool_calls` argument JSON (+ tool
+    /// name), and the `tools` spec vector (name + description + JSON-Schema).
+    /// Tool specs can dominate a prompt, so omitting them under-counts;
+    /// counting them keeps the compaction trigger and the window backstop
+    /// honest. Chars everywhere, never bytes — mixing the units (the pre-A20
+    /// state) silently inflated the estimate per byte of UTF-8 overhead in
+    /// tool names/args/specs while message content counted chars.
+    pub fn char_estimate(&self) -> usize {
         let mut chars = self.system.chars().count();
         for m in &self.messages {
             chars += m.content.chars().count();
             for c in &m.tool_calls {
-                chars += c.name.len();
-                chars += serde_json::to_string(&c.arguments).map(|s| s.len()).unwrap_or(0);
+                chars += c.name.chars().count();
+                chars += serde_json::to_string(&c.arguments).map(|s| s.chars().count()).unwrap_or(0);
             }
         }
         for t in &self.tools {
-            chars += t.name.len() + t.description.len();
-            chars += serde_json::to_string(&t.parameters).map(|s| s.len()).unwrap_or(0);
+            chars += t.name.chars().count() + t.description.chars().count();
+            chars += serde_json::to_string(&t.parameters).map(|s| s.chars().count()).unwrap_or(0);
         }
-        chars / 4
+        chars
+    }
+
+    /// Cheap ~4-chars-per-token heuristic over [`Self::char_estimate`]. Empty
+    /// `tool_calls`/`tools` add nothing, so a plain text-only context is
+    /// unchanged.
+    pub fn token_estimate(&self) -> usize {
+        self.char_estimate() / 4
     }
 }
 
@@ -232,7 +238,6 @@ pub struct Limits {
     #[serde(default = "d_read_lines")] pub read_limit_lines: usize,
     #[serde(default = "d_bash_cap")] pub bash_cap_bytes: usize,
     #[serde(default = "d_win_pct")] pub window_guard_pct: u8,
-    #[serde(default)] pub turn_read_budget_bytes: usize,
     /// Stop the turn once this many tool calls are rejected (permission-denied) in
     /// a row, instead of feeding the denial back and letting the model retry up to
     /// MAX_ROUNDS — which silently burns budget. The counter resets on any allowed
@@ -251,58 +256,9 @@ impl Default for Limits {
             read_limit_lines: 1500,
             bash_cap_bytes: 32768,
             window_guard_pct: 90,
-            turn_read_budget_bytes: 0,
             max_consecutive_rejections: 1,
         }
     }
-}
-
-/// Write `content` to `<dir>/out-<hash8>.txt` (idempotent by content). Used by
-/// tools to spill output that exceeds a cap, so the model can `read_file` it back.
-pub fn spill_to_file(dir: &Path, content: &str) -> std::io::Result<PathBuf> {
-    use sha2::{Digest, Sha256};
-    std::fs::create_dir_all(dir)?;
-    let h: String = Sha256::digest(content.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect();
-    let path = dir.join(format!("out-{h}.txt"));
-    if !path.exists() {
-        std::fs::write(&path, content)?;
-    }
-    Ok(path)
-}
-
-/// Best-effort age-based cleanup of a spill root: remove each direct child (a
-/// per-run `<pid>/` subdir or a stray file) whose mtime is older than `max_age`.
-/// Returns how many entries were removed. A missing `dir` is a no-op (`Ok(0)`);
-/// per-entry errors are skipped, never propagated — pruning must never break a run.
-pub fn prune_old_spills(dir: &Path, max_age: std::time::Duration) -> std::io::Result<usize> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    };
-    let now = std::time::SystemTime::now();
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
-        let aged = meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age >= max_age);
-        if !aged {
-            continue;
-        }
-        let path = entry.path();
-        let ok = if meta.is_dir() {
-            std::fs::remove_dir_all(&path).is_ok()
-        } else {
-            std::fs::remove_file(&path).is_ok()
-        };
-        if ok {
-            removed += 1;
-        }
-    }
-    Ok(removed)
 }
 
 /// Runtime context handed to a tool's run().
@@ -323,48 +279,30 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision { Allow, Deny, Ask }
 
+/// One history mutation the agent's window backstop performed, reported through
+/// [`EventSink::window_op`] so an episode journal can replay the exact
+/// operation (docs/INTERFACES.md §2, `window` rows). Indices are 0-based
+/// positions in the agent's in-memory history at the moment the operation ran;
+/// the system prompt is not part of that vec.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowOp {
+    /// Tool messages whose content was replaced in place. Each target carries
+    /// the exact replacement string so replay never depends on a stub-format
+    /// constant shared across languages.
+    Evict { targets: Vec<(usize, String)> },
+    /// The first `n` messages were dropped from the front (always a contiguous
+    /// front run, whole tool-call groups).
+    Trim { n: usize },
+    /// Hard reset: `removed` are the dropped indices; `note` is the exact
+    /// marker user-message text inserted in front of what was kept.
+    Reset { removed: Vec<usize>, note: String },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TokenBudget(pub usize);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snippet { pub source: String, pub text: String }
-
-/// Which built-in toolset a subagent receives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolPreset {
-    ReadOnly,
-    /// ReadOnly plus write_file/edit_file (no bash). Workflow "edit" agents.
-    Edit,
-    Full,
-}
-
-/// A request to run a child agent loop to completion and return its final text.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SubagentSpec {
-    /// Model registry key, e.g. "executor" | "planner".
-    pub model: String,
-    /// System prompt for the child agent.
-    pub system: String,
-    /// The child's user-turn input.
-    pub task: String,
-    /// Which built-in toolset the child receives.
-    pub tools: ToolPreset,
-    /// Per-dispatch compression override; `None` = inherit the runner default.
-    pub compress: Option<bool>,
-    /// Per-dispatch RAG-recall override; `None` = inherit the runner default.
-    pub recall: Option<bool>,
-    /// Per-dispatch round cap; `None` = the agent's default (50).
-    pub max_rounds: Option<usize>,
-    /// Provider prompt-cache key for the child; `None` = no key.
-    pub cache_key: Option<String>,
-}
-
-/// The result of running a subagent to completion.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SubagentOutcome {
-    pub text: String,
-    pub usage: Usage,
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -391,25 +329,6 @@ pub trait Compressor: Send + Sync {
     fn compress(&self, ctx: Context) -> Context; // never errors
     /// Tier 2 — heavier full-context compaction. Defaults to `compress`.
     fn compact(&self, ctx: Context) -> Context { self.compress(ctx) }
-}
-
-/// Session-scoped store of pre-compression originals, keyed by a short content hash.
-#[derive(Clone, Default)]
-pub struct CcrStore(Arc<Mutex<HashMap<String, String>>>);
-
-impl CcrStore {
-    pub fn new() -> Self { Self::default() }
-    /// Store `original`, return its handle (first 12 hex of sha256). Idempotent by content.
-    pub fn put(&self, original: &str) -> String {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(original.as_bytes());
-        let handle: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-        self.0.lock().unwrap().entry(handle.clone()).or_insert_with(|| original.to_string());
-        handle
-    }
-    pub fn get(&self, handle: &str) -> Option<String> {
-        self.0.lock().unwrap().get(handle).cloned()
-    }
 }
 
 pub trait Memory: Send + Sync {
@@ -488,17 +407,33 @@ pub trait EventSink: Send {
     fn block(&mut self, text: &str) {
         for line in text.lines() { self.notice(line); }
     }
+    /// A model round is starting: `n` is 1-based and resets each turn, reported
+    /// before the round's request is assembled. Episode journals write these as
+    /// the structural round boundaries (docs/INTERFACES.md §2, `round` rows).
+    fn round_started(&mut self, _n: usize) {}
+    /// The window backstop mutated history; the op carries everything a replay
+    /// needs (docs/INTERFACES.md §2, `window` rows).
+    fn window_op(&mut self, _op: &WindowOp) {}
+    /// The turn's FIRST request is being sent; `ctx` is the exact assembled
+    /// context it carries (post-recall, post-window-enforcement, post-compress).
+    /// The recorded=served anchor: journals hash its request-body bytes
+    /// (docs/INTERFACES.md §2, `context` rows).
+    fn context_sent(&mut self, _ctx: &Context) {}
+    /// Mid-turn context was appended to the round's last tool-result message
+    /// (the agent's midturn injector). `text` is the exact appended bytes, so a
+    /// rebuild concatenates it onto that result byte-for-byte
+    /// (docs/INTERFACES.md §2, `injection` rows).
+    fn injected(&mut self, _text: &str) {}
+    /// The empty-retry nudge was appended to history as a real user message
+    /// (D-nudge): recorded=served by construction, so journals log it like any
+    /// other user turn content.
+    fn nudge(&mut self, _text: &str) {}
+    /// A tool call arrived with truncated/unparsable argument JSON. History
+    /// records the call with `{}` args for API validity; `raw_args` is the
+    /// actual partial fragment, preserved for the episode record (A10).
+    fn truncated_call(&mut self, _id: &str, _name: &str, _raw_args: &str, _reason: &str) {}
     /// Decide whether to allow the action. Called only when Policy returns Ask.
     async fn ask_permission(&mut self, action: &Action) -> PermissionChoice;
-}
-
-/// Runs a child agent loop with a chosen model + toolset + task, returning its
-/// final text. Implemented by the composition root (`lc-cli`) and injected into
-/// the `plan` tool exactly like `CcrStore` / `MemoryWriter`. `depth` is a recursion
-/// backstop: callers pass the next depth and the runner rejects beyond a cap.
-#[async_trait]
-pub trait SubagentRunner: Send + Sync {
-    async fn run(&self, spec: SubagentSpec, depth: u8) -> Result<SubagentOutcome, Error>;
 }
 
 #[cfg(test)]
@@ -587,13 +522,35 @@ mod tests {
     }
 
     #[test]
-    fn ccr_put_get_roundtrips_and_is_idempotent_by_content() {
-        let s = CcrStore::new();
-        let h1 = s.put("hello world");
-        let h2 = s.put("hello world");
-        assert_eq!(h1, h2, "same content → same handle");
-        assert_eq!(s.get(&h1).as_deref(), Some("hello world"));
-        assert_eq!(s.get("nope"), None);
+    fn token_estimate_is_char_based_for_tool_calls_and_specs() {
+        // Two contexts identical in every char count; one uses a 2-byte char
+        // in the tool-call args and the spec description. A byte-based count
+        // (the pre-A20 unit mix) reports the multibyte one larger.
+        let mk = |s: &str| Context {
+            system: "sys".into(),
+            messages: vec![Message {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_calls: vec![Call {
+                    id: "c".into(),
+                    name: "t".into(),
+                    arguments: serde_json::json!({ "a": s }),
+                }],
+                tool_call_id: None,
+            }],
+            tools: vec![ToolSpec {
+                name: "t".into(),
+                description: s.into(),
+                parameters: serde_json::json!({}),
+            }],
+        };
+        let ascii = mk(&"a".repeat(40));
+        let greek = mk(&"λ".repeat(40)); // same chars, twice the bytes
+        assert_eq!(
+            ascii.token_estimate(),
+            greek.token_estimate(),
+            "estimate must count chars, not bytes"
+        );
     }
 
     #[test]
@@ -648,7 +605,6 @@ mod tests {
         assert_eq!(l.read_limit_lines, 1500);
         assert_eq!(l.bash_cap_bytes, 32768);
         assert_eq!(l.window_guard_pct, 90);
-        assert_eq!(l.turn_read_budget_bytes, 0);
     }
 
     #[test]
@@ -656,49 +612,6 @@ mod tests {
         let l: Limits = serde_json::from_str(r#"{"read_cap_bytes": 100}"#).unwrap();
         assert_eq!(l.read_cap_bytes, 100);
         assert_eq!(l.window_guard_pct, 90); // default kept
-    }
-
-    #[test]
-    fn spill_writes_and_is_idempotent_by_content() {
-        let dir = std::env::temp_dir().join("lc-spill-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        let p1 = spill_to_file(&dir, "big output").unwrap();
-        let p2 = spill_to_file(&dir, "big output").unwrap();
-        assert_eq!(p1, p2);
-        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "big output");
-    }
-
-    #[test]
-    fn prune_old_spills_removes_aged_entries_keeps_fresh() {
-        use std::time::{Duration, SystemTime};
-        let root = std::env::temp_dir().join(format!("lc-prune-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-
-        // An "old" per-run subdir holding a spilled file, back-dated past the window.
-        let old = root.join("111");
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("out-deadbeef.txt"), "stale").unwrap();
-        // A "fresh" per-run subdir (created just now).
-        let fresh = root.join("222");
-        std::fs::create_dir_all(&fresh).unwrap();
-        std::fs::write(fresh.join("out-cafebabe.txt"), "live").unwrap();
-
-        // Back-date the old subdir's mtime to 10 days ago (std-only; works on a
-        // read-only directory handle on Linux).
-        let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * 24 * 3600);
-        std::fs::File::open(&old).unwrap().set_modified(ten_days_ago).unwrap();
-
-        let removed = prune_old_spills(&root, Duration::from_secs(7 * 24 * 3600)).unwrap();
-        assert_eq!(removed, 1, "exactly the aged subdir is pruned");
-        assert!(!old.exists(), "aged spill dir removed");
-        assert!(fresh.exists(), "fresh spill dir kept");
-
-        // A non-existent dir is a no-op, not an error.
-        let missing = root.join("nope");
-        assert_eq!(prune_old_spills(&missing, Duration::from_secs(1)).unwrap(), 0);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -716,31 +629,6 @@ mod tests {
         };
         assert_eq!(w.remember(m.clone()), Some("spark-only.md".to_string()));
         assert_eq!(m.kind, "feedback"); // clone left original intact
-    }
-
-    #[test]
-    fn subagent_types_construct_and_trait_is_object_safe() {
-        // object safety: a &dyn SubagentRunner must be a valid type
-        fn _assert_object_safe(_: &dyn SubagentRunner) {}
-
-        let spec = SubagentSpec {
-            model: "planner".into(),
-            system: "be a planner".into(),
-            task: "plan the feature".into(),
-            tools: ToolPreset::ReadOnly,
-            compress: None,
-            recall: Some(false),
-            max_rounds: None,
-            cache_key: None,
-        };
-        let cloned = spec.clone();
-        assert_eq!(cloned.model, "planner");
-        assert_eq!(cloned.tools, ToolPreset::ReadOnly);
-        assert_eq!(cloned.recall, Some(false));
-
-        let out = SubagentOutcome { text: "## Plan".into(), usage: Usage::default() };
-        assert_eq!(out.text, "## Plan");
-        assert_eq!(out.usage, Usage::default());
     }
 
     #[test]
@@ -817,23 +705,6 @@ mod tests {
         let mut s = NoticeSink::default();
         s.block("alpha\nbeta");
         assert_eq!(s.lines, vec!["alpha".to_string(), "beta".to_string()]);
-    }
-
-    #[test]
-    fn subagent_spec_carries_rounds_and_cache_key_and_edit_preset() {
-        let spec = SubagentSpec {
-            model: "executor".into(),
-            system: "s".into(),
-            task: "t".into(),
-            tools: ToolPreset::Edit,
-            compress: None,
-            recall: None,
-            max_rounds: Some(12),
-            cache_key: Some("lc-wf-1-1".into()),
-        };
-        assert_eq!(spec.tools, ToolPreset::Edit);
-        assert_eq!(spec.max_rounds, Some(12));
-        assert_eq!(spec.cache_key.as_deref(), Some("lc-wf-1-1"));
     }
 
     #[test]

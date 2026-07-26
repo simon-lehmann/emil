@@ -1586,9 +1586,7 @@ impl Tool for Wait {
         let secs = input["seconds"].as_u64().unwrap_or(10).min(60);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(secs) {
-            if self.0.shared.interrupt.load(Ordering::Relaxed)
-                || self.0.shared.event_pending.load(Ordering::Relaxed)
-            {
+            if self.0.shared.interrupt.load(Ordering::Relaxed) || self.0.shared.events_pending() {
                 return ToolResult::ok("wait cut short by an event");
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2025,13 +2023,14 @@ async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
         };
         let wanted = input["count"].as_i64().unwrap_or(1).clamp(1, 64) as u32;
 
-        // Prerequisite chain (dump-derived; EMIL_CRAFT_CHAIN=0 disables): the
+        // Prerequisite chain (dump-derived; Config::craft_chain, installed on
+        // Shared at startup so the knob rides in the episode header): the
         // recipe book's auto-fill as a body skill. "craft WoodenPickaxe" with
         // only logs held runs logs→planks→sticks first and says so. The chain
         // only converts held items; a truly-missing base falls through to the
         // single-craft path and its teaching error.
         let mut chain_note = String::new();
-        if std::env::var("EMIL_CRAFT_CHAIN").map(|v| v != "0").unwrap_or(true) {
+        if cx.shared.craft_chain() {
             let inv = cx.shared.snapshot.lock().inventory.clone();
             let mut have = inv_by_kind(&inv);
             let mut steps = vec![];

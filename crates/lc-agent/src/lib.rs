@@ -7,7 +7,7 @@ use futures::StreamExt;
 use lc_core::{
     Call, Compressor, Decision, Error, Event, EventSink, Limits, Memory, Message, Model,
     PermissionChoice, Policy, Request, Role, SamplingParams, Snippet, StatsSnapshot, Tool,
-    ToolCx, ToolResult, TokenBudget, TruncateHint, Usage, truncate,
+    ToolCx, ToolResult, TokenBudget, TruncateHint, Usage, WindowOp, truncate,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -17,18 +17,40 @@ const MAX_ROUNDS: usize = 50;
 /// before the turn ends with the empty answer. Some providers occasionally emit an
 /// empty message; accepting the first one silently ends the turn with no output.
 const MAX_EMPTY_RESPONSES: usize = 2;
-pub const DENY_MSG: &str = "permission denied — this action is blocked and will not be allowed if retried. Do not request it again; either continue without it or stop and tell the user what you need and why.";
-const RECALL_BUDGET: usize = 2000;
+/// The paired result of a policy/user-denied call: the fact of the denial and
+/// its permanence, nothing more (A20 — the old string coached the model on
+/// what to do next).
+pub const DENY_MSG: &str = "permission denied — the call did not run and will not be allowed if retried";
+/// Default recall token budget when the embedder never calls
+/// [`Agent::set_recall_budget`].
+const DEFAULT_RECALL_BUDGET: usize = 2000;
 const EVICTED_PREFIX: &str = "[evicted:";
 /// Window-backstop trim (stage 3) keeps at least this many recent messages so
 /// the current exchange survives; the hard reset (stage 5) may go below it.
 const TRIM_FLOOR_MESSAGES: usize = 8;
-/// Sole surviving context marker after a hard reset (stage 5): the model must
-/// know its past was dropped, not lost — durable memory lives outside context.
-const RESET_NOTE: &str = "[context reset: the earlier conversation no longer fit the model window and was dropped. Recent chat is gone from view — rely on memory recall for anything older, and re-check the world before acting on stale assumptions.]";
+/// Sole surviving context marker after a hard reset (stage 5): the fact of
+/// the loss, nothing more (A-O1 — the old note went on to instruct "rely on
+/// memory recall … re-check the world").
+const RESET_NOTE: &str =
+    "[your conversation history overflowed and was reset; older context is gone]";
+/// Recorded empty-retry nudge (D-nudge): a real user message in history stating
+/// the fact of the discarded response — never a phantom on a cloned message
+/// list that only the wire saw. Fact-worded, no instruction.
+const EMPTY_RETRY_NOTE: &str =
+    "[the last response contained no tool call and no text — it was discarded]";
 
 fn estimate(system: &str, snippets: &[Snippet], history: &[Message], specs: &[lc_core::ToolSpec]) -> usize {
     assemble::assemble(system, snippets, history, specs).token_estimate()
+}
+
+/// THE repeated-failure key (HARNESS_FIXPLAN A8): digits stripped, then capped
+/// at 120 chars, so per-attempt numbers ("within 7m" / "within 12m") count as
+/// one signature. The turn fuse counts through it, and embedders derive their
+/// own repeated-failure keys (escalation streaks, breakers) from this same
+/// function — two layers keying the same loop differently is how a fixation
+/// one layer counts stays invisible to the next.
+pub fn failure_signature_key(content: &str) -> String {
+    content.chars().filter(|c| !c.is_ascii_digit()).take(120).collect()
 }
 
 pub struct Outcome {
@@ -51,7 +73,9 @@ pub struct Agent {
     params: SamplingParams,
     context_window: Option<u32>,
     limits: Limits,
-    turn_read_bytes: usize,
+    /// Token budget handed to `memory.recall` each round (A11 — plumbed from
+    /// the embedder's config; a const here silently beat the env knob).
+    recall_budget: usize,
     session: StatsSnapshot,
     cache_key: Option<String>,
     max_rounds: usize,
@@ -124,7 +148,7 @@ impl Agent {
             params: SamplingParams::default(),
             context_window: None,
             limits: Limits::default(),
-            turn_read_bytes: 0,
+            recall_budget: DEFAULT_RECALL_BUDGET,
             session: StatsSnapshot::default(),
             cache_key: None,
             max_rounds: MAX_ROUNDS,
@@ -162,12 +186,21 @@ impl Agent {
 
     pub async fn turn(&mut self, input: &str, sink: &mut dyn EventSink) -> Result<Outcome, Error> {
         self.history.push(Message::user(input));
-        self.turn_read_bytes = 0;
+        // A7: the observation is provisional until a request carrying it was
+        // actually delivered AND the turn recorded a response after it. A
+        // failed send otherwise banks one dead observation per failed turn
+        // (an LLM outage stacked ≤10 of them), and the recovery turn then
+        // serves the model a pile of stale worlds. Counts the input plus any
+        // empty-retry nudges pushed before the first real response lands.
+        let mut provisional_users = 1usize;
         let mut total = Usage::default();
         let mut final_text = String::new();
 
         let mut completed = false;
         let mut rejected_stop = false;
+        // Round-1 window refusal — its own stop reason (A13), never labeled
+        // as a max-rounds exhaustion.
+        let mut window_stop = false;
         let mut rounds = 0usize;
         let mut empty_streak = 0usize;
         // Turn-fuse bookkeeping: digit-stripped tool-result text → repeats this
@@ -180,37 +213,34 @@ impl Agent {
         // up to max_rounds and silently burn budget.
         let mut consecutive_rejections = 0usize;
         for _ in 0..self.max_rounds {
+            // Round marker first (docs/INTERFACES.md §2, `round` rows):
+            // everything the episode records for this round — recall, window
+            // ops, the context row, calls and results — lands after its
+            // boundary. 1-based; resets each turn.
+            sink.round_started(rounds + 1);
             // Recall BEFORE the window guard: assemble() will inject these
             // snippets into the request, so the guard must count them —
             // an uncounted recall block can push an otherwise-fitting
             // context over the model window (a guaranteed 400).
-            let mut snippets = self.memory.recall(input, TokenBudget(RECALL_BUDGET));
-            if !self.enforce_window(&mut snippets, sink) { break; }
+            let mut snippets = self.memory.recall(input, TokenBudget(self.recall_budget));
+            if !self.enforce_window(&mut snippets, sink) {
+                window_stop = true;
+                break;
+            }
             rounds += 1;
             let specs: Vec<_> = self.tools.values().map(|t| t.spec()).collect();
-            // Reasoning-only retry, part 2: the re-request also carries an
-            // ephemeral nudge (never written to history) telling the model its
-            // previous response was discarded for having no action — without
-            // it the retry is a blind temperature re-roll of the same prompt
-            // and tends to overrun the same way.
-            let nudged_history;
-            let history_for_ctx = if empty_streak > 0 {
-                let mut h = self.history.clone();
-                h.push(Message::user(
-                    "(your previous response was all reasoning and contained no tool call or \
-                     text — it was discarded. You have already thought enough: answer NOW with \
-                     your tool call(s) or a short final message, no further deliberation.)",
-                ));
-                nudged_history = h;
-                &nudged_history
-            } else {
-                &self.history
-            };
-            let ctx = assemble::assemble(&self.system, &snippets, history_for_ctx, &specs);
+            let ctx = assemble::assemble(&self.system, &snippets, &self.history, &specs);
             let before = ctx.token_estimate();
             let ctx = self.compressor.compress(ctx);
             self.session.compress_before_est += before as u64;
             self.session.compress_after_est += ctx.token_estimate() as u64;
+            // The recorded=served anchor (docs/INTERFACES.md §2, `context`
+            // rows): the turn's first request, exactly as it goes to the wire.
+            // Later rounds only append to history in ways the episode rows
+            // already record piece by piece.
+            if rounds == 1 {
+                sink.context_sent(&ctx);
+            }
 
             // Reasoning-only retry (see the empty-response arm below): the model
             // spent the whole completion budget thinking and never reached its
@@ -249,15 +279,28 @@ impl Agent {
                     None => boosted,
                 };
             }
-            let mut stream = self
+            let mut stream = match self
                 .model
                 .complete(Request { context: ctx, params, cache_key: self.cache_key.clone() })
-                .await?;
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    // Failed send (A7): the request never went out, so the
+                    // provisional user messages must not stay banked — the
+                    // embedder's retry builds a FRESH observation instead.
+                    self.discard_provisional_input(&mut provisional_users, input, sink);
+                    return Err(e);
+                }
+            };
 
             let mut text = String::new();
             let mut reasoning = String::new();
             let mut calls: Vec<Call> = vec![];
-            let mut bad_calls: Vec<(String, String, String)> = vec![]; // (id, name, reason)
+            // (id, name, raw_args, reason) — raw_args kept for the episode
+            // record (A10): history stores `{}` for API validity, but the
+            // fragment the model actually emitted is evidence, not noise.
+            let mut bad_calls: Vec<(String, String, String, String)> = vec![];
 
             // Stream-dispatch: with the flag on, a tool call starts executing the
             // moment the decoder emits it — while the model is still generating.
@@ -400,8 +443,8 @@ impl Agent {
                                 if self.stream_dispatch { pending.push_back(idx); }
                                 else { deferred.push(idx); }
                             }
-                            Event::ToolCallError { id, name, raw_args: _, reason } => {
-                                bad_calls.push((id, name, reason));
+                            Event::ToolCallError { id, name, raw_args, reason } => {
+                                bad_calls.push((id, name, raw_args, reason));
                             }
                             Event::Done { usage } => {
                                 total.prompt_tokens += usage.prompt_tokens;
@@ -421,7 +464,22 @@ impl Agent {
                 }
             }
             drop(in_flight); // release the &self borrow before history writes
-            if let Some(e) = stream_err { return Err(e); }
+            if let Some(e) = stream_err {
+                // The executed prefix of an errored round is real: the world
+                // changed and the episode already carries its action/result
+                // rows. Dropping it from history would make the next turn's
+                // context disagree with both (A4) — record what ran, persist
+                // the session, then fail the turn.
+                // A salvaged prefix anchors the observation in history; only
+                // an unanchored obs is discarded (A7).
+                if !self.record_partial_round(&text, &calls, &mut results) {
+                    self.discard_provisional_input(&mut provisional_users, input, sink);
+                }
+                if let Some(p) = &self.session_path {
+                    let _ = session::save(p, &self.history);
+                }
+                return Err(e);
+            }
 
             // The round's LAST call failing never reaches the in-loop gate (the
             // loop had nothing left to do and exited). Nothing is queued to
@@ -447,7 +505,7 @@ impl Agent {
             // with a tool result and the conversation stays valid.
             let mut assistant = Message::assistant(&text);
             assistant.tool_calls = calls.clone();
-            for (id, name, _) in &bad_calls {
+            for (id, name, _, _) in &bad_calls {
                 // Empty-object args (not Value::Null): on the retry round this assistant
                 // message is re-serialized, and the provider expects a JSON-encoded
                 // *object* string ("{}"), matching how no-arg calls are represented.
@@ -465,6 +523,15 @@ impl Agent {
                     if empty_streak < MAX_EMPTY_RESPONSES {
                         empty_streak += 1;
                         self.history.pop();
+                        // D-nudge, recorded=served by construction: the retry
+                        // context is real history — a user message the session
+                        // file, the episode log, and any rebuild all carry —
+                        // never a phantom pushed onto a cloned message list.
+                        // The retry itself still runs no-think with a boosted
+                        // budget (the params block above keys on empty_streak).
+                        self.history.push(Message::user(EMPTY_RETRY_NOTE));
+                        provisional_users += 1;
+                        sink.nudge(EMPTY_RETRY_NOTE);
                         let kind = if reasoning.is_empty() { "empty" } else { "reasoning-only" };
                         sink.notice(&format!(
                             "{kind} model response; retrying ({empty_streak}/{MAX_EMPTY_RESPONSES})"
@@ -478,12 +545,17 @@ impl Agent {
                 break;
             }
             empty_streak = 0;
+            // A real response is recorded after the observation: it is no
+            // longer provisional (A7).
+            provisional_users = 0;
 
-            // Truncated calls: feed back an error, never execute — the model retries.
-            for (id, name, reason) in &bad_calls {
-                let msg = format!(
-                    "error: tool-call arguments for '{name}' were truncated or invalid ({reason}); resend the call with complete JSON arguments"
-                );
+            // Truncated calls: feed back an error, never execute. The reason
+            // stays in the result as a fact — the episode's truncated_call row
+            // keeps only the raw fragment (A10), so this is its sole record —
+            // but what to do about the failed call is the model's (A-O2).
+            for (id, name, raw, reason) in &bad_calls {
+                sink.truncated_call(id, name, raw, reason);
+                let msg = format!("the response ended mid-call; the call did not run ({reason})");
                 sink.tool_finished(name, &ToolResult::err(msg.clone()));
                 self.history.push(Message::tool_result(id, msg));
             }
@@ -533,11 +605,13 @@ impl Agent {
             }
             // Replay buffered results into history in call order — identical
             // rows and bookkeeping to the historical dispatch-then-record loop.
-            for (call, slot) in calls.iter().zip(results.iter_mut()) {
+            // `ran_ok` remembers which calls actually EXECUTED (Dispatch::Ran):
+            // the terminal check below must not honor a call that never ran.
+            let mut ran_ok = vec![false; calls.len()];
+            for (idx, (call, slot)) in calls.iter().zip(results.iter_mut()).enumerate() {
                 if let Some(fuse) = self.turn_fuse {
                     if let Some(Dispatch::Ran(r) | Dispatch::Denied(r)) = slot.as_ref() {
-                        let key: String =
-                            r.content.chars().filter(|c| !c.is_ascii_digit()).take(120).collect();
+                        let key = failure_signature_key(&r.content);
                         let n = fuse_counts.entry(key).or_insert(0);
                         *n += 1;
                         if *n >= fuse {
@@ -559,14 +633,9 @@ impl Agent {
                         self.history.push(Message::tool_result(&call.id, result.content));
                     }
                     Dispatch::Ran(result) => {
+                        ran_ok[idx] = true;
                         consecutive_rejections = 0;
-                        let (capped, _) = truncate(&result.content, self.limits.read_cap_bytes, TruncateHint::HeadTail);
-                        self.turn_read_bytes += capped.len();
-                        let budget = self.limits.turn_read_budget_bytes;
-                        let stored = if budget > 0 && self.turn_read_bytes > budget {
-                            format!("[note: ~{} KB read this turn; prefer grep/targeted reads]\n{capped}",
-                                self.turn_read_bytes / 1024)
-                        } else { capped };
+                        let stored = self.stored_tool_content(&result.content);
                         self.history.push(Message::tool_result(&call.id, stored));
                     }
                 }
@@ -576,8 +645,11 @@ impl Agent {
             // stop under tool_choice:"required", where a no-tool-call response
             // can never be sampled. Breaking before the mid-turn injection lets
             // whatever happened meanwhile arrive in the next observation instead.
+            // Only a call that RAN counts (A6): a cancelled or denied end_turn
+            // never executed, and honoring it would let a failing chain swallow
+            // the round that should react to the failure.
             if let Some(term) = &self.terminal_tool {
-                if calls.iter().any(|c| &c.name == term) {
+                if calls.iter().zip(&ran_ok).any(|(c, ran)| *ran && &c.name == term) {
                     final_text = text;
                     completed = true;
                     break;
@@ -609,6 +681,9 @@ impl Agent {
                         .find(|m| m.role == lc_core::Role::Tool)
                     {
                         last.content.push_str(&extra);
+                        // Reported only after the append landed (A1): the
+                        // injection row must exist iff the served bytes do.
+                        sink.injected(&extra);
                     }
                 }
             }
@@ -624,7 +699,14 @@ impl Agent {
             }
         }
         if !completed && !rejected_stop {
-            sink.notice(&format!("stopped after {} tool rounds", self.max_rounds));
+            if window_stop {
+                // A13: a window-backstop refusal is its own stop reason —
+                // labeling it "after N tool rounds" pointed every debugging
+                // session at max_rounds, including round-1 refusals.
+                sink.notice("stopped: the context window backstop refused the round");
+            } else {
+                sink.notice(&format!("stopped after {} tool rounds", self.max_rounds));
+            }
         }
 
         self.session.turns += 1;
@@ -646,6 +728,10 @@ impl Agent {
     pub fn set_cwd(&mut self, cwd: PathBuf) { self.cwd = cwd; }
 
     pub fn set_limits(&mut self, l: Limits) { self.limits = l; }
+
+    /// Token budget for each round's memory recall (A11). Replaces the old
+    /// crate-local const, which silently beat the embedder's env knob.
+    pub fn set_recall_budget(&mut self, budget: usize) { self.recall_budget = budget; }
 
     /// Per-turn tool-round cap. `None` restores the default (50).
     pub fn set_max_rounds(&mut self, n: Option<usize>) {
@@ -674,7 +760,18 @@ impl Agent {
         self.session.compress_before_est += before as u64;
         self.session.compress_after_est += after as u64;
         self.system = compacted.system;
+        // A compaction that is a pure front-trim (the bot's HorizonCompressor)
+        // is recorded as a `trim` window op. Anything else is unrepresentable
+        // in the op vocabulary (docs/INTERFACES.md §2): no row is written, the
+        // per-turn context hash stops replaying, and the builder drops the
+        // affected turns with a counted reason instead of rebuilding wrong
+        // bytes — a compressor like that cannot ship against the journal.
+        let dropped = self.history.len().saturating_sub(compacted.messages.len());
+        let front_trim = dropped > 0 && self.history[dropped..] == compacted.messages[..];
         self.history = compacted.messages;
+        if front_trim {
+            sink.window_op(&WindowOp::Trim { n: dropped });
+        }
         sink.notice(&format!("compacted context ~{before}→~{after} tokens"));
         if let Some(p) = &self.session_path { let _ = session::save(p, &self.history); }
     }
@@ -708,23 +805,36 @@ impl Agent {
             estimate(system, snips, history, specs) as f32 > limit
         };
 
-        // 1. mechanical eviction of oldest non-stub tool outputs
-        let mut evicted = 0usize;
-        while over(&self.system, snippets, &self.history, &specs) {
-            let next = self.history.iter_mut().find(|m| {
-                m.role == Role::Tool && !m.content.starts_with(EVICTED_PREFIX)
-            });
-            match next {
-                Some(m) => {
-                    let kb = m.content.len() / 1024;
-                    m.content = format!("{EVICTED_PREFIX} {kb} KB tool output dropped to fit context]");
-                    evicted += 1;
+        // 1. mechanical eviction of oldest non-stub tool outputs. The context
+        // is assembled ONCE and the char total then updated by exact
+        // per-eviction deltas (only the stubbed message's content changes) —
+        // re-assembling per candidate made this loop quadratic in history
+        // size, and each iteration also re-scanned from the front (A20).
+        let mut chars =
+            assemble::assemble(&self.system, snippets, &self.history, &specs).char_estimate();
+        let over_chars = |chars: usize| (chars / 4) as f32 > limit;
+        let mut evicted: Vec<(usize, String)> = vec![];
+        if over_chars(chars) {
+            for (i, m) in self.history.iter_mut().enumerate() {
+                if m.role != Role::Tool || m.content.starts_with(EVICTED_PREFIX) {
+                    continue;
                 }
-                None => break, // nothing left to evict
+                let before = m.content.chars().count();
+                let kb = m.content.len() / 1024;
+                m.content = format!("{EVICTED_PREFIX} {kb} KB tool output dropped to fit context]");
+                // The op carries the exact replacement bytes: replay must
+                // never depend on a stub-format constant shared across
+                // languages (docs/INTERFACES.md §2).
+                evicted.push((i, m.content.clone()));
+                chars = chars - before + m.content.chars().count();
+                if !over_chars(chars) {
+                    break;
+                }
             }
         }
-        if evicted > 0 {
-            sink.notice(&format!("evicted {evicted} tool output(s) to fit context window"));
+        if !evicted.is_empty() {
+            sink.notice(&format!("evicted {} tool output(s) to fit context window", evicted.len()));
+            sink.window_op(&WindowOp::Evict { targets: evicted });
         }
         if !over(&self.system, snippets, &self.history, &specs) { return true; }
 
@@ -751,6 +861,8 @@ impl Agent {
         }
         if trimmed > 0 {
             sink.notice(&format!("trimmed {trimmed} oldest message(s) to fit context window"));
+            // Consecutive front-drains collapse to one contiguous front run.
+            sink.window_op(&WindowOp::Trim { n: trimmed });
             if let Some(p) = &self.session_path { let _ = session::save(p, &self.history); }
         }
         if !over(&self.system, snippets, &self.history, &specs) { return true; }
@@ -765,17 +877,22 @@ impl Agent {
 
         // 5. hard reset. In a perpetual session "cannot fit" must be a state to
         // recover from, not an error to report — durable memory lives outside
-        // the context (diary, episode log), so history is disposable. Keep only
-        // the newest user message (the current observation) behind a marker
-        // telling the model why its past is gone.
-        let kept = self
+        // the context (diary, episode log), so OLD history is disposable. The
+        // newest user message and everything after it survive (A5): those are
+        // the current turn's observation and its already-executed rounds —
+        // real actions whose results the model must still see. A marker in
+        // front tells the model why its earlier past is gone.
+        let keep_from = self
             .history
             .iter()
             .rposition(|m| m.role == Role::User)
-            .map(|i| self.history.remove(i));
+            .unwrap_or(self.history.len());
+        let removed: Vec<usize> = (0..keep_from).collect();
+        let kept = self.history.split_off(keep_from);
         self.history.clear();
         self.history.push(Message::user(RESET_NOTE));
         self.history.extend(kept);
+        sink.window_op(&WindowOp::Reset { removed, note: RESET_NOTE.to_string() });
         sink.notice("context hard reset: conversation history dropped to fit the model window");
         if let Some(p) = &self.session_path { let _ = session::save(p, &self.history); }
         if !over(&self.system, snippets, &self.history, &specs) { return true; }
@@ -784,6 +901,79 @@ impl Agent {
         // send a request that would 400.
         sink.notice("context exceeds window even after eviction + compaction; stopping turn");
         false
+    }
+
+    /// The exact history entry a Ran result gets (the read cap) — one
+    /// implementation, so the stream-error salvage path stores rows
+    /// byte-identical to the normal replay loop's.
+    fn stored_tool_content(&mut self, content: &str) -> String {
+        let (capped, _) = truncate(content, self.limits.read_cap_bytes, TruncateHint::HeadTail);
+        capped
+    }
+
+    /// Stream-error salvage (A4): push the round's partial assistant message —
+    /// its dispatched calls only — and their real results into history. Calls
+    /// the error left undispatched are dropped: nothing ran, so there is no
+    /// result to pair and no world effect to remember. Truncated-call stubs
+    /// are dropped for the same reason (their paired error results are only
+    /// fed on the normal path). Returns whether anything was recorded.
+    fn record_partial_round(
+        &mut self,
+        text: &str,
+        calls: &[Call],
+        results: &mut [Option<Dispatch>],
+    ) -> bool {
+        let executed: Vec<usize> = (0..calls.len()).filter(|&i| results[i].is_some()).collect();
+        if executed.is_empty() && text.is_empty() {
+            return false;
+        }
+        let mut assistant = Message::assistant(text);
+        assistant.tool_calls = executed.iter().map(|&i| calls[i].clone()).collect();
+        self.history.push(assistant);
+        for &i in &executed {
+            match results[i].take().expect("filtered on is_some") {
+                Dispatch::Cancelled(r) | Dispatch::Denied(r) => {
+                    self.history.push(Message::tool_result(&calls[i].id, r.content));
+                }
+                Dispatch::Ran(r) => {
+                    let stored = self.stored_tool_content(&r.content);
+                    self.history.push(Message::tool_result(&calls[i].id, stored));
+                }
+            }
+        }
+        true
+    }
+
+    /// A7: drop this turn's still-provisional trailing user messages (the
+    /// observation, plus any empty-retry nudges) after a send that failed
+    /// before anything was recorded. Content-checked so a reset marker or any
+    /// older user message can never be popped by mistake.
+    fn discard_provisional_input(
+        &mut self,
+        provisional_users: &mut usize,
+        input: &str,
+        sink: &mut dyn EventSink,
+    ) {
+        let mut popped = 0usize;
+        while *provisional_users > 0 {
+            let ours = self.history.last().is_some_and(|m| {
+                m.role == Role::User && (m.content == input || m.content == EMPTY_RETRY_NOTE)
+            });
+            if !ours {
+                break;
+            }
+            self.history.pop();
+            *provisional_users -= 1;
+            popped += 1;
+        }
+        if popped > 0 {
+            sink.notice(&format!(
+                "discarded {popped} undelivered user message(s) after the failed send"
+            ));
+            if let Some(p) = &self.session_path {
+                let _ = session::save(p, &self.history);
+            }
+        }
     }
 
     /// Current limits. Exposed for testing; not part of the stable API.
@@ -1000,6 +1190,12 @@ mod tests {
         asked: usize,
         finished: Vec<(String, bool, String)>,
         notices: Vec<String>,
+        rounds: Vec<usize>,
+        window_ops: Vec<WindowOp>,
+        injected: Vec<String>,
+        nudges: Vec<String>,
+        truncated: Vec<(String, String, String, String)>,
+        contexts: Vec<Context>,
     }
     #[async_trait]
     impl EventSink for CollectSink {
@@ -1009,6 +1205,14 @@ mod tests {
             self.finished.push((n.into(), r.is_error, r.content.clone()));
         }
         fn notice(&mut self, m: &str) { self.notices.push(m.to_string()); }
+        fn round_started(&mut self, n: usize) { self.rounds.push(n); }
+        fn window_op(&mut self, op: &WindowOp) { self.window_ops.push(op.clone()); }
+        fn context_sent(&mut self, ctx: &Context) { self.contexts.push(ctx.clone()); }
+        fn injected(&mut self, text: &str) { self.injected.push(text.to_string()); }
+        fn nudge(&mut self, text: &str) { self.nudges.push(text.to_string()); }
+        fn truncated_call(&mut self, id: &str, name: &str, raw: &str, reason: &str) {
+            self.truncated.push((id.into(), name.into(), raw.into(), reason.into()));
+        }
         async fn ask_permission(&mut self, _a: &Action) -> PermissionChoice {
             self.asked += 1;
             PermissionChoice::AllowOnce
@@ -1087,24 +1291,6 @@ mod tests {
             Box::new(AllowAll), "sys".into(), None,
         );
         assert_eq!(a.debug_tool_spec_names(), vec!["alpha", "mango", "zebra"]);
-    }
-
-    #[tokio::test]
-    async fn turn_budget_prepends_nudge_after_threshold() {
-        let call = Call { id: "f".into(), name: "flood".into(), arguments: json!({}) };
-        let model = ScriptModel { scripts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
-            vec![Event::ToolCall(call.clone()), Event::Done { usage: Usage::default() }],
-            vec![Event::ToolCall(call), Event::Done { usage: Usage::default() }],
-            vec![Event::TextDelta("done".into()), Event::Done { usage: Usage::default() }],
-        ])) };
-        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
-            vec![Box::new(FloodTool)], Box::new(AllowAll), "sys".into(), None);
-        a.set_limits(lc_core::Limits { read_cap_bytes: 50_000, turn_read_budget_bytes: 10_000, ..Default::default() });
-        let mut sink = CollectSink::default();
-        a.turn("go", &mut sink).await.unwrap();
-        let tool_msgs: Vec<_> = a.debug_history().iter().filter(|m| m.role == lc_core::Role::Tool).collect();
-        assert!(tool_msgs.last().unwrap().content.contains("read this turn"),
-            "second read should carry the nudge");
     }
 
     // Records each request's SamplingParams so retry-path adjustments are
@@ -1372,7 +1558,7 @@ mod tests {
         let out = a.turn("go", &mut sink).await.unwrap();
         assert!(sink.notices.iter().any(|n| n.contains("context hard reset")),
             "expected a hard-reset notice: {:?}", sink.notices);
-        assert!(a.debug_history()[0].content.starts_with("[context reset:"),
+        assert_eq!(a.debug_history()[0].content, RESET_NOTE,
             "reset marker must lead the history");
         assert!(a.debug_history().iter().any(|m| m.content == "go"),
             "current input must survive the reset");
@@ -2125,5 +2311,594 @@ mod tests {
         assert_eq!(*tool.ran.lock().unwrap(), vec!["a"]);
         assert!(!sink.notices.iter().any(|n| n.contains("turn fused")), "{:?}", sink.notices);
         assert_eq!(out.text, "recovered");
+    }
+
+    // ---- recorded = served (HARNESS_FIXPLAN.md §2, lane A chunk 1) ----
+
+    /// Plays scripted events like ScriptModel and records every request's full
+    /// Context, so recorded-vs-served comparisons are assertable.
+    struct CtxModel {
+        scripts: Mutex<std::collections::VecDeque<Vec<Event>>>,
+        seen: std::sync::Arc<Mutex<Vec<Context>>>,
+    }
+    #[async_trait]
+    impl Model for CtxModel {
+        async fn complete(&self, req: Request) -> Result<EventStream, Error> {
+            self.seen.lock().unwrap().push(req.context.clone());
+            let evs = self
+                .scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| vec![Event::Done { usage: Usage::default() }]);
+            Ok(Box::pin(futures::stream::iter(evs.into_iter().map(Ok))))
+        }
+    }
+
+    #[tokio::test]
+    async fn round_markers_are_one_based_per_request_and_reset_each_turn() {
+        let call = Call { id: "c1".into(), name: "echo".into(), arguments: json!({"msg":"hi"}) };
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::ToolCall(call), Event::Done { usage: Usage::default() }],
+            vec![Event::TextDelta("done".into()), Event::Done { usage: Usage::default() }],
+            vec![Event::TextDelta("second turn".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = agent_with(model);
+        let mut s1 = CollectSink::default();
+        a.turn("go", &mut s1).await.unwrap();
+        assert_eq!(s1.rounds, vec![1, 2], "one marker per model round, 1-based");
+        let mut s2 = CollectSink::default();
+        a.turn("again", &mut s2).await.unwrap();
+        assert_eq!(s2.rounds, vec![1], "numbering resets each turn");
+    }
+
+    #[tokio::test]
+    async fn empty_retry_nudge_is_a_recorded_user_message() {
+        // D-nudge (A2): the retry context is real history. The nudge must
+        // appear in the retry REQUEST, in the kept history (→ session file),
+        // and through the sink (→ episode row) — identically, byte for byte.
+        let seen = std::sync::Arc::new(Mutex::new(vec![]));
+        let model = CtxModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                vec![Event::Done { usage: Usage::default() }], // flake: no text, no calls
+                vec![Event::TextDelta("real answer".into()), Event::Done { usage: Usage::default() }],
+            ])),
+            seen: seen.clone(),
+        };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(AllowAll), "sys".into(), None);
+        let mut sink = CollectSink::default();
+        let out = a.turn("hi", &mut sink).await.unwrap();
+        assert_eq!(out.text, "real answer");
+        assert_eq!(sink.nudges, vec![EMPTY_RETRY_NOTE.to_string()], "episode sees the nudge");
+        let seen = seen.lock().unwrap();
+        let retry_last = seen[1].messages.last().unwrap();
+        assert_eq!(retry_last.role, Role::User);
+        assert_eq!(retry_last.content, EMPTY_RETRY_NOTE, "the wire sees the same bytes");
+        assert!(
+            a.debug_history().iter().any(|m| m.role == Role::User && m.content == EMPTY_RETRY_NOTE),
+            "the nudge stays in history — not a phantom on a cloned message list"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_request_context_is_reported_exactly_as_served() {
+        // The `context` episode row (A3) hashes what context_sent delivers, so
+        // context_sent must hand over the very Context the request carried —
+        // post-recall, post-window-enforcement, post-compress — exactly once
+        // per turn, for the FIRST request.
+        let call = Call { id: "c1".into(), name: "echo".into(), arguments: json!({"msg":"hi"}) };
+        let seen = std::sync::Arc::new(Mutex::new(vec![]));
+        let model = CtxModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                vec![Event::ToolCall(call), Event::Done { usage: Usage::default() }],
+                vec![Event::TextDelta("done".into()), Event::Done { usage: Usage::default() }],
+            ])),
+            seen: seen.clone(),
+        };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(AllowAll), "sys".into(), None);
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "two rounds served");
+        assert_eq!(sink.contexts.len(), 1, "one context report per turn: the first request");
+        assert_eq!(sink.contexts[0], seen[0], "reported context == served context");
+    }
+
+    #[tokio::test]
+    async fn evict_window_op_carries_index_and_exact_stub_bytes() {
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![], Box::new(AllowAll), "sys".into(), None);
+        a.set_context_window(Some(100));
+        a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
+        a.seed_history_for_test(vec![
+            Message::tool_result("c1", &"A".repeat(2000)),
+            Message::user("now answer"),
+        ]);
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let Some(WindowOp::Evict { targets }) = sink.window_ops.first() else {
+            panic!("expected an evict op, got {:?}", sink.window_ops);
+        };
+        assert_eq!(targets.len(), 1);
+        let (i, stub) = &targets[0];
+        assert_eq!(*i, 0, "index of the evicted tool message at the moment the op ran");
+        assert!(stub.starts_with("[evicted:"));
+        // the row carries the exact replacement bytes — replay must never
+        // depend on a stub-format constant shared across languages
+        assert_eq!(a.debug_history()[*i].content, *stub);
+    }
+
+    #[tokio::test]
+    async fn trim_window_op_reports_the_dropped_front_run() {
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![], Box::new(AllowAll), "sys".into(), None);
+        a.set_context_window(Some(1200));
+        a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
+        a.seed_history_for_test(
+            (0..20).map(|i| Message::user(format!("m{i}: {}", "E".repeat(300)))).collect(),
+        );
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let n = sink.window_ops.iter().find_map(|op| match op {
+            WindowOp::Trim { n } => Some(*n),
+            _ => None,
+        }).expect("a trim op must be reported");
+        assert!(n > 0);
+        // the dropped run is exactly the front: m{n-1} gone, m{n} survives
+        assert!(!a.debug_history().iter().any(|m| m.content.starts_with(&format!("m{}:", n - 1))));
+        assert!(a.debug_history().iter().any(|m| m.content.starts_with(&format!("m{n}:"))));
+    }
+
+    /// Front-trims down to the newest 2 messages — the shape of the bot's
+    /// HorizonCompressor, minus the tool-group handling it doesn't need here.
+    struct FrontTrimCompactor;
+    impl Compressor for FrontTrimCompactor {
+        fn compress(&self, c: Context) -> Context { c }
+        fn compact(&self, mut c: Context) -> Context {
+            if c.messages.len() > 2 {
+                let cut = c.messages.len() - 2;
+                c.messages.drain(..cut);
+            }
+            c
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_front_trim_is_reported_as_a_window_trim_op() {
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::new()) };
+        let mut a = Agent::new(Box::new(model), Box::new(FrontTrimCompactor), Box::new(NoopMemory),
+            vec![], Box::new(AllowAll), "sys".into(), None);
+        a.seed_history_for_test((0..5).map(|i| Message::user(format!("m{i}"))).collect());
+        let mut sink = CollectSink::default();
+        a.compact_now(&mut sink);
+        assert_eq!(sink.window_ops, vec![WindowOp::Trim { n: 3 }]);
+        assert_eq!(a.debug_history().len(), 2);
+
+        // a compaction that is NOT a front-trim reports no op — the context
+        // hash stops replaying and the builder drops the turns, counted
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::new()) };
+        let mut b = Agent::new(Box::new(model), Box::new(MarkCompactor), Box::new(NoopMemory),
+            vec![], Box::new(AllowAll), "sys".into(), None);
+        b.seed_history_for_test(vec![Message::user("x")]);
+        let mut sink2 = CollectSink::default();
+        b.compact_now(&mut sink2);
+        assert!(sink2.window_ops.is_empty(), "{:?}", sink2.window_ops);
+    }
+
+    #[tokio::test]
+    async fn hard_reset_preserves_current_turn_rounds() {
+        // Reset at round 3 keeps rounds 1–2 (A5): the newest user message AND
+        // everything after it — the turn's already-executed rounds — survive;
+        // only history from BEFORE the current observation is dropped.
+        let fat = "A".repeat(600);
+        let call = |id: &str| Call { id: id.into(), name: "echo".into(), arguments: json!({"msg": id}) };
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta(format!("r1 {fat}")), Event::ToolCall(call("c1")),
+                 Event::Done { usage: Usage::default() }],
+            vec![Event::TextDelta(format!("r2 {fat}")), Event::ToolCall(call("c2")),
+                 Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = agent_with(model);
+        a.set_context_window(Some(300));
+        a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
+        a.seed_history_for_test(vec![Message::user("old1"), Message::assistant("old2")]);
+        let mut sink = CollectSink::default();
+        let obs = format!("obs {}", "O".repeat(100));
+        a.turn(&obs, &mut sink).await.unwrap();
+        let (removed, note) = sink.window_ops.iter().find_map(|op| match op {
+            WindowOp::Reset { removed, note } => Some((removed.clone(), note.clone())),
+            _ => None,
+        }).expect("round 3's enforcement must hard-reset");
+        assert_eq!(removed, vec![0, 1], "only history before the newest user message is removed");
+        assert_eq!(note, RESET_NOTE);
+        let h = a.debug_history();
+        assert_eq!(h[0].content, RESET_NOTE, "marker leads: {}", h[0].content);
+        assert_eq!(h[1].content, obs, "the observation survives");
+        assert!(h.iter().any(|m| m.role == Role::Assistant && m.content.starts_with("r1")),
+            "round 1 survives the reset");
+        assert!(h.iter().any(|m| m.role == Role::Assistant && m.content.starts_with("r2")),
+            "round 2 survives the reset");
+        assert_eq!(h.iter().filter(|m| m.role == Role::Tool).count(), 2, "both results kept");
+        assert!(!h.iter().any(|m| m.content == "old1" || m.content == "old2"));
+    }
+
+    /// Round 1: text, one executed call, then a mid-stream transport error.
+    /// Round 2 (next turn): a plain answer. Records every request's Context.
+    struct ErrMidStreamModel {
+        round: Mutex<usize>,
+        seen: std::sync::Arc<Mutex<Vec<Context>>>,
+    }
+    #[async_trait]
+    impl Model for ErrMidStreamModel {
+        async fn complete(&self, req: Request) -> Result<EventStream, Error> {
+            self.seen.lock().unwrap().push(req.context.clone());
+            let mut round = self.round.lock().unwrap();
+            *round += 1;
+            if *round == 1 {
+                let call = Call {
+                    id: "s1".into(), name: "act".into(),
+                    arguments: json!({"step": "a", "fail": false}),
+                };
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(Event::TextDelta("partial say".into())),
+                    Ok(Event::ToolCall(call)),
+                    Err(Error::Provider("connection reset mid-stream".into())),
+                ])))
+            } else {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(Event::TextDelta("after".into())),
+                    Ok(Event::Done { usage: Usage::default() }),
+                ])))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_error_preserves_executed_calls_in_history() {
+        // A4: the executed prefix of an errored round is real — it must reach
+        // history, the session file, and the next turn's request context.
+        let seen = std::sync::Arc::new(Mutex::new(vec![]));
+        let tool = StepTool::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let session_path = tmp.path().join("session.jsonl");
+        let mut a = Agent::new(
+            Box::new(ErrMidStreamModel { round: Mutex::new(0), seen: seen.clone() }),
+            Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(tool.clone())], Box::new(AllowAll), "sys".into(),
+            Some(session_path.clone()),
+        );
+        let mut sink = CollectSink::default();
+        assert!(a.turn("go", &mut sink).await.is_err(), "the transport error still fails the turn");
+        assert_eq!(*tool.ran.lock().unwrap(), vec!["a"], "the call executed before the error");
+        let h = a.debug_history().to_vec();
+        let asst = h.iter().find(|m| m.role == Role::Assistant)
+            .expect("partial assistant message recorded");
+        assert_eq!(asst.content, "partial say");
+        assert_eq!(asst.tool_calls.len(), 1);
+        assert_eq!(asst.tool_calls[0].id, "s1");
+        let tool_msg = h.iter().find(|m| m.role == Role::Tool).expect("executed result recorded");
+        assert_eq!(tool_msg.tool_call_id.as_deref(), Some("s1"));
+        assert_eq!(tool_msg.content, "a ok");
+        // the session file already carries the salvage (the process may die next)
+        assert_eq!(session::load(&session_path), h);
+        // and the NEXT turn's request context contains the action
+        let mut sink2 = CollectSink::default();
+        let out = a.turn("again", &mut sink2).await.unwrap();
+        assert_eq!(out.text, "after");
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen[1].messages.iter().any(|m| m.role == Role::Tool && m.content == "a ok"),
+            "next turn's context must contain the executed action's result"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_end_turn_does_not_end_the_turn() {
+        // A6: [act(fails), end_turn] — the round abort cancels end_turn, and a
+        // terminal call that never RAN is not a stop: the turn goes another
+        // round so the model reacts to the real failure.
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![
+                Event::ToolCall(Call {
+                    id: "c1".into(), name: "act".into(),
+                    arguments: json!({"step": "a", "fail": true}),
+                }),
+                Event::ToolCall(Call { id: "c2".into(), name: "end".into(), arguments: json!({}) }),
+                Event::Done { usage: Usage::default() },
+            ],
+            vec![Event::TextDelta("next round".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let tool = StepTool::default();
+        let mut a = Agent::new(
+            Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(tool.clone()), Box::new(NamedTool("end"))],
+            Box::new(AllowAll), "sys".into(), None,
+        );
+        a.set_terminal_tool(Some("end".into()));
+        a.set_abort_round_on_error(true);
+        let mut sink = CancelSink::default();
+        let out = a.turn("go", &mut sink).await.unwrap();
+        assert_eq!(sink.cancelled, vec!["end"], "end_turn was cancelled, not run");
+        assert_eq!(out.rounds, 2, "a cancelled end_turn must not stop the turn");
+        assert_eq!(out.text, "next round");
+    }
+
+    #[tokio::test]
+    async fn ran_end_turn_still_ends_the_turn() {
+        // A6 control: the Ran gate must not break the normal terminal path.
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::ToolCall(Call { id: "c1".into(), name: "end".into(), arguments: json!({}) }),
+                 Event::Done { usage: Usage::default() }],
+            vec![Event::TextDelta("must never run".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(
+            Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(NamedTool("end"))], Box::new(AllowAll), "sys".into(), None,
+        );
+        a.set_terminal_tool(Some("end".into()));
+        let mut sink = CollectSink::default();
+        let out = a.turn("go", &mut sink).await.unwrap();
+        assert_eq!(out.rounds, 1, "an executed terminal tool ends the turn after its round");
+        assert!(!a.debug_history().iter().any(|m| m.content.contains("must never run")));
+    }
+
+    #[tokio::test]
+    async fn truncated_call_raw_json_reaches_the_sink_and_history_keeps_empty_object() {
+        // A10: the raw partial fragment is preserved for the episode record;
+        // history keeps `{}` args so the conversation stays API-valid.
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![
+                Event::ToolCallError {
+                    id: "bad1".into(), name: "echo".into(),
+                    raw_args: "{\"msg\":\"tru".into(),
+                    reason: "response truncated at max_tokens (finish_reason=length)".into(),
+                },
+                Event::Done { usage: Usage::default() },
+            ],
+            vec![Event::TextDelta("recovered".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = agent_with(model);
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert_eq!(sink.truncated, vec![(
+            "bad1".to_string(),
+            "echo".to_string(),
+            "{\"msg\":\"tru".to_string(),
+            "response truncated at max_tokens (finish_reason=length)".to_string(),
+        )], "the raw fragment round-trips verbatim");
+        let stub_owner = a.debug_history().iter()
+            .find(|m| m.tool_calls.iter().any(|c| c.id == "bad1"))
+            .expect("the truncated call's id must still pair in history");
+        let stub = stub_owner.tool_calls.iter().find(|c| c.id == "bad1").unwrap();
+        assert_eq!(stub.arguments, json!({}), "history keeps `{{}}`, never the raw fragment");
+    }
+
+    #[tokio::test]
+    async fn truncated_call_result_states_the_fact_without_a_resend_instruction() {
+        // A-O2: what happened (the response ended mid-call, with the decoder's
+        // reason) and what it means (the call did not run) — pinned verbatim.
+        // The old string instructed "resend the call with complete JSON
+        // arguments".
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![
+                Event::ToolCallError {
+                    id: "bad1".into(), name: "echo".into(),
+                    raw_args: "{\"msg\":\"tru".into(),
+                    reason: "response truncated at max_tokens (finish_reason=length)".into(),
+                },
+                Event::Done { usage: Usage::default() },
+            ],
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = agent_with(model);
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let tool_msg = a.debug_history().iter().find(|m| m.role == lc_core::Role::Tool).unwrap();
+        assert_eq!(
+            tool_msg.content,
+            "the response ended mid-call; the call did not run \
+             (response truncated at max_tokens (finish_reason=length))"
+        );
+    }
+
+    #[test]
+    fn reset_note_states_the_loss_without_instruction() {
+        // A-O1: the sole post-reset marker reports what happened to the
+        // context — pinned verbatim so instructions ("rely on memory recall",
+        // "re-check the world") can't creep back in.
+        assert_eq!(
+            RESET_NOTE,
+            "[your conversation history overflowed and was reset; older context is gone]"
+        );
+    }
+
+    #[tokio::test]
+    async fn injected_text_report_reproduces_the_served_result_bytes() {
+        // A1: recorded result content + recorded injection text, concatenated,
+        // must equal the history bytes the model is re-served — the row-level
+        // form of the rebuild rule (docs/INTERFACES.md §2, `injection` rows).
+        let call = Call { id: "c1".into(), name: "echo".into(), arguments: json!({"msg":"hi"}) };
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::ToolCall(call), Event::Done { usage: Usage::default() }],
+            vec![Event::TextDelta("done".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = agent_with(model);
+        a.set_midturn_injector(Box::new(|| Some("\n[meanwhile] creeper NE7".into())));
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert_eq!(sink.injected, vec!["\n[meanwhile] creeper NE7".to_string()]);
+        let tool_msg = a.debug_history().iter().find(|m| m.role == Role::Tool).unwrap();
+        let rebuilt = format!("{}{}", sink.finished[0].2, sink.injected[0]);
+        assert_eq!(tool_msg.content, rebuilt, "result row + injection row == served bytes");
+    }
+
+    // ---- loop correctness (HARNESS_FIXPLAN.md §2, lane A chunk 2) ----
+
+    /// Errs `fails` sends, then answers "back". The A7 outage shape: the
+    /// request never goes out at all.
+    struct OutageModel { fails: Mutex<usize> }
+    #[async_trait]
+    impl Model for OutageModel {
+        async fn complete(&self, _req: Request) -> Result<EventStream, Error> {
+            let mut f = self.fails.lock().unwrap();
+            if *f > 0 {
+                *f -= 1;
+                return Err(Error::Provider(
+                    "error sending request: tcp connect error: Connection refused".into(),
+                ));
+            }
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Event::TextDelta("back".into())),
+                Ok(Event::Done { usage: Usage::default() }),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_sends_never_bank_stale_observations() {
+        // A7: an LLM outage banked one dead observation per failed turn (≤10
+        // with the exit-42 watchdog), and the recovery turn served the model a
+        // stack of stale worlds. A failed send must leave no trace: each retry
+        // is a FRESH observation, and only the delivered one stays.
+        let mut a = Agent::new(
+            Box::new(OutageModel { fails: Mutex::new(3) }),
+            Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(AllowAll), "sys".into(), None,
+        );
+        let mut sink = CollectSink::default();
+        for i in 0..3 {
+            assert!(a.turn(&format!("obs{}", i + 1), &mut sink).await.is_err());
+        }
+        let out = a.turn("obs4", &mut sink).await.unwrap();
+        assert_eq!(out.text, "back");
+        let users: Vec<&str> = a.debug_history().iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(users, vec!["obs4"], "exactly one, fresh observation survives the outage");
+    }
+
+    #[tokio::test]
+    async fn midstream_error_with_nothing_recorded_discards_the_observation() {
+        // A7, body-phase flavor: the send succeeded but the stream died before
+        // any text or executed call — nothing anchors the observation, so it
+        // must not stay banked. (With an executed prefix the A4 salvage keeps
+        // it: stream_error_preserves_executed_calls_in_history.)
+        struct DiesImmediately { round: Mutex<usize> }
+        #[async_trait]
+        impl Model for DiesImmediately {
+            async fn complete(&self, _req: Request) -> Result<EventStream, Error> {
+                let mut r = self.round.lock().unwrap();
+                *r += 1;
+                if *r == 1 {
+                    Ok(Box::pin(futures::stream::iter(vec![Err(Error::Provider(
+                        "error decoding response body".into(),
+                    ))])))
+                } else {
+                    Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(Event::TextDelta("back".into())),
+                        Ok(Event::Done { usage: Usage::default() }),
+                    ])))
+                }
+            }
+        }
+        let mut a = Agent::new(
+            Box::new(DiesImmediately { round: Mutex::new(0) }),
+            Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(EchoTool)], Box::new(AllowAll), "sys".into(), None,
+        );
+        let mut sink = CollectSink::default();
+        assert!(a.turn("obs1", &mut sink).await.is_err());
+        a.turn("obs2", &mut sink).await.unwrap();
+        let users: Vec<&str> = a.debug_history().iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(users, vec!["obs2"], "the undelivered obs1 must not linger");
+    }
+
+    #[tokio::test]
+    async fn configured_recall_budget_reaches_memory_not_a_const() {
+        // A11: the crate-local RECALL_BUDGET const silently beat the
+        // EMIL_MEMORY_RECALL_BUDGET knob — the configured budget must be the
+        // one recall actually receives.
+        struct BudgetMem { seen: std::sync::Arc<Mutex<Vec<usize>>> }
+        impl Memory for BudgetMem {
+            fn recall(&self, _q: &str, b: TokenBudget) -> Vec<Snippet> {
+                self.seen.lock().unwrap().push(b.0);
+                vec![]
+            }
+        }
+        let seen = std::sync::Arc::new(Mutex::new(vec![]));
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor),
+            Box::new(BudgetMem { seen: seen.clone() }),
+            vec![Box::new(EchoTool)], Box::new(AllowAll), "sys".into(), None);
+        a.set_recall_budget(123);
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![123], "recall must see the configured budget");
+    }
+
+    #[tokio::test]
+    async fn round1_window_stop_is_not_labeled_max_rounds() {
+        // A13: a round-1 window refusal ended the turn with "stopped after 50
+        // tool rounds" — a stop reason about a limit that was never reached.
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::new()) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![], Box::new(AllowAll), "S".repeat(4000), None); // fixed overhead alone overflows
+        a.set_context_window(Some(10));
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert!(
+            sink.notices.iter().any(|n| n.contains("window backstop refused")),
+            "distinct window-stop reason missing: {:?}", sink.notices
+        );
+        assert!(
+            !sink.notices.iter().any(|n| n.contains("tool rounds")),
+            "must not claim a max-rounds stop: {:?}", sink.notices
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_stubs_oldest_outputs_until_the_estimate_fits() {
+        // A20 (hoisted eviction loop): the incremental char accounting must
+        // stop at the same point the full re-estimate would — oldest outputs
+        // stubbed first, newer ones untouched once the estimate fits.
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![], Box::new(AllowAll), "sys".into(), None);
+        // ~1128 estimated tokens seeded against a 630-token guard: stubbing
+        // c1 alone leaves ~641 (still over), c1+c2 leaves ~153 (fits) — so the
+        // loop must stub exactly the two oldest and stop.
+        a.set_context_window(Some(700));
+        a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
+        a.seed_history_for_test(vec![
+            Message::tool_result("c1", &"A".repeat(2000)),
+            Message::tool_result("c2", &"B".repeat(2000)),
+            Message::tool_result("c3", &"C".repeat(500)),
+            Message::user("now answer"),
+        ]);
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        let h = a.debug_history();
+        assert!(h[0].content.starts_with("[evicted:"), "oldest stubbed: {}", h[0].content);
+        assert!(h[1].content.starts_with("[evicted:"), "second stubbed: {}", h[1].content);
+        assert!(h[2].content.starts_with("CCC"), "fit reached — newer output kept");
+        // the estimate the incremental accounting converged on really fits
+        let est = estimate(a.debug_system(), &[], h, &[]);
+        assert!((est as f32) <= 0.9 * 700.0, "estimate {est} still over the guard");
     }
 }

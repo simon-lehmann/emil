@@ -234,14 +234,38 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
     Ok(())
 }
 
-/// Extract the victim name from a vanilla death message. Death messages always
-/// name the victim first ("X was slain by Y", "X drowned", "X fell…"), so the
-/// first token is the victim when the line contains a known death phrase.
+/// Extract the victim name from a vanilla death message. Every `death.*`
+/// translation puts the victim first (`%1$s` leads all of them), so the first
+/// token is the victim when the line contains a known death phrase.
+///
+/// Phrase list transcribed from the vanilla `en_us.json` `death.attack.*` /
+/// `death.fell.*` translations (1.21 family) with substitutions elided; the
+/// server-jar extractor (scripts/extract_mc_data.py) dumps recipes/loot/tags
+/// only, so there is no lang dump to derive this from (A18). Phrases shared
+/// by several keys are collapsed to their common prefix (" was killed" covers
+/// by-magic/whilst-trying-to-hurt/genericKill; " fell off" covers
+/// ladder/vines/scaffolding; " was impaled" covers trident + stalagmite;
+/// " was shot by" covers arrow + wither skull).
 fn parse_death(line: &str) -> Option<String> {
-    const PHRASES: [&str; 10] = [
-        " was slain by ", " was shot by ", " was killed by ", " drowned",
-        " blew up", " hit the ground", " fell from", " burned to death",
-        " tried to swim in lava", " was pricked to death",
+    const PHRASES: [&str; 43] = [
+        " was slain by", " was shot by", " was killed", " was pummeled by",
+        " was smashed by", " was fireballed by", " was struck by lightning",
+        " drowned", " died", " blew up", " was blown up by",
+        " hit the ground too hard", " fell from a high place", " fell off",
+        " fell while climbing", " fell too far and was finished by",
+        " was doomed to fall", " fell out of the world",
+        " left the confines of this world", " was squashed by",
+        " was squished too much", " was skewered by a falling stalactite",
+        " was impaled", " went up in flames", " walked into fire",
+        " burned to death", " was burned to a crisp", " tried to swim in lava",
+        " discovered the floor was lava", " walked into the danger zone",
+        " froze to death", " was frozen to death by", " starved to death",
+        " suffocated in a wall", " went off with a bang",
+        " was poked to death by a sweet berry bush", " was pricked to death",
+        " walked into a cactus", " was stung to death",
+        " was obliterated by a sonically-charged shriek",
+        " was roasted in dragon's breath", " withered away",
+        " experienced kinetic energy",
     ];
     if PHRASES.iter().any(|p| line.contains(p)) {
         return line.split_whitespace().next().map(str::to_string);
@@ -249,10 +273,18 @@ fn parse_death(line: &str) -> Option<String> {
     None
 }
 
+/// Rejoin notice (A-O1): what the disconnect ended — the in-flight body work
+/// from the handoff note — stated as the loss it was. Whether that work still
+/// matters is his judgment, not the harness's.
+fn disconnect_notice(note: &str) -> String {
+    format!("you just rejoined after a disconnect — it ended what your body was doing: {note}")
+}
+
 fn start_brain(bot: Client, shared: Shared) {
     let cfg = Config::from_env();
     shared.set_move_config(cfg.goto_timeout_cap_s);
     shared.set_observation_config(cfg.obs_v2, cfg.progression_imperatives);
+    shared.set_craft_chain(cfg.craft_chain);
     // Standing plan: reload across restarts (same live/sandbox split as the
     // diary it lives beside) so a supervisor bounce doesn't wipe the day-plan.
     {
@@ -264,10 +296,11 @@ fn start_brain(bot: Client, shared: Shared) {
     // kills queued body work silently — nothing ever told the model its jobs
     // died, so it re-queued them forever (live 2026-07-22: ~110 queued mines,
     // 4 reported completions). On TERM, write what was in flight; on the next
-    // login, surface it as an event and delete the note.
+    // login, surface it as an event and delete the note. (The TERM handler
+    // itself is spawned below, once the episode log exists — A14.)
+    let handoff = PathBuf::from(&cfg.diary_dir).join(format!("{}.handoff.txt", cfg.mc_username));
+    let spatial = PathBuf::from(&cfg.diary_dir).join(format!("{}.spatial.json", cfg.mc_username));
     {
-        let handoff = PathBuf::from(&cfg.diary_dir).join(format!("{}.handoff.txt", cfg.mc_username));
-        let spatial = PathBuf::from(&cfg.diary_dir).join(format!("{}.spatial.json", cfg.mc_username));
         // Spatial memory persists like the plan does — a restart must not
         // reset "explored" to "nowhere yet" while stale plans survive.
         shared.load_spatial(&spatial);
@@ -275,33 +308,9 @@ fn start_brain(bot: Client, shared: Shared) {
             let _ = std::fs::remove_file(&handoff);
             let note = note.trim().to_string();
             if !note.is_empty() {
-                shared.send(GameEvent::Notice(format!(
-                    "you just rejoined after a disconnect — it killed what your body was doing: \
-                     {note}. Re-queue it if it still matters"
-                )));
+                shared.send(GameEvent::Notice(disconnect_notice(&note)));
             }
         }
-        let shared_sig = shared.clone();
-        tokio::spawn(async move {
-            let Ok(mut sig) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            else {
-                return;
-            };
-            sig.recv().await;
-            shared_sig.save_spatial(&spatial);
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(d) = shared_sig.activity.lock().as_ref().and_then(|r| r.queue_label.clone())
-            {
-                parts.push(d);
-            }
-            parts.extend(shared_sig.body_queue.lock().iter().map(|b| b.label.clone()));
-            if !parts.is_empty() {
-                let _ = std::fs::write(&handoff, parts.join("; "));
-            }
-            // 128+SIGTERM: what the default disposition would have reported.
-            std::process::exit(143);
-        });
     }
     let system = prompt::system_prompt(&cfg.mc_username, cfg.obs_v2);
 
@@ -331,49 +340,56 @@ fn start_brain(bot: Client, shared: Shared) {
             &system,
             !cfg.live,
             cfg.mc_port,
-            serde_json::json!({
-                "llm_max_tokens": cfg.llm_max_tokens,
-                "llm_context_window": cfg.llm_context_window,
-                "stream_dispatch": cfg.stream_dispatch,
-                "speculate": cfg.speculate,
-                "abort_on_error": cfg.abort_on_error,
-                "turn_round_cap": cfg.turn_round_cap,
-                "two_speed": cfg.two_speed,
-                "act_max_tokens": cfg.act_max_tokens,
-                "plan_every": cfg.plan_every,
-                "tool_choice": cfg.tool_choice.as_deref().unwrap_or("auto"),
-                // The observation SHAPE, stamped so an episode's provenance
-                // says what the model could actually see. Episodes become SFT
-                // data, and OBSERVATION_OVERHAUL.md §7 is explicit that nothing
-                // from P0–P4 may reach a training set before the intermediate
-                // representation is judged good — a mixed-shape corpus would
-                // bake in whatever v2 gets wrong. `build_dataset.py` filters on
-                // this; without it the two shapes are indistinguishable after
-                // the fact.
-                "obs_v2": cfg.obs_v2,
-                "progression_imperatives": cfg.progression_imperatives,
-                // The TOOL SURFACE and RESULT SHAPE, stamped for the same reason
-                // as `obs_v2`: episodes become SFT data, and 2026-07-26's
-                // controls overhaul is a hard cut. Pre-`controls-1` episodes
-                // contain calls to tools that no longer exist (mine_block,
-                // place_block, pillar_up, use_block, use_chest, use_item*,
-                // interact_entity, eat, pillar_up, hunt_mob/hunt_player,
-                // follow_player, drop_item) and prose results; training on them
-                // teaches a vocabulary the harness will refuse. `build_dataset.py`
-                // filters on this — without it the eras are indistinguishable
-                // after the fact (CONTROLS_OVERHAUL.md §7).
-                "tool_surface": "controls-1",
-                "result_shape": "json-1",
-                "bot_built": bot_built,
-            }),
+            // The FULL Config plus the era stamps (`tool_surface`,
+            // `result_shape`, `bot_built`) — see Config::header for why every
+            // knob must ride here (A12). Episodes become SFT data;
+            // `build_dataset.py` filters on `obs_v2`/`tool_surface`
+            // (OBSERVATION_OVERHAUL.md §7, CONTROLS_OVERHAUL.md §7: mixed
+            // shapes/eras are indistinguishable after the fact without them).
+            cfg.header(bot_built),
         )
         .expect("cannot create episode log"),
     );
     tracing::info!("episode log: {}", log.path.display());
+    // SIGTERM handler (A14): spawned only now, so it can hold the episode
+    // writer lock. On TERM it saves spatial memory, writes the body-work
+    // handoff note, then takes flush_and_lock — waiting out any in-flight
+    // episode row — and exits while holding the guard, so the file's last
+    // JSONL line is always whole.
+    {
+        let shared_sig = shared.clone();
+        let log_sig = log.clone();
+        let handoff = handoff.clone();
+        let spatial = spatial.clone();
+        tokio::spawn(async move {
+            let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            else {
+                return;
+            };
+            sig.recv().await;
+            shared_sig.save_spatial(&spatial);
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(d) = shared_sig.activity.lock().as_ref().and_then(|r| r.queue_label.clone())
+            {
+                parts.push(d);
+            }
+            parts.extend(shared_sig.body_queue.lock().iter().map(|b| b.label.clone()));
+            if !parts.is_empty() {
+                let _ = std::fs::write(&handoff, parts.join("; "));
+            }
+            let _guard = log_sig.flush_and_lock();
+            // 128+SIGTERM: what the default disposition would have reported.
+            std::process::exit(143);
+        });
+    }
 
     let cx = skills::SkillCx { bot: bot.clone(), shared: shared.clone(), log: log.clone() };
-    // The session file is the NPC's memory across restarts (and is already in
-    // the served message shape — the SFT source of truth).
+    // The session file is the NPC's memory across restarts — a live working
+    // copy the window backstop rewrites in place (evict/trim/reset), so it is
+    // NOT the SFT source of truth. Rebuilds come from the episode log, whose
+    // `window` rows record every mutation and whose per-turn `context` row
+    // hashes the exact served bytes (docs/INTERFACES.md §2).
     let session_path = PathBuf::from(&cfg.session_dir).join(format!("{}.jsonl", cfg.mc_username));
     tracing::info!("session: {}", session_path.display());
 
@@ -445,10 +461,10 @@ fn start_brain(bot: Client, shared: Shared) {
     // "required" (a tool-free response is unsamplable there), and honored in
     // auto mode too — calling it should always mean the turn is over.
     agent.set_terminal_tool(Some("end_turn".into()));
-    // Fixation costs one turn, not a stage: 4 repeats of the same
-    // (digit-stripped) tool result end the turn (EMIL_TURN_FUSE, 0 disables).
-    let fuse: u32 = std::env::var("EMIL_TURN_FUSE").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-    agent.set_turn_fuse((fuse > 0).then_some(fuse));
+    // Fixation costs one turn, not a stage: `turn_fuse` repeats of the same
+    // (digit-stripped) tool result end the turn (Config::turn_fuse, 0 disables).
+    agent.set_turn_fuse((cfg.turn_fuse > 0).then_some(cfg.turn_fuse));
+    agent.set_recall_budget(cfg.memory_recall_budget);
     agent.set_params(plan_params.clone());
     agent.set_cache_key(Some(format!("emil-{}", cfg.mc_username)));
     agent.set_context_window(Some(cfg.llm_context_window));
@@ -462,7 +478,6 @@ fn start_brain(bot: Client, shared: Shared) {
         agent,
         log,
         speculate: cfg.speculate,
-        diary,
         llm_base_url: cfg.llm_base_url.clone(),
         transport_fail_threshold: cfg.transport_fail_threshold,
         two_speed: cfg.two_speed,
@@ -477,4 +492,112 @@ fn start_brain(bot: Client, shared: Shared) {
             Err(e) => tracing::error!("brain task died: {e}"),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_death;
+
+    /// A18: table test over the vanilla death-message set (en_us.json
+    /// `death.attack.*` / `death.fell.*`, 1.21 family). Every message names
+    /// the victim first; every family must parse — the old 10-phrase list
+    /// missed anvils, stalactites, cramming, fire variants, berry bushes,
+    /// sonic booms, and more, so those deaths never became death events.
+    #[test]
+    fn parse_death_covers_the_vanilla_death_message_set() {
+        let deaths = [
+            // combat
+            "Emil was slain by Zombie",
+            "Emil was slain by Simon using [Iron Sword]",
+            "Emil was shot by Skeleton",
+            "Emil was shot by a skull from Wither",
+            "Emil was killed",
+            "Emil was killed by magic",
+            "Emil was killed by even more magic",
+            "Emil was killed by Witch using magic",
+            "Emil was killed while trying to hurt Zombie",
+            "Emil was pummeled by Drowned",
+            "Emil was smashed by Simon",
+            "Emil was fireballed by Ghast",
+            "Emil was struck by lightning",
+            "Emil was impaled by Drowned",
+            "Emil was stung to death",
+            "Emil was obliterated by a sonically-charged shriek",
+            "Emil was roasted in dragon's breath",
+            "Emil withered away",
+            // explosions & projectiles
+            "Emil blew up",
+            "Emil was blown up by Creeper",
+            "Emil went off with a bang",
+            // falling & world
+            "Emil hit the ground too hard",
+            "Emil fell from a high place",
+            "Emil fell off a ladder",
+            "Emil fell off some vines",
+            "Emil fell off some twisting vines",
+            "Emil fell off some weeping vines",
+            "Emil fell off scaffolding",
+            "Emil fell while climbing",
+            "Emil was doomed to fall",
+            "Emil fell too far and was finished by Zombie",
+            "Emil experienced kinetic energy",
+            "Emil fell out of the world",
+            "Emil left the confines of this world",
+            // crushing
+            "Emil was squashed by a falling anvil",
+            "Emil was squashed by a falling block",
+            "Emil was squished too much",
+            "Emil was skewered by a falling stalactite",
+            "Emil was impaled on a stalagmite",
+            // fire, lava, environment
+            "Emil went up in flames",
+            "Emil walked into fire whilst fighting Blaze",
+            "Emil burned to death",
+            "Emil was burned to a crisp whilst fighting Blaze",
+            "Emil tried to swim in lava",
+            "Emil discovered the floor was lava",
+            "Emil walked into the danger zone due to Magma Cube",
+            "Emil froze to death",
+            "Emil was frozen to death by Stray",
+            // vitals & suffocation
+            "Emil starved to death",
+            "Emil suffocated in a wall",
+            "Emil drowned",
+            "Emil drowned whilst trying to escape Drowned",
+            "Emil died",
+            "Emil died because of Zombie",
+            // plants & misc
+            "Emil was poked to death by a sweet berry bush",
+            "Emil was pricked to death",
+            "Emil walked into a cactus while trying to escape Creeper",
+        ];
+        for msg in deaths {
+            assert_eq!(
+                parse_death(msg).as_deref(),
+                Some("Emil"),
+                "death message not recognized: {msg:?}"
+            );
+        }
+        // non-death system lines must not parse as deaths
+        for msg in [
+            "Emil has made the advancement [Stone Age]",
+            "Emil joined the game",
+            "Emil left the game",
+            "Emil moved too quickly!",
+        ] {
+            assert_eq!(parse_death(msg), None, "false positive: {msg:?}");
+        }
+    }
+
+    #[test]
+    fn disconnect_notice_states_what_was_lost_without_instruction() {
+        // A-O1: the rejoin notice reports the loss (the handoff note's
+        // in-flight work) and nothing else — the old wording appended
+        // "Re-queue it if it still matters".
+        assert_eq!(
+            super::disconnect_notice("mine OakLog x4 (2 done)"),
+            "you just rejoined after a disconnect — it ended what your body was doing: \
+             mine OakLog x4 (2 done)"
+        );
+    }
 }
