@@ -648,7 +648,17 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
     // sector coverage from visited columns, so exploring has a frontier to aim
     // at instead of a random walk.
     if let Some(bot_pos) = snap.pos {
-        let places = render_known_places(shared, bot_pos, &snap.nearby_blocks);
+        // Dedupe against what is actually RENDERED (P11): under v2 that is the
+        // visibility pass (`objects` come from it), not the v1 nearby list —
+        // a tree at 28 m is in the pass but past the nearby radius, and it
+        // must not show up as both an object and a known place.
+        let visible_kinds: std::collections::HashSet<azalea::registry::builtin::BlockKind> =
+            if shared.obs_v2() {
+                snap.visible.blocks.iter().map(|b| b.kind).collect()
+            } else {
+                snap.nearby_blocks.iter().map(|b| b.kind).collect()
+            };
+        let places = render_known_places(shared, bot_pos, &visible_kinds);
         if !places.is_empty() {
             obs["known_places"] = json!(places);
         }
@@ -759,8 +769,9 @@ fn render_focus(map: &mut serde_json::Map<String, Value>, snap: &crate::types::S
 }
 
 /// Remembered landmarks: freshest sighting per kind from the block-sighting
-/// ledger, skipping anything currently visible in `nearby_blocks` (no
-/// duplication with live perception), rendered
+/// ledger, skipping any kind in `visible_kinds` — the RENDERED live truth
+/// (P11: `VisibleSet.blocks` under v2, the nearby list under v1), so a kind
+/// appears in exactly one section. Rendered
 /// `"Kind DIR dist (x,y,z) seen ~20m ago"`, nearest first, capped.
 /// Coordinates are included because these are exactly the places the model
 /// may want to walk back to; the age is a fact OF the memory — a stale
@@ -769,14 +780,14 @@ fn render_focus(map: &mut serde_json::Map<String, Value>, snap: &crate::types::S
 fn render_known_places(
     shared: &Shared,
     bot_pos: azalea::Vec3,
-    visible: &[crate::types::BlockSnap],
+    visible_kinds: &std::collections::HashSet<azalea::registry::builtin::BlockKind>,
 ) -> Vec<String> {
     const CAP: usize = 8;
     let mem = shared.block_sightings.lock();
     let mut rows: Vec<(f64, String)> = Vec::new();
     for (kind, sightings) in mem.iter() {
         let Some(&(pos, at)) = sightings.first() else { continue };
-        if visible.iter().any(|b| b.kind == *kind) {
+        if visible_kinds.contains(kind) {
             continue; // live perception already covers this kind
         }
         let d = bot_pos.distance_to(pos.center());
@@ -1114,14 +1125,43 @@ mod tests {
             (BlockKind::BirchLog, BlockPos::new(-40, 64, 0)),
             (BlockKind::Furnace, BlockPos::new(5, 64, 0)),
         ]);
-        let visible = vec![crate::types::BlockSnap {
-            pos: BlockPos::new(5, 64, 0),
-            kind: BlockKind::Furnace,
-        }];
+        let visible = std::collections::HashSet::from([BlockKind::Furnace]);
         let rows = render_known_places(&shared, v(0.0, 64.0, 0.0), &visible);
         assert_eq!(rows.len(), 2, "visible Furnace skipped: {rows:?}");
         assert!(rows[0].starts_with("CraftingTable E21"), "nearest first: {rows:?}");
         assert!(rows[1].contains("(-40,64,0)"), "coords included: {rows:?}");
+    }
+
+    /// P11 (the 28 m tree): under v2 the dedupe set is the VisibleSet — the
+    /// rendered truth. A trunk at 28 m is inside the pass radius (32) but past
+    /// the v1 nearby list, and with a remembered sighting on the same spot it
+    /// used to render as BOTH an object and a known place. Exactly one section.
+    #[test]
+    fn a_kind_visible_at_28m_is_not_also_a_known_place() {
+        use azalea::registry::builtin::BlockKind as K;
+        let shared = Shared::default();
+        shared.set_observation_config(true, false);
+        let mut w = crate::percept::fake::FakeWorld::new();
+        w.ground(63, 16, K::GrassBlock);
+        for dy in 0..4 {
+            w.set(BlockPos::new(28, 64 + dy, 0), K::BirchLog);
+        }
+        shared.note_block_sightings([(K::BirchLog, BlockPos::new(28, 64, 0))]);
+        *shared.snapshot.lock() = {
+            let mut s = snapshot_for(&shared, &w, v(0.5, 64.0, 0.5));
+            // The v1 nearby list never carried it (24 m radius) — the old
+            // dedupe read exactly this and missed.
+            s.nearby_blocks.clear();
+            s
+        };
+        let obs = observation(&shared, &[], &scratch_log());
+        let objects = obs["objects"].to_string();
+        assert!(objects.contains("BirchTree"), "the tree renders as an object: {obs}");
+        let places = obs.get("known_places").map(|p| p.to_string()).unwrap_or_default();
+        assert!(
+            !places.contains("BirchLog"),
+            "a rendered kind must not double as a known place: {places}"
+        );
     }
 
     /// P7: two kinds remembered at exactly the same distance render in a
@@ -1136,7 +1176,7 @@ mod tests {
                 (K::CraftingTable, BlockPos::new(20, 64, 0)),
                 (K::Furnace, BlockPos::new(0, 64, 20)), // same distance, other axis
             ]);
-            render_known_places(&shared, v(0.0, 64.0, 0.0), &[])
+            render_known_places(&shared, v(0.0, 64.0, 0.0), &Default::default())
         }
         let first = rows();
         assert_eq!(first.len(), 2, "{first:?}");
@@ -1153,7 +1193,7 @@ mod tests {
         use azalea::registry::builtin::BlockKind;
         let shared = Shared::default();
         shared.note_block_sightings([(BlockKind::CraftingTable, BlockPos::new(20, 64, 0))]);
-        let rows = render_known_places(&shared, v(0.0, 64.0, 0.0), &[]);
+        let rows = render_known_places(&shared, v(0.0, 64.0, 0.0), &Default::default());
         assert!(rows[0].ends_with("seen just now"), "{rows:?}");
 
         use std::time::Duration;
