@@ -460,6 +460,11 @@ pub struct Snapshot {
     /// (CONTROLS_OVERHAUL.md §6). `None` = the ray misses everything within
     /// reach, which is why a bare `use` falls through to the held item.
     pub focus: Option<crate::controls::Focus>,
+    /// The body's own look yaw (degrees, vanilla convention: 0 = south/+Z,
+    /// increasing clockwise), from the bot's `LookDirection`. Anchors the
+    /// entity sight cone (P15/D-cone). `None` before the first component read
+    /// — an absent yaw must never blind, so the cone stays open then.
+    pub yaw: Option<f32>,
 }
 
 #[derive(Debug, Clone)]

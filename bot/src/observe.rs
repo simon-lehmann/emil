@@ -274,7 +274,11 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         // One epoch per line (P12): direction AND distance both come from
         // (snap.pos, m.pos) — the captured `dist` field is the sweep's epoch
         // and can disagree with the pair after a sprint.
-        "hostile_mobs": snap.pos.map(|bot_pos| snap.monsters.iter().map(|m| {
+        // Sight is a cone under v2 (P15/D-cone): a hostile behind the back is
+        // not SEEN — within earshot it surfaces in `sounds` instead.
+        "hostile_mobs": snap.pos.map(|bot_pos| snap.monsters.iter()
+            .filter(|m| !shared.obs_v2() || in_fov(bot_pos, snap.yaw, m.pos))
+            .map(|m| {
             let dx = (m.pos.x - bot_pos.x).round() as i32;
             let dy = (m.pos.y - bot_pos.y).round() as i32;
             let dz = (m.pos.z - bot_pos.z).round() as i32;
@@ -584,7 +588,28 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
 
         if let Some(map) = obs.as_object_mut() {
             if shared.obs_v2() {
-                render_layers(map, shared, &snap.visible);
+                // Hostiles outside the sight cone but within earshot are HEARD
+                // (P15): direction and a loudness band, never a position.
+                let heard: Vec<String> = snap
+                    .monsters
+                    .iter()
+                    .filter(|m| !in_fov(bot_pos, snap.yaw, m.pos))
+                    .filter_map(|m| {
+                        let d = bot_pos.distance_to(m.pos);
+                        (d <= HOSTILE_EARSHOT).then(|| {
+                            let dx = (m.pos.x - bot_pos.x).round() as i32;
+                            let dy = (m.pos.y - bot_pos.y).round() as i32;
+                            let dz = (m.pos.z - bot_pos.z).round() as i32;
+                            format!(
+                                "{:?} noises {} {}",
+                                m.kind,
+                                crate::percept::loudness(d),
+                                crate::percept::heard_where(&compass(dx, dy, dz))
+                            )
+                        })
+                    })
+                    .collect();
+                render_layers(map, shared, &snap.visible, &heard);
                 render_focus(map, &snap);
             } else {
                 map.insert("nearby_blocks".to_string(), json!(blocks));
@@ -712,6 +737,7 @@ fn render_layers(
     map: &mut serde_json::Map<String, Value>,
     shared: &Shared,
     vis: &crate::percept::VisibleSet,
+    heard: &[String],
 ) {
     let origin = vis.surface.origin;
     let rows = vis.surface.rows(|dx, dz| shared.remembered_column(origin.x + dx, origin.z + dz));
@@ -741,9 +767,12 @@ fn render_layers(
     }
 
     // Restoring a channel the game gives players and Emil never had. Direction
-    // and loudness only — never a position.
-    if !vis.sounds.is_empty() {
-        map.insert("sounds".into(), json!(vis.sounds));
+    // and loudness only — never a position. World audio from the pass, plus
+    // hostiles heard outside the sight cone (P15).
+    let mut sounds = vis.sounds.clone();
+    sounds.extend_from_slice(heard);
+    if !sounds.is_empty() {
+        map.insert("sounds".into(), json!(sounds));
     }
 }
 
@@ -889,6 +918,31 @@ fn log_provenance(log: &EpisodeLog, ranked: &[(Slot, Provenance, String)]) {
         "salience",
         &format!("ranked {} percepts; top: {}", ranked.len(), top.join(" | ")),
     );
+}
+
+/// Half-angle of the entity sight cone (P15/D-cone). Generous — a player's
+/// effective FOV plus ordinary head glances — but a cone: what is BEHIND is
+/// not seen.
+const FOV_HALF_ANGLE_DEG: f64 = 60.0;
+/// How far hostile noise carries (footsteps/idle sounds). An out-of-cone
+/// hostile inside this range is heard, not seen.
+const HOSTILE_EARSHOT: f64 = 8.0;
+
+/// Is `target` inside the horizontal sight cone around the body's `yaw`?
+/// `None` yaw (no look data yet) keeps the gate open — absent data must not
+/// blind. Nearly-vertical offsets count as in-cone: there is no facing to
+/// argue about for something directly above or below.
+fn in_fov(bot_pos: Vec3, yaw: Option<f32>, target: Vec3) -> bool {
+    let Some(yaw) = yaw else { return true };
+    let (dx, dz) = (target.x - bot_pos.x, target.z - bot_pos.z);
+    let horiz = (dx * dx + dz * dz).sqrt();
+    if horiz < 1.5 {
+        return true;
+    }
+    // Vanilla yaw: 0 = +Z (south), 90 = -X (west).
+    let rad = (yaw as f64).to_radians();
+    let (fx, fz) = (-rad.sin(), rad.cos());
+    (fx * dx + fz * dz) / horiz >= FOV_HALF_ANGLE_DEG.to_radians().cos()
 }
 
 /// Map a Minecraft yaw (degrees; 0 = +Z/South, increasing clockwise) to an
@@ -1257,6 +1311,66 @@ mod tests {
         assert!(
             obs["focus"].as_str().unwrap().starts_with("none"),
             "the v2 empty shape keeps its focus line: {obs}"
+        );
+    }
+
+    /// P15/D-cone: sight is a cone. A creeper 3 m BEHIND the bot never enters
+    /// `hostile_mobs`; being within earshot it surfaces in `sounds` — a kind,
+    /// a direction and a loudness band, no coordinates. Turning around moves
+    /// it back into sight. Beyond earshot, an out-of-cone hostile is nothing.
+    #[test]
+    fn a_behind_the_back_creeper_is_heard_not_seen() {
+        use azalea::ecs::entity::Entity;
+        use azalea::registry::builtin::EntityKind;
+        let (world, feet) = scene();
+        let creeper = |z: f64| crate::types::MonsterSnap {
+            entity: Entity::PLACEHOLDER,
+            kind: EntityKind::Creeper,
+            pos: v(0.5, 64.0, z),
+            dist: 3.0,
+            vel: v(0.0, 0.0, 0.0),
+        };
+        let obs_with = |yaw: f32, z: f64| {
+            let shared = Shared::default();
+            shared.set_observation_config(true, false);
+            let mut snap = snapshot_for(&shared, &world, feet);
+            snap.yaw = Some(yaw);
+            snap.monsters = vec![creeper(z)];
+            *shared.snapshot.lock() = snap;
+            observation(&shared, &[], &scratch_log())
+        };
+
+        // Facing south (yaw 0), creeper due north = squarely behind.
+        let behind = obs_with(0.0, -2.5);
+        assert!(behind["hostile_mobs"].as_array().unwrap().is_empty(), "{behind}");
+        let sounds = behind["sounds"].as_array().unwrap().clone();
+        let heard = sounds.iter().filter_map(|s| s.as_str()).find(|s| s.contains("Creeper"));
+        let heard = heard.expect("within earshot the creeper is heard");
+        assert!(heard.contains("close by"), "loudness band: {heard}");
+        assert!(heard.contains("to the N"), "direction: {heard}");
+        assert!(
+            !heard.contains(|c: char| c.is_ascii_digit()),
+            "no coordinates in a sound: {heard}"
+        );
+
+        // Turned around (yaw 180 = facing north): the same creeper is seen.
+        let facing = obs_with(180.0, -2.5);
+        let hostiles = facing["hostile_mobs"].as_array().unwrap().clone();
+        assert!(
+            hostiles.iter().any(|h| h.as_str().unwrap().starts_with("Creeper N3")),
+            "{hostiles:?}"
+        );
+        assert!(
+            facing.get("sounds").map_or(true, |s| !s.to_string().contains("Creeper")),
+            "seen means not also narrated: {facing}"
+        );
+
+        // Behind AND beyond earshot: neither seen nor heard.
+        let silent = obs_with(0.0, -12.5);
+        assert!(silent["hostile_mobs"].as_array().unwrap().is_empty(), "{silent}");
+        assert!(
+            silent.get("sounds").map_or(true, |s| !s.to_string().contains("Creeper")),
+            "{silent}"
         );
     }
 

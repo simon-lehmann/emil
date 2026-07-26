@@ -3313,10 +3313,14 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
     // the ticks that must pay the entity LOS gate and refresh the cache.
     let mut escan_fresh = false;
 
+    // Self look yaw (self-state, fast path) — anchors the entity sight cone
+    // (P15/D-cone) in `observe`.
+    let mut self_yaw: Option<f32> = None;
     if let Some(bot_pos) = pos {
         let mut ecs = bot.ecs.write();
         dead = dead || ecs.get::<Dead>(bot.entity).is_some();
         dimension = ecs.get::<WorldName>(bot.entity).map(|w| w.0.path().to_string());
+        self_yaw = ecs.get::<LookDirection>(bot.entity).map(|l| l.y_rot());
         // Self-hazards: all reads are on the bot's OWN entity (self-state,
         // explicitly permitted on the 20 Hz path; no entity scan).
         if let Some(eff) = ecs.get::<ActiveEffects>(bot.entity) {
@@ -3675,6 +3679,7 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         day_time: shared.day_time_now(),
         hazards,
         focus,
+        yaw: self_yaw,
     }
 }
 
