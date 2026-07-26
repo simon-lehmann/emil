@@ -30,8 +30,14 @@ use crate::visibility::{eye, sees_block_with};
 /// `mine_block` radius ceiling: the tool can never ask about something the
 /// observation did not consider.
 pub const VIS_RADIUS: f64 = 32.0;
-/// Candidate budget for the notable sweep (raycasts are not free).
+/// Candidate budget for the notable sweep (raycasts are not free). Solids
+/// only: bulk fluids have their own budget below.
 pub const NOTABLE_BUDGET: usize = 256;
+/// Candidate budget for bulk fluids (water/lava). A pond is hundreds of
+/// blocks of one substance — letting them compete with solids starved the
+/// whole notable budget (256 nearest all water; the forest behind the pond
+/// vanished from perception, P1). Fluids come in through their own channel.
+pub const FLUID_BUDGET: usize = 64;
 /// Half-extent of the surface grid: `2*SURFACE_HALF+1` columns per side.
 pub const SURFACE_HALF: i32 = 7;
 /// How far above/below the feet a surface column is probed for its top block.
@@ -57,8 +63,16 @@ pub trait WorldView {
     /// candidates examined. This is the world's spatial index (x-ray!) — every
     /// result still has to pass the sight gate.
     fn find_kind(&self, origin: BlockPos, kind: BlockKind, budget: usize) -> Vec<BlockPos>;
-    /// Positions of any notable kind near `origin` (same contract as above).
+    /// Positions of any notable SOLID kind near `origin` (same contract as
+    /// above). Bulk fluids never count against this budget — they are fetched
+    /// per kind via [`WorldView::find_kind`] with [`FLUID_BUDGET`] (P1).
     fn find_notable(&self, origin: BlockPos, budget: usize) -> Vec<BlockPos>;
+}
+
+/// Bulk fluids: excluded from the solid notable budget, perceived through
+/// their own capped channel.
+pub fn is_bulk_fluid(kind: BlockKind) -> bool {
+    matches!(kind, BlockKind::Water | BlockKind::Lava)
 }
 
 /// [`WorldView`] over azalea's live chunk storage. The ONLY adapter used in the
@@ -83,8 +97,11 @@ impl WorldView for LiveWorld<'_> {
     }
 
     fn find_notable(&self, origin: BlockPos, budget: usize) -> Vec<BlockPos> {
+        // NOTABLE_STATES includes water/lava (v1's nearby list wants them);
+        // filter them out BEFORE the budget bites, or a pond eats every slot.
         self.0
             .find_blocks(origin, &crate::activity::NOTABLE_STATES)
+            .filter(|&bp| !self.kind_at(bp).is_some_and(is_bulk_fluid))
             .take(budget)
             .collect()
     }
@@ -128,23 +145,41 @@ impl<'w, W: WorldView + ?Sized> VisiblePass<'w, W> {
         self.feet.distance_to(bp.center())
     }
 
-    /// Every notable block the eye can reach, nearest-first.
+    /// Every notable block the eye can reach, nearest-first. Solids and bulk
+    /// fluids draw on separate candidate budgets (P1): a pond is hundreds of
+    /// blocks of one substance, and when they shared one budget the 256
+    /// nearest candidates could all be water while the forest on the far bank
+    /// never even reached the sight gate.
     pub fn notable(&mut self, radius: f64) -> Vec<VisibleBlock> {
         let origin: BlockPos = self.feet.into();
         let mut out: Vec<VisibleBlock> = Vec::new();
         for bp in self.world.find_notable(origin, NOTABLE_BUDGET) {
-            let d = self.dist(bp);
-            if d > radius {
-                continue;
+            if let Some(vb) = self.gate(bp, radius) {
+                out.push(vb);
             }
-            let Some(kind) = self.world.kind_at(bp) else { continue };
-            if !self.sees(bp) {
-                continue;
+        }
+        for kind in [BlockKind::Water, BlockKind::Lava] {
+            for bp in self.world.find_kind(origin, kind, FLUID_BUDGET) {
+                if let Some(vb) = self.gate(bp, radius) {
+                    out.push(vb);
+                }
             }
-            out.push(VisibleBlock { pos: bp, kind, dist: d, object: 0 });
         }
         out.sort_by(|a, b| a.dist.total_cmp(&b.dist));
         out
+    }
+
+    /// The per-candidate gate both sweeps share: range, loaded, line of sight.
+    fn gate(&mut self, bp: BlockPos, radius: f64) -> Option<VisibleBlock> {
+        let d = self.dist(bp);
+        if d > radius {
+            return None;
+        }
+        let kind = self.world.kind_at(bp)?;
+        if !self.sees(bp) {
+            return None;
+        }
+        Some(VisibleBlock { pos: bp, kind, dist: d, object: 0 })
     }
 
     /// The 15×15 top-down surface map. One column probe per cell plus one sight
@@ -763,10 +798,11 @@ pub mod fake {
             v
         }
         fn find_notable(&self, origin: BlockPos, budget: usize) -> Vec<BlockPos> {
+            // Solids only, per the trait contract — fluids go through find_kind.
             let mut v: Vec<BlockPos> = self
                 .blocks
                 .iter()
-                .filter(|&(_, &k)| is_tree(k) || is_ore_kind(k) || k == BlockKind::Water)
+                .filter(|&(_, &k)| is_tree(k) || is_ore_kind(k))
                 .map(|(&p, _)| p)
                 .collect();
             v.sort_by_key(|p| {
@@ -828,6 +864,40 @@ mod tests {
         w.wall_x(3, 64, 70, -3, 3);
         let mut pass = VisiblePass::new(&w, feet);
         assert!(pass.notable(VIS_RADIUS).is_empty(), "a wall hides the trunk");
+    }
+
+    /// P1 fixture: a pond of more water blocks than the whole notable budget
+    /// sits between the bot and a tree. Fluids draw on their own budget, so
+    /// the tree still reaches the sight gate — and the pond itself is still
+    /// perceived through the fluid channel.
+    #[test]
+    fn a_pond_cannot_starve_the_forest_out_of_the_notable_budget() {
+        let mut w = FakeWorld::new();
+        w.ground(63, 24, BlockKind::GrassBlock);
+        // 17×17 = 289 water blocks (> NOTABLE_BUDGET = 256), every one of them
+        // nearer than the trunk at x=19.
+        for x in 1..=17 {
+            for z in -8..=8 {
+                w.set(BlockPos::new(x, 63, z), BlockKind::Water);
+            }
+        }
+        for dy in 0..5 {
+            w.set(BlockPos::new(19, 64 + dy, 0), BlockKind::SpruceLog);
+        }
+        let feet = v(0.5, 64.0, 0.5);
+        let mut pass = VisiblePass::new(&w, feet);
+        let mut blocks = pass.notable(VIS_RADIUS);
+        assert!(
+            blocks.iter().any(|b| b.kind == BlockKind::SpruceLog),
+            "the tree across the pond must render"
+        );
+        assert!(
+            blocks.iter().any(|b| b.kind == BlockKind::Water),
+            "the pond is still perceived through the fluid channel"
+        );
+        let mut ids = Ids::default();
+        let objs = group(&mut blocks, feet, &mut ids);
+        assert!(objs.iter().any(|o| o.label == "SpruceTree"), "{objs:?}");
     }
 
     /// P3 fixture: standing in a cave, ore embedded in the ceiling a few blocks
