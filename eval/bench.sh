@@ -132,6 +132,14 @@ done
 [ "$READY" = "1" ] || die "server did not become ready."
 rcon "difficulty $BENCH_DIFFICULTY" >/dev/null || true
 
+# Validate every scoreboard criterion AND inventory item id against the live
+# registry before any stage runs. A rejected name never fails at bench time —
+# its milestone just reads 0 for the whole run (check_criteria.py's docstring
+# has the mechanics), so a run that would be blind must not start.
+log "preflight: validating scenario criteria + item ids against the server"
+python3 "$SCRIPT_DIR/check_criteria.py" --scenarios "$SCENARIOS" \
+  || die "bench_scenarios.json contains names the server rejects — see above"
+
 mkdir -p "$RESULTS_DIR"
 
 # Record run conditions — a bench score without its conditions is a rumor.
