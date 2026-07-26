@@ -56,7 +56,7 @@ pub(crate) fn fold_name(s: &str) -> String {
 /// but it also collapses any run of space/`-`/`_` to a single `_` and trims
 /// stray edge underscores, so `canon("Grass Block") == "grass_block"` (where
 /// `fold_name` yields the un-parseable `"grass _block"`). Idempotent on names
-/// already in snake_case. `fold_name` is left untouched — equip/place_block and
+/// already in snake_case. `fold_name` is left untouched — equip/placement and
 /// activity.rs:330 depend on its exact behavior.
 pub(crate) fn canon(s: &str) -> String {
     let mut out = String::new();
@@ -109,7 +109,7 @@ fn block_names() -> &'static [String] {
 
 /// A registry enum the name-normalizer can repair against: exact parse plus the
 /// cached candidate list. One impl per registry lets `resolve_name` serve both
-/// `craft` (ItemKind) and `mine_block` (BlockKind) from one code path.
+/// `craft` (ItemKind) and `hit` (BlockKind) from one code path.
 pub(crate) trait Named: Copy + std::fmt::Debug {
     /// Exact parse of an already-canonicalized snake_case id.
     fn parse(snake: &str) -> Option<Self>;
@@ -482,6 +482,12 @@ pub(crate) fn is_planks(k: ItemKind) -> bool {
     wood_tags().planks.contains(&k)
 }
 
+/// The plank family itself, for probes that enumerate it (C13's
+/// `craftable_now` sweep) — tag-derived, static fallback otherwise.
+pub(crate) fn plank_kinds() -> &'static [ItemKind] {
+    &wood_tags().planks
+}
+
 /// Any log/stem species (the `#minecraft:logs` family — includes stripped and
 /// `_wood`/`_hyphae` forms when the tag dump is installed; the static
 /// fallback only knows the bare log/stem).
@@ -602,6 +608,17 @@ pub(crate) fn recipes_for(item: ItemKind) -> Vec<&'static Recipe> {
     let mut v: Vec<&'static Recipe> = table().iter().filter(|r| r.output == item).collect();
     v.sort_by_key(|r| r.station == Station::Furnace);
     v
+}
+
+/// The recipes a verb may run (C18): `smelt` owns the furnace family, every
+/// other verb (`craft`) the grid family. An item whose recipes all live in the
+/// other family is a bad call for this verb, not a silent forward.
+pub(crate) fn recipes_for_verb(item: ItemKind, tool: &str) -> Vec<&'static Recipe> {
+    let want_furnace = tool == "smelt";
+    recipes_for(item)
+        .into_iter()
+        .filter(|r| (r.station == Station::Furnace) == want_furnace)
+        .collect()
 }
 
 /// Plan the sub-crafts that turn the current inventory into `wanted`×`target`,
@@ -728,15 +745,14 @@ pub(crate) fn inv_by_kind(inv: &[(String, i32)]) -> std::collections::HashMap<It
     m
 }
 
-/// A block Emil is actually carrying, for hints that suggest `pillar_up` or
-/// `place_block`. An item counts when its name also names a block — that is
-/// exactly the placeability test the body applies.
+/// A block Emil is actually carrying. An item counts when its name also names
+/// a block — that is exactly the placeability test the body applies.
 ///
-/// Hints must never name an item the bot does not hold. The occlusion hint used
-/// to hardcode `pillar_up{item: Dirt}`; the model obeyed it literally and the
-/// s4 bench stage recorded seven consecutive `you don't have any Dirt — get
-/// some first` errors (2026-07-25). Prefers the largest stack so the suggestion
-/// survives a few metres of climbing.
+/// A message must never name an item the bot does not hold. The occlusion hint
+/// used to hardcode a Dirt placement; the model obeyed it literally and the s4
+/// bench stage recorded seven consecutive `you don't have any Dirt` errors
+/// (2026-07-25). Prefers the largest stack so the answer survives a few metres
+/// of climbing.
 pub(crate) fn placeable_in_inventory(inv: &[(String, i32)]) -> Option<String> {
     inv.iter()
         .filter(|(name, n)| *n > 0 && BlockKind::from_str(&fold_name(name)).is_ok())
@@ -877,32 +893,8 @@ impl SkillCx {
     /// The real outcome arrives later as a `BodyDone` wake event; the ack tells
     /// the model the plan is accepted, not that anything happened yet.
     fn enqueue_body(&self, kind: Activity, tool: &'static str, label: String) -> ToolResult {
-        // An ack is NOT an outcome, and the shape says so: `queued` rather than
-        // `ok:true` with facts. The model's standing failure mode here was
-        // reading "queued: mining #3" as "I have the logs" and crafting from an
-        // empty inventory in the same response, so the field it reads first has
-        // to be the one that says nothing has happened yet.
-        let out = match activity::enqueue(&self.shared, kind, tool, label.clone()) {
-            Ok(activity::Ack::Queued(0)) => controls::Outcome::ok()
-                .fact("queued", label)
-                .fact("position", 0)
-                .hint(
-                    "starting now — nothing has been produced yet. Queue it ONCE: re-issuing \
-                     it next turn restarts it from scratch. You wake when it finishes.",
-                ),
-            Ok(activity::Ack::Queued(n)) => {
-                controls::Outcome::ok().fact("queued", label).fact("position", n as i64)
-            }
-            Ok(activity::Ack::AlreadyRunning(secs)) => controls::Outcome::ok()
-                .fact("already_running", label)
-                .fact("seconds_in", secs as i64)
-                .hint("it continues — end your turn and you'll wake when it finishes"),
-            Ok(activity::Ack::AlreadyQueued) => controls::Outcome::ok()
-                .fact("already_queued", label)
-                .hint("no need to repeat it; end your turn"),
-            Err(e) => controls::Outcome::unclassified_failure().fact("note", e),
-        };
-        let (json, is_error) = out.render();
+        let ack = activity::enqueue(&self.shared, kind, tool, label.clone());
+        let (json, is_error) = ack_outcome(ack, label).render();
         if is_error { ToolResult::err(json) } else { ToolResult::ok(json) }
     }
 
@@ -940,16 +932,108 @@ pub(crate) fn as_result(msg: String, is_error: bool) -> ToolResult {
     let body = if msg.starts_with('{') && msg.ends_with('}') && msg.contains("\"ok\":") {
         msg
     } else {
-        let mut out = if is_error {
+        let out = if is_error {
             controls::Outcome::unclassified_failure()
         } else {
             controls::Outcome::ok()
         };
-        out = out.fact("note", msg);
-        let (json, _) = out.render();
+        let (json, _) = out.note(msg).render();
         json
     };
     if is_error { ToolResult::err(body) } else { ToolResult::ok(body) }
+}
+
+/// The queue ack as facts (C11). An ack is NOT an outcome, and the shape says
+/// so: `queued`/`already_running`/`already_queued` rather than `ok:true` with
+/// world facts — the model's standing failure mode was reading "queued: mining
+/// #3" as "I have the logs" and crafting from an empty inventory in the same
+/// response, so the first field says nothing has happened yet. The old hints
+/// asserted PRE-fix restart behavior ("re-issuing it restarts it from
+/// scratch") that `enqueue`'s adopt-and-acknowledge path had already made
+/// false, plus turn-management orders; both were the harness coaching.
+fn ack_outcome(ack: Result<activity::Ack, &'static str>, label: String) -> controls::Outcome {
+    match ack {
+        Ok(activity::Ack::Queued(n)) => controls::Outcome::ok()
+            .fact("queued", label)
+            .fact("position", n as i64)
+            .note("nothing has happened yet; the result arrives when it finishes"),
+        Ok(activity::Ack::AlreadyRunning(secs)) => controls::Outcome::ok()
+            .fact("already_running", label)
+            .fact("seconds_in", secs as i64),
+        Ok(activity::Ack::AlreadyQueued) => {
+            controls::Outcome::ok().fact("already_queued", label)
+        }
+        Err(e) => controls::Outcome::unclassified_failure().note(e),
+    }
+}
+
+/// Where a body action's result comes from — the ONE movement policy (C10).
+/// Every distance-taking tool decides the same way: a target inside its reach
+/// envelope executes awaited (the real result comes back in-turn); beyond it
+/// the work queues (the ack says nothing happened yet; the result wakes you).
+/// Which envelope applies is the family's own reach, passed in — blocks and
+/// walks use `REACH_DIST`, an entity swing uses `HIT_ENTITY_BOUND`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Dispatch {
+    Awaited,
+    Queued,
+}
+
+pub(crate) fn dispatch_for(dist: Option<f64>, reach: f64) -> Dispatch {
+    match dist {
+        // Unknown distance never blocks the turn on a blind walk.
+        Some(d) if d <= reach => Dispatch::Awaited,
+        _ => Dispatch::Queued,
+    }
+}
+
+/// Whether a walk to (within ~1.5 m of) `pos` is already running or queued —
+/// the shared dedupe for `goto` AND `follow` (C10): re-issuing a walk restarts
+/// the pathfinder from scratch, the observed oscillation that never arrives.
+pub(crate) fn walk_already_going(shared: &Shared, pos: Vec3) -> bool {
+    let same = |p: &Vec3| p.distance_to(pos) <= 1.5;
+    let slot = shared.activity.lock();
+    let running = slot.as_ref().is_some_and(|run| {
+        run.from_queue.is_some()
+            && matches!(&run.kind, Activity::Goto { pos: p, .. } if same(p))
+    });
+    running
+        || shared
+            .body_queue
+            .lock()
+            .iter()
+            .any(|b| matches!(&b.kind, Activity::Goto { pos: p, .. } if same(p)))
+}
+
+/// The one shape a target-resolution miss takes, whichever tool it came from:
+/// the resolver's factual sentence (already shared by every tool) under the
+/// one `no_target` cause. `hit` used to return the bare prose while `use`
+/// wrapped it in a hint — two shapes for one failure (C6).
+fn no_target_err(e: String) -> ToolResult {
+    let (json, _) = controls::Outcome::fail(controls::Cause::NoTarget).note(e).render();
+    ToolResult::err(json)
+}
+
+/// The bare-coordinate form of a `goto` call: all three of x/y/z, as integers
+/// (C16). A missing y used to be silently `unwrap_or(64)` — the harness
+/// INVENTING a height, which at the bench start pit put the goal inside a hill
+/// and ground the pathfinder against ground the model never asked for. The
+/// brain task cannot read the world to resolve a surface height (world access
+/// is tick-thread-only), so an underspecified destination is refused as
+/// `bad_call`: the model reads heights off its own observation.
+fn goto_coords(input: &Value) -> Result<(f64, f64, f64), ToolResult> {
+    let axis = |k: &str| -> Result<f64, ToolResult> {
+        match input.get(k).map(|v| v.as_i64()) {
+            Some(Some(n)) => Ok(n as f64),
+            _ => {
+                let (json, _) = controls::Outcome::fail_phrased(controls::Cause::BadCall)
+                    .fact("missing", k)
+                    .render();
+                Err(ToolResult::err(json))
+            }
+        }
+    };
+    Ok((axis("x")?, axis("y")?, axis("z")?))
 }
 
 /// Distance-scaled `goto` timeout: ~1.5 s/block plus 15 s slack, floored at
@@ -1044,15 +1128,18 @@ impl Tool for Guarded {
     async fn run(&self, input: Value, cx: &ToolCx) -> ToolResult {
         let name = self.inner.spec().name;
         // The breaker refuses BEFORE any activity runs, so its results never
-        // pass through `as_result` — they get the shape here instead. `bad_call`
-        // is the right cause: the call is well-formed but has already been
-        // proven not to work from this exact state.
+        // pass through `as_result` — they get the shape here instead.
+        // `repeated_call` is its own cause (C6): the call is well-formed —
+        // `bad_call` was a lie — it has just been proven not to work from this
+        // exact state. The breaker's own message rides as the note.
         if let Some(msg) = self.shared.check_call_blocked(&name, &input) {
-            let (json, _) = controls::Outcome::fail(controls::Cause::BadCall).hint(msg).render();
+            let (json, _) =
+                controls::Outcome::fail(controls::Cause::RepeatedCall).note(msg).render();
             return ToolResult::err(json);
         }
         if let Some(msg) = self.shared.check_error_blocked(&name, &input) {
-            let (json, _) = controls::Outcome::fail(controls::Cause::BadCall).hint(msg).render();
+            let (json, _) =
+                controls::Outcome::fail(controls::Cause::RepeatedCall).note(msg).render();
             return ToolResult::err(json);
         }
         let res = self.inner.run(input.clone(), cx).await;
@@ -1111,12 +1198,11 @@ impl Tool for SetPlan {
                 .iter()
                 .any(|v| step1.contains(v));
             if inv_empty && possessive && !gathers {
+                // The refusal is the feedback; the message is the two facts it
+                // rests on. The old version went on to prescribe the fix and
+                // named a deleted tool (`mine_block`) doing it (C-O1/C-O2).
                 return ToolResult::err(
-                    "plan rejected: step 1 needs items and you own NOTHING yet. A plan must \
-                     start with something you can do right now — gather what you can see \
-                     (mine_block something you can see — check your observation's objects/nearby_blocks \
-                     and progression), \
-                     then build from it. Rewrite with the gathering step first",
+                    "not stored: step 1 needs items and your inventory is empty",
                 );
             }
         }
@@ -1166,7 +1252,7 @@ impl Tool for PlanStepDone {
         match self.0.shared.mark_plan_step_done(step) {
             Ok(Some(next)) => ToolResult::ok(format!("step {step} done — next: {next}")),
             Ok(None) => ToolResult::ok(format!(
-                "step {step} done — that was the last one; set a new plan with set_plan"
+                "step {step} done — that was the last open step"
             )),
             Err(e) => ToolResult::err(e),
         }
@@ -1262,16 +1348,34 @@ fn spec(name: &str, description: &str, parameters: Value) -> ToolSpec {
     ToolSpec { name: name.into(), description: description.into(), parameters }
 }
 
-/// Append an auto-repair note ("(interpreted 'X' as Y)") to a finished tool
+/// Fold an auto-repair note ("(interpreted 'X' as Y)") into a finished tool
 /// result — success or error, the model should always learn the canonical name.
+/// The result stays ONE flat JSON object: a shaped result gains a `repair`
+/// field in place, and prose is shaped here with the repair alongside it —
+/// never glued after a closing brace (which re-wrapped the whole object as an
+/// escaped `note` string, JSON nested in JSON).
 fn with_note(mut res: ToolResult, note: Option<String>) -> ToolResult {
-    if let Some(n) = note {
-        if res.content.is_empty() {
-            res.content = n;
-        } else {
-            res.content = format!("{} {n}", res.content);
-        }
+    let Some(n) = note else { return res };
+    if res.content.starts_with('{') {
+        res.content = controls::merge_repair(res.content, &n);
+        return res;
     }
+    let mut out = if res.is_error {
+        controls::Outcome::unclassified_failure()
+    } else {
+        controls::Outcome::ok()
+    };
+    if !res.content.is_empty() {
+        out = out.note(std::mem::take(&mut res.content));
+    }
+    res.content = out.repair(n).render().0;
+    res
+}
+
+/// Fold a plain factual sentence into a finished result, same flatness rule as
+/// `with_note` but under `note` — for sentences that are not name repairs.
+fn with_plain_note(mut res: ToolResult, n: &str) -> ToolResult {
+    res.content = controls::merge_note(res.content, n);
     res
 }
 
@@ -1293,9 +1397,10 @@ impl Tool for Chat {
             return ToolResult::err("empty message");
         }
         if self.0.shared.is_repeat_chat(msg) {
+            // The fact and nothing else — the old tail ("stay quiet or go act
+            // on your plan instead") was the harness giving orders (C-O2).
             return ToolResult::err(
-                "not sent — that's nearly identical to something you just said. \
-                 Don't repeat yourself; stay quiet or go act on your plan instead.",
+                "not sent — nearly identical to something you just said",
             );
         }
         self.0.bot.chat(msg);
@@ -1328,7 +1433,7 @@ impl Tool for Hunt {
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
         let raw = input["target"].as_str().unwrap_or_default().trim().to_string();
         if raw.is_empty() {
-            return ToolResult::err("name who to hunt — a player username or a mob kind you can see");
+            return ToolResult::err("no target given");
         }
         // A player is hunted by NAME (they reconnect, respawn, move between
         // chunks — the name survives all of it); a mob by entity, since mobs
@@ -1364,6 +1469,8 @@ impl Tool for Hunt {
                         last_pos: None,
                         inv_before: None,
                         kill_at: None,
+                        // Pursuit-until-dead: no swing cap, no hit bound.
+                        max_swings: None,
                     },
                     "hunt",
                     label,
@@ -1372,7 +1479,7 @@ impl Tool for Hunt {
             Ok(Target::Blocks { label, .. }) => ToolResult::err(format!(
                 "{label} is a block, not something to hunt"
             )),
-            Err(e) => ToolResult::err(e),
+            Err(e) => no_target_err(e),
         }
     }
 }
@@ -1386,13 +1493,14 @@ impl Tool for Goto {
         spec(
             "goto",
             "Walk to block coordinates (pathfinds around obstacles and cliffs). One call is \
-             enough: the walk continues after your turn ends and you wake on arrival — do NOT \
-             re-issue it while body.doing already shows the walk (that restarts it from \
-             scratch). Only reaches places you could walk to; a spot inside the ground is \
-             something to break with hit.",
+             enough: the walk continues after your turn ends and you wake on arrival; \
+             re-issuing the same destination is acknowledged, not restarted. Only reaches \
+             places you could walk to.",
             json!({"type":"object","properties":{
                 "target":{"type":"string","description":"where to walk: \"#3\" | \"x,y,z\" | a player name you can see"},
-                "x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"},
+                "x":{"type":"integer"},
+                "y":{"type":"integer","description":"required with x/z — the height is part of the destination"},
+                "z":{"type":"integer"},
                 "allow_break":{"type":"boolean","description":"may break blocks in the way (default true)"}
             }}),
         )
@@ -1409,7 +1517,7 @@ impl Tool for Goto {
             Some(raw) => match resolve_hit_target(&self.0, raw, Some(1)) {
                 Ok(Target::Blocks { positions, .. }) => {
                     let Some(p) = positions.first().copied() else {
-                        return ToolResult::err(format!("nothing to walk to at {raw}"));
+                        return no_target_err(format!("nothing to walk to at {raw}"));
                     };
                     // Keep the object for the label/radius decision below.
                     referenced = self.0.shared.snapshot.lock().visible.object_by_ref(raw).cloned();
@@ -1439,24 +1547,16 @@ impl Tool for Goto {
                             })
                     };
                     let Some(at) = at else {
-                        return ToolResult::err(format!("lost sight of {display}"));
+                        return no_target_err(format!("lost sight of {display}"));
                     };
                     (at.x, at.y, at.z)
                 }
-                Err(e) => return ToolResult::err(e),
+                Err(e) => return no_target_err(e),
             },
-            None => {
-                if !(input.get("x").is_some() && input.get("z").is_some()) {
-                    return ToolResult::err(
-                        "no target given",
-                    );
-                }
-                (
-                    input["x"].as_i64().unwrap_or(0) as f64,
-                    input["y"].as_i64().unwrap_or(64) as f64,
-                    input["z"].as_i64().unwrap_or(0) as f64,
-                )
-            }
+            None => match goto_coords(&input) {
+                Ok(v) => v,
+                Err(res) => return res,
+            },
         };
         // Default true (azalea already digs by default); the arg only lets the
         // model opt out. Absent in old traces ⇒ preserves today's behavior.
@@ -1478,22 +1578,9 @@ impl Tool for Goto {
         // Same destination already walking/queued: re-issuing restarts the
         // pathfinder from scratch — the observed back-and-forth oscillation
         // that never arrives (live, 2026-07-22). Acknowledge and keep walking.
-        let already_going = {
-            let same = |p: &Vec3| p.distance_to(pos) <= 1.5;
-            let slot = self.0.shared.activity.lock();
-            let running = slot.as_ref().is_some_and(|run| {
-                run.from_queue.is_some()
-                    && matches!(&run.kind, Activity::Goto { pos: p, .. } if same(p))
-            });
-            running
-                || self.0.shared.body_queue.lock().iter().any(
-                    |b| matches!(&b.kind, Activity::Goto { pos: p, .. } if same(p)),
-                )
-        };
-        if already_going {
+        if walk_already_going(&self.0.shared, pos) {
             return ToolResult::ok(format!(
-                "already walking to ({}, {}, {}) — the walk is in progress; end your turn \
-                 and you'll wake when it finishes",
+                "already walking to ({}, {}, {})",
                 x as i64, y as i64, z as i64
             ));
         }
@@ -1516,19 +1603,21 @@ impl Tool for Goto {
         } else {
             2.0
         };
-        self.0.enqueue_body(
-            Activity::Goto {
-                pos,
-                radius,
-                started_nav: false,
-                timeout_s,
-                allow_break,
-                saw_partial: false,
-                progress: None,
-            },
-            "goto",
-            label,
-        )
+        let act = Activity::Goto {
+            pos,
+            radius,
+            started_nav: false,
+            timeout_s,
+            allow_break,
+            saw_partial: false,
+            progress: None,
+        };
+        // The one movement policy (C10): a sidestep inside arm's reach settles
+        // within the turn; a real walk queues and wakes you on arrival.
+        match dispatch_for(dist, activity::REACH_DIST) {
+            Dispatch::Awaited => self.0.run_activity(act).await,
+            Dispatch::Queued => self.0.enqueue_body(act, "goto", label),
+        }
     }
 }
 
@@ -1539,34 +1628,52 @@ impl Tool for Follow {
     fn spec(&self) -> ToolSpec {
         spec(
             "follow",
-            "Walk to a player and stand near them (one-shot approach; call again to keep following).",
-            json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
+            "Walk to a player you can see and stand near them (one-shot approach; call again \
+             to keep following).",
+            json!({"type":"object","properties":{
+                "target":{"type":"string","description":"a player name you can see"}
+            },"required":["target"]}),
         )
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let name = input["name"].as_str().unwrap_or_default();
-        let target = {
+        // `follow` IS a walk to where the player stands, and it behaves like
+        // one (C10): the same `target` argument the rest of the surface takes,
+        // goto's distance-scaled timeout instead of a flat 30 s (a far player
+        // used to time the walk out by construction), goto's dedupe, and the
+        // same awaited/queued split.
+        let name = input["target"].as_str().unwrap_or_default().trim();
+        if name.is_empty() {
+            return no_target_err("no target given".into());
+        }
+        let (target, dist) = {
             let snap = self.0.shared.snapshot.lock();
-            snap.players.iter().find(|p| p.name == name).map(|p| p.pos)
+            let at = snap.players.iter().find(|p| p.name == name).map(|p| p.pos);
+            (at, at.and_then(|t| snap.pos.map(|me| me.distance_to(t))))
         };
         let Some(pos) = target else {
-            return ToolResult::err(format!("can't see any player named {name}"));
+            return no_target_err(format!("can't see any player named {name}"));
         };
-        let label = format!("walking to {name}");
-        self.0.enqueue_body(
-            Activity::Goto {
-                pos,
-                radius: 2.5,
-                started_nav: false,
-                timeout_s: 30,
-                allow_break: true,
-                saw_partial: false,
-                progress: None,
-            },
-            "follow",
-            label,
-        )
+        if dist.is_some_and(|d| d <= 2.5) {
+            return ToolResult::ok(format!("you're already next to {name}"));
+        }
+        if walk_already_going(&self.0.shared, pos) {
+            return ToolResult::ok(format!("already walking to {name}"));
+        }
+        let timeout_s = goto_timeout_s(dist, self.0.shared.goto_cap_s());
+        let act = Activity::Goto {
+            pos,
+            radius: 2.5,
+            started_nav: false,
+            timeout_s,
+            allow_break: true,
+            saw_partial: false,
+            progress: None,
+        };
+        match dispatch_for(dist, activity::REACH_DIST) {
+            Dispatch::Awaited => self.0.run_activity(act).await,
+            Dispatch::Queued => self.0.enqueue_body(act, "follow", format!("walking to {name}")),
+        }
     }
 }
 
@@ -1708,7 +1815,7 @@ pub(crate) fn target_syntax(raw: &str) -> TargetSyntax {
 /// never reach, and the whole mechanism for descending.
 fn resolve_underfoot(cx: &SkillCx, count: Option<usize>) -> Result<Target, String> {
     let Some(feet) = cx.shared.snapshot.lock().pos else {
-        return Err("don't know where you are yet — try again in a moment".into());
+        return Err("your position is not known yet".into());
     };
     let base = BlockPos::from(feet);
     let n = count.unwrap_or(1).clamp(1, 16) as i32;
@@ -1755,10 +1862,20 @@ fn resolve_object(cx: &SkillCx, raw: &str, count: Option<usize>) -> Result<Targe
     })
 }
 
-/// A player name (exact) or a mob/animal kind (nearest of that kind) the
+/// A player name (exact) or an entity kind (nearest of that kind) the
 /// observation listed.
 fn resolve_named_entity(cx: &SkillCx, raw: &str) -> Result<Target, String> {
     let snap = cx.shared.snapshot.lock();
+    named_entity_in(&snap, raw)
+}
+
+/// Pure core of `resolve_named_entity`: ONE lookup over every entity list the
+/// snapshot carries — players (exact name), then monsters, animals, villagers
+/// and vehicles by kind. The observation renders all five lists, so a name it
+/// showed must resolve from any of them: the old monsters+animals-only search
+/// refused "Villager" and "OakBoat" against a positive observation (D-trade),
+/// and never gave `hit`/`hunt` a Cow to swing at.
+pub(crate) fn named_entity_in(snap: &crate::types::Snapshot, raw: &str) -> Result<Target, String> {
     if let Some(p) = snap.players.iter().find(|p| p.name == raw) {
         return Ok(Target::Entity { entity: p.entity, display: p.name.clone() });
     }
@@ -1767,8 +1884,11 @@ fn resolve_named_entity(cx: &SkillCx, raw: &str) -> Result<Target, String> {
     if let Some(m) = snap.monsters.iter().find(|m| same(&m.kind)) {
         return Ok(Target::Entity { entity: m.entity, display: format!("{:?}", m.kind) });
     }
-    if let Some(a) = snap.animals.iter().find(|a| same(&a.kind)) {
-        return Ok(Target::Entity { entity: a.entity, display: format!("{:?}", a.kind) });
+    // Each list is nearest-first, so `find` is the nearest of the kind.
+    for group in [&snap.animals, &snap.villagers, &snap.vehicles] {
+        if let Some(a) = group.iter().find(|a| same(&a.kind)) {
+            return Ok(Target::Entity { entity: a.entity, display: format!("{:?}", a.kind) });
+        }
     }
     // Same rule as `resolve_object`: the miss is the whole answer.
     Err(format!("no '{raw}' in sight"))
@@ -1787,12 +1907,14 @@ impl Tool for Hit {
              target=\"#3\" for a numbered object in your observation (best: it's the exact \
              thing you're looking at), target=\"underfoot\" with a count to dig straight down \
              through the column your `underfoot` line describes, target=\"12,68,-4\" for a \
-             remembered spot, or a name you can see like target=\"Zombie\". The body equips the \
-             best tool you are CARRYING (backpack included) before swinging and picks up what \
-             drops. One call is enough — it continues after your turn ends; wait for the result.",
+             remembered spot you can still see, or a name you can see like target=\"Zombie\". \
+             The body equips the best tool you are CARRYING (backpack included) before swinging \
+             and picks up what drops. On a mob or player it lands `count` swings (default 1) \
+             and only steps in from within ~6 m — farther is out_of_reach; chasing is hunt. \
+             One call is enough — it continues after your turn ends; wait for the result.",
             json!({"type":"object","properties":{
                 "target":{"type":"string","description":"\"#3\" | \"underfoot\" | \"x,y,z\" | a mob kind or player name you can see"},
-                "count":{"type":"integer","minimum":1,"maximum":16,"description":"how many blocks to break (or swings to land); default: the whole object, or 1"}
+                "count":{"type":"integer","minimum":1,"maximum":16,"description":"blocks to break, or swings to land on a mob/player (cap 16); default: the whole object, or 1 swing"}
             },"required":["target"]}),
         )
     }
@@ -1802,44 +1924,78 @@ impl Tool for Hit {
         let count = input["count"].as_i64().map(|n| n.clamp(1, 16) as usize);
         let target = match resolve_hit_target(&self.0, raw, count) {
             Ok(t) => t,
-            Err(e) => return ToolResult::err(e),
+            Err(e) => return no_target_err(e),
         };
         match target {
             Target::Blocks { positions, display, label } => {
                 if positions.is_empty() {
-                    return ToolResult::err(format!("nothing to break at {label}"));
+                    return no_target_err(format!("nothing to break at {label}"));
                 }
                 let wanted = positions.len();
                 let cap_ms = self.0.shared.goto_cap_s().saturating_mul(1000);
-                self.0.enqueue_body(
-                    Activity::Mine {
-                        kind_display: display,
-                        targets: positions,
-                        broke: vec![],
-                        wanted,
-                        mined: 0,
-                        tool: None,
-                        got_before: None,
-                        dig_base: None,
-                        // Straight to Reach: the targets came out of the same
-                        // visibility pass the model read, so re-planning them
-                        // would be re-deriving a fact already established.
-                        phase: MinePhase::Reach,
-                        started_nav: false,
-                        phase_start: Instant::now(),
-                        cap_ms,
-                    },
-                    "hit",
-                    format!("breaking {label}"),
-                )
+                // The farthest target decides the dispatch: a sweep whose every
+                // block is at arm's length (the single underfoot dig, the vein
+                // beside you) settles in-turn; one that has to walk queues.
+                let farthest = {
+                    let snap = self.0.shared.snapshot.lock();
+                    snap.pos.map(|p| {
+                        positions
+                            .iter()
+                            .map(|b| p.distance_to(b.center()))
+                            .fold(0.0f64, f64::max)
+                    })
+                };
+                let act = Activity::Mine {
+                    kind_display: display,
+                    targets: positions,
+                    broke: vec![],
+                    wanted,
+                    mined: 0,
+                    tool: None,
+                    got_before: None,
+                    dig_base: None,
+                    // Straight to Reach: the targets came out of the same
+                    // visibility pass the model read, so re-planning them
+                    // would be re-deriving a fact already established.
+                    phase: MinePhase::Reach,
+                    started_nav: false,
+                    phase_start: Instant::now(),
+                    cap_ms,
+                    // Bare coordinates are the one form that did NOT come
+                    // out of the visibility pass — they must pass the same
+                    // sight gate `use` runs (C9).
+                    require_los: matches!(target_syntax(raw), TargetSyntax::Coords(_)),
+                };
+                match dispatch_for(farthest, activity::REACH_DIST) {
+                    Dispatch::Awaited => self.0.run_activity(act).await,
+                    Dispatch::Queued => {
+                        self.0.enqueue_body(act, "hit", format!("breaking {label}"))
+                    }
+                }
             }
             Target::Entity { entity, display } => {
                 // A swing at something already in reach is a swing; chasing it
-                // across the map is `hunt`, a body macro. Keeping that boundary
-                // is what stops `hit` from quietly becoming a search.
-                let label = format!("hitting the {display}");
-                self.0.enqueue_body(
-                    Activity::HuntMob {
+                // across the map is `hunt`, a body macro. The boundary is real
+                // (D-hitent): beyond the short hit bound the call refuses, and
+                // within it the body lands exactly `count` swings.
+                let dist = {
+                    let snap = self.0.shared.snapshot.lock();
+                    activity::snap_entity_pos(&snap, entity).map(|(_, d)| d)
+                };
+                let Some(dist) = dist else {
+                    return no_target_err(format!("no {display} in sight"));
+                };
+                if dist > activity::HIT_ENTITY_BOUND {
+                    let (json, _) = activity::out_of_reach(dist, activity::ENTITY_REACH)
+                        .fact("target", display)
+                        .render();
+                    return ToolResult::err(json);
+                }
+                // In the bound = in reach for the entity family: the swings
+                // settle within the turn (C10) — a bounded hit is seconds, and
+                // its result is what the model plans the next move from.
+                self.0
+                    .run_activity(Activity::HuntMob {
                         target: entity,
                         kind_display: display,
                         last_seen: Instant::now(),
@@ -1849,10 +2005,9 @@ impl Tool for Hit {
                         last_pos: None,
                         inv_before: None,
                         kill_at: None,
-                    },
-                    "hit",
-                    label,
-                )
+                        max_swings: Some(count.unwrap_or(1) as u32),
+                    })
+                    .await
             }
         }
     }
@@ -1865,10 +2020,10 @@ impl Tool for Craft {
     fn spec(&self) -> ToolSpec {
         spec(
             "craft",
-            "Make N of an item on the crafting grid (tools, planks, sticks, a furnace...) — uses a crafting table in reach when the recipe needs one. Furnace recipes (charcoal, ingots, cooked food) belong to smelt, though this tool forwards them.",
+            "Make N of an item on the crafting grid (tools, planks, sticks, a furnace...) — uses a crafting table in reach when the recipe needs one. Grid recipes only; furnace recipes belong to smelt.",
             json!({"type":"object","properties":{
                 "item":{"type":"string","description":"output item, e.g. Stick, WoodenPickaxe, Furnace"},
-                "count":{"type":"integer","minimum":1,"maximum":64}
+                "count":{"type":"integer","minimum":1,"maximum":64,"description":"output items to make (default 1, cap 64)"}
             },"required":["item"]}),
         )
     }
@@ -1879,10 +2034,7 @@ impl Tool for Craft {
         // carries this note while the dump is missing, so the old silent-stale-
         // recipe-table failure mode can never return unnoticed.
         if fallback_recipes_active() {
-            with_note(
-                res,
-                Some("(using minimal fallback recipe table — server dump missing)".into()),
-            )
+            with_plain_note(res, "(using minimal fallback recipe table — server dump missing)")
         } else {
             res
         }
@@ -1906,10 +2058,12 @@ impl Tool for Smelt {
     fn spec(&self) -> ToolSpec {
         spec(
             "smelt",
-            "Smelt or cook N of an item in a furnace within reach: Charcoal from logs, IronIngot from RawIron, CookedBeef from Beef. Needs the furnace placed nearby and fuel (planks/sticks/coal) in your inventory. Call again to collect finished output.",
+            "Smelt or cook N of an item in a furnace within reach, loading input and fuel from \
+             your inventory. Furnace recipes only; grid recipes belong to craft. Call again to \
+             collect finished output.",
             json!({"type":"object","properties":{
-                "item":{"type":"string","description":"the OUTPUT you want, e.g. Charcoal, IronIngot, CookedBeef"},
-                "count":{"type":"integer","minimum":1,"maximum":64}
+                "item":{"type":"string","description":"the OUTPUT you want, not the input"},
+                "count":{"type":"integer","minimum":1,"maximum":64,"description":"output items to smelt (default 1, cap 64)"}
             },"required":["item"]}),
         )
     }
@@ -1917,7 +2071,7 @@ impl Tool for Smelt {
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
         let res = craft_impl(&self.0, input, "smelt").await;
         if fallback_recipes_active() {
-            with_note(res, Some("(using minimal fallback recipe table — server dump missing)".into()))
+            with_plain_note(res, "(using minimal fallback recipe table — server dump missing)")
         } else {
             res
         }
@@ -1989,7 +2143,7 @@ async fn place_station_nearby(cx: &SkillCx, station: ItemKind) -> Option<String>
             .await;
         if !res.is_error {
             return Some(format!(
-                "(placed your {station:?} at ({},{},{}) first) ",
+                "(placed your {station:?} at ({},{},{}) first)",
                 target.x, target.y, target.z
             ));
         }
@@ -1997,14 +2151,28 @@ async fn place_station_nearby(cx: &SkillCx, station: ItemKind) -> Option<String>
     None
 }
 
+/// The station a failed craft is blocked on, read STRUCTURALLY off the result
+/// (`cause:"missing_station"` + the `station` fact) — never off prose. The
+/// bootstrap used to key on "needs a crafting table", a sentence the result no
+/// longer contains, so the carried-table retry silently stopped firing when
+/// the failure became a machine cause.
+fn missing_station_of(content: &str) -> Option<ItemKind> {
+    let v: serde_json::Value = serde_json::from_str(content).ok()?;
+    (v["cause"] == "missing_station").then(|| match v["station"].as_str() {
+        Some("Furnace") => ItemKind::Furnace,
+        _ => ItemKind::CraftingTable,
+    })
+}
+
 async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
     {
         let item = input["item"].as_str().unwrap_or_default();
         if item.is_empty() {
-            return ToolResult::err("unknown item '' — check spelling/case (e.g. OakPlanks)");
+            return ToolResult::err("no item named");
         }
         // Resolve the model-facing name to an ItemKind through the shared
-        // normalizer (the same path mine_block uses), then to a recipe.
+        // normalizer (the same path every item-taking tool uses), then to a
+        // recipe.
         let (hit, note) = cx.resolve_logged::<ItemKind>(tool, item);
         let kind = match hit {
             NameHit::Kind(k, _) => k,
@@ -2012,13 +2180,26 @@ async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
                 return ToolResult::err(format!("unknown item '{item}' — did you mean {n}?"));
             }
             NameHit::Miss => {
-                return ToolResult::err(format!(
-                    "unknown item '{item}' — check spelling/case (e.g. OakPlanks)"
-                ));
+                return ToolResult::err(format!("unknown item '{item}'"));
             }
         };
-        let recipes = recipes_for(kind);
+        // The verb owns its recipe family (C18): `smelt` runs furnace recipes,
+        // `craft` runs grid recipes, and the wrong family is a bad call — the
+        // old table routed by whatever the item's first recipe happened to be,
+        // which made the two verbs cosmetic ("smelt WoodenPickaxe" grid-crafted
+        // one).
+        let recipes = recipes_for_verb(kind, tool);
         let Some(recipe) = recipes.first() else {
+            if !recipes_for(kind).is_empty() {
+                let (json, _) = controls::Outcome::fail_phrased(controls::Cause::BadCall)
+                    .fact("item", format!("{kind:?}"))
+                    .fact(
+                        "recipes",
+                        if tool == "smelt" { "grid_only" } else { "furnace_only" },
+                    )
+                    .render();
+                return ToolResult::err(json);
+            }
             return ToolResult::err(format!("no recipe known for {kind:?}"));
         };
         let wanted = input["count"].as_i64().unwrap_or(1).clamp(1, 64) as u32;
@@ -2045,17 +2226,17 @@ async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
                     let res = cx.run_action(craft_activity(k, n, st)).await;
                     if res.is_error {
                         return with_note(
-                            ToolResult::err(format!(
-                                "(while auto-crafting the {k:?} this needs) {}",
-                                res.content
-                            )),
+                            with_plain_note(
+                                res,
+                                &format!("(while auto-crafting the {k:?} this needs)"),
+                            ),
                             note,
                         );
                     }
                     made.push(format!("{n}x {k:?}"));
                 }
                 if !made.is_empty() {
-                    chain_note = format!("(first crafted {}) ", made.join(", "));
+                    chain_note = format!("(first crafted {})", made.join(", "));
                 }
             }
         }
@@ -2065,22 +2246,15 @@ async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
         // inventory (or the chain) can provide — place it beside us and retry
         // once. Mirrors what any player does; the model still chose the craft.
         if res.is_error {
-            let station_item = if res.content.contains("needs a crafting table") {
-                Some(ItemKind::CraftingTable)
-            } else if res.content.contains("no furnace within reach") {
-                Some(ItemKind::Furnace)
-            } else {
-                None
-            };
-            if let Some(si) = station_item {
+            if let Some(si) = missing_station_of(&res.content) {
                 if let Some(pnote) = place_station_nearby(cx, si).await {
                     res = cx.run_action(craft_activity(kind, wanted, recipe.station)).await;
-                    res.content = format!("{pnote}{}", res.content);
+                    res = with_plain_note(res, &pnote);
                 }
             }
         }
         if !chain_note.is_empty() {
-            res.content = format!("{chain_note}{}", res.content);
+            res = with_plain_note(res, &chain_note);
         }
         with_note(res, note)
     }
@@ -2147,14 +2321,14 @@ fn resolve_use_item(
                 NameHit::DidYouMean(n) => Err(ToolResult::err(
                     controls::Outcome::fail(controls::Cause::BadCall)
                         .fact("item", raw)
-                        .hint(format!("don't recognize '{raw}' — did you mean {n}?"))
+                        .note(format!("don't recognize '{raw}' — did you mean {n}?"))
                         .render()
                         .0,
                 )),
                 NameHit::Miss => Err(ToolResult::err(
                     controls::Outcome::fail(controls::Cause::MissingItem)
                         .fact("item", raw)
-                        .hint(format!("don't recognize any item called '{raw}'"))
+                        .note(format!("don't recognize any item called '{raw}'"))
                         .render()
                         .0,
                 )),
@@ -2201,7 +2375,7 @@ impl Tool for Use {
              fill/empty a bucket, till dirt with a hoe, bone-meal a crop, light a fire, draw a \
              bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — \
              open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, \
-             trade with a villager. Both take an optional target (\"#3\", \"x,y,z\", \
+             see a villager's trades. Both take an optional target (\"#3\", \"x,y,z\", \
              \"underfoot\" to build under your feet, or a mob/player name); with no target, \
              \"hand\" uses the item on yourself and \"focus\" uses whatever your observation's \
              `focus` line shows.",
@@ -2209,7 +2383,7 @@ impl Tool for Use {
                 "intent":{"type":"string","enum":["hand","focus"],"description":"\"hand\" = use the held item; \"focus\" = operate the thing you're aimed at"},
                 "item":{"type":"string","description":"hand intent only; defaults to what you're already holding"},
                 "target":{"type":"string","description":"\"#3\" | \"x,y,z\" | \"underfoot\" | a mob/player name; default: whatever is in focus"},
-                "count":{"type":"integer","minimum":1,"maximum":8,"description":"placing only: how many blocks (\"underfoot\" climbs you that many up)"}
+                "count":{"type":"integer","minimum":1,"maximum":8,"description":"placing only: blocks to place, default 1, cap 8 (\"underfoot\" climbs you that many up)"}
             },"required":["intent"]}),
         )
     }
@@ -2217,9 +2391,10 @@ impl Tool for Use {
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
         let raw_intent = input["intent"].as_str().unwrap_or_default();
         let Some(intent) = controls::UseIntent::parse(raw_intent) else {
-            let (msg, _) = controls::Outcome::fail(controls::Cause::BadCall)
+            // The schema enum is `hand | focus` and nothing else parses (C12):
+            // the refusal is the feedback, and it does not restate the schema.
+            let (msg, _) = controls::Outcome::fail_phrased(controls::Cause::BadCall)
                 .fact("intent", raw_intent)
-                .hint("unrecognized intent")
                 .render();
             return ToolResult::err(msg);
         };
@@ -2232,7 +2407,7 @@ impl Tool for Use {
                 Err(e) => {
                     let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
                         .intent(intent.as_str())
-                        .hint(e)
+                        .note(e)
                         .render();
                     return ToolResult::err(msg);
                 }
@@ -2261,9 +2436,7 @@ impl Use {
                     let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
                         .intent("focus")
                         .fact("focus", "none")
-                        .hint(
-                            "your crosshair is not on anything, and no target was named",
-                        )
+                        .note("your crosshair is not on anything, and no target was named")
                         .render();
                     return ToolResult::err(msg);
                 };
@@ -2288,26 +2461,34 @@ impl Use {
                 let kind = BlockKind::from_str(&fold_name(&display)).ok();
                 if let Some(k) = kind {
                     if !controls::intercepts_hand_use(k) {
-                        let (msg, _) = controls::Outcome::fail(controls::Cause::FocusMismatch)
+                        // The cause and the block are the whole answer; the old
+                        // hint went on to name the verbs to use instead (C-O2).
+                        let (msg, _) = controls::Outcome::fail_phrased(controls::Cause::FocusMismatch)
                             .intent("focus")
                             .fact("focus", format!("{k:?}"))
-                            .hint(format!(
-                                "{k:?} has nothing to operate — to break it use hit, to place \
-                                 something against it use intent \"hand\""
-                            ))
                             .render();
                         return ToolResult::err(msg);
                     }
                 }
-                self.0
-                    .run_activity(Activity::UseBlock {
-                        pos,
-                        display,
-                        phase: UsePhase::Reach,
-                        started_nav: false,
-                        phase_start: Instant::now(),
-                    })
-                    .await
+                let dist = {
+                    let snap = self.0.shared.snapshot.lock();
+                    snap.pos.map(|p| p.distance_to(pos.center()))
+                };
+                let label = format!("using the {display}");
+                let act = Activity::UseBlock {
+                    pos,
+                    display,
+                    phase: UsePhase::Reach,
+                    started_nav: false,
+                    phase_start: Instant::now(),
+                    state_before: None,
+                };
+                // Same movement policy as every other verb (C10): operate it
+                // now if it is at arm's length, queue the walk if not.
+                match dispatch_for(dist, activity::REACH_DIST) {
+                    Dispatch::Awaited => self.0.run_activity(act).await,
+                    Dispatch::Queued => self.0.enqueue_body(act, "use", label),
+                }
             }
             Target::Entity { display, .. } => {
                 // Mount / trade / talk to: the existing entity interaction,
@@ -2346,7 +2527,7 @@ impl Use {
         let Some(item) = item else {
             let (msg, _) = controls::Outcome::fail(controls::Cause::MissingItem)
                 .intent("hand")
-                .hint("your hand is empty and no item was named")
+                .note("your hand is empty and no item was named")
                 .render();
             return ToolResult::err(msg);
         };
@@ -2438,7 +2619,7 @@ impl Use {
                 let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
                     .intent("hand")
                     .fact("item", display)
-                    .hint("no target given")
+                    .note("no target given")
                     .render();
                 return ToolResult::err(msg);
             };
@@ -2489,6 +2670,7 @@ impl Use {
                 phase: UseItemPhase::Plan,
                 phase_start: Instant::now(),
                 acted: false,
+                state_before: None,
             })
             .await;
         with_note(res, note)
@@ -2542,9 +2724,9 @@ impl Tool for Transfer {
             json!({"type":"object","properties":{
                 "target":{"type":"string","description":"the container: \"#3\" | \"x,y,z\"; default: whatever is in focus"},
                 "put":{"type":"array","items":{"type":"object","properties":{
-                    "item":{"type":"string"},"count":{"type":"integer","minimum":1}},"required":["item"]}},
+                    "item":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":2304,"description":"items to move (default: every one)"}},"required":["item"]}},
                 "take":{"type":"array","items":{"type":"object","properties":{
-                    "item":{"type":"string"},"count":{"type":"integer","minimum":1}},"required":["item"]}}
+                    "item":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":2304,"description":"items to move (default: every one)"}},"required":["item"]}}
             }}),
         )
     }
@@ -2557,13 +2739,13 @@ impl Tool for Transfer {
                 Ok(Target::Entity { display, .. }) => {
                     let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
                         .fact("target", display)
-                        .hint("that's a creature, not a container")
+                        .note("that's a creature, not a container")
                         .render();
                     return ToolResult::err(msg);
                 }
                 Err(e) => {
                     let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
-                        .hint(e)
+                        .note(e)
                         .render();
                     return ToolResult::err(msg);
                 }
@@ -2573,7 +2755,7 @@ impl Tool for Transfer {
         let Some(pos) = pos else {
             let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
                 .fact("focus", "none")
-                .hint("say which container: target=\"#3\" or coordinates, or look at one")
+                .note("no container named and none in focus")
                 .render();
             return ToolResult::err(msg);
         };
@@ -2587,19 +2769,29 @@ impl Tool for Transfer {
             Err(e) => return ToolResult::err(e),
         };
         let note = if notes.is_empty() { None } else { Some(notes.join(" ")) };
-        let res = self
-            .0
-            .run_activity(Activity::Chest {
-                pos,
-                put,
-                take,
-                phase: ChestPhase::Reach,
-                started_nav: false,
-                opened: false,
-                phase_start: Instant::now(),
-                inv_before: None,
-            })
-            .await;
+        let dist = {
+            let snap = self.0.shared.snapshot.lock();
+            snap.pos.map(|p| p.distance_to(pos.center()))
+        };
+        let act = Activity::Chest {
+            pos,
+            put,
+            take,
+            phase: ChestPhase::Reach,
+            started_nav: false,
+            opened: false,
+            phase_start: Instant::now(),
+            inv_before: None,
+        };
+        // Same movement policy as every other verb (C10).
+        let res = match dispatch_for(dist, activity::REACH_DIST) {
+            Dispatch::Awaited => self.0.run_activity(act).await,
+            Dispatch::Queued => self.0.enqueue_body(
+                act,
+                "transfer",
+                format!("moving stacks at ({},{},{})", pos.x, pos.y, pos.z),
+            ),
+        };
         with_note(res, note)
     }
 }
@@ -2610,7 +2802,9 @@ impl Tool for Transfer {
 /// planned from, so it has to answer inside the turn or it is useless. It is
 /// also the only honest way Emil learns what is out of sight: it reports
 /// SURFACES, so what is buried behind them stays his to discover.
-struct Ping(SkillCx);
+// The probe path needs no client — the tick thread answers it — but the tool
+// is constructed like every other one; the ctx stays for uniformity.
+struct Ping(#[allow(dead_code)] SkillCx);
 
 #[async_trait]
 impl Tool for Ping {
@@ -2633,7 +2827,11 @@ impl Tool for Ping {
             .as_f64()
             .unwrap_or(crate::ping::DEFAULT_RADIUS)
             .clamp(1.0, crate::ping::MAX_RADIUS);
-        self.0.run_action(Activity::Ping { radius }).await
+        // A look is not a body action (C21): the probe is answered on the next
+        // tick WITHOUT touching the activity slot, so a walk in progress keeps
+        // walking and its clocks keep running — the spec's "costs nothing but
+        // the call" is true by construction instead of by omission.
+        SkillCx::await_outcome(activity::request_ping(radius)).await
     }
 }
 
@@ -2648,7 +2846,7 @@ impl Tool for Drop {
              player, or to make room.",
             json!({"type":"object","properties":{
                 "item":{"type":"string"},
-                "count":{"type":"integer","minimum":1,"description":"default: the whole stack"}
+                "count":{"type":"integer","minimum":1,"maximum":2304,"description":"items to toss (default: one stack of 64)"}
             },"required":["item"]}),
         )
     }
@@ -2656,7 +2854,7 @@ impl Tool for Drop {
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
         let item = input["item"].as_str().unwrap_or_default();
         if item.is_empty() {
-            return ToolResult::err("name an item to drop");
+            return ToolResult::err("no item named");
         }
         let (hit, note) = self.0.resolve_logged::<ItemKind>("drop", item);
         let kind = match hit {
@@ -2675,6 +2873,7 @@ impl Tool for Drop {
                 display,
                 wanted,
                 dropped: 0,
+                count_before: None,
                 done_at: None,
             })
             .await;
@@ -2752,7 +2951,7 @@ impl Tool for Remember {
                 // what `already` reports.
                 if id.starts_with("dup:") {
                     ToolResult::ok(format!(
-                        "already remembered \"{name}\" — nothing new stored (use op:\"replace\" to change it)"
+                        "already remembered \"{name}\" — nothing new stored"
                     ))
                 } else {
                     ToolResult::ok(format!("remembered \"{name}\""))
@@ -2770,7 +2969,7 @@ mod tests {
     use super::{canon, resolve_name, NameHit, RepairKind};
     use super::{fallback_recipes, recipe_for, Ingredient};
     use crate::types::Station;
-    use azalea::registry::builtin::{BlockKind, ItemKind};
+    use azalea::registry::builtin::{BlockKind, EntityKind, ItemKind};
     use std::str::FromStr;
 
     /// The live tool surface as request bytes (HARNESS_FIXPLAN T0): specs from
@@ -2953,6 +3152,211 @@ mod tests {
         // pass-through test is `ok` at the front, not a leading brace.
         let tricky = as_result("{not json}".into(), false);
         assert_eq!(tricky.content, r#"{"ok":true,"note":"{not json}"}"#);
+
+        // --- noted results (C1) ---
+        // A name-repaired failure stays ONE flat JSON object: the repair lands
+        // in a `repair` field INSIDE it, `cause` stays machine-readable. The
+        // pre-fix concat glued the note after the closing brace, so the next
+        // shaping pass wrapped the whole object — quotes escaped — inside a
+        // fresh `note` string.
+        let (failed, _) = crate::controls::Outcome::fail(crate::controls::Cause::MissingItem)
+            .fact("item", "OakPlanks")
+            .render();
+        let noted = super::with_note(
+            lc_core::ToolResult::err(failed),
+            Some("(interpreted 'OakPlank' as OakPlanks)".into()),
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&noted.content).expect("one flat JSON object");
+        assert_eq!(v["cause"], "missing_item", "cause intact: {}", noted.content);
+        assert_eq!(v["repair"], "(interpreted 'OakPlank' as OakPlanks)");
+        // …and re-shaping the noted result is still a no-op.
+        assert_eq!(as_result(noted.content.clone(), true).content, noted.content);
+
+        // A second sentence extends the SAME `note` key (a duplicate key is
+        // not JSON), still one flat object, still a fixed point.
+        let crafted = r#"{"ok":true,"note":"crafted 4x Stick from 2x OakPlanks"}"#;
+        let merged =
+            crate::controls::merge_note(crafted.into(), "(first crafted 2x BirchPlanks)");
+        assert_eq!(
+            merged,
+            r#"{"ok":true,"note":"crafted 4x Stick from 2x OakPlanks (first crafted 2x BirchPlanks)"}"#
+        );
+        assert_eq!(as_result(merged.clone(), false).content, merged);
+
+        // The plan-abandoned suffix merges the same way instead of un-shaping
+        // the result it rides on.
+        let (hit, _) = crate::controls::Outcome::fail(crate::controls::Cause::Unreachable)
+            .fact("broke", serde_json::json!([]))
+            .fact("got", 0)
+            .render();
+        let abandoned =
+            crate::controls::merge_note(hit, "— plan abandoned, 2 queued action(s) dropped");
+        let v: serde_json::Value = serde_json::from_str(&abandoned).expect("flat JSON");
+        assert_eq!(v["cause"], "unreachable");
+        assert_eq!(v["note"], "— plan abandoned, 2 queued action(s) dropped");
+        assert_eq!(as_result(abandoned.clone(), true).content, abandoned);
+
+        // Prose plus a repair is shaped ONCE, with the prose in `note` and the
+        // repair beside it — not concatenated into one sentence.
+        let noted = super::with_note(
+            lc_core::ToolResult::err("activity was dropped"),
+            Some("(interpreted 'Torches' as Torch)".into()),
+        );
+        assert_eq!(
+            noted.content,
+            r#"{"ok":false,"note":"activity was dropped","repair":"(interpreted 'Torches' as Torch)"}"#
+        );
+        assert_eq!(as_result(noted.content.clone(), true).content, noted.content);
+    }
+
+    /// C5: the station bootstrap keys on `cause:"missing_station"` + the
+    /// `station` fact — the structural failure the craft activity actually
+    /// emits — never on prose. The old keys ("needs a crafting table", "no
+    /// furnace within reach") matched sentences the results no longer contain,
+    /// so the carried-table retry had silently stopped firing.
+    #[test]
+    fn station_bootstrap_keys_on_the_structural_cause_not_prose() {
+        use super::missing_station_of;
+        use crate::controls::{Cause, Outcome};
+
+        // The exact bytes `activity::station_missing` renders.
+        let (table, _) =
+            Outcome::fail(Cause::MissingStation).fact("station", "CraftingTable").render();
+        assert_eq!(missing_station_of(&table), Some(ItemKind::CraftingTable));
+        let (furnace, _) =
+            Outcome::fail(Cause::MissingStation).fact("station", "Furnace").render();
+        assert_eq!(missing_station_of(&furnace), Some(ItemKind::Furnace));
+
+        // Prose — however station-shaped — no longer keys the retry.
+        assert_eq!(missing_station_of("crafting a WoodenPickaxe needs a crafting table"), None);
+        // Nor does a different cause that happens to carry a station fact.
+        let (other, _) =
+            Outcome::fail(Cause::MissingItem).fact("station", "CraftingTable").render();
+        assert_eq!(missing_station_of(&other), None);
+        // A repair merged into the failure (C1) does not break the key.
+        let noted = crate::controls::merge_repair(table, "(interpreted 'stick' as Stick)");
+        assert_eq!(missing_station_of(&noted), Some(ItemKind::CraftingTable));
+    }
+
+    /// C4 (D-trade): every entity list the snapshot renders is addressable by
+    /// the name it was rendered under — villagers and vehicles included. The
+    /// old monsters+animals-only search refused `use {intent:"focus",
+    /// target:"Villager"}` with "no 'Villager' in sight" against an observation
+    /// that listed one, so the wired trade-screen path could never start.
+    #[test]
+    fn villagers_and_vehicles_resolve_as_named_targets() {
+        use super::{named_entity_in, Target};
+        use crate::types::{AnimalSnap, MonsterSnap, PlayerSnap, Snapshot};
+        use azalea::Vec3;
+
+        let mut world = azalea::ecs::world::World::new();
+        let mut spawn = || world.spawn_empty().id();
+        let (cow, villager, boat, zombie, simon) =
+            (spawn(), spawn(), spawn(), spawn(), spawn());
+
+        let at = |d: f64| Vec3::new(d, 64.0, 0.0);
+        let mut snap = Snapshot::default();
+        snap.players.push(PlayerSnap {
+            name: "Simon".into(),
+            entity: simon,
+            pos: at(6.0),
+            dist: 6.0,
+            alive: true,
+            vel: None,
+            yaw: None,
+        });
+        snap.monsters.push(MonsterSnap {
+            entity: zombie,
+            kind: EntityKind::Zombie,
+            pos: at(10.0),
+            dist: 10.0,
+            vel: Vec3::default(),
+        });
+        snap.animals.push(AnimalSnap { entity: cow, kind: EntityKind::Cow, pos: at(3.0), dist: 3.0 });
+        snap.villagers.push(AnimalSnap {
+            entity: villager,
+            kind: EntityKind::Villager,
+            pos: at(4.0),
+            dist: 4.0,
+        });
+        snap.vehicles.push(AnimalSnap {
+            entity: boat,
+            kind: EntityKind::OakBoat,
+            pos: at(5.0),
+            dist: 5.0,
+        });
+
+        let resolve = |raw: &str| match named_entity_in(&snap, raw) {
+            Ok(Target::Entity { entity, display }) => Ok((entity, display)),
+            Ok(Target::Blocks { .. }) => panic!("{raw} resolved to blocks"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(resolve("Villager"), Ok((villager, "Villager".into())));
+        assert_eq!(resolve("OakBoat"), Ok((boat, "OakBoat".into())));
+        assert_eq!(resolve("Cow"), Ok((cow, "Cow".into())));
+        assert_eq!(resolve("Zombie"), Ok((zombie, "Zombie".into())));
+        assert_eq!(resolve("Simon"), Ok((simon, "Simon".into())));
+        // The miss is still the whole answer.
+        assert_eq!(resolve("Creeper"), Err("no 'Creeper' in sight".into()));
+    }
+
+    /// C10: ONE movement policy across hit / use / transfer / goto / follow —
+    /// a target inside the family's reach envelope executes awaited (result
+    /// in-turn), beyond it the work queues; and `follow` dedupes through the
+    /// same helper `goto` uses, so a walk per destination exists at most once.
+    #[test]
+    fn movement_semantics_are_one_policy_across_the_surface() {
+        use super::{dispatch_for, walk_already_going, Dispatch};
+        use crate::activity::{ENTITY_REACH, HIT_ENTITY_BOUND, REACH_DIST};
+        use crate::types::{Activity, QueuedBody, Shared};
+
+        let rows: &[(&str, f64, f64, Dispatch)] = &[
+            ("hit: the underfoot dig", 1.5, REACH_DIST, Dispatch::Awaited),
+            ("hit: a tree across the clearing", 12.0, REACH_DIST, Dispatch::Queued),
+            ("use focus: the table beside you", 3.0, REACH_DIST, Dispatch::Awaited),
+            ("use focus: a door down the hall", 9.0, REACH_DIST, Dispatch::Queued),
+            ("transfer: the chest in front", 2.0, REACH_DIST, Dispatch::Awaited),
+            ("transfer: the chest at home", 20.0, REACH_DIST, Dispatch::Queued),
+            ("goto: a sidestep", 3.0, REACH_DIST, Dispatch::Awaited),
+            ("goto: a trek", 40.0, REACH_DIST, Dispatch::Queued),
+            ("follow: the player beside you", 4.0, REACH_DIST, Dispatch::Awaited),
+            ("follow: a player far off", 30.0, REACH_DIST, Dispatch::Queued),
+            ("hit: a mob inside the bound", 5.5, HIT_ENTITY_BOUND, Dispatch::Awaited),
+        ];
+        for (what, d, reach, want) in rows {
+            assert_eq!(dispatch_for(Some(*d), *reach), *want, "{what}");
+        }
+        // Unknown distance never blocks the turn on a blind walk.
+        assert_eq!(dispatch_for(None, REACH_DIST), Dispatch::Queued);
+        // The entity family's third row — beyond the bound is REFUSED, not
+        // queued — is pinned in activity's bound test; here only the envelope.
+        assert!(ENTITY_REACH < HIT_ENTITY_BOUND);
+
+        // follow dedupes exactly like goto: same helper, same 1.5 m identity.
+        let shared = Shared::default();
+        let dest = azalea::Vec3::new(10.5, 64.0, -3.5);
+        assert!(!walk_already_going(&shared, dest));
+        shared.body_queue.lock().push_back(QueuedBody {
+            kind: Activity::Goto {
+                pos: dest,
+                radius: 2.5,
+                started_nav: false,
+                timeout_s: 30,
+                allow_break: true,
+                saw_partial: false,
+                progress: None,
+            },
+            tool: "follow",
+            label: "walking to Simon".into(),
+            turn_seq: 1,
+        });
+        assert!(walk_already_going(&shared, dest));
+        assert!(
+            walk_already_going(&shared, azalea::Vec3::new(11.0, 64.0, -3.5)),
+            "within 1.5 m is the same walk"
+        );
+        assert!(!walk_already_going(&shared, azalea::Vec3::new(20.5, 64.0, -3.5)));
     }
 
     #[test]
@@ -2967,6 +3371,138 @@ mod tests {
         assert_eq!(goto_timeout_s(Some(100.0), 60), 60);
         // Unknown distance falls back to the cap.
         assert_eq!(goto_timeout_s(None, 120), 120);
+    }
+
+    /// C11: the queue acks are facts about the queue — label, position,
+    /// seconds in — with no restart claims (the pre-fix ack asserted
+    /// "re-issuing restarts it from scratch", which `enqueue`'s
+    /// adopt-and-acknowledge path had made false) and no turn-management
+    /// orders riding along.
+    #[test]
+    fn queue_acks_state_facts_not_restart_claims() {
+        use super::ack_outcome;
+        use crate::activity::Ack;
+
+        let (json, err) = ack_outcome(Ok(Ack::Queued(0)), "breaking #3".into()).render();
+        assert!(!err);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["queued"], "breaking #3");
+        assert_eq!(v["position"], 0);
+        assert_eq!(v["note"], "nothing has happened yet; the result arrives when it finishes");
+
+        let (json, err) =
+            ack_outcome(Ok(Ack::AlreadyRunning(12)), "walking to (3, 64, 9)".into()).render();
+        assert!(!err);
+        assert_eq!(
+            json,
+            r#"{"ok":true,"already_running":"walking to (3, 64, 9)","seconds_in":12}"#
+        );
+
+        let (json, err) = ack_outcome(Ok(Ack::AlreadyQueued), "breaking #3".into()).render();
+        assert!(!err);
+        assert_eq!(json, r#"{"ok":true,"already_queued":"breaking #3"}"#);
+
+        for ack in
+            [Ok(Ack::Queued(0)), Ok(Ack::Queued(2)), Ok(Ack::AlreadyRunning(5)), Ok(Ack::AlreadyQueued)]
+        {
+            let (json, _) = ack_outcome(ack, "x".into()).render();
+            for tell in ["restart", "re-issu", "end your turn", "ONCE", "no need"] {
+                assert!(!json.contains(tell), "{tell:?} in {json}");
+            }
+        }
+    }
+
+    /// C16: bare-coordinate `goto` takes three integers or refuses. The old
+    /// path filled a missing y with 64 — the harness inventing a height — and
+    /// silently zeroed non-integer axes.
+    #[test]
+    fn goto_bare_coordinates_require_an_explicit_integer_y() {
+        use super::goto_coords;
+        use serde_json::json;
+
+        assert_eq!(
+            goto_coords(&json!({"x": 10, "y": 71, "z": -4})).unwrap(),
+            (10.0, 71.0, -4.0)
+        );
+        // Missing y: refused as bad_call, naming the axis — never defaulted.
+        let res = goto_coords(&json!({"x": 10, "z": -4})).unwrap_err();
+        assert!(res.is_error);
+        let v: serde_json::Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["cause"], "bad_call");
+        assert_eq!(v["missing"], "y");
+        assert!(!res.content.contains("64"), "no invented height: {}", res.content);
+        // A non-integer axis is the same refusal.
+        let res = goto_coords(&json!({"x": "ten", "y": 70, "z": 2})).unwrap_err();
+        let v: serde_json::Value = serde_json::from_str(&res.content).unwrap();
+        assert_eq!(v["cause"], "bad_call");
+        assert_eq!(v["missing"], "x");
+    }
+
+    /// C18: each verb owns its recipe family — `smelt` the furnace recipes,
+    /// `craft` the grid recipes — so the two tools stopped being cosmetically
+    /// distinct routes into one planner. (The fallback table serves here:
+    /// WoodenPickaxe is grid-only in it, IronIngot furnace-only.)
+    #[test]
+    fn smelt_and_craft_each_own_their_recipe_family() {
+        use super::recipes_for_verb;
+
+        let grid = recipes_for_verb(ItemKind::WoodenPickaxe, "craft");
+        assert!(!grid.is_empty());
+        assert!(grid.iter().all(|r| r.station != Station::Furnace));
+        assert!(
+            recipes_for_verb(ItemKind::WoodenPickaxe, "smelt").is_empty(),
+            "smelt{{item:\"WoodenPickaxe\"}} has no recipe to run"
+        );
+
+        let furnace = recipes_for_verb(ItemKind::IronIngot, "smelt");
+        assert!(!furnace.is_empty());
+        assert!(furnace.iter().all(|r| r.station == Station::Furnace));
+        assert!(
+            recipes_for_verb(ItemKind::IronIngot, "craft").is_empty(),
+            "craft{{item:\"IronIngot\"}} must not silently smelt"
+        );
+    }
+
+    /// C-O1..C-O5: the oracle strings are dead and stay dead. Comment lines
+    /// are skipped — history may cite the old wording — but no non-test CODE
+    /// line (which is where result strings live) may carry a deleted-tool
+    /// redirect, a try-again order, a coaching tail, or the tier hint.
+    #[test]
+    fn oracle_strings_stay_dead_in_result_paths() {
+        const NEEDLES: [&str; 14] = [
+            "use_chest",
+            "mine_block",
+            "with interact_entity",
+            "try again",
+            "go act on your plan",
+            "stand beside an existing",
+            "check spelling/case",
+            "pickaxe or better",
+            "need Coal",
+            "Rewrite with",
+            "get some first",
+            "end your turn and",
+            "; check",
+            "— check",
+        ];
+        for (name, src) in [
+            ("skills.rs", include_str!("skills.rs")),
+            ("activity.rs", include_str!("activity.rs")),
+        ] {
+            let cut = src.find("#[cfg(test)]").unwrap_or(src.len());
+            for (i, line) in src[..cut].lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for needle in NEEDLES {
+                    assert!(
+                        !line.contains(needle),
+                        "{name}:{}: oracle string {needle:?} resurfaced: {line}",
+                        i + 1
+                    );
+                }
+            }
+        }
     }
 
     #[test]

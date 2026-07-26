@@ -836,6 +836,10 @@ pub enum Activity {
         /// Set when the kill is detected; the report waits a beat so freshly
         /// dropped items auto-collect before the diff is taken.
         kill_at: Option<Instant>,
+        /// `Some(n)` = this is a bounded `hit`, not a hunt: land at most `n`
+        /// swings, never pursue past the short hit bound, and report the
+        /// swings that landed (D-hitent). `None` = `hunt`, pursuit-until-dead.
+        max_swings: Option<u32>,
     },
     Goto {
         pos: Vec3,
@@ -902,12 +906,11 @@ pub enum Activity {
         /// body's own bound now that the per-turn movement budget is gone; a
         /// capped sweep stops with a partial-ok and the model re-plans.
         cap_ms: u64,
-    },
-    /// One sonar sweep of the surroundings (`ping.rs`). Instant: it computes on
-    /// the tick thread — where the world lives — and returns in a single step.
-    /// Not queued, because it gathers the evidence a queue is planned FROM.
-    Ping {
-        radius: f64,
+        /// Bare-coordinate targets only: the eye must see the block before the
+        /// dig starts, with the same refusal `use` gives (C9 — no x-ray mining
+        /// of remembered coords). Object/underfoot targets came out of the
+        /// visibility pass the model just read, so they skip the re-check.
+        require_los: bool,
     },
     /// Eat a food item from the hotbar (named, or best-nutrition auto-pick),
     /// holding through the vanilla eat animation, then report the new hunger.
@@ -1008,6 +1011,10 @@ pub enum Activity {
         phase: UsePhase,
         started_nav: bool,
         phase_start: Instant,
+        /// The block's state right before the click, so the report can say
+        /// whether the click verifiably changed anything (C7: a re-read where
+        /// the client can see, `verified:false` where it can't).
+        state_before: Option<azalea::block::BlockState>,
     },
     /// Open a chest-like container in sight and move whole stacks: `put` stores
     /// inventory stacks in, `take` pulls container stacks out. Reports what
@@ -1035,8 +1042,12 @@ pub enum Activity {
         display: String,
         /// How many to drop.
         wanted: u32,
-        /// How many have been tossed so far.
+        /// How many drop-CLICKS have been issued so far — a claim about our
+        /// packets, not the world; the report diffs the inventory (C7).
         dropped: u32,
+        /// Inventory count of the item before the first click, for the
+        /// verified "dropped N" diff.
+        count_before: Option<i32>,
         /// Settle deadline after the last click, before the report.
         done_at: Option<Instant>,
     },
@@ -1067,6 +1078,9 @@ pub enum Activity {
         phase_start: Instant,
         /// Whether the current sub-step's action has been fired yet.
         acted: bool,
+        /// Block-target mode: the target's state right before the use fired,
+        /// so the report can say whether the click verifiably changed it (C7).
+        state_before: Option<azalea::block::BlockState>,
     },
     /// Right-click a named/nearest entity: mount a boat/minecart, open villager
     /// trading (list offers, or buy one by `trade_index`), or feed/tame an

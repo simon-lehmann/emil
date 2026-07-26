@@ -64,10 +64,13 @@ impl UseIntent {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            // The synonyms are the same declaration in different words, not a
-            // different plan — accepted here rather than "repaired" later.
-            "hand" | "item" | "held" | "self" => Some(UseIntent::Hand),
-            "focus" | "block" | "target" | "entity" => Some(UseIntent::Focus),
+            // Exactly the two schema-enum values (C12). The old synonym rows
+            // ("item"/"held"/"block"/"entity"/…) let eight spellings mean two
+            // intents, so episodes trained a vocabulary the grammar never
+            // emits — and a parser absorbing variants eats the refusal the
+            // model would have learned from (harness-not-oracle).
+            "hand" => Some(UseIntent::Hand),
+            "focus" => Some(UseIntent::Focus),
             _ => None,
         }
     }
@@ -368,6 +371,8 @@ pub enum Cause {
     MissingItem,
     /// The recipe's station (table/furnace) isn't in reach.
     MissingStation,
+    /// The furnace has no fuel and the loader found none to move into it.
+    NoFuel,
     /// The declared intent can't apply to what the call is aimed at.
     FocusMismatch,
     /// `transfer` with no container screen open.
@@ -382,9 +387,33 @@ pub enum Cause {
     Timeout,
     /// The call itself is malformed — unknown intent, missing argument.
     BadCall,
+    /// This exact call (or this tool on this subject) has already failed with
+    /// the bot's premises unchanged — the circuit breaker refused to run it
+    /// again. Distinct from `BadCall`: the call is well-formed, it has just
+    /// been proven not to work from this exact state.
+    RepeatedCall,
 }
 
 impl Cause {
+    /// Every variant, for the table tests that pin the taxonomy — a variant
+    /// added without a row here fails `one_phrasing_per_cause_is_pinned`.
+    pub const ALL: [Cause; 14] = [
+        Cause::WrongToolTier,
+        Cause::Unreachable,
+        Cause::OutOfReach,
+        Cause::MissingItem,
+        Cause::MissingStation,
+        Cause::NoFuel,
+        Cause::FocusMismatch,
+        Cause::ScreenClosed,
+        Cause::NoTarget,
+        Cause::NoEffect,
+        Cause::Interrupted,
+        Cause::Timeout,
+        Cause::BadCall,
+        Cause::RepeatedCall,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Cause::WrongToolTier => "wrong_tool_tier",
@@ -392,6 +421,7 @@ impl Cause {
             Cause::OutOfReach => "out_of_reach",
             Cause::MissingItem => "missing_item",
             Cause::MissingStation => "missing_station",
+            Cause::NoFuel => "no_fuel",
             Cause::FocusMismatch => "focus_mismatch",
             Cause::ScreenClosed => "screen_closed",
             Cause::NoTarget => "no_target",
@@ -399,6 +429,32 @@ impl Cause {
             Cause::Interrupted => "interrupted",
             Cause::Timeout => "timeout",
             Cause::BadCall => "bad_call",
+            Cause::RepeatedCall => "repeated_call",
+        }
+    }
+
+    /// The ONE sentence a classified failure may carry as its `note` — per
+    /// cause, across every tool (HARNESS_FIXPLAN.md C6). Facts (positions,
+    /// counts, names) travel as fields, never interpolated into the sentence,
+    /// so the same failure reads the same however it was reached. Each phrase
+    /// states what is true and stops: no imperative, no named tool, no next
+    /// step (harness-not-oracle) — the table test scans for exactly that.
+    pub fn phrase(self) -> &'static str {
+        match self {
+            Cause::WrongToolTier => "nothing you carry unlocks this block's drop",
+            Cause::Unreachable => "no route reached it",
+            Cause::OutOfReach => "beyond arm's reach",
+            Cause::MissingItem => "not in your inventory",
+            Cause::MissingStation => "the station is not in reach",
+            Cause::NoFuel => "no fuel in the furnace",
+            Cause::FocusMismatch => "the intent does not apply to that target",
+            Cause::ScreenClosed => "no container screen opened",
+            Cause::NoTarget => "not in sight",
+            Cause::NoEffect => "nothing changed",
+            Cause::Interrupted => "something else took over",
+            Cause::Timeout => "ran out of time",
+            Cause::BadCall => "the call is malformed",
+            Cause::RepeatedCall => "this exact call already failed from this same state",
         }
     }
 }
@@ -406,15 +462,27 @@ impl Cause {
 /// A control's result, as the fixed-key JSON object the model reads back.
 ///
 /// Fixed keys mean a field means the same thing in every result: `ok` is the
-/// verdict, the world facts are separate from the diagnosis, and `hint` holds
-/// the one piece of genuine advice. The pre-overhaul results fused all three
-/// into one English sentence, so nothing — model, bench, or dataset builder —
-/// could tell which part was a fact (CONTROLS_OVERHAUL.md §1e).
+/// verdict and the world facts are separate from the diagnosis. The
+/// pre-overhaul results fused verdict, fact and advice into one English
+/// sentence, so nothing — model, bench, or dataset builder — could tell which
+/// part was a fact (CONTROLS_OVERHAUL.md §1e). There is deliberately no
+/// advice channel any more: the `hint` field died with the tier hint (D-hint,
+/// HARNESS_FIXPLAN C-O4) — derived advice is still advice, and every hint the
+/// harness ever wrote was either a fact wearing an imperative or a lesson.
 pub struct Outcome {
     ok: bool,
     intent: Option<&'static str>,
     cause: Option<Cause>,
-    hint: Option<String>,
+    /// A factual sentence with no machine field of its own — the prose the
+    /// not-yet-lifted activity families report, and precursor-work records
+    /// ("(first crafted 4x BirchPlanks)"). A first-class field rather than a
+    /// fact so late additions merge into the SAME key instead of gluing prose
+    /// after the closing brace (which nested the whole object inside a fresh
+    /// `note` string on re-shaping).
+    note: Option<String>,
+    /// The name-repair record ("(interpreted 'X' as Y)") — its own key so a
+    /// repair is machine-findable and never dilutes `note`'s sentence.
+    repair: Option<String>,
     /// Insertion-ordered on purpose: `serde_json::Map` is a `BTreeMap` here (no
     /// `preserve_order` feature), which would alphabetize the keys and put
     /// `at`/`broke` ahead of `ok`. A result the model reads dozens of times a
@@ -424,11 +492,25 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn ok() -> Self {
-        Self { ok: true, intent: None, cause: None, hint: None, facts: Vec::new() }
+        Self {
+            ok: true,
+            intent: None,
+            cause: None,
+            note: None,
+            repair: None,
+            facts: Vec::new(),
+        }
     }
 
     pub fn fail(cause: Cause) -> Self {
-        Self { ok: false, intent: None, cause: Some(cause), hint: None, facts: Vec::new() }
+        Self { cause: Some(cause), ok: false, ..Self::ok() }
+    }
+
+    /// A classified failure carrying its cause's one sentence as `note`. The
+    /// sites that used to phrase each failure themselves go through this, so a
+    /// cause reads the same from every tool; pure-fact sites keep bare `fail`.
+    pub fn fail_phrased(cause: Cause) -> Self {
+        Self::fail(cause).note(cause.phrase())
     }
 
     /// A failure that has NOT classified itself. Used only where the outcome
@@ -438,7 +520,7 @@ impl Outcome {
     /// exactly these rows. Inventing a cause here would hand the bench a machine
     /// field with a guess inside it.
     pub fn unclassified_failure() -> Self {
-        Self { ok: false, intent: None, cause: None, hint: None, facts: Vec::new() }
+        Self { ok: false, ..Self::ok() }
     }
 
     pub fn intent(mut self, i: &'static str) -> Self {
@@ -454,14 +536,20 @@ impl Outcome {
         self
     }
 
-    pub fn hint(mut self, h: impl Into<String>) -> Self {
-        self.hint = Some(h.into());
+    pub fn note(mut self, n: impl Into<String>) -> Self {
+        self.note = Some(n.into());
+        self
+    }
+
+    pub fn repair(mut self, r: impl Into<String>) -> Self {
+        self.repair = Some(r.into());
         self
     }
 
     /// Fold into `(json, is_error)` — the pair every tool ultimately returns.
-    /// Key order is stable (`ok`, `intent`, facts, `cause`, `hint`) so results
-    /// read the same way every time, which matters for a small model.
+    /// Key order is stable (`ok`, `intent`, facts, `cause`, `note`, `repair`)
+    /// so results read the same way every time, which matters for a small
+    /// model.
     pub fn render(self) -> (String, bool) {
         let mut fields: Vec<(String, serde_json::Value)> =
             vec![("ok".to_string(), self.ok.into())];
@@ -472,8 +560,11 @@ impl Outcome {
         if let Some(c) = self.cause {
             fields.push(("cause".to_string(), c.as_str().into()));
         }
-        if let Some(h) = self.hint {
-            fields.push(("hint".to_string(), h.into()));
+        if let Some(n) = self.note {
+            fields.push(("note".to_string(), n.into()));
+        }
+        if let Some(r) = self.repair {
+            fields.push(("repair".to_string(), r.into()));
         }
         let body = fields
             .iter()
@@ -489,6 +580,71 @@ pub fn pos_json(p: azalea::BlockPos) -> serde_json::Value {
     serde_json::json!([p.x, p.y, p.z])
 }
 
+/// THE refusal for a block target the eye cannot see from here — one
+/// constructor, so `hit` on remembered coordinates and `use` on the same
+/// coordinates fail with byte-identical vocabulary (HARNESS_FIXPLAN.md C9:
+/// the LOS asymmetry was `hit` x-ray-mining what `use` refused).
+pub fn los_refusal(at: azalea::BlockPos) -> Outcome {
+    Outcome::fail_phrased(Cause::NoTarget).fact("at", pos_json(at))
+}
+
+/// Merge one more factual sentence into an already-rendered result, keeping it
+/// ONE flat JSON object. The pre-fix concat sites glued prose after the closing
+/// brace, so the next shaping pass no longer recognized the result and wrapped
+/// the whole object — quotes escaped — inside a fresh `note` string: JSON
+/// nested in JSON on the busiest paths, with `cause` unreadable to anything
+/// downstream.
+///
+/// A shaped result gains (or extends) its `note` field in place; prose is
+/// plainly concatenated and gets its single wrap later, at the `as_result`
+/// boundary.
+pub fn merge_note(content: String, text: &str) -> String {
+    merge_field(content, "note", text)
+}
+
+/// `merge_note` for the name-repair record — lands in `repair`, so a repair
+/// stays machine-findable instead of diluting `note`'s sentence.
+pub fn merge_repair(content: String, text: &str) -> String {
+    merge_field(content, "repair", text)
+}
+
+fn merge_field(content: String, key: &str, text: &str) -> String {
+    // The same shape test `as_result` applies: only something that verifiably
+    // is our rendered JSON gets spliced; everything else is prose.
+    let parsed = (content.starts_with('{') && content.ends_with('}') && content.contains("\"ok\":"))
+        .then(|| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .flatten();
+    let Some(serde_json::Value::Object(obj)) = parsed else {
+        return if content.is_empty() {
+            text.to_string()
+        } else {
+            format!("{content} {text}")
+        };
+    };
+    match obj.get(key) {
+        // Extend the existing sentence under the SAME key — a duplicate key is
+        // not JSON. Splicing by byte replacement (never a full re-serialize)
+        // keeps the insertion-ordered keys `render` chose; the needle bytes are
+        // exact because every shaped result was serde-rendered.
+        Some(serde_json::Value::String(old)) => {
+            let needle = format!("\"{key}\":{}", serde_json::Value::from(old.as_str()));
+            let repl =
+                format!("\"{key}\":{}", serde_json::Value::from(format!("{old} {text}")));
+            content.replacen(&needle, &repl, 1)
+        }
+        Some(_) => {
+            debug_assert!(false, "result field {key} is not a sentence: {content}");
+            content
+        }
+        None => format!(
+            "{},{}:{}}}",
+            &content[..content.len() - 1],
+            serde_json::Value::from(key),
+            serde_json::Value::from(text)
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,20 +657,22 @@ mod tests {
         assert!(crate::block_tags::loaded(), "block tag dump must load for these tests");
     }
 
+    /// C12: the schema enum says `hand | focus`, and the parser accepts
+    /// EXACTLY that. The alias rows ("item"/"held"/"block"/"entity"/…) are
+    /// gone — an alias now fails like any other bad call, so the model's
+    /// vocabulary converges on the two strings the grammar can emit.
     #[test]
-    fn intent_round_trips_and_rejects_gibberish() {
+    fn intent_accepts_exactly_the_two_schema_values() {
         for i in UseIntent::ALL {
             assert_eq!(UseIntent::parse(i.as_str()), Some(i));
         }
-        // Case and whitespace drift is the same declaration, not a new plan;
-        // so are the obvious synonyms for each of the two.
+        // Case and whitespace drift is the same declaration, not a new plan.
         assert_eq!(UseIntent::parse(" Hand "), Some(UseIntent::Hand));
-        assert_eq!(UseIntent::parse("ITEM"), Some(UseIntent::Hand));
-        assert_eq!(UseIntent::parse("block"), Some(UseIntent::Focus));
-        assert_eq!(UseIntent::parse("entity"), Some(UseIntent::Focus));
-        // Anything else is refused with the list, never guessed at.
-        assert_eq!(UseIntent::parse("apply"), None);
-        assert_eq!(UseIntent::parse("mine"), None);
+        assert_eq!(UseIntent::parse("FOCUS"), Some(UseIntent::Focus));
+        // Every former alias is refused, along with plain gibberish.
+        for alias in ["item", "held", "self", "block", "target", "entity", "apply", "mine"] {
+            assert_eq!(UseIntent::parse(alias), None, "{alias:?} must not parse");
+        }
         assert!(UseIntent::list() == "hand | focus");
     }
 
@@ -649,6 +807,97 @@ mod tests {
         assert!(!f.render().contains("right-click"));
     }
 
+    /// C6's phrasing table: one machine string and ONE sentence per cause,
+    /// fixed here so a new failure site cannot invent a sixth phrasing — it
+    /// either reuses the cause's row or it adds a variant and a row. The
+    /// phrases are facts: the scan below rejects imperative verbs and tool
+    /// names, the tells of the harness teaching (harness-not-oracle).
+    #[test]
+    fn one_phrasing_per_cause_is_pinned() {
+        let table: Vec<(&str, &str)> = Cause::ALL
+            .iter()
+            .map(|c| (c.as_str(), c.phrase()))
+            .collect();
+        assert_eq!(
+            table,
+            vec![
+                ("wrong_tool_tier", "nothing you carry unlocks this block's drop"),
+                ("unreachable", "no route reached it"),
+                ("out_of_reach", "beyond arm's reach"),
+                ("missing_item", "not in your inventory"),
+                ("missing_station", "the station is not in reach"),
+                ("no_fuel", "no fuel in the furnace"),
+                ("focus_mismatch", "the intent does not apply to that target"),
+                ("screen_closed", "no container screen opened"),
+                ("no_target", "not in sight"),
+                ("no_effect", "nothing changed"),
+                ("interrupted", "something else took over"),
+                ("timeout", "ran out of time"),
+                ("bad_call", "the call is malformed"),
+                ("repeated_call", "this exact call already failed from this same state"),
+            ],
+        );
+        // One string per cause in both columns.
+        for col in [0usize, 1] {
+            let mut seen: Vec<&str> = table.iter().map(|r| if col == 0 { r.0 } else { r.1 }).collect();
+            seen.sort();
+            let n = seen.len();
+            seen.dedup();
+            assert_eq!(seen.len(), n, "two causes share a string in column {col}");
+        }
+        // No imperatives, no tool names: a phrase states what is true and
+        // stops. Word-level so "because" doesn't trip on "use".
+        const FORBIDDEN: [&str; 12] = [
+            "try", "use", "goto", "craft", "equip", "check", "first", "then",
+            "instead", "should", "hit", "mine",
+        ];
+        for (cause, phrase) in &table {
+            for word in phrase.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                assert!(
+                    !FORBIDDEN.contains(&word.to_ascii_lowercase().as_str()),
+                    "{cause}'s phrase carries an imperative/tool word {word:?}: {phrase:?}"
+                );
+            }
+        }
+        // The phrased constructor and the shared LOS refusal render the table
+        // rows, not fresh prose.
+        let (json, err) = Outcome::fail_phrased(Cause::Unreachable).render();
+        assert!(err);
+        assert_eq!(json, r#"{"ok":false,"cause":"unreachable","note":"no route reached it"}"#);
+        let (json, _) = los_refusal(azalea::BlockPos::new(10, 60, 10)).render();
+        assert_eq!(json, r#"{"ok":false,"at":[10,60,10],"cause":"no_target","note":"not in sight"}"#);
+    }
+
+    /// C6's wiring gate: every `Cause` variant is constructed somewhere in the
+    /// bot OUTSIDE this module and outside test code. A variant only ever named
+    /// in `as_str`/tests is an unwired taxonomy row — exactly what the review
+    /// found for wrong_tool_tier/out_of_reach/screen_closed/interrupted.
+    #[test]
+    fn every_cause_is_constructed_outside_this_module_and_tests() {
+        let src_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let mut non_test_src = String::new();
+        for entry in std::fs::read_dir(src_dir).expect("bot/src readable") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().is_none_or(|e| e != "rs")
+                || path.file_name().is_some_and(|n| n == "controls.rs")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("source readable");
+            // Everything before the test module is non-test code; the repo
+            // convention keeps `#[cfg(test)] mod tests` last in the file.
+            let cut = text.find("#[cfg(test)]").unwrap_or(text.len());
+            non_test_src.push_str(&text[..cut]);
+        }
+        for cause in Cause::ALL {
+            let needle = format!("Cause::{cause:?}");
+            assert!(
+                non_test_src.contains(&needle),
+                "{needle} is never constructed outside controls.rs/tests — unwired taxonomy row"
+            );
+        }
+    }
+
     #[test]
     fn outcome_renders_stable_keys() {
         let (json, err) = Outcome::ok()
@@ -662,13 +911,42 @@ mod tests {
         let (json, err) = Outcome::fail(Cause::WrongToolTier)
             .intent("mine")
             .fact("broke", serde_json::json!([]))
-            .hint("Stone needs a wooden pickaxe or better; you are holding nothing")
+            .note("a factual sentence")
             .render();
         assert!(err, "a failed outcome must set is_error");
         assert!(json.contains(r#""ok":false"#));
         assert!(json.contains(r#""cause":"wrong_tool_tier""#));
-        // `cause` before `hint`, facts before both.
+        // `cause` before `note`, facts before both.
         let ci = json.find("cause").unwrap();
-        assert!(json.find("broke").unwrap() < ci && ci < json.find("hint").unwrap());
+        assert!(json.find("broke").unwrap() < ci && ci < json.find("note").unwrap());
+    }
+
+    /// C-O4: the tier hint is DEAD, structurally. This test used to render
+    /// `hint:"Stone needs a wooden pickaxe or better; you are holding
+    /// nothing"` — the harness-not-oracle skill's own ✗ example, and deriving
+    /// the tier from the item rules did not change what it was (derived advice
+    /// is still advice). A `wrong_tool_tier` result now carries the facts —
+    /// `got: 0`, the tool held — and there is no `hint` key for ANY outcome to
+    /// smuggle a lesson back in through: the field itself is gone (D-hint).
+    #[test]
+    fn wrong_tool_tier_reports_facts_and_no_hint_key_exists() {
+        let (json, err) = Outcome::fail(Cause::WrongToolTier)
+            .fact("block", "Stone")
+            .fact("broke", serde_json::json!([[3, 62, 8]]))
+            .fact("got", 0)
+            .render();
+        assert!(err);
+        assert_eq!(
+            json,
+            r#"{"ok":false,"block":"Stone","broke":[[3,62,8]],"got":0,"cause":"wrong_tool_tier"}"#
+        );
+        assert!(!json.contains("hint"), "no hint key: {json}");
+        assert!(!json.contains("pickaxe"), "no tier lesson: {json}");
+        // The channel is gone at the type level, not just unused here: no
+        // `hint` field or builder survives in this module's non-test code.
+        let src = include_str!("controls.rs");
+        let non_test = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(!non_test.contains("hint:"), "Outcome regrew a hint field");
+        assert!(!non_test.contains("pub fn hint"), "Outcome regrew a hint builder");
     }
 }

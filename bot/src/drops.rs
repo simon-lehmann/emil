@@ -37,13 +37,21 @@ pub struct LoadStats {
     /// Of those, tables that yield nothing to an unenchanted tool (ice, most
     /// glass, spawners) — a real answer, not a parse failure.
     pub no_drop: usize,
+    /// Tables left OUT of the map because an entry named something this parser
+    /// cannot enumerate (a `tag` absent from the item-tag dump, `dynamic`
+    /// block-entity payloads, nested `loot_table` refs). Those blocks answer
+    /// `None` and the sweep falls back to the inventory delta — an incomplete
+    /// allowlist would read as "drops nothing" and pin `got:0` onto real
+    /// pickups forever.
+    pub unresolved: usize,
 }
 
 static DROPS: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
 
 /// Drops for a block, keyed by azalea's snake_case name (`fold_name` form).
-/// `None` means "no loot table for this block" — the caller must fall back
-/// rather than assume nothing drops.
+/// `None` means "no loot table for this block, or one whose drops could not be
+/// fully enumerated" — the caller must fall back rather than assume nothing
+/// drops. An empty slice is only ever the real "yields nothing" answer.
 pub fn drops_for(block_snake: &str) -> Option<&'static [String]> {
     DROPS.get()?.get(block_snake).map(Vec::as_slice)
 }
@@ -53,14 +61,68 @@ pub fn drops_for(block_snake: &str) -> Option<&'static [String]> {
 /// whole-inventory delta.
 pub fn init(path: &str) -> Result<LoadStats, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let (map, stats) = parse(&raw)?;
+    let (map, stats) = parse(&raw, &sibling_item_tags(path))?;
     DROPS
         .set(map)
         .map_err(|_| "drop table already installed".to_string())?;
     Ok(stats)
 }
 
-fn parse(raw: &str) -> Result<(HashMap<String, Vec<String>>, LoadStats), String> {
+/// Item tags for resolving `minecraft:tag` loot entries, from the recipes dump
+/// the same extractor writes beside the loot dump (`data/mc/recipes.json`).
+/// Best-effort: with no dump, tag-entry tables become `None` (fallback), never
+/// an empty allowlist.
+fn sibling_item_tags(loot_path: &str) -> HashMap<String, Vec<String>> {
+    let Some(dir) = std::path::Path::new(loot_path).parent() else {
+        return HashMap::new();
+    };
+    match std::fs::read_to_string(dir.join("recipes.json")) {
+        Ok(raw) => parse_item_tags(&raw),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// `{tag → [bare item ids]}` out of the recipes dump's `tags` object, nested
+/// `#minecraft:x` refs resolved (same rules as `recipes.rs`).
+fn parse_item_tags(raw: &str) -> HashMap<String, Vec<String>> {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return HashMap::new();
+    };
+    let Some(vals) = v["tags"].as_object() else {
+        return HashMap::new();
+    };
+    fn resolve(name: &str, vals: &serde_json::Map<String, Value>, depth: usize, out: &mut Vec<String>) {
+        if depth > 16 {
+            return; // cyclic tag data — impossible in vanilla, stay safe
+        }
+        for e in vals.get(name).and_then(Value::as_array).into_iter().flatten() {
+            match e.as_str() {
+                Some(t) if t.starts_with('#') => resolve(bare(t), vals, depth + 1, out),
+                Some(id) => out.push(bare(id).to_string()),
+                None => {}
+            }
+        }
+    }
+    let mut map = HashMap::new();
+    for name in vals.keys() {
+        let mut out = vec![];
+        resolve(name, vals, 0, &mut out);
+        out.sort();
+        out.dedup();
+        map.insert(name.clone(), out);
+    }
+    map
+}
+
+/// `minecraft:oak_log` / `#minecraft:sherds` → bare name.
+fn bare(id: &str) -> &str {
+    id.trim_start_matches('#').trim_start_matches("minecraft:")
+}
+
+fn parse(
+    raw: &str,
+    item_tags: &HashMap<String, Vec<String>>,
+) -> Result<(HashMap<String, Vec<String>>, LoadStats), String> {
     let v: Value = serde_json::from_str(raw).map_err(|e| format!("bad JSON: {e}"))?;
     let tables = v["loot_tables"].as_object().ok_or("no loot_tables object")?;
     let mut stats = LoadStats {
@@ -73,18 +135,25 @@ fn parse(raw: &str) -> Result<(HashMap<String, Vec<String>>, LoadStats), String>
             continue;
         };
         let mut out: Vec<String> = Vec::new();
+        let mut complete = true;
         for pool in table["pools"].as_array().into_iter().flatten() {
             // A whole pool can be gated on the tool (the leaf-block pool).
             if tool_gated(pool.get("conditions")) {
                 continue;
             }
             for entry in pool["entries"].as_array().into_iter().flatten() {
-                walk(entry, &mut out);
+                complete &= walk(entry, item_tags, &mut out);
             }
+        }
+        stats.blocks += 1;
+        // A table with un-enumerable entries gets NO map entry: `drops_for`
+        // answers `None` and the sweep counts by inventory delta instead.
+        if !complete {
+            stats.unresolved += 1;
+            continue;
         }
         out.sort();
         out.dedup();
-        stats.blocks += 1;
         if out.is_empty() {
             stats.no_drop += 1;
         }
@@ -98,23 +167,39 @@ fn parse(raw: &str) -> Result<(HashMap<String, Vec<String>>, LoadStats), String>
 
 /// Collect the item names an entry can yield to an unenchanted, shears-less
 /// break. Entry containers (`alternatives`, `group`, `sequence`) are recursed;
-/// `tag`/`dynamic`/`loot_table` entries name no concrete item and are skipped.
-fn walk(entry: &Value, out: &mut Vec<String>) {
+/// `tag` entries expand through the item-tag dump. Returns `false` when the
+/// entry names something it cannot enumerate — an unresolvable `tag`,
+/// `dynamic`, `loot_table`, or an unknown future type — in which case the
+/// caller must discard the whole table rather than install a partial
+/// allowlist.
+fn walk(entry: &Value, item_tags: &HashMap<String, Vec<String>>, out: &mut Vec<String>) -> bool {
     if tool_gated(entry.get("conditions")) {
-        return;
+        // A branch Emil can never trigger: skipping it is a complete answer.
+        return true;
     }
     match entry["type"].as_str().unwrap_or("") {
         "minecraft:item" => {
             if let Some(name) = entry["name"].as_str() {
-                out.push(name.trim_start_matches("minecraft:").to_string());
+                out.push(bare(name).to_string());
             }
+            true
         }
         "minecraft:alternatives" | "minecraft:group" | "minecraft:sequence" => {
+            let mut complete = true;
             for child in entry["children"].as_array().into_iter().flatten() {
-                walk(child, out);
+                complete &= walk(child, item_tags, out);
             }
+            complete
         }
-        _ => {}
+        "minecraft:tag" => match entry["name"].as_str().map(bare).and_then(|n| item_tags.get(n)) {
+            Some(members) if !members.is_empty() => {
+                out.extend(members.iter().cloned());
+                true
+            }
+            _ => false,
+        },
+        "minecraft:empty" => true,
+        _ => false,
     }
 }
 
@@ -153,7 +238,7 @@ mod tests {
     fn real() -> HashMap<String, Vec<String>> {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../data/mc/loot_tables.json");
         let raw = std::fs::read_to_string(path).expect("data/mc/loot_tables.json missing");
-        parse(&raw).unwrap().0
+        parse(&raw, &sibling_item_tags(path)).unwrap().0
     }
 
     #[test]
@@ -194,5 +279,69 @@ mod tests {
         for b in ["oak_log", "birch_log", "stone", "cobblestone", "coal_ore", "sand"] {
             assert!(!m[b].is_empty(), "{b} parsed as dropping nothing");
         }
+    }
+
+    /// C22: an entry the parser cannot enumerate (`tag` without a dump entry,
+    /// `dynamic`, `loot_table`, unknown types) must remove the WHOLE table —
+    /// `drops_for` then answers `None` and the sweep counts by inventory
+    /// delta. A partial or empty allowlist reads as "drops nothing" and pinned
+    /// `got:0` onto every real pickup.
+    #[test]
+    fn unresolvable_entries_yield_none_never_an_empty_allowlist() {
+        let dump = r##"{
+            "version": "test",
+            "loot_tables": {
+                "blocks/jukebox": {"pools": [{"entries": [
+                    {"type": "minecraft:item", "name": "minecraft:jukebox"},
+                    {"type": "minecraft:tag", "name": "minecraft:sherds", "expand": true}
+                ]}]},
+                "blocks/decorated_pot": {"pools": [{"entries": [
+                    {"type": "minecraft:alternatives", "children": [
+                        {"type": "minecraft:dynamic", "name": "minecraft:sherds"},
+                        {"type": "minecraft:item", "name": "minecraft:decorated_pot"}
+                    ]}
+                ]}]},
+                "blocks/plain": {"pools": [{"entries": [
+                    {"type": "minecraft:item", "name": "minecraft:cobblestone"}
+                ]}]}
+            }
+        }"##;
+        // With the tag resolvable, the allowlist carries the real members: a
+        // tag-dropping block reports real pickups.
+        let tags = HashMap::from([(
+            "sherds".to_string(),
+            vec!["angler_pottery_sherd".to_string(), "brick".to_string()],
+        )]);
+        let (m, stats) = parse(dump, &tags).unwrap();
+        let jukebox = &m["jukebox"];
+        assert!(jukebox.contains(&"jukebox".to_string()));
+        assert!(jukebox.contains(&"angler_pottery_sherd".to_string()));
+        // `dynamic` is never enumerable: no entry, not an empty one.
+        assert!(!m.contains_key("decorated_pot"));
+        assert_eq!(stats.unresolved, 1);
+        assert_eq!(m["plain"], vec!["cobblestone"]);
+
+        // Without the tag dump the jukebox table is incomplete too — dropped
+        // whole, never installed as the partial ["jukebox"].
+        let (m, stats) = parse(dump, &HashMap::new()).unwrap();
+        assert!(!m.contains_key("jukebox"));
+        assert_eq!(stats.unresolved, 2);
+        assert!(m.values().all(|v| v.iter().all(|i| !i.is_empty())));
+    }
+
+    /// The one un-enumerable table in the committed dump: decorated_pot's
+    /// `dynamic` sherds. It must be absent (→ inventory-delta fallback), and
+    /// nested item-tag refs must resolve through the sibling recipes dump.
+    #[test]
+    fn real_dump_excludes_the_dynamic_pot_and_keeps_everything_else() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../data/mc/loot_tables.json");
+        let raw = std::fs::read_to_string(path).expect("data/mc/loot_tables.json missing");
+        let (m, stats) = parse(&raw, &sibling_item_tags(path)).unwrap();
+        assert!(!m.contains_key("decorated_pot"), "dynamic sherds are not enumerable");
+        assert_eq!(stats.unresolved, 1, "only the pot is expected unresolved: {stats:?}");
+        // The sibling item-tag dump parses and resolves nested refs.
+        let tags = sibling_item_tags(path);
+        assert!(!tags.is_empty(), "data/mc/recipes.json tags missing");
+        assert!(tags["logs"].contains(&"oak_log".to_string()));
     }
 }

@@ -46,7 +46,7 @@ use crate::types::{
 
 /// How close (blocks) to a target block counts as "in reach" once pathfinding
 /// settles — a touch over the 4.5 m interaction range for float slop.
-const REACH_DIST: f64 = 5.0;
+pub(crate) const REACH_DIST: f64 = 5.0;
 /// Per-target walk timeout inside a mine sweep.
 const MINE_REACH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Per-block dig timeout inside a mine sweep.
@@ -135,6 +135,10 @@ const FILL_CLICKS_PER_TICK: u32 = 3;
 const ENGAGE_DIST: f64 = 3.2;
 const LOSE_AFTER: Duration = Duration::from_secs(15);
 const MAX_HUNT: Duration = Duration::from_secs(120);
+/// Wall-clock for a bounded `hit` on an entity (C8): a couple of swings at
+/// something within the hit bound is seconds — it runs awaited, so it must
+/// never hold the turn for a hunt-sized budget.
+const MAX_HIT_SWINGS: Duration = Duration::from_secs(10);
 const RETREAT_HEALTH: f32 = 6.0;
 /// A mob that vanishes from the snapshot while this close was killed (its Dead
 /// marker / despawn dropped it), not one that ran off — the kill/escape cutoff.
@@ -148,7 +152,12 @@ const LOST_SIGHT_CD: Duration = Duration::from_secs(10);
 
 /// `interact_entity` reach — vanilla's entity interaction range is ~3 blocks;
 /// a touch of slack for float/ping (mirrors `REACH_DIST`'s block slack).
-const ENTITY_REACH: f64 = 4.0;
+pub(crate) const ENTITY_REACH: f64 = 4.0;
+/// How far away an entity may be for `hit` to take a swing at it: reach plus
+/// ~2 m of closing steps (D-hitent). Beyond this the call refuses with
+/// `out_of_reach` — a swing is not a pursuit, and the boundary is what keeps
+/// `hit` from quietly becoming an unbounded `hunt`.
+pub(crate) const HIT_ENTITY_BOUND: f64 = ENTITY_REACH + 2.0;
 /// Let a mount/dismount/menu-open right-click land before reading its result.
 const INTERACT_SETTLE: Duration = Duration::from_millis(500);
 /// How long to hold the crouch key for a dismount — a tap, not a hold.
@@ -211,6 +220,24 @@ fn collect_lost_sight(
     out
 }
 
+/// A pending look request, answered on the next tick. Its own cell rather
+/// than the activity slot (C21): installing a ping as an activity paused a
+/// queued walk (push-front + a fresh run clock on resume), so "costs nothing
+/// but the call" was a lie in the walk's timeout ledger. A look never touches
+/// the body, so it never touches the slot.
+static PING_PROBE: parking_lot::Mutex<
+    Option<(f64, tokio::sync::oneshot::Sender<(String, bool)>)>,
+> = parking_lot::Mutex::new(None);
+
+/// Ask for one sonar sweep; the receiver resolves on the next tick. Called
+/// from the brain task — world access stays tick-thread-only. A second request
+/// before the first was served replaces it (its waiter reads the drop).
+pub fn request_ping(radius: f64) -> tokio::sync::oneshot::Receiver<(String, bool)> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *PING_PROBE.lock() = Some((radius, tx));
+    rx
+}
+
 /// Runs on every Event::Tick, on the tick task — the ONLY place that queries
 /// the ECS. Rebuilds the world snapshot, then steps the active activity.
 pub fn tick(bot: &Client, shared: &Shared) {
@@ -225,6 +252,12 @@ pub fn tick(bot: &Client, shared: &Shared) {
     *shared.snapshot.lock() = snap.clone();
     for ev in lost {
         shared.send(ev);
+    }
+
+    // Serve a pending look before the body work: it reads the world and
+    // touches nothing, so a walk in the slot keeps walking through it (C21).
+    if let Some((radius, tx)) = PING_PROBE.lock().take() {
+        let _ = tx.send(ping_report(bot, &snap, radius));
     }
 
     // Step the current activity, if any. Take it out of the slot while
@@ -261,7 +294,11 @@ pub fn tick(bot: &Client, shared: &Shared) {
     let interrupted = shared.interrupt.load(std::sync::atomic::Ordering::Relaxed);
     let outcome = if interrupted {
         bot.stop_pathfinding();
-        Some(("interrupted by reflex".to_string(), true))
+        Some(
+            controls::Outcome::fail_phrased(controls::Cause::Interrupted)
+                .fact("by", "reflex")
+                .render(),
+        )
     } else {
         step(bot, shared, &snap, &mut run)
     };
@@ -287,8 +324,14 @@ pub fn tick(bot: &Client, shared: &Shared) {
                         n
                     };
                     if dropped > 0 {
-                        msg.push_str(&format!(
-                            " — plan abandoned, {dropped} queued action(s) dropped"));
+                        // Merged INTO the result (shaped outcomes gain it as
+                        // `note`), never glued after the closing brace — a
+                        // suffixed brace un-shapes the JSON and the next
+                        // shaping pass nests the whole object in a string.
+                        msg = controls::merge_note(
+                            msg,
+                            &format!("— plan abandoned, {dropped} queued action(s) dropped"),
+                        );
                     }
                 }
                 shared.send(GameEvent::BodyDone { tool, msg, is_error });
@@ -307,11 +350,11 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
         Activity::Hunt { target, last_seen, last_goto, swings } => {
             if run.started.elapsed() > MAX_HUNT {
                 bot.stop_pathfinding();
-                return Some((format!("gave up hunting {target} after 120s ({swings} hits landed)"), true));
+                return Some(hunt_gave_up(target, *swings, MAX_HUNT));
             }
             if snap.health < RETREAT_HEALTH {
                 bot.stop_pathfinding();
-                return Some((format!("broke off the hunt — health too low ({swings} hits in)"), true));
+                return Some(hunt_broke_off(*swings));
             }
             // Kill confirmed via death message — the reliable signal.
             if shared.died_recently(target) {
@@ -321,7 +364,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             let Some(p) = snap.players.iter().find(|p| &p.name == target) else {
                 if last_seen.elapsed() > LOSE_AFTER {
                     bot.stop_pathfinding();
-                    return Some((format!("lost {target} — no sight for 15s"), true));
+                    return Some(hunt_lost_report(target, true, *swings));
                 }
                 return None;
             };
@@ -360,48 +403,70 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             last_pos,
             inv_before,
             kill_at,
+            max_swings,
         } => {
-            // Baseline the inventory once for the drop diff.
-            if inv_before.is_none() {
-                *inv_before = Some(snap.inventory.clone());
-            }
             // Kill confirmed — wait a beat for drops to auto-collect, then diff.
             if let Some(t) = *kill_at {
                 if t.elapsed() < MOB_DROP_SETTLE {
                     return None;
                 }
-                let drops = inv_gain(inv_before.as_deref().unwrap_or(&[]), &snap.inventory);
-                let msg = if drops.is_empty() {
-                    format!("killed {kind_display} (no drops in reach)")
-                } else {
-                    format!("killed {kind_display} (got {})", drops.join(", "))
-                };
-                return Some((msg, false));
+                let drops = hunt_drops(inv_before.as_deref(), &snap.inventory);
+                return Some(hunt_kill_report(kind_display, &drops));
             }
-            if run.started.elapsed() > MAX_HUNT {
+            let clock = if max_swings.is_some() { MAX_HIT_SWINGS } else { MAX_HUNT };
+            if run.started.elapsed() > clock {
                 bot.stop_pathfinding();
-                return Some((format!("{kind_display} escaped"), true));
+                // Not "escaped": the target may be standing right there,
+                // unreachable. The facts are the give-up and the swings.
+                return Some(hunt_gave_up(kind_display, *swings, clock));
             }
             if snap.health < RETREAT_HEALTH {
                 bot.stop_pathfinding();
-                return Some(("broke off — low health".to_string(), true));
+                return Some(hunt_broke_off(*swings));
             }
-            match snap.monsters.iter().find(|m| m.entity == *target) {
-                Some(m) => {
+            match snap_entity_pos(snap, *target) {
+                Some((pos, dist)) => {
                     *last_seen = Instant::now();
-                    *last_dist = m.dist;
-                    *last_pos = Some(m.pos);
-                    if m.dist <= ENGAGE_DIST {
+                    *last_dist = dist;
+                    *last_pos = Some(pos);
+                    if dist <= ENGAGE_DIST {
+                        // The drop-diff baseline is taken HERE, at first
+                        // engagement — not at install — so pickups from the
+                        // walk over never inflate the kill's `got` (C7).
+                        if inv_before.is_none() {
+                            *inv_before = Some(snap.inventory.clone());
+                        }
                         bot.stop_pathfinding();
-                        let target_ref = EntityRef::new(bot.clone(), m.entity);
+                        let target_ref = EntityRef::new(bot.clone(), *target);
                         let _ = target_ref.look_at();
                         if !bot.has_attack_cooldown() {
                             target_ref.attack();
                             *swings += 1;
+                            // A bounded `hit` stops at its swing count and
+                            // reports what landed (C8) — it never becomes an
+                            // open-ended fight.
+                            if swings_done(*swings, *max_swings) {
+                                return Some(
+                                    controls::Outcome::ok()
+                                        .fact("hit", kind_display.as_str())
+                                        .fact("swings", *swings)
+                                        .render(),
+                                );
+                            }
                         }
+                    } else if max_swings.is_some() && dist > HIT_ENTITY_BOUND {
+                        // Bounded hit: the target moved beyond the short
+                        // approach bound — refuse to chase it (that is `hunt`).
+                        bot.stop_pathfinding();
+                        return Some(
+                            out_of_reach(dist, ENTITY_REACH)
+                                .fact("target", kind_display.as_str())
+                                .fact("swings", *swings)
+                                .render(),
+                        );
                     } else if last_goto.map(|t| t.elapsed() > Duration::from_millis(500)).unwrap_or(true) {
                         bot.start_goto_with_opts(
-                            RadiusGoal::new(m.pos, 2.0f32),
+                            RadiusGoal::new(pos, 2.0f32),
                             PathfinderOpts::new()
                                 .retry_on_no_path(false)
                                 .max_timeout(Duration::from_secs(1)),
@@ -433,7 +498,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     }
                     if last_seen.elapsed() > LOSE_AFTER {
                         bot.stop_pathfinding();
-                        return Some((format!("{kind_display} escaped"), true));
+                        return Some(hunt_lost_report(kind_display, last_pos.is_some(), *swings));
                     }
                     None
                 }
@@ -442,7 +507,15 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
         Activity::Goto { pos, radius, started_nav, timeout_s, allow_break, saw_partial, progress } => {
             if run.started.elapsed() > Duration::from_secs(*timeout_s) {
                 bot.stop_pathfinding();
-                return Some(classify_goto_failure(bot, snap, *pos, *allow_break, *saw_partial));
+                // A walk that ran out its wall-clock budget is a TIMEOUT (C6),
+                // not a generic path failure; whatever the world samples say
+                // about the blockage rides along as facts.
+                let mut out = controls::Outcome::fail_phrased(controls::Cause::Timeout)
+                    .fact("after_s", *timeout_s);
+                for (k, v) in goto_blockers(bot, snap, *pos, *saw_partial) {
+                    out = out.fact(k, v);
+                }
+                return Some(out.render());
             }
             // Stuck detector: no net movement for STUCK_WINDOW while the
             // pathfinder is nominally at work means it has no real route
@@ -470,8 +543,8 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 // pathfinder grinds until the timeout (minutes) and the model
                 // re-queues the walk forever (live, 2026-07-22: goto (-15,55,19),
                 // 7 blocks under the surface, oscillated all night). Fail fast
-                // and name the tool that can actually get there. Unloaded chunks
-                // read as air, so this can't false-positive on far targets.
+                // with the blockage as facts. Unloaded chunks read as air, so
+                // this can't false-positive on far targets.
                 let passable = |p: BlockPos| {
                     let s = block_at(bot, p);
                     s.is_air()
@@ -490,15 +563,12 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 let feet = BlockPos::new(pos.x.floor() as i32, pos.y.floor() as i32, pos.z.floor() as i32);
                 let head = BlockPos::new(feet.x, feet.y + 1, feet.z);
                 if !passable(feet) && !passable(head) {
-                    return Some((
-                        format!(
-                            "({},{},{}) is inside solid ground — walking can't reach it. To mine \
-                             there, use mine_block (it digs its way to the block); to just get \
-                             nearby, goto a spot on the surface above it",
-                            feet.x, feet.y, feet.z
-                        ),
-                        true,
-                    ));
+                    return Some(
+                        controls::Outcome::fail_phrased(controls::Cause::Unreachable)
+                            .fact("at", controls::pos_json(feet))
+                            .fact("blocked_by", "solid_ground")
+                            .render(),
+                    );
                 }
                 // allow_break maps to azalea's allow_mining (default true, so the
                 // tool digs today); false lets the model route around a build.
@@ -549,37 +619,22 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             started_nav,
             phase_start,
             cap_ms,
+            require_los,
         } => {
-            // What this block actually drops to an unenchanted tool, straight
-            // from the server's loot tables. `None` = no table for this name
-            // (or no dump loaded), and only then does the count fall back to
-            // the whole-inventory delta.
-            //
-            // It has to be the DROP, not the block and not the inventory total.
-            // The total counts every unrelated stack the sweep happens to walk
-            // over, so one spruce log plus two stick drops reported "got 3" and
-            // the model went off to craft with logs it did not have — the
-            // single largest source of bench tool errors (calibration
-            // 2026-07-25). The block's own name is wrong just as often, because
-            // Stone drops Cobblestone and IronOre drops RawIron.
-            let want: Option<&[String]> = crate::drops::drops_for(&fold_name(kind_display));
-            let tally = |snap: &Snapshot| -> i32 {
-                match want {
-                    Some(items) => snap
-                        .inventory
-                        .iter()
-                        .filter(|(item, _)| items.contains(&fold_name(item)))
-                        .map(|(_, n)| *n)
-                        .sum(),
-                    None => inv_total(snap),
+            // Baseline the tally once — and only once THE KIND IS KNOWN. A
+            // coordinate/underfoot dig learns its kind from the first block it
+            // reaches; baselining before that recorded the whole-inventory
+            // total and then diffed a per-kind count against it, which is how a
+            // full-inventory dig-down reported a large negative "got". Both
+            // sides of the diff go through `drop_tally` with the same
+            // `kind_display`, so the per-kind and whole-inventory counters can
+            // never mix.
+            let got = {
+                if got_before.is_none() && !kind_display.is_empty() {
+                    *got_before = Some(drop_tally(&snap.inventory, kind_display));
                 }
+                got_delta(drop_tally(&snap.inventory, kind_display), *got_before)
             };
-            // Baseline the inventory once, so the "got N" diff reflects only what
-            // this run's drops added (vanilla auto-collects within ~1 block).
-            if got_before.is_none() {
-                *got_before = Some(tally(snap));
-            }
-            let got = || tally(snap) - got_before.unwrap_or(0);
 
             // Sweep wall-clock cap (the body's own bound; the per-turn movement
             // budget is gone — Phase 6). A capped sweep reports partial progress
@@ -587,7 +642,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             if run.started.elapsed().as_millis() as u64 >= *cap_ms {
                 bot.stop_pathfinding();
                 return Some(hit_report(
-                    bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                    bot, kind_display, broke, targets, *wanted, *mined, *tool, got,
                     Some(controls::Cause::Timeout),
                 ));
             }
@@ -597,7 +652,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     // The quota is filled, or the list is done: report.
                     if *mined >= *wanted || targets.is_empty() {
                         return Some(hit_report(
-                            bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                            bot, kind_display, broke, targets, *wanted, *mined, *tool, got,
                             None,
                         ));
                     }
@@ -611,6 +666,15 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         *started_nav = false;
                         *phase_start = Instant::now();
                         return None;
+                    }
+                    // Bare-coordinate targets must be SEEN before anything
+                    // walks or swings — the same gate, with the same refusal,
+                    // that `use` runs (C9). Without it, remembered coordinates
+                    // x-ray-mined through solid ground while `use` refused
+                    // them. Checked once from here (before the walk) and again
+                    // at Dig time from wherever the walk ended.
+                    if *require_los && !*started_nav && !sees_from_here(bot, snap, target) {
+                        return Some(controls::los_refusal(target).render());
                     }
                     // Learn the kind from the block we were actually pointed at,
                     // for a call that named bare coordinates.
@@ -629,7 +693,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     // block with a -1 destroy time).
                     if !can_break_at_all(bot, state) {
                         return Some(hit_report(
-                            bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                            bot, kind_display, broke, targets, *wanted, *mined, *tool, got,
                             Some(controls::Cause::NoEffect),
                         ));
                     }
@@ -689,7 +753,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         *phase_start = Instant::now();
                         if targets.is_empty() && *mined == 0 {
                             return Some(hit_report(
-                                bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                                bot, kind_display, broke, targets, *wanted, *mined, *tool, got,
                                 Some(controls::Cause::Unreachable),
                             ));
                         }
@@ -702,7 +766,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         *phase_start = Instant::now();
                         if targets.is_empty() && *mined == 0 {
                             return Some(hit_report(
-                                bot, kind_display, broke, targets, *wanted, *mined, *tool, got(),
+                                bot, kind_display, broke, targets, *wanted, *mined, *tool, got,
                                 Some(controls::Cause::Unreachable),
                             ));
                         }
@@ -714,6 +778,11 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         *phase = MinePhase::Reach;
                         return None;
                     };
+                    // The Dig-time half of the C9 gate: the walk may have ended
+                    // somewhere the coordinates are no longer in sight.
+                    if *require_los && !bot.is_mining() && !sees_from_here(bot, snap, target) {
+                        return Some(controls::los_refusal(target).render());
+                    }
                     // VERIFY, don't assert: the block counts as broken only when
                     // re-reading its position returns air. Vanilla auto-collects
                     // within ~1 block; `ReachBlockPosGoal` stops adjacent, which
@@ -740,11 +809,28 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         bot.start_mining(target);
                     }
                     if phase_start.elapsed() > MINE_DIG_TIMEOUT {
-                        // Couldn't break it in time — skip to keep the sweep moving.
                         // Cancel the in-flight dig first: Mining is a persistent
                         // force=true action that would otherwise keep progressing
                         // on this abandoned block and stall every remaining target.
                         stop_mining(bot);
+                        // A dig that can't finish inside the timeout while the
+                        // held tool is the WRONG CLASS for the block is the
+                        // wrong-tool-tier failure, not a fluke: correct tools
+                        // are fast, and every remaining target of this sweep
+                        // (one kind of thing in practice) would time out the
+                        // same way. Stop the sweep with the classified cause
+                        // instead of grinding cap_ms 20s at a time (obsidian
+                        // by hand: 250s/block against a 20s timeout).
+                        let state = block_at(bot, target);
+                        let withheld = state.behavior().requires_correct_tool_for_drops
+                            && !controls::yields_drops(state, *tool);
+                        if withheld {
+                            return Some(hit_report(
+                                bot, kind_display, broke, targets, *wanted, *mined, *tool, got,
+                                Some(controls::Cause::WrongToolTier),
+                            ));
+                        }
+                        // Otherwise skip to keep the sweep moving.
                         targets.remove(0);
                         *started_nav = false;
                         *phase = MinePhase::Reach;
@@ -791,7 +877,6 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 }
             }
         }
-        Activity::Ping { radius } => Some(ping_report(bot, snap, *radius)),
         Activity::Eat { want, display, phase, hunger_before, use_at } => match *phase {
             EatPhase::Select => {
                 let Some((slot, name)) = pick_food(bot, want.as_deref()) else {
@@ -837,7 +922,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     } else {
                         format!(
                             "didn't eat {display} — hunger is unchanged at {now}/20, so nothing \
-                             was consumed; check it is really food and in your hotbar"
+                             was consumed"
                         )
                     },
                     true,
@@ -859,7 +944,16 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             fill_i,
             fill_b,
         } => {
-            let recipes = recipes_for(*output);
+            // The verb owns its recipe family (C18): the station the call was
+            // installed with says which — Furnace = `smelt`, grids = `craft` —
+            // and the Plan phase may only re-choose within that family. The
+            // unfiltered list let "craft Charcoal" run a furnace and "smelt
+            // WoodenPickaxe" run the grid, making the verbs cosmetic.
+            let want_furnace = *station == Station::Furnace;
+            let recipes: Vec<&Recipe> = recipes_for(*output)
+                .into_iter()
+                .filter(|r| (r.station == Station::Furnace) == want_furnace)
+                .collect();
             if recipes.is_empty() {
                 return Some((format!("no recipe known for {output_display}"), true));
             }
@@ -915,8 +1009,8 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 )
             }
         }
-        Activity::UseBlock { pos, display, phase, started_nav, phase_start } => {
-            use_block_step(bot, snap, *pos, display, phase, started_nav, phase_start)
+        Activity::UseBlock { pos, display, phase, started_nav, phase_start, state_before } => {
+            use_block_step(bot, snap, *pos, display, phase, started_nav, phase_start, state_before)
         }
         Activity::Chest {
             pos,
@@ -928,17 +1022,20 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             phase_start,
             inv_before,
         } => chest_step(bot, snap, *pos, put, take, phase, started_nav, opened, phase_start, inv_before),
-        Activity::DropItem { want, display, wanted, dropped, done_at } => {
-            drop_step(bot, snap, want, display, *wanted, dropped, done_at)
+        Activity::DropItem { want, display, wanted, dropped, count_before, done_at } => {
+            drop_step(bot, snap, want, display, *wanted, dropped, count_before, done_at)
         }
         Activity::UseItem {
-            item, display, target, aim, hold_ms, sneak, phase, phase_start, acted
+            item, display, target, aim, hold_ms, sneak, phase, phase_start, acted, state_before
         } => {
             // Same suppressor as PlaceBlock: without it, using the held item
             // while the crosshair sits on a chest opens the chest. This is the
             // entire mechanical content of `use {intent:"hand"}`.
             set_sneak(bot, *sneak);
-            use_item_step(bot, snap, *item, display, *target, *aim, *hold_ms, phase, phase_start, acted)
+            use_item_step(
+                bot, snap, *item, display, *target, *aim, *hold_ms, phase, phase_start, acted,
+                state_before,
+            )
         }
         Activity::InteractEntity {
             query,
@@ -972,17 +1069,10 @@ fn reach_block_step(
 ) -> Option<Result<(), String>> {
     if !*started_nav {
         // HONEST PERCEPTION GATE: interact only with blocks the eye can see.
-        let visible = match (snap.pos, bot.world()) {
-            (Some(p), Ok(world)) => {
-                crate::visibility::sees_block(&world.read(), crate::visibility::eye(p), target)
-            }
-            _ => false,
-        };
-        if !visible {
-            return Some(Err(format!(
-                "you can't see ({},{},{}) from here",
-                target.x, target.y, target.z
-            )));
+        // The one LOS vocabulary (`controls::los_refusal`): `hit` on the same
+        // unseen coordinates fails with these exact bytes (C9).
+        if !sees_from_here(bot, snap, target) {
+            return Some(Err(controls::los_refusal(target).render().0));
         }
     }
     let close = snap
@@ -1007,15 +1097,18 @@ fn reach_block_step(
             && !bot.is_calculating_path()
             && !bot.is_executing_path())
     {
-        return Some(Err(format!(
-            "couldn't get within reach of ({},{},{})",
-            target.x, target.y, target.z
-        )));
+        return Some(Err(
+            controls::Outcome::fail_phrased(controls::Cause::Unreachable)
+                .fact("at", controls::pos_json(target))
+                .render()
+                .0,
+        ));
     }
     None
 }
 
 /// One tick of a `use_block` activity: reach → right-click → settle → report.
+#[allow(clippy::too_many_arguments)]
 fn use_block_step(
     bot: &Client,
     snap: &Snapshot,
@@ -1024,6 +1117,7 @@ fn use_block_step(
     phase: &mut UsePhase,
     started_nav: &mut bool,
     phase_start: &mut Instant,
+    state_before: &mut Option<BlockState>,
 ) -> Option<(String, bool)> {
     match *phase {
         UsePhase::Reach => match reach_block_step(bot, snap, pos, started_nav, phase_start) {
@@ -1044,6 +1138,10 @@ fn use_block_step(
                 ));
             }
             *display = format!("{:?}", state.as_block_kind());
+            // The state right before the click: the settle report compares
+            // against it, so "used the door" is a read (state changed), not an
+            // assertion (C7).
+            *state_before = Some(state);
             bot.look_at(pos.center());
             bot.block_interact(pos);
             *phase = UsePhase::Settle;
@@ -1062,10 +1160,9 @@ fn use_block_step(
                 .unwrap_or(false);
             if opened_menu {
                 close_container(bot);
-                // Station screens get an accurate, station-specific teach line
-                // (see `station_screen_message`) instead of the blanket
-                // use_chest redirect that sent the model in circles on screens
-                // shift-clicks can't drive.
+                // Screens the surface genuinely cannot drive carry that
+                // capability fact (see `station_screen_message`); everything
+                // else is the plain container fact and nothing more.
                 let kind = block_at(bot, pos).as_block_kind();
                 if let Some(msg) = station_screen_message(kind, display) {
                     return Some((msg, false));
@@ -1075,48 +1172,31 @@ fn use_block_step(
                     false,
                 ));
             }
-            Some((
-                format!("used {display} at ({},{},{})", pos.x, pos.y, pos.z),
-                false,
-            ))
+            // No screen: the re-read decides. A door/lever/gate changes state
+            // — a verified effect; a bell or note block does not, and the
+            // client cannot read what (if anything) the click did.
+            let changed = state_before.is_some_and(|b| block_at(bot, pos) != b);
+            Some(use_click_report(display, Some(pos), changed))
         }
     }
 }
 
-/// Station-screen teach line for a block whose right-click opened a menu, or
-/// `None` for plain item-move containers (chest/barrel/shulker/hopper/…),
-/// which keep the generic use_chest redirect.
-///
-/// Two honest classes (H-8 follow-up, 2026-07-21):
-///  * CLICK-DRIVEN screens need a menu-button/recipe/pattern click no tool
-///    sends (enchant option, stonecutter recipe, loom pattern, beacon power)
-///    — redirecting those to use_chest taught a dead-end loop, so say so.
-///  * SLOT-DRIVEN stations do their work purely from slot contents (a brewing
-///    stand brews the moment bottles/ingredient/blaze powder are in place; an
-///    anvil/smithing table/grindstone/cartography table produce their result
-///    from the input slots); the server's own `quickMoveStack` routes
-///    shift-clicked stacks to the right slots, so use_chest genuinely CAN
-///    drive them — teach that path instead of the old false
-///    "no tool drives that screen" (a wrong game fact).
+/// The one screen family the surface genuinely cannot drive: stations whose
+/// work needs a menu-option click (enchant choice, stonecutter recipe, loom
+/// pattern, beacon power) that no control sends. That is a capability fact
+/// about the harness, so it may be stated. `None` for every other screen —
+/// slot-driven stations and plain containers alike report only that a screen
+/// opened; what to do with slots is Emil's to know, and the old teach line
+/// walked him through it by naming a deleted tool (`use_chest`) step by step
+/// (C-O1).
 fn station_screen_message(kind: BlockKind, display: &str) -> Option<String> {
     match kind {
         BlockKind::EnchantingTable
         | BlockKind::Stonecutter
         | BlockKind::Loom
         | BlockKind::Beacon => Some(format!(
-            "{display} opened, but operating a {display} isn't supported yet — its screen \
-             needs a menu click (choosing an option/recipe/pattern) that no tool sends"
-        )),
-        BlockKind::BrewingStand
-        | BlockKind::Anvil
-        | BlockKind::ChippedAnvil
-        | BlockKind::DamagedAnvil
-        | BlockKind::SmithingTable
-        | BlockKind::Grindstone
-        | BlockKind::CartographyTable => Some(format!(
-            "{display} opened — it works purely from its slots: use use_chest on this block \
-             to put the inputs in (shift-clicks route them to the right slots) and, once the \
-             result appears, take it out"
+            "{display} opened, but its screen needs a menu click no control sends; \
+             the screen was closed"
         )),
         _ => None,
     }
@@ -1140,24 +1220,23 @@ fn use_item_step(
     phase: &mut UseItemPhase,
     phase_start: &mut Instant,
     acted: &mut bool,
+    state_before: &mut Option<BlockState>,
 ) -> Option<(String, bool)> {
     match *phase {
         UseItemPhase::Plan => {
-            // Mining-intent redirect: `use_item{item: BirchLog, x,y,z}` aimed at a
-            // solid block means "break/collect that block" — a 2-hour, 500+ call
-            // loop on exactly this misuse (live, 2026-07-22). Name the right tool
-            // in the error instead of only naming the missing prerequisite.
-            let mine_hint = |t: BlockPos| {
+            // A `use` of an item not held, aimed at a solid block, is usually a
+            // mining intent in the wrong verb (a 2-hour, 500+ call loop on
+            // exactly this misuse, live 2026-07-22). The old error taught the
+            // redirect by naming tools that no longer exist; what survives is
+            // the FACT the redirect rested on — what actually stands at the
+            // target — and the reading of it is his (C-O1).
+            let block_fact = |t: BlockPos| {
                 let b = block_at(bot, t);
                 if b.is_air() {
                     String::new()
                 } else {
-                    // Rule citation, not intent-guessing: state what each tool
-                    // does and the observed fact (block kind at the target).
                     format!(
-                        " Rule: use_item USES a held item (bucket, flint & steel, bone meal …); \
-                         breaking or collecting a block is mine_block. The block at ({},{},{}) \
-                         is {:?}",
+                        " — the block at ({},{},{}) is {:?}",
                         t.x, t.y, t.z, b.as_block_kind()
                     )
                 }
@@ -1171,8 +1250,8 @@ fn use_item_step(
                     format!("{display} is in your backpack, not your hotbar")
                 } else {
                     format!(
-                        "you don't have any {display}.{}",
-                        target.map(mine_hint).unwrap_or_default()
+                        "you don't have any {display}{}",
+                        target.map(block_fact).unwrap_or_default()
                     )
                 };
                 return Some((msg, true));
@@ -1182,14 +1261,7 @@ fn use_item_step(
                 if let Some(p) = snap.pos {
                     let d = p.distance_to(t.center());
                     if d > PLACE_REACH + 0.5 {
-                        return Some((
-                            format!(
-                                "too far to use {display} there ({d:.0}m, reach ~4.5m) — goto \
-                                 closer first.{}",
-                                mine_hint(t)
-                            ),
-                            true,
-                        ));
+                        return Some(out_of_reach(d, PLACE_REACH).fact("item", display).render());
                     }
                 }
             }
@@ -1226,6 +1298,12 @@ fn use_item_step(
         }
         UseItemPhase::Use => {
             if !*acted {
+                // Block-target mode: the settle report compares against this
+                // read, so "used the bucket at the pond" is verified by the
+                // block changing, never asserted (C7).
+                if let Some(t) = target {
+                    *state_before = Some(block_at(bot, t));
+                }
                 match target {
                     // useOn-type items (flint & steel, bone meal, shears, hoes,
                     // block placement, …) act on the clicked block face — the
@@ -1282,11 +1360,13 @@ fn use_item_step(
                     false,
                 ));
             }
-            let where_ = match target {
-                Some(t) => format!(" at ({},{},{})", t.x, t.y, t.z),
-                None => String::new(),
+            // Bare use has nowhere to read an outcome from — the click is
+            // reported as a click. A block target re-reads the block.
+            let changed = match (target, *state_before) {
+                (Some(t), Some(b)) => block_at(bot, t) != b,
+                _ => false,
             };
-            Some((format!("used {display}{where_}"), false))
+            Some(use_click_report(display, target, changed))
         }
     }
 }
@@ -1378,9 +1458,9 @@ fn release_use_item(bot: &Client) {
 }
 
 /// Nearest entity of `kind` within `radius` of `origin`, via a direct ECS scan.
-/// Vehicles and villagers aren't carried in the Snapshot (only monsters/
-/// animals/players are), so this mirrors `Mine`'s kind-mode block scan: a
-/// one-off, tick-thread-only query instead of a pre-built snapshot list.
+/// The snapshot's entity lists are capped and slow-cadence, so this re-resolve
+/// mirrors `Mine`'s kind-mode block scan: a one-off, tick-thread-only query
+/// that finds the nearest live instance at act time.
 fn find_nearest_entity_by_kind(
     bot: &Client,
     origin: Vec3,
@@ -1438,6 +1518,9 @@ fn offer_at(offers: &Option<Vec<TradeOfferSnap>>, index: Option<u32>) -> Option<
 }
 
 /// Format a villager's trade offers into a model-facing list, one per line.
+/// Facts only: no pointer at how to buy — `trade_index` has no live caller
+/// (see `interact_entity_step`), and naming an argument no tool takes taught
+/// the model calls that could never parse.
 fn format_offers(offers: &[TradeOfferSnap], display: &str) -> String {
     if offers.is_empty() {
         return format!("the {display} has no trades right now");
@@ -1458,10 +1541,7 @@ fn format_offers(offers: &[TradeOfferSnap], display: &str) -> String {
             format!("[{i}] {cost} -> {}x {:?}{stock}", o.result.1, o.result.0)
         })
         .collect();
-    format!(
-        "{display} trades — call again with trade_index to buy one:\n{}",
-        lines.join("\n")
-    )
+    format!("{display} trades:\n{}", lines.join("\n"))
 }
 
 /// One tick of an `interact_entity` activity: resolve the target (or handle
@@ -1469,6 +1549,14 @@ fn format_offers(offers: &[TradeOfferSnap], display: &str) -> String {
 /// screen (list offers, or fill+buy `trade_index`), a generic container (close
 /// + redirect, like `use_block`), a probable mount (proximity heuristic — see
 /// `MOUNT_CONFIRM_DIST`), or a plain feed/tame/interact.
+///
+/// `trade_index` and `dismount` have NO live caller since the controls cut to
+/// 16 tools (2026-07-26): `use {intent:"focus"}` always passes
+/// `trade_index: None, dismount: false`, so the trade-fill/buy phases and the
+/// crouch-dismount branch are unreachable from the tool surface. D-trade
+/// (HARNESS_FIXPLAN.md) wired the ADDRESSING only; the machinery stays for the
+/// trade/riding follow-up. Until a tool passes them, no spec or result string
+/// may mention either parameter.
 #[allow(clippy::too_many_arguments)]
 fn interact_entity_step(
     bot: &Client,
@@ -1496,13 +1584,11 @@ fn interact_entity_step(
                 return None;
             }
             if query.is_empty() {
-                return Some((
-                    "name a player or entity kind to interact with, or set dismount:true".to_string(),
-                    true,
-                ));
+                // No pointer at `dismount:true` — no tool takes that argument.
+                return Some(("no target given".to_string(), true));
             }
             let Some(origin) = snap.pos else {
-                return Some(("no position yet — try again".to_string(), true));
+                return Some(("your position is not known yet".to_string(), true));
             };
             let (entity, disp) = if let Some(p) = snap.players.iter().find(|p| p.name == query) {
                 (p.entity, p.name.clone())
@@ -1517,11 +1603,10 @@ fn interact_entity_step(
                             )
                         }),
                     // The registry has no generic `Boat` kind (only per-species
-                    // OakBoat/BambooRaft/…), but the tool docs and the goto
-                    // water-blocked advice both say `interact_entity{name:"Boat"}`
-                    // — resolve the family via the same AbstractBoat component
-                    // scan the snapshot's vehicle list uses, and report the
-                    // concrete species that was found.
+                    // OakBoat/BambooRaft/…), but "Boat" is the name a player
+                    // reaches for — resolve the family via the same
+                    // AbstractBoat component scan the snapshot's vehicle list
+                    // uses, and report the concrete species that was found.
                     Err(_) if matches!(folded.as_str(), "boat" | "raft" | "chest_boat" | "chest_raft") => {
                         find_nearest_boat(bot, origin, radius)
                             .map(|(e, k)| (e, format!("{k:?}")))
@@ -1546,7 +1631,11 @@ fn interact_entity_step(
                 return Some((format!("the {disp} is gone"), true));
             };
             if origin.distance_to(tpos) > ENTITY_REACH {
-                return Some((format!("too far from the {disp}"), true));
+                return Some(
+                    out_of_reach(origin.distance_to(tpos), ENTITY_REACH)
+                        .fact("target", disp)
+                        .render(),
+                );
             }
             *target = Some(entity);
             *display = disp;
@@ -1590,10 +1679,11 @@ fn interact_entity_step(
                 return None;
             }
             if dismount {
-                return Some((
-                    "crouched to dismount — check whether you're still riding".to_string(),
-                    false,
-                ));
+                // The crouch is all the client can attest to — azalea (this
+                // rev) exposes no ride/passenger state for the local player.
+                return Some(
+                    controls::Outcome::ok().fact("crouched", true).fact("verified", false).render(),
+                );
             }
             let Some(t) = *target else {
                 return Some(("lost track of the target".to_string(), true));
@@ -1626,17 +1716,7 @@ fn interact_entity_step(
                 (snap.pos, tpos),
                 (Some(me), Some(tp)) if me.distance_to(tp) < MOUNT_CONFIRM_DIST
             );
-            if mounted {
-                Some((format!("mounted the {display}"), false))
-            } else {
-                Some((
-                    format!(
-                        "right-clicked the {display} — if it's a vehicle you may now be riding it \
-                         (unconfirmed); if it's an animal holding the right food, it may be fed/tamed/bred"
-                    ),
-                    false,
-                ))
-            }
+            Some(interact_click_report(display, mounted))
         }
         InteractPhase::TradeList => {
             if let Some(list) = shared.trade_offers.lock().clone() {
@@ -1680,7 +1760,7 @@ fn interact_entity_step(
             if phase_start.elapsed() > TRADE_LIST_TIMEOUT {
                 close_container(bot);
                 return Some((
-                    format!("opened the {display} but no trade offers arrived — try again"),
+                    format!("opened the {display} but no trade offers arrived"),
                     true,
                 ));
             }
@@ -1689,7 +1769,7 @@ fn interact_entity_step(
         InteractPhase::TradeFill => {
             let Some(o) = offer_at(offers, trade_index) else {
                 close_container(bot);
-                return Some(("lost the trade offer — try again".to_string(), true));
+                return Some(("lost the trade offer".to_string(), true));
             };
             let Some(menu) = read_menu(bot) else { return None };
             let range = menu.player_slots_range();
@@ -1726,7 +1806,7 @@ fn interact_entity_step(
             };
             let Some(menu) = read_menu(bot) else {
                 return Some((
-                    "closed the trade but couldn't confirm the result — check your inventory".to_string(),
+                    "closed the trade without confirming the result".to_string(),
                     true,
                 ));
             };
@@ -1743,8 +1823,10 @@ fn interact_entity_step(
                     Some((k, c)) => format!("{}x {:?} and {c}x {k:?}", o.cost_a.1, o.cost_a.0),
                     None => format!("{}x {:?}", o.cost_a.1, o.cost_a.0),
                 };
+                // The offer's cost is the fact; whether he had it is his
+                // inventory to read (C-O2).
                 Some((
-                    format!("trade didn't complete — check you had {need}"),
+                    format!("trade didn't complete (cost: {need})"),
                     true,
                 ))
             }
@@ -1812,13 +1894,13 @@ fn chest_step(
                 return None;
             }
             if phase_start.elapsed() > OPEN_TIMEOUT {
-                return Some((
-                    format!(
-                        "nothing opened at ({},{},{}) — is that actually a chest?",
-                        pos.x, pos.y, pos.z
-                    ),
-                    true,
-                ));
+                // The click landed and produced no screen — that is the whole
+                // fact. What the block actually is, he can look at.
+                return Some(
+                    controls::Outcome::fail_phrased(controls::Cause::ScreenClosed)
+                        .fact("at", controls::pos_json(pos))
+                        .render(),
+                );
             }
             None
         }
@@ -1920,6 +2002,7 @@ fn chest_step(
 }
 
 /// One tick of a `drop_item` activity: paced drop-clicks, then a settle wait.
+#[allow(clippy::too_many_arguments)]
 fn drop_step(
     bot: &Client,
     snap: &Snapshot,
@@ -1927,24 +2010,29 @@ fn drop_step(
     display: &str,
     wanted: u32,
     dropped: &mut u32,
+    count_before: &mut Option<i32>,
     done_at: &mut Option<Instant>,
 ) -> Option<(String, bool)> {
+    let _ = snap;
+    let Ok(kind) = ItemKind::from_str(want) else {
+        return Some((format!("unknown item '{display}'"), true));
+    };
     if let Some(t) = *done_at {
         if t.elapsed() < DROP_SETTLE {
             return None;
         }
-        return Some(if *dropped == 0 {
-            (format!("no {display} in your inventory"), true)
-        } else {
-            (
-                format!("dropped {dropped} {display} on the ground{}", left_note(snap, display)),
-                false,
-            )
-        });
+        let now = read_menu(bot)
+            .map(|m| count_kind(&m, kind, m.player_slots_range()) as i32)
+            .unwrap_or(0);
+        return Some(drop_report(display, *dropped, *count_before, now));
     }
-    let Ok(kind) = ItemKind::from_str(want) else {
-        return Some((format!("unknown item '{display}'"), true));
-    };
+    // Baseline before the first click: the report diffs the inventory against
+    // this, because a drop-click is a packet, not an outcome (C7).
+    if count_before.is_none() {
+        if let Some(menu) = read_menu(bot) {
+            *count_before = Some(count_kind(&menu, kind, menu.player_slots_range()) as i32);
+        }
+    }
     let mut clicks = 0u32;
     while clicks < FILL_CLICKS_PER_TICK && *dropped < wanted {
         let Some(menu) = read_menu(bot) else { break };
@@ -1967,6 +2055,32 @@ fn drop_step(
         *done_at = Some(Instant::now());
     }
     None
+}
+
+/// The verified `drop` report: what actually left the inventory (a read of our
+/// own slots), with the click count alongside only when it disagrees. Clicks
+/// are packets, not outcomes — the old report counted them as "dropped" (C7).
+fn drop_report(display: &str, clicks: u32, before: Option<i32>, now: i32) -> (String, bool) {
+    let Some(before) = before.filter(|b| *b > 0) else {
+        return controls::Outcome::fail_phrased(controls::Cause::MissingItem)
+            .fact("item", display)
+            .render();
+    };
+    let verified = (before - now).max(0) as u32;
+    if verified == 0 {
+        return controls::Outcome::fail_phrased(controls::Cause::NoEffect)
+            .fact("item", display)
+            .fact("drop_clicks", clicks)
+            .render();
+    }
+    let mut out = controls::Outcome::ok()
+        .fact("dropped", verified)
+        .fact("item", display)
+        .fact("left", now);
+    if verified != clicks {
+        out = out.fact("drop_clicks", clicks);
+    }
+    out.render()
 }
 
 /// One tick of a `craft` activity. Split out of `step` to keep the giant match
@@ -2200,19 +2314,173 @@ fn inv_total(snap: &Snapshot) -> i32 {
     snap.inventory.iter().map(|(_, n)| *n).sum()
 }
 
+/// How much of `kind_display`'s drops the inventory holds — the counter behind
+/// a mine sweep's "got N" diff, taken from the server's own loot tables
+/// (`drops.rs`). It has to be the DROP, not the block and not the inventory
+/// total: the total counts every unrelated stack the sweep walks over (one
+/// spruce log plus two stick drops reported "got 3", calibration 2026-07-25),
+/// and the block's own name is wrong just as often (Stone drops Cobblestone,
+/// IronOre drops RawIron). `None` from the table (no dump, unknown block,
+/// unresolvable drops) falls back to the lossy whole-inventory total — safe
+/// only because baseline and diff both come through this same function with
+/// the same `kind_display`.
+fn drop_tally(inventory: &[(String, i32)], kind_display: &str) -> i32 {
+    match crate::drops::drops_for(&fold_name(kind_display)) {
+        Some(items) => inventory
+            .iter()
+            .filter(|(item, _)| items.contains(&fold_name(item)))
+            .map(|(_, n)| *n)
+            .sum(),
+        None => inventory.iter().map(|(_, n)| *n).sum(),
+    }
+}
+
+/// The sweep's "got N" against its baseline. No baseline (the kind never
+/// became known — every target was air or unreachable) means nothing was
+/// verifiably picked up: 0, not a diff against a counter that was never taken.
+fn got_delta(now: i32, base: Option<i32>) -> i32 {
+    let Some(base) = base else { return 0 };
+    let diff = now - base;
+    // Baseline and `now` come from the same counter over the same kind, so a
+    // negative diff is a bookkeeping bug, not a world event. Never report it.
+    debug_assert!(diff >= 0, "got tally went backwards: now {now} < base {base}");
+    diff.max(0)
+}
+
 /// ` — <Display> left: N` suffix for results that consume an item. Results are
 /// the only channel guaranteed fresher than the turn-start observation: without
 /// this, the model acts on an inventory view that no longer holds (live
 /// 2026-07-22: obs still showed `Dirt x1` after a pillar consumed it, and
 /// place_block "failed" four times on rational calls).
 fn left_note(snap: &Snapshot, display: &str) -> String {
-    let n = snap
-        .inventory
+    format!(" — {display} left: {}", left_count(snap, display))
+}
+
+/// The count behind `left_note`, for results that carry it as a fact.
+///
+/// Inventory keys carry render annotations (`"WoodenPickaxe [dur 40% LOW]"`,
+/// enchant tags), so the match is on the BASE name and sums across stacks — an
+/// exact-key `find` counted a damaged tool as 0 left (C15).
+fn left_count(snap: &Snapshot, display: &str) -> i64 {
+    snap.inventory
         .iter()
-        .find(|(i, _)| i == display)
-        .map(|(_, c)| *c)
-        .unwrap_or(0);
-    format!(" — {display} left: {n}")
+        .filter(|(i, _)| base_item_name(i) == display)
+        .map(|(_, c)| i64::from(*c))
+        .sum()
+}
+
+/// An inventory key without its ` [...]` annotation suffix.
+fn base_item_name(key: &str) -> &str {
+    key.split(" [").next().unwrap_or(key)
+}
+
+/// Position + distance of `entity`, whichever snapshot list carries it —
+/// monsters, animals, players, villagers, vehicles. ONE lookup, so a hunted
+/// target is tracked the same way whatever list the observation put it in. The
+/// old monsters-only search never found a Cow in `animals`: the pursuit never
+/// started, no swing ever landed, and 15 s later the result said "escaped"
+/// about a chase that had not happened.
+pub(crate) fn snap_entity_pos(snap: &Snapshot, entity: Entity) -> Option<(Vec3, f64)> {
+    if let Some(m) = snap.monsters.iter().find(|m| m.entity == entity) {
+        return Some((m.pos, m.dist));
+    }
+    if let Some(p) = snap.players.iter().find(|p| p.entity == entity) {
+        return Some((p.pos, p.dist));
+    }
+    for group in [&snap.animals, &snap.villagers, &snap.vehicles] {
+        if let Some(a) = group.iter().find(|a| a.entity == entity) {
+            return Some((a.pos, a.dist));
+        }
+    }
+    None
+}
+
+/// THE beyond-arm's-length refusal — one constructor for every family that
+/// checks a reach (use_item, place, interact, `hit` on an entity), so the
+/// distances are facts and the phrasing never forks (C6).
+pub(crate) fn out_of_reach(dist: f64, reach: f64) -> controls::Outcome {
+    controls::Outcome::fail_phrased(controls::Cause::OutOfReach)
+        .fact("dist_m", dist.round() as i64)
+        .fact("reach_m", reach)
+}
+
+/// The out-of-sight-past-timeout result. "escaped" is a claim about a pursuit,
+/// so it requires one to have happened (the target was seen at least once); a
+/// target that never appeared during the activity was not chased and did not
+/// escape — it is simply not in sight. Both are `no_target` (C6): the facts
+/// tell them apart, the cause reads the same.
+fn hunt_lost_report(kind_display: &str, pursued: bool, swings: u32) -> (String, bool) {
+    let out = controls::Outcome::fail_phrased(controls::Cause::NoTarget)
+        .fact("target", kind_display)
+        .fact("escaped", pursued);
+    if pursued { out.fact("swings", swings) } else { out }.render()
+}
+
+/// The wall-clock give-up: the pursuit ran out its budget with the target
+/// still alive — which is NOT an escape (it may be standing right there).
+fn hunt_gave_up(target_display: &str, swings: u32, clock: Duration) -> (String, bool) {
+    controls::Outcome::fail_phrased(controls::Cause::Timeout)
+        .fact("target", target_display)
+        .fact("after_s", clock.as_secs())
+        .fact("swings", swings)
+        .render()
+}
+
+/// The low-health break-off: the retreat reflex owns the body now.
+fn hunt_broke_off(swings: u32) -> (String, bool) {
+    controls::Outcome::fail_phrased(controls::Cause::Interrupted)
+        .fact("by", "low health")
+        .fact("swings", swings)
+        .render()
+}
+
+/// What an entity right-click verifiably did: `mounted` when our position now
+/// tracks the vehicle's (a proximity read), otherwise the click as a click —
+/// `verified:false`, and nothing about what it may have fed/tamed/mounted.
+/// The client cannot read those outcomes, so the result does not guess (C7).
+fn interact_click_report(display: &str, mounted: bool) -> (String, bool) {
+    if mounted {
+        controls::Outcome::ok().fact("mounted", display).render()
+    } else {
+        controls::Outcome::ok().fact("clicked", display).fact("verified", false).render()
+    }
+}
+
+/// The `use` click report where no screen opened: EITHER a verified world read
+/// (the clicked block's state changed) or the click as a click —
+/// `verified:false`, no speculation about what the click might have done (C7).
+/// Shared by `use_block` and `use_item` so the two right-click families report
+/// the same way.
+fn use_click_report(display: &str, at: Option<BlockPos>, changed: bool) -> (String, bool) {
+    let mut out = controls::Outcome::ok().fact("used", display);
+    if let Some(p) = at {
+        out = out.fact("at", controls::pos_json(p));
+    }
+    out = if changed { out.fact("changed", true) } else { out.fact("verified", false) };
+    out.render()
+}
+
+/// The kill's `got` claim, scoped to the FIGHT: the baseline is taken on first
+/// entering engage range, so a stray item walked over mid-pursuit is never
+/// attributed to the kill — and a kill detected without ever engaging (someone
+/// else's) claims no drops at all rather than diffing against nothing (C7).
+fn hunt_drops(inv_before: Option<&[(String, i32)]>, now: &[(String, i32)]) -> Vec<String> {
+    inv_before.map(|b| inv_gain(b, now)).unwrap_or_default()
+}
+
+/// Whether a bounded `hit` has landed all the swings it was asked for.
+/// `None` = `hunt`: no count ever stops the pursuit (D-hitent).
+fn swings_done(swings: u32, max: Option<u32>) -> bool {
+    max.is_some_and(|m| swings >= m)
+}
+
+/// The kill result: the fact of the kill, plus what verifiably arrived.
+fn hunt_kill_report(kind_display: &str, drops: &[String]) -> (String, bool) {
+    if drops.is_empty() {
+        (format!("killed {kind_display} (no drops in reach)"), false)
+    } else {
+        (format!("killed {kind_display} (got {})", drops.join(", ")), false)
+    }
 }
 
 /// Items whose count rose between two inventory snapshots, as `"N Kind"` strings
@@ -2226,6 +2494,18 @@ fn inv_gain(before: &[(String, i32)], after: &[(String, i32)]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether the eye can see `target` from the bot's current position — the one
+/// sight rule (`visibility::sees_block`), read live on the tick thread. False
+/// when the position or world is not available yet: no sight, no swing.
+fn sees_from_here(bot: &Client, snap: &Snapshot, target: BlockPos) -> bool {
+    match (snap.pos, bot.world()) {
+        (Some(p), Ok(world)) => {
+            crate::visibility::sees_block(&world.read(), crate::visibility::eye(p), target)
+        }
+        _ => false,
+    }
 }
 
 /// Read a block's state on the tick thread (air if the world/chunk isn't loaded).
@@ -2440,14 +2720,10 @@ fn container_ready(bot: &Client, station: Station) -> bool {
 /// is" — the shape a player takes away from looking around, not a voxel dump.
 fn ping_report(bot: &Client, snap: &Snapshot, radius: f64) -> (String, bool) {
     let Some(feet) = snap.pos else {
-        return controls::Outcome::fail(controls::Cause::NoTarget)
-            .hint("don't know where you are yet — try again in a moment")
-            .render();
+        return ping_not_ready("position").render();
     };
     let Ok(world) = bot.world() else {
-        return controls::Outcome::fail(controls::Cause::NoTarget)
-            .hint("no world loaded yet")
-            .render();
+        return ping_not_ready("world").render();
     };
     let hits = {
         let world = world.read();
@@ -2494,12 +2770,18 @@ fn ping_report(bot: &Client, snap: &Snapshot, radius: f64) -> (String, bool) {
     if more > 0 {
         out = out.fact("kinds_more", more as i64);
     }
-    if hits.is_empty() {
-        out = out.hint(
-            "nothing came back — you are enclosed, or the surrounding chunks are not loaded yet",
-        );
-    }
+    // An empty sweep reports `found: []` and stops. The old hint speculated
+    // about WHY ("you are enclosed, or the chunks are not loaded") — the empty
+    // list is the fact; the reading of it is his (harness-not-oracle).
     out.render()
+}
+
+/// A ping before the client is in the world: the sweep never ran, which is
+/// `interrupted`, not `no_target` — the old cause claimed a search that found
+/// nothing, and its hint told him to try again (C21/C-O2). Bare `fail`: the
+/// `awaiting` fact carries the whole of what is known.
+fn ping_not_ready(awaiting: &str) -> controls::Outcome {
+    controls::Outcome::fail(controls::Cause::Interrupted).fact("awaiting", awaiting)
 }
 
 /// Hold or release the crouch.
@@ -2570,9 +2852,8 @@ fn can_break_at_all(bot: &Client, state: BlockState) -> bool {
 /// acquisition half is reported as fact rather than folded into the verdict —
 /// digging down through stone with no pickaxe is a perfectly good swing, and the
 /// old harness had to guess between the two from whether the call used exact
-/// coordinates. `got` sitting empty in the JSON is the signal, and the `hint`
-/// names the tier that would change it (derived from the item rules, never from
-/// a hand-kept list of ore names).
+/// coordinates. `got` sitting empty in the JSON is the whole signal — what it
+/// implies about tools is Emil's to work out (C-O4: the tier hint is dead).
 fn hit_report(
     bot: &Client,
     kind_display: &str,
@@ -2700,7 +2981,7 @@ fn craft_report(recipe: &Recipe, display: &str, wanted: u32, made: u32) -> Strin
 }
 
 /// One tick of the furnace path: collect finished output and/or load a fresh
-/// batch. Returns the assembled report, or a teaching error.
+/// batch. Returns the assembled report, or a classified failure.
 fn smelt_step(
     bot: &Client,
     shared: &Shared,
@@ -2709,7 +2990,12 @@ fn smelt_step(
     _wanted: u32,
 ) -> Result<String, String> {
     let Some(menu) = read_menu(bot) else {
-        return Err("the furnace closed before I could use it — try again".to_string());
+        return Err(
+            controls::Outcome::fail_phrased(controls::Cause::ScreenClosed)
+                .fact("station", "Furnace")
+                .render()
+                .0,
+        );
     };
     let Some(input) = recipe.pattern.first().and_then(|c| c.as_ref()) else {
         return Err("no recipe known for that smelt".to_string());
@@ -2745,7 +3031,23 @@ fn smelt_step(
         let fuel_present = present_at(&menu, fuel_slot).is_some();
         let fuel_kind = find_fuel(&menu, range.clone());
         if !fuel_present && fuel_kind.is_none() {
-            return Err("no fuel — need Coal, Charcoal, planks/logs, or a LavaBucket".to_string());
+            // The cause and what he holds — the old message listed what burns
+            // (and named "planks", a tag family, as if it were an item). Fuel
+            // knowledge is his (C-O3).
+            let mut have = serde_json::Map::new();
+            for i in range.clone() {
+                if let Some((k, n)) = present_at(&menu, i) {
+                    let key = format!("{k:?}");
+                    let prev = have.get(&key).and_then(|v| v.as_i64()).unwrap_or(0);
+                    have.insert(key, (prev + i64::from(n.max(0))).into());
+                }
+            }
+            return Err(
+                controls::Outcome::fail_phrased(controls::Cause::NoFuel)
+                    .fact("have", serde_json::Value::Object(have))
+                    .render()
+                    .0,
+            );
         }
         let loaded_count = move_stack_into(bot, input_kind, ing_slot, range.clone());
         let fuel_str = if !fuel_present {
@@ -2850,7 +3152,7 @@ fn do_equip(bot: &Client, want: Option<&str>, display: &str) -> (String, bool) {
         }
     }
     let Some(menu) = read_menu(bot) else {
-        return ("can't read your inventory right now — try again".to_string(), true);
+        return ("can't read your inventory right now".to_string(), true);
     };
     match want {
         Some(folded) => equip_item(bot, &menu, folded, display),
@@ -2909,7 +3211,7 @@ fn auto_equip_armor(bot: &Client) -> (String, bool) {
     let mut upgraded: Vec<&str> = Vec::new();
     for (i, &abs) in ARMOR_ABS.iter().enumerate() {
         let Some(menu) = read_menu(bot) else {
-            return ("can't read your inventory right now — try again".to_string(), true);
+            return ("can't read your inventory right now".to_string(), true);
         };
         let cur = kind_at(&menu, abs);
         let cur_score = cur.map(armor_score).unwrap_or((0.0, 0.0));
@@ -2973,22 +3275,21 @@ fn is_adjacent(a: BlockPos, b: BlockPos) -> bool {
     (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs() == 1
 }
 
-/// Classify why `goto` stopped short, from a few cheap world samples along the
-/// bot→target line. Only names a concrete cause when the pathfinder actually
-/// reported a partial path; otherwise returns the honest generic fallback so we
-/// never fabricate a wrong reason.
-fn classify_goto_failure(
+/// What is between here and the target, from a few cheap world samples along
+/// the bot→target line, as result facts. Only names a concrete blocker when
+/// the pathfinder actually reported a partial path; otherwise empty so we
+/// never fabricate a wrong reason. Facts only — what to do about water, a wall
+/// or a cliff is Emil's to work out (harness-not-oracle).
+fn goto_blockers(
     bot: &Client,
     snap: &Snapshot,
     target: Vec3,
-    allow_break: bool,
     saw_partial: bool,
-) -> (String, bool) {
-    let fallback = ("path ended before reaching the target".to_string(), true);
+) -> Vec<(&'static str, serde_json::Value)> {
     if !saw_partial {
-        return fallback;
+        return vec![];
     }
-    let Some(bp) = snap.pos else { return fallback };
+    let Some(bp) = snap.pos else { return vec![] };
     let feet = BlockPos::from(bp);
     let (dx, dz) = (target.x - bp.x, target.z - bp.z);
     let horiz = (dx * dx + dz * dz).sqrt();
@@ -3003,24 +3304,13 @@ fn classify_goto_failure(
         || is_kind(ahead_head, BlockKind::Water)
         || is_kind(block_at(bot, feet), BlockKind::Water)
     {
-        return (
-            "blocked by water — breaking won't help; go around, or place a boat on the water \
-             with use_item and board it with interact_entity"
-                .to_string(),
-            true,
-        );
+        return vec![("blocked_by", "water".into())];
     }
 
     // A solid block ahead at foot or head height is a wall.
     if !ahead_foot.is_air() || !ahead_head.is_air() {
-        let short = horiz.round().max(1.0) as i32;
-        let onoff = if allow_break { "on" } else { "off" };
-        return (
-            format!(
-                "blocked by a wall {short}m short — allow_break is {onoff}; enable it or route around"
-            ),
-            true,
-        );
+        let short = horiz.round().max(1.0) as i64;
+        return vec![("blocked_by", "wall".into()), ("short_m", short.into())];
     }
 
     // Open space ahead with a long drop and no floor is a cliff.
@@ -3031,15 +3321,35 @@ fn classify_goto_failure(
         y -= 1;
     }
     if n > 3 {
-        return (
-            format!(
-                "blocked by a cliff — {n}m drop, no safe way down"
-            ),
-            true,
-        );
+        return vec![("blocked_by", "cliff".into()), ("drop_m", i64::from(n).into())];
     }
 
-    fallback
+    vec![]
+}
+
+/// The classified end of a walk that stopped short of the target: one cause
+/// (`unreachable`), the sampled blockage as facts, and the allow_break state
+/// the walk ran under — the pre-C6 version had a phrasing per blocker, each
+/// ending in advice.
+fn classify_goto_failure(
+    bot: &Client,
+    snap: &Snapshot,
+    target: Vec3,
+    allow_break: bool,
+    saw_partial: bool,
+) -> (String, bool) {
+    let mut out = controls::Outcome::fail_phrased(controls::Cause::Unreachable);
+    let blockers = goto_blockers(bot, snap, target, saw_partial);
+    let hit_wall = blockers.iter().any(|(k, v)| *k == "blocked_by" && v == "wall");
+    for (k, v) in blockers {
+        out = out.fact(k, v);
+    }
+    // Whether the walk was allowed to dig is a fact about the call the model
+    // made — it matters exactly when a wall is what stopped it.
+    if hit_wall {
+        out = out.fact("allow_break", allow_break);
+    }
+    out.render()
 }
 
 /// Accurate hotbar-miss message: owning zero of the item and having it in the
@@ -3119,7 +3429,7 @@ fn place_targeted_step(
             }
             let Some(nb) = solid_neighbor(bot, target) else {
                 return Some((
-                    "nothing solid next to the target to place against — stand beside an existing block face".to_string(),
+                    "nothing solid next to the target to place against".to_string(),
                     true,
                 ));
             };
@@ -3127,10 +3437,7 @@ fn place_targeted_step(
             if let Some(p) = snap.pos {
                 let d = p.distance_to(target.center());
                 if d > PLACE_REACH + 0.5 {
-                    return Some((
-                        format!("too far to place ({d:.0}m, reach ~4.5m)"),
-                        true,
-                    ));
+                    return Some(out_of_reach(d, PLACE_REACH).render());
                 }
             }
             *phase = PlacePhase::Look;
@@ -3200,16 +3507,62 @@ fn place_targeted_step(
                     false,
                 ))
             } else {
+                // The click landed and the re-read still shows air: that is
+                // `no_effect`, with the item as the fact — the old tail told
+                // him what to check (C-O2).
                 Some((
-                    format!(
-                        "placement didn't register — check {display} is a placeable block and the face is clear"
-                    ),
+                    controls::Outcome::fail_phrased(controls::Cause::NoEffect)
+                        .fact("item", display)
+                        .render()
+                        .0,
                     true,
                 ))
             }
         }
         PlacePhase::Pillar => None,
     }
+}
+
+/// How many of the pillar's placed layers are verifiably THERE: `next_foot` is
+/// the cell the NEXT layer would go under, so the last `clicked` cells below it
+/// (inclusive) are the ones the clicks claimed to fill — count the non-air
+/// re-reads. The clicks themselves prove nothing (C7).
+fn pillar_verified(bot: &Client, next_foot: Option<BlockPos>, clicked: u32) -> u32 {
+    let Some(top) = next_foot else { return 0 };
+    (0..clicked)
+        .filter(|i| !block_at(bot, BlockPos::new(top.x, top.y - *i as i32, top.z)).is_air())
+        .count() as u32
+}
+
+/// The pillar report, from the verified column: `pillared` is the world read;
+/// the click count rides along only when it disagrees. Zero verified layers
+/// after real clicks is `no_effect`, not a success with a hopeful count.
+fn pillar_report(
+    display: &str,
+    wanted: u32,
+    clicked: u32,
+    verified: u32,
+    now: BlockPos,
+    left: i64,
+) -> (String, bool) {
+    if verified == 0 && clicked > 0 {
+        return controls::Outcome::fail_phrased(controls::Cause::NoEffect)
+            .fact("item", display)
+            .fact("place_clicks", clicked)
+            .render();
+    }
+    let mut out = controls::Outcome::ok()
+        .fact("pillared", verified)
+        .fact("item", display)
+        .fact("now", controls::pos_json(now))
+        .fact("left", left);
+    if verified < wanted {
+        out = out.fact("wanted", wanted);
+    }
+    if verified != clicked {
+        out = out.fact("place_clicks", clicked);
+    }
+    out.render()
 }
 
 /// One tick of pillar-up: hold the block, jump, and place under the feet at the
@@ -3229,27 +3582,27 @@ fn pillar_step(
     acted: &mut bool,
 ) -> Option<(String, bool)> {
     if *placed >= wanted {
+        // Let the final placement land before the re-read, then report what
+        // the COLUMN says, not what the clicks claimed (C7): each layer is
+        // verified by reading the cell it should occupy.
+        if phase_start.elapsed() < PLACE_SETTLE {
+            return None;
+        }
+        let verified = pillar_verified(bot, *base_foot, *placed);
         let now = snap.pos.map(BlockPos::from).unwrap_or_default();
-        return Some((
-            format!(
-                "pillared up {placed} with {display}, now at ({},{},{}){}",
-                now.x,
-                now.y,
-                now.z,
-                left_note(snap, display)
-            ),
-            false,
-        ));
+        return Some(pillar_report(display, wanted, *placed, verified, now, left_count(snap, display)));
     }
     // Out of the block? Zero placed ⇒ hard error; some placed ⇒ partial success.
     let Some(slot) = hotbar_slot_of(bot, item) else {
         if *placed == 0 {
             return Some((hotbar_miss_msg(snap, display), true));
         }
-        return Some((
-            format!("pillared up {placed} of {wanted} — out of {display} (0 left)"),
-            false,
-        ));
+        if phase_start.elapsed() < PLACE_SETTLE {
+            return None;
+        }
+        let verified = pillar_verified(bot, *base_foot, *placed);
+        let now = snap.pos.map(BlockPos::from).unwrap_or_default();
+        return Some(pillar_report(display, wanted, *placed, verified, now, 0));
     };
     if !*acted {
         bot.set_selected_hotbar_slot(slot);
@@ -3678,14 +4031,11 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
     }
 }
 
-/// Progression-relevant outputs probed by the craftable-now sweep. Rendered
-/// only when actually craftable, so a long probe list costs nothing in the
-/// prompt. Grid recipes only (smelting is stateful — fuel, time — and stays
-/// interaction-discovered).
-const CRAFT_PROBE: [ItemKind; 24] = [
-    ItemKind::OakPlanks,
-    ItemKind::BirchPlanks,
-    ItemKind::SprucePlanks,
+/// Progression-relevant outputs probed by the craftable-now sweep, beyond the
+/// plank family. Rendered only when actually craftable, so a long probe list
+/// costs nothing in the prompt. Grid recipes only (smelting is stateful —
+/// fuel, time — and stays interaction-discovered).
+const CRAFT_PROBE_FIXED: [ItemKind; 21] = [
     ItemKind::Stick,
     ItemKind::CraftingTable,
     ItemKind::WoodenPickaxe,
@@ -3709,6 +4059,16 @@ const CRAFT_PROBE: [ItemKind; 24] = [
     ItemKind::Bucket,
 ];
 
+/// The full probe set: every plank species the recipe table's tag family
+/// carries, then the fixed list. The planks used to be three hand-written
+/// species (oak/birch/spruce), so a bot in a jungle never saw JunglePlanks in
+/// `craftable_now` while holding a stack of jungle logs (C13).
+fn craft_probe() -> Vec<ItemKind> {
+    let mut v: Vec<ItemKind> = crate::skills::plank_kinds().to_vec();
+    v.extend(CRAFT_PROBE_FIXED);
+    v
+}
+
 /// What could be crafted right now: for each probe output, first grid recipe
 /// whose ingredients are all present; station-gated outputs get a
 /// "(needs a crafting table nearby)" suffix when materials are complete but no
@@ -3727,7 +4087,7 @@ fn craftable_now(bot: &Client, shared: &Shared) -> Vec<String> {
     let Some(menu) = read_menu(bot) else { return shared.craftable_cache.lock().clone() };
     let table_near = find_station(bot, BlockKind::CraftingTable).is_some();
     let mut out: Vec<String> = Vec::new();
-    for output in CRAFT_PROBE {
+    for output in craft_probe() {
         let recipes = crate::skills::recipes_for(output);
         let ok = recipes.iter().find(|r| {
             r.station != Station::Furnace && missing_ingredient(&menu, r, 1).is_none()
@@ -4154,7 +4514,7 @@ pub fn enqueue(
     }
 
     if q.len() >= QUEUE_CAP {
-        return Err("plan is full — at most 8 queued actions; wait for some to finish");
+        return Err("the plan is full — 8 actions are already queued");
     }
     q.push_back(crate::types::QueuedBody { kind, tool, label, turn_seq: seq });
     Ok(Ack::Queued(q.len() - 1))
@@ -4168,6 +4528,26 @@ pub fn enqueue(
 fn stop_mining(bot: &Client) {
     if bot.is_mining() {
         bot.ecs.write().write_message(StopMiningBlockEvent { entity: bot.entity });
+    }
+}
+
+/// Whether the current activity is mid-aim: it has pointed the crosshair at
+/// its target (or is holding that aim for the click/draw about to fire off
+/// it), so a look from anywhere else before the click lands wrenches it onto
+/// the wrong block. Read by the defensive-swing reflex (C19), which used to
+/// `look_at` a mob straight through a Place/Use Look phase.
+pub fn aiming(shared: &Shared) -> bool {
+    let slot = shared.activity.lock();
+    match slot.as_ref().map(|r| &r.kind) {
+        Some(Activity::PlaceBlock { phase, .. }) => {
+            matches!(phase, PlacePhase::Look | PlacePhase::Place | PlacePhase::Pillar)
+        }
+        Some(Activity::UseItem { phase, .. }) => {
+            matches!(phase, UseItemPhase::Look | UseItemPhase::Use)
+        }
+        Some(Activity::UseBlock { phase, .. }) => matches!(phase, UsePhase::Act),
+        Some(Activity::InteractEntity { phase, .. }) => matches!(phase, InteractPhase::Act),
+        _ => false,
     }
 }
 
@@ -4188,7 +4568,11 @@ pub fn abort(shared: &Shared, bot: &Client, reason: &str) {
         // dig is actually in flight (guarded inside `stop_mining`).
         stop_mining(bot);
         if let Some(done) = old.done.take() {
-            let _ = done.send((reason.to_string(), true));
+            let _ = done.send(
+                controls::Outcome::fail_phrased(controls::Cause::Interrupted)
+                    .fact("by", reason)
+                    .render(),
+            );
         }
     }
     // Wake UNCONDITIONALLY — the old inside-the-if-let placement made an
@@ -4204,8 +4588,10 @@ pub fn abort(shared: &Shared, bot: &Client, reason: &str) {
 #[cfg(test)]
 mod tests {
     use super::{inv_gain, is_adjacent, notable_tier, rescan_due, roman_numeral};
-    use super::{Duration, Instant, Vec3, NEARBY_THROTTLE, REACH_DIST};
-    use azalea::registry::builtin::BlockKind;
+    use super::{drop_tally, got_delta, hunt_kill_report, hunt_lost_report, snap_entity_pos};
+    use super::{Duration, Instant, Snapshot, Vec3, ENGAGE_DIST, NEARBY_THROTTLE, REACH_DIST};
+    use crate::types::{AnimalSnap, MonsterSnap};
+    use azalea::registry::builtin::{BlockKind, EntityKind, ItemKind};
     use azalea::BlockPos;
 
     fn s(pairs: &[(&str, i32)]) -> Vec<(String, i32)> {
@@ -4273,6 +4659,359 @@ mod tests {
         let before = s(&[("Bone", 1)]);
         let after = s(&[("Bone", 1)]);
         assert!(inv_gain(&before, &after).is_empty());
+    }
+
+    /// C2: the hunt tracks its target through EVERY snapshot list, so a Cow
+    /// (in `animals`) is found and pursued — the monsters-only search never
+    /// saw it, no swing ever landed, and 15 s of standing still ended in
+    /// "Cow escaped". And "escaped" is a claim about a pursuit: a target the
+    /// activity never once saw did not escape.
+    #[test]
+    fn hunt_tracks_animals_and_villagers_and_escape_requires_a_pursuit() {
+        let mut world = azalea::ecs::world::World::new();
+        let cow = world.spawn_empty().id();
+        let villager = world.spawn_empty().id();
+        let zombie = world.spawn_empty().id();
+        let gone = world.spawn_empty().id();
+
+        let mut snap = Snapshot::default();
+        let cow_pos = Vec3::new(3.0, 64.0, 0.0);
+        snap.animals.push(AnimalSnap { entity: cow, kind: EntityKind::Cow, pos: cow_pos, dist: 3.0 });
+        snap.villagers.push(AnimalSnap {
+            entity: villager,
+            kind: EntityKind::Villager,
+            pos: Vec3::new(8.0, 64.0, 0.0),
+            dist: 8.0,
+        });
+        snap.monsters.push(MonsterSnap {
+            entity: zombie,
+            kind: EntityKind::Zombie,
+            pos: Vec3::new(10.0, 64.0, 0.0),
+            dist: 10.0,
+            vel: Vec3::default(),
+        });
+
+        // The unified lookup finds all three; the absent entity is None.
+        assert_eq!(snap_entity_pos(&snap, cow), Some((cow_pos, 3.0)));
+        assert_eq!(snap_entity_pos(&snap, villager), Some((Vec3::new(8.0, 64.0, 0.0), 8.0)));
+        assert_eq!(snap_entity_pos(&snap, zombie), Some((Vec3::new(10.0, 64.0, 0.0), 10.0)));
+        assert_eq!(snap_entity_pos(&snap, gone), None);
+        // At 3.0 blocks the cow is inside engage range: the tracked branch
+        // swings instead of idling into the lose timeout.
+        assert!(3.0 <= ENGAGE_DIST);
+
+        // Lost reports: pursued-and-lost is an escape; never-seen is not. Both
+        // are the one `no_target` failure (C6) — the `escaped` fact tells them
+        // apart, and only a real pursuit reports swings.
+        let (msg, err) = hunt_lost_report("Cow", true, 2);
+        assert!(err, "{msg}");
+        let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+        assert_eq!(v["cause"], "no_target");
+        assert_eq!(v["target"], "Cow");
+        assert_eq!(v["escaped"], true);
+        assert_eq!(v["swings"], 2);
+        let (msg, err) = hunt_lost_report("Cow", false, 0);
+        assert!(err, "{msg}");
+        let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+        assert_eq!(v["escaped"], false, "never-pursued must not claim escape: {msg}");
+        assert!(v.get("swings").is_none(), "no swings claim without a pursuit");
+
+        // The kill completes the story: vanish-in-melee-range reports the
+        // kill, with the drop diff when one arrived.
+        assert_eq!(hunt_kill_report("Cow", &["2 Beef".to_string()]).0, "killed Cow (got 2 Beef)");
+        assert_eq!(hunt_kill_report("Cow", &[]).0, "killed Cow (no drops in reach)");
+        assert!(!hunt_kill_report("Cow", &[]).1);
+    }
+
+    /// C3: a coordinate/underfoot dig learns its kind from the first block it
+    /// reaches, so the "got N" baseline must WAIT for the kind — baselining
+    /// the whole inventory and then diffing a per-kind count against it is how
+    /// a full-inventory dig-down reported "got -158".
+    #[test]
+    fn dig_got_baseline_waits_for_the_kind_and_never_mixes_counters() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../data/mc/loot_tables.json");
+        let _ = crate::drops::init(path); // OnceLock: ok if another test won
+        let full_inv = s(&[("Bread", 64), ("Cobblestone", 64), ("OakLog", 37)]);
+
+        // Tick 1, kind unknown ("" — bare coordinates): NO baseline is taken
+        // (the arm's guard requires a non-empty kind), and with no baseline
+        // the diff is 0, not inventory-total garbage.
+        let kind = "";
+        let mut base: Option<i32> = None;
+        if base.is_none() && !kind.is_empty() {
+            base = Some(drop_tally(&full_inv, kind));
+        }
+        assert_eq!(base, None);
+        assert_eq!(got_delta(drop_tally(&full_inv, kind), base), 0);
+
+        // The kind becomes known from the block face: Stone. The baseline is
+        // the PER-KIND tally (stone drops cobblestone), not the 165-item total.
+        let kind = "Stone";
+        let base = Some(drop_tally(&full_inv, kind));
+        assert_eq!(base, Some(64));
+
+        // One block broken, one cobblestone picked up: got = 1. Under the old
+        // mixed counters this was 65 − 165 = −100.
+        let after = s(&[("Bread", 64), ("Cobblestone", 65), ("OakLog", 37)]);
+        assert_eq!(got_delta(drop_tally(&after, kind), base), 1);
+        // Unrelated stacks do not leak into the per-kind count.
+        let noisy = s(&[("Bread", 64), ("Cobblestone", 65), ("OakLog", 40), ("Stick", 2)]);
+        assert_eq!(got_delta(drop_tally(&noisy, kind), base), 1);
+    }
+
+    /// The ≥0 clamp is backed by a debug assert: a backwards tally is a
+    /// bookkeeping bug, never something to report to the model.
+    #[test]
+    #[should_panic(expected = "got tally went backwards")]
+    #[cfg(debug_assertions)]
+    fn a_backwards_got_tally_trips_the_debug_assert() {
+        let _ = got_delta(3, Some(10));
+    }
+
+    /// C8 (D-hitent): `hit` on an entity is a bounded swing, not a pursuit —
+    /// beyond reach + ~2 m it refuses with the classified cause, and inside
+    /// the bound it stops at exactly the swing count it was asked for.
+    #[test]
+    fn hit_on_entity_is_bounded_and_stops_at_its_swing_count() {
+        use super::{out_of_reach, swings_done, ENTITY_REACH, HIT_ENTITY_BOUND};
+        // The bound is the entity reach plus ~2 m of closing steps.
+        assert_eq!(HIT_ENTITY_BOUND, ENTITY_REACH + 2.0);
+        // 15 m refuses; 3 m is a swing.
+        assert!(15.0 > HIT_ENTITY_BOUND && 3.0 <= HIT_ENTITY_BOUND);
+        let (json, err) = out_of_reach(15.0, ENTITY_REACH).fact("target", "Cow").render();
+        assert!(err);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["cause"], "out_of_reach");
+        assert_eq!(v["dist_m"], 15);
+        assert_eq!(v["reach_m"], 4.0);
+        assert_eq!(v["target"], "Cow");
+        // `count` is honored: the counter ends a bounded hit at its count and
+        // never ends a hunt (`None`).
+        assert!(!swings_done(1, Some(2)));
+        assert!(swings_done(2, Some(2)));
+        assert!(swings_done(3, Some(2)));
+        assert!(!swings_done(500, None));
+    }
+
+    /// C9: buried remembered coordinates are invisible to the one sight rule,
+    /// and the refusal `hit` gives is byte-identical to `use`'s — both verbs
+    /// go through `controls::los_refusal`, so x-ray mining a spot the eye
+    /// cannot see is structurally impossible.
+    #[test]
+    fn x_ray_dig_at_buried_coords_is_refused_with_use_vocabulary() {
+        use crate::visibility::{eye, sees_block_with};
+        // Solid ground below y=65; the eye stands on it. The remembered ore
+        // at y=60 is buried — no ray reaches it.
+        let occ = |bp: BlockPos| bp.y < 65;
+        let e = eye(Vec3::new(0.5, 65.0, 0.5));
+        let buried = BlockPos::new(10, 60, 10);
+        assert!(!sees_block_with(occ, e, buried), "buried ore must be invisible");
+        // A surface block at the same range IS seen — the gate is sight, not
+        // distance.
+        assert!(sees_block_with(occ, e, BlockPos::new(10, 64, 10)));
+        // The refusal is the one LOS vocabulary, byte-for-byte.
+        let (json, err) = crate::controls::los_refusal(buried).render();
+        assert!(err);
+        assert_eq!(
+            json,
+            r#"{"ok":false,"at":[10,60,10],"cause":"no_target","note":"not in sight"}"#
+        );
+        // Both verbs share that constructor: reach_block_step (use/transfer)
+        // plus the Mine gates at Reach and Dig (hit).
+        let src = include_str!("activity.rs");
+        let non_test = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(
+            non_test.matches("los_refusal").count() >= 3,
+            "hit and use must share the one LOS refusal"
+        );
+    }
+
+    /// C7: where the client can read the outcome, the result IS the read
+    /// (`changed`/`mounted`); where it can't, the click is reported as a click
+    /// with `verified:false` — and the speculation prose is gone.
+    #[test]
+    fn click_reports_are_verified_or_flagged_never_speculated() {
+        use super::{interact_click_report, use_click_report};
+        let at = BlockPos::new(1, 64, 2);
+        // A stateful block re-read: the report carries the read.
+        let (json, err) = use_click_report("OakDoor", Some(at), true);
+        assert!(!err);
+        assert_eq!(json, r#"{"ok":true,"used":"OakDoor","at":[1,64,2],"changed":true}"#);
+        // Nothing readable changed: the click is a click.
+        let (json, err) = use_click_report("Bell", Some(at), false);
+        assert!(!err);
+        assert_eq!(json, r#"{"ok":true,"used":"Bell","at":[1,64,2],"verified":false}"#);
+        // Entity clicks: `mounted` is a proximity read; anything else is a
+        // flagged click, with nothing about what it may have fed or tamed.
+        assert_eq!(interact_click_report("OakBoat", true).0, r#"{"ok":true,"mounted":"OakBoat"}"#);
+        let (json, err) = interact_click_report("Cow", false);
+        assert!(!err);
+        assert_eq!(json, r#"{"ok":true,"clicked":"Cow","verified":false}"#);
+        for s in [
+            use_click_report("Bell", Some(at), false).0,
+            interact_click_report("Cow", false).0,
+        ] {
+            for tell in ["may", "unconfirmed", "check", "probably"] {
+                assert!(!s.contains(tell), "speculation prose in {s:?}");
+            }
+        }
+    }
+
+    /// C7: `drop` reports what verifiably LEFT the inventory (a read of our
+    /// own slots); the click count only appears when it disagrees, and clicks
+    /// that moved nothing are `no_effect` rather than a hopeful count.
+    #[test]
+    fn drop_reports_the_inventory_diff_not_the_clicks() {
+        use super::drop_report;
+        // Diff and clicks agree: no click fact.
+        let (json, err) = drop_report("OakPlanks", 5, Some(10), 5);
+        assert!(!err);
+        assert_eq!(json, r#"{"ok":true,"dropped":5,"item":"OakPlanks","left":5}"#);
+        // They disagree: the diff is `dropped`, the packets are `drop_clicks`.
+        let (json, err) = drop_report("OakPlanks", 5, Some(10), 7);
+        assert!(!err);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["dropped"], 3);
+        assert_eq!(v["drop_clicks"], 5);
+        // Clicks with zero inventory movement: no_effect.
+        let (json, err) = drop_report("OakPlanks", 3, Some(4), 4);
+        assert!(err);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["cause"], "no_effect");
+        assert_eq!(v["drop_clicks"], 3);
+        // Owning none in the first place is missing_item, baseline read or not.
+        for before in [Some(0), None] {
+            let (json, err) = drop_report("Diamond", 0, before, 0);
+            assert!(err);
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(v["cause"], "missing_item");
+        }
+    }
+
+    /// C7: the pillar reports the VERIFIED column — each layer re-read where
+    /// it should stand — never the click count.
+    #[test]
+    fn pillar_reports_the_verified_column_not_the_clicks() {
+        use super::pillar_report;
+        let now = BlockPos::new(3, 68, 3);
+        // Reads and clicks agree.
+        let (json, err) = pillar_report("Dirt", 3, 3, 3, now, 1);
+        assert!(!err);
+        assert_eq!(json, r#"{"ok":true,"pillared":3,"item":"Dirt","now":[3,68,3],"left":1}"#);
+        // Two clicked, one verifiably there: `pillared` is the world read.
+        let (json, err) = pillar_report("Dirt", 3, 2, 1, now, 0);
+        assert!(!err);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["pillared"], 1);
+        assert_eq!(v["place_clicks"], 2);
+        assert_eq!(v["wanted"], 3);
+        // Clicks that placed nothing: no_effect, not "pillared up 2".
+        let (json, err) = pillar_report("Dirt", 2, 2, 0, now, 5);
+        assert!(err);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["cause"], "no_effect");
+        assert_eq!(v["place_clicks"], 2);
+    }
+
+    /// C7: a kill's `got` claim needs the engagement baseline. Without one
+    /// (the target died without us ever engaging), there is NO claim — the
+    /// old start-of-activity baseline attributed mid-pursuit pickups, and a
+    /// missing baseline would have claimed the entire inventory.
+    #[test]
+    fn hunt_drop_claims_require_an_engagement_baseline() {
+        use super::hunt_drops;
+        let now = s(&[("Beef", 2), ("Bread", 64)]);
+        assert!(hunt_drops(None, &now).is_empty());
+        let base = s(&[("Bread", 64)]);
+        assert_eq!(hunt_drops(Some(&base), &now), vec!["2 Beef".to_string()]);
+    }
+
+    /// C15: inventory keys carry render annotations ("[dur 40% LOW]",
+    /// enchants), so the `left` count matches on the base name and sums
+    /// across stacks — the exact-key lookup counted a damaged pickaxe as 0.
+    #[test]
+    fn left_count_matches_annotated_inventory_keys() {
+        use super::left_count;
+        let snap = {
+            let mut s = Snapshot::default();
+            s.inventory = vec![
+                ("WoodenPickaxe [dur 40% LOW]".to_string(), 1),
+                ("WoodenPickaxe".to_string(), 1),
+                ("Dirt".to_string(), 12),
+                ("OakPlanks [Ench#3 II]".to_string(), 4),
+            ];
+            s
+        };
+        assert_eq!(left_count(&snap, "WoodenPickaxe"), 2, "damaged + pristine");
+        assert_eq!(left_count(&snap, "OakPlanks"), 4);
+        assert_eq!(left_count(&snap, "Dirt"), 12);
+        assert_eq!(left_count(&snap, "Diamond"), 0);
+    }
+
+    /// C13: the craftable-now probe covers EVERY plank species the recipe
+    /// table's tag family carries — the hand-written list stopped at
+    /// oak/birch/spruce, so a bot holding jungle logs never saw JunglePlanks
+    /// listed as craftable.
+    #[test]
+    fn craft_probe_lists_every_plank_species_from_the_family() {
+        use super::craft_probe;
+        let probe = craft_probe();
+        for p in crate::skills::plank_kinds() {
+            assert!(probe.contains(p), "{p:?} missing from the probe");
+        }
+        // The jungle regression by name, and the fixed tail intact.
+        assert!(probe.contains(&ItemKind::JunglePlanks));
+        assert!(probe.contains(&ItemKind::CherryPlanks));
+        for k in [ItemKind::Stick, ItemKind::CraftingTable, ItemKind::WoodenPickaxe] {
+            assert!(probe.contains(&k));
+        }
+    }
+
+    /// C21: a ping is a look, not a body action — requesting one leaves the
+    /// activity slot and the body queue exactly as they were, so a walk in
+    /// progress keeps walking (the old install_action path pushed the run back
+    /// to the queue and restarted its clock on resume).
+    #[test]
+    fn a_ping_probe_leaves_the_walk_untouched() {
+        use crate::types::{ActivityRun, Shared};
+        let shared = Shared::default();
+        *shared.activity.lock() = Some(ActivityRun {
+            kind: crate::types::Activity::Goto {
+                pos: Vec3::new(10.5, 64.0, -3.5),
+                radius: 2.0,
+                started_nav: true,
+                timeout_s: 60,
+                allow_break: true,
+                saw_partial: false,
+                progress: None,
+            },
+            started: Instant::now(),
+            done: None,
+            is_movement: true,
+            from_queue: Some(("goto", 1)),
+            queue_label: Some("walking to (10, 64, -4)".into()),
+        });
+
+        let _rx = super::request_ping(32.0);
+
+        let slot = shared.activity.lock();
+        let run = slot.as_ref().expect("the walk is still in the slot");
+        assert!(matches!(run.kind, crate::types::Activity::Goto { started_nav: true, .. }));
+        assert_eq!(run.from_queue, Some(("goto", 1)));
+        assert!(shared.body_queue.lock().is_empty(), "nothing was pushed back to the queue");
+    }
+
+    /// C21: a ping before the client knows where it stands never ran — that
+    /// is `interrupted` with the missing piece as a fact, not `no_target`
+    /// (which claims a search that found nothing) and not a try-again order.
+    #[test]
+    fn ping_before_position_is_interrupted_not_no_target() {
+        let (json, err) = super::ping_not_ready("position").render();
+        assert!(err);
+        assert_eq!(json, r#"{"ok":false,"awaiting":"position","cause":"interrupted"}"#);
+        for tell in ["try again", "no_target", "moment"] {
+            assert!(!json.contains(tell), "{tell:?} in {json}");
+        }
     }
 
     #[test]
