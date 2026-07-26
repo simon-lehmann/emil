@@ -1,0 +1,125 @@
+"""T3 — truncation policy (HARNESS_FIXPLAN §1, Stage T-1).
+
+The finding: 15% of rows were silently right-truncated straight through the label
+region. Pins train/collation.py::compact_to_budget (LEFT-compact or drop, never
+token-truncate), the over-length hard assert in pad_batch, the MANIFEST counts,
+and the deletion of tokenizer truncation from train/sft_lora.py."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _util import TRAIN_DIR, run_standalone  # noqa: E402
+
+import collation  # noqa: E402
+from fixtures import three_round_example  # noqa: E402
+from stub_tokenizer import StubTokenizer  # noqa: E402
+
+
+def _measure(tok: StubTokenizer):
+    return lambda msgs: len(collation.render_ids(tok, msgs))
+
+
+def test_truncation_policy_left_compacts_oldest_context_keeping_system_and_target():
+    tok = StubTokenizer()
+    measure = _measure(tok)
+    msgs = three_round_example()
+    # units, oldest first: [system][obs][recall][round1][round2][target].
+    # Budget = exactly the length after dropping obs+recall+round1, so the
+    # compactor must walk three drops before it fits.
+    expected = [msgs[0], msgs[5], msgs[6], msgs[7]]  # system, round2, target
+    budget = measure(expected)
+    assert measure(msgs) > budget
+
+    kept, status = collation.compact_to_budget(msgs, measure, budget)
+    assert status == "compacted"
+    assert kept == expected
+    assert kept[0]["role"] == "system"          # system survives every compaction
+    assert kept[-1] is msgs[-1]                 # the target is untouched
+    assert measure(kept) <= budget
+    # and the compacted list still encodes within budget with the same span math
+    enc = collation.encode_example(tok, kept)
+    assert len(enc["input_ids"]) <= budget
+
+
+def test_truncation_policy_keeps_tool_results_attached_to_their_round():
+    tok = StubTokenizer()
+    measure = _measure(tok)
+    msgs = three_round_example()
+    budget = measure([msgs[0], msgs[5], msgs[6], msgs[7]])
+    kept, status = collation.compact_to_budget(msgs, measure, budget)
+    assert status == "compacted"
+    # round1 (assistant c0 + its result) dropped ATOMICALLY: no orphaned result
+    kept_call_ids = {tc["id"] for m in kept for tc in m.get("tool_calls") or []}
+    for m in kept:
+        if m["role"] == "tool":
+            assert m["tool_call_id"] in kept_call_ids, \
+                f"orphaned tool result {m['tool_call_id']!r} after compaction"
+    assert not any(m.get("tool_call_id") == "c0" for m in kept)
+
+
+def test_truncation_policy_drops_row_when_target_alone_exceeds_cap():
+    tok = StubTokenizer()
+    measure = _measure(tok)
+    msgs = three_round_example()
+    floor = measure([msgs[0], msgs[-1]])  # the system+target floor
+    kept, status = collation.compact_to_budget(msgs, measure, floor - 1)
+    assert status == "dropped"
+    assert kept is None
+
+
+def test_truncation_policy_leaves_within_budget_rows_untouched():
+    tok = StubTokenizer()
+    measure = _measure(tok)
+    msgs = three_round_example()
+    kept, status = collation.compact_to_budget(msgs, measure, measure(msgs))
+    assert status == "ok"
+    assert kept is msgs
+
+
+def test_truncation_policy_counts_reported_in_manifest():
+    stats = {"train": {"ok": 40, "compacted": 2, "dropped": 1,
+                       "dropped_ids": ["ep-1784722100-Emil"]},
+             "validation": {"ok": 5, "compacted": 0, "dropped": 0,
+                            "dropped_ids": []}}
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "MANIFEST.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"dataset_id": "ds-test"}, fh)
+        collation.record_truncation_stats(path, "npc-test", 4096, stats)
+        manifest = json.load(open(path, encoding="utf-8"))
+    assert manifest["dataset_id"] == "ds-test"  # builder keys preserved
+    entry = manifest["truncation"]["npc-test"]
+    assert entry["max_seq_len"] == 4096
+    assert entry["splits"]["train"] == {"ok": 40, "compacted": 2, "dropped": 1,
+                                        "dropped_ids": ["ep-1784722100-Emil"]}
+    # zero drops -> no dropped_ids key, but the counts always appear
+    assert entry["splits"]["validation"] == {"ok": 5, "compacted": 0, "dropped": 0}
+
+
+def test_pad_batch_hard_asserts_on_over_length_sequence():
+    tok = StubTokenizer()
+    enc = collation.encode_example(tok, three_round_example())
+    try:
+        collation.pad_batch([enc], pad_token_id=tok.pad_token_id,
+                            max_seq_len=len(enc["input_ids"]) - 1)
+    except ValueError as exc:
+        assert "refusing to truncate silently" in str(exc)
+    else:
+        raise AssertionError("over-length sequence passed collation silently")
+
+
+def test_trainer_never_calls_tokenizer_with_truncation_enabled():
+    src = open(os.path.join(TRAIN_DIR, "sft_lora.py"), encoding="utf-8").read()
+    assert "truncation=True" not in src, \
+        "tokenizer truncation is back — rows can silently lose their label region"
+    assert "compact_to_budget" in src, \
+        "the trainer no longer routes rows through the compact-or-drop policy"
+
+
+if __name__ == "__main__":
+    sys.exit(run_standalone(globals()))

@@ -49,30 +49,31 @@ fastest path to a 4th wasted run.
 from __future__ import annotations
 
 import argparse
-import glob
-import gzip
 import json
 import os
 import re
 import sys
 import urllib.request
 
-# Frozen tool vocabulary — imported so this stays in lockstep with the gate that
-# guards the SFT set (build_dataset.py transcribes bot/src/skills.rs). build_dataset
-# has no heavy import-time work, so this is cheap.
+# Tool vocabulary — imported so this stays in lockstep with the gate that guards
+# the SFT set (build_dataset generates its table from the live surface dump,
+# data/mc/tools_controls1.json). build_dataset has no heavy import-time work, so
+# this is cheap.
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_REPO, "train"))
 import build_dataset as bd  # noqa: E402  (TOOL_SCHEMAS / TOOL_NAMES)
 
 # Tools that are body-not-brain movement/register noise: build's diversity gate
-# drops turns whose only action is one of these, so synthesizing for them is wasted
-# work (and they carry no decision worth teaching). Coarse mirror of build's filter;
-# build does the authoritative drop, so this only saves LLM calls.
-_MOVEMENT_META = frozenset({"goto", "wait", "follow_player", "hunt_player",
-                            "chat", "end_turn"})
-# The discriminative object argument per tool, in priority order — used for the
-# agreement check (same tool + same object = same decision; counts/coords ignored).
-_OBJ_KEYS = ("item", "kind", "name", "entity", "plan")
+# drops turns whose only action is one of these, so synthesizing for them is
+# wasted work (and they carry no decision worth teaching). Derived from build's
+# own filter set so the mirror can't drift; build does the authoritative drop,
+# so this only saves LLM calls.
+_MOVEMENT_META = frozenset(bd._MOVEMENT_ONLY) | {"chat"}
+# The discriminative object argument per tool, in priority order — the first
+# present names WHAT the call acts on. `plan` (set_plan) is deliberately not
+# here: free plan prose has no normal form to compare, so set_plan agreement
+# rests on the tool name alone.
+_OBJ_KEYS = ("item", "kind", "name", "entity", "target")
 
 # Capitalized words that are ordinary English (sentence starts, pronouns, glue) —
 # NOT game entities. Any OTHER capitalized token in a think must trace to the obs.
@@ -99,102 +100,41 @@ _META_RE = re.compile(
     r"observation shows|in this scenario|the situation|step by step)\b", re.I)
 _TIME_RE = re.compile(r"\b(night|day(?:time|light)?|dark|dawn|dusk|sunrise|"
                       r"sunset|nightfall|daybreak|tick)\b", re.I)
-# Causal/decision words — a think with NONE of these is a bare restatement.
+# Causal/decision connectives — a think with NONE of these is a bare restatement.
+# Glue words that match almost any English sentence (to/so/for/have/no) are
+# deliberately absent (T7): with them the gate was vacuous — "I mine the stone
+# to get cobblestone." passed on its bare "to".
 _CAUSAL_RE = re.compile(
-    r"\b(because|since|need|so|to|for|before|while|low|out of|no |only|"
-    r"closest|nearest|safer|first|then|without|have|don'?t|can'?t|"
+    r"\b(because|since|need|before|while|low|out of|only|"
+    r"closest|nearest|safer|first|then|without|don'?t|can'?t|"
     r"but|rather|instead|enough|still|already|must|should|want)\b", re.I)
 
-
 # ---------------------------------------------------------------------------------
-# Episode I/O — cloned from distill_thinks.py so the two tools segment identically.
+# Episode I/O — the SHARED segmentation (train/episode_turns.py). The sidecar's
+# (ep_id, turn) key is defined THERE, once, for build/distill/synthesize (T8);
+# this tool's private clone is gone so the three can never drift again.
 # ---------------------------------------------------------------------------------
-def _open_episode(path: str):
-    if path.endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8")
-    return open(path, encoding="utf-8")
-
-
-def _episode_paths(episodes_dir: str) -> list[str]:
-    plain = glob.glob(os.path.join(episodes_dir, "ep-*.jsonl"))
-    plain_set = set(plain)
-    return sorted(
-        plain
-        + [g for g in glob.glob(os.path.join(episodes_dir, "ep-*.jsonl.gz"))
-           if g[:-len(".gz")] not in plain_set])
-
-
-def _episode_id(path: str) -> str:
-    base = os.path.basename(path)
-    return base[:-len(".jsonl.gz")] if base.endswith(".jsonl.gz") \
-        else os.path.splitext(base)[0]
-
-
-def _read_records(path: str) -> list[dict]:
-    recs = []
-    try:
-        with _open_episode(path) as fh:
-            for line in fh:
-                try:
-                    recs.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
-    except (EOFError, gzip.BadGzipFile, OSError) as exc:
-        print(f"WARN: {path}: unreadable/truncated ({exc}) — using readable prefix",
-              file=sys.stderr)
-    return recs
-
-
-def _segment(records: list[dict]) -> tuple[list[dict], bool]:
-    """Split the flat record stream into turns, byte-for-byte matching the
-    segmentation build_from_episodes uses so our (ep_id, turn) key equals build's
-    `ti = enumerate(turns)`. Returns (turns, sandboxed)."""
-    sandboxed = any(r.get("kind") == "session" and r.get("sandboxed")
-                    for r in records)
-    turns: list[dict] = []
-    cur: dict | None = None
-
-    def flush():
-        nonlocal cur
-        if cur is not None:
-            turns.append(cur)
-            cur = None
-
-    for rec in records:
-        kind = rec.get("kind")
-        if kind == "session":
-            flush()
-        elif kind == "turn":
-            flush()
-            cur = {"obs": rec.get("obs", ""), "pairs": [], "recall": None,
-                   "_pending": []}
-        elif kind == "step":  # self-contained obs+action+result single-action turn
-            flush()
-            act = rec.get("action") or {}
-            cur = {"obs": rec.get("obs", ""), "recall": None, "_pending": [],
-                   "pairs": [(act.get("name"), act.get("arguments") or {},
-                              rec.get("result", ""), bool(rec.get("is_error")))]}
-            flush()
-        elif kind == "action":
-            if cur is not None:
-                cur["_pending"].append(rec)
-        elif kind == "result":
-            if cur is not None and cur["_pending"]:
-                act = cur["_pending"].pop(0)
-                cur["pairs"].append((act.get("name"), act.get("arguments") or {},
-                                     rec.get("content", ""),
-                                     bool(rec.get("is_error"))))
-        elif kind == "recall":
-            if cur is not None and cur["recall"] is None and rec.get("snippets"):
-                cur["recall"] = rec["snippets"]
-        # reasoning/event/text/speculation/repair: irrelevant to our forward pass
-    flush()
-    return turns, sandboxed
+from episode_turns import episode_id as _episode_id        # noqa: E402
+from episode_turns import episode_paths as _episode_paths  # noqa: E402
+from episode_turns import read_records as _read_records    # noqa: E402
+from episode_turns import segment                          # noqa: E402
 
 
 # ---------------------------------------------------------------------------------
 # Renderers — obs/recall as the model saw them (the grounding evidence bag).
 # ---------------------------------------------------------------------------------
+# Plan-progress markers the harness stamps into plan/derived fields; nothing
+# the generator sees may carry them (see _ACTION_LEAK_FIELDS).
+_PLAN_MARKER_RE = re.compile(r"\s*\[(?:next|done)\]")
+# Obs fields that pre-answer the decision the forward pass exists to make
+# independently (T7): the standing plan literally names the logged action and
+# marks it [next]; `progression` is the harness's ladder pointer;
+# `craftable_now` names the craft. A generator that reads any of these is not
+# action-blind — its "agreement" with the log measures plan-following, not an
+# independently reached decision.
+_ACTION_LEAK_FIELDS = ("plan", "progression", "craftable_now")
+
+
 def render_obs(obs_str: str) -> str:
     try:
         o = json.loads(obs_str)
@@ -202,23 +142,12 @@ def render_obs(obs_str: str) -> str:
         return ""
     you = o.get("you") or {}
     L = []
-    if o.get("progression"):
-        L.append("GOAL: " + str(o["progression"]))
-    plan = o.get("plan")
-    if plan:
-        steps = [s.strip() for s in re.split(r"\n", str(plan))
-                 if s.strip() and not s.strip().startswith("(plan set")]
-        if steps:
-            L.append("PLAN: " + " ".join(steps[:4]))
     L.append(
         f"YOU: pos {you.get('pos')}, hp {round(you.get('health', 0))}/20, "
         f"hunger {you.get('hunger')}/20, holding {you.get('holding') or 'nothing'}, "
         f"biome {you.get('biome')}, {you.get('time')}")
     inv = you.get("inventory") or []
     L.append("INVENTORY: " + (", ".join(map(str, inv)) if inv else "empty"))
-    craft = o.get("craftable_now") or []
-    if craft:
-        L.append("CRAFTABLE NOW: " + ", ".join(map(str, craft)))
     nb = o.get("nearby_blocks") or []
     L.append("NEARBY BLOCKS: " + (", ".join(map(str, nb)) if nb else "none in sight"))
     hm = o.get("hostile_mobs") or []
@@ -240,7 +169,9 @@ def render_obs(obs_str: str) -> str:
           and "spawned into the world" not in str(e)]
     if ev:
         L.append("EVENTS: " + " | ".join(map(str, ev)))
-    return "\n".join(L)[:1900]
+    # Belt for the field strip above: no plan-progress marker survives into the
+    # evidence bag through any other field's text.
+    return _PLAN_MARKER_RE.sub("", "\n".join(L))[:1900]
 
 
 def render_recall(snippets) -> str:
@@ -305,7 +236,9 @@ def _post(url: str, body: dict, timeout: int = 300) -> dict:
 
 def forward(base: str, model: str, obs_s: str, rec_s: str, temp: float,
             thinking: bool, max_tokens: int) -> tuple[str, str, str]:
-    """One action-blind forward pass. Returns (thought, action_name, action_obj).
+    """One action-blind forward pass. Returns (thought, action_name,
+    action_arg_text) — the argument text is whatever followed the tool name on
+    the ACTION line; actions_agree normalizes and compares it.
 
     NOTE on thinking=True: the base opens a `<think>` and can overrun `max_tokens`
     without ever closing it — the reasoning-parser then returns empty content and
@@ -328,30 +261,94 @@ def forward(base: str, model: str, obs_s: str, rec_s: str, temp: float,
     m_t = re.search(r"THOUGHT:\s*(.+?)(?:\n\s*ACTION:|\Z)", content, re.S | re.I)
     m_a = re.search(r"ACTION:\s*(.+?)(?:\n|\Z)", content, re.I)
     thought = re.sub(r"\s+", " ", m_t.group(1)).strip() if m_t else ""
-    name, obj = "", ""
+    name, rest = "", ""
     if m_a:
-        toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", m_a.group(1))
-        for t in toks:
+        line = m_a.group(1).strip()
+        for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", line):
             if t in bd.TOOL_NAMES:
                 name = t
                 break
         if name:
-            rest = [t for t in toks[toks.index(name) + 1:]
-                    if t.lower() not in ("kind", "item", "name", "entity", "count",
-                                         "the", "a", "an", "to", "of", "at")]
-            obj = rest[0] if rest else ""
-    return thought, name, obj
+            # Everything after the tool name is the argument text; actions_agree
+            # parses object/refs/coords/count out of it.
+            rest = line[line.find(name) + len(name):].strip()
+    return thought, name, rest
+
+
+# Arg-key and glue tokens in a generated ACTION line that are not the object.
+_ARG_NOISE = frozenset({"kind", "item", "name", "entity", "count", "target",
+                        "the", "a", "an", "to", "of", "at", "x", "y", "z"})
+_TARGET_REF_RE = re.compile(r"#\d+")
+_INT_RE = re.compile(r"-?\d+")
+
+
+def _norm_token(s: str) -> str:
+    """Case/spacing/punctuation-insensitive object token ("oak_log" == "OakLog")."""
+    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+
+def _logged_features(args: dict) -> dict:
+    """Comparable features of the logged call: object token OR `#N` target ref,
+    (x,y,z) coordinates, count."""
+    a = args or {}
+    f: dict = {}
+    obj = _obj_of(a)
+    if obj:
+        refs = _TARGET_REF_RE.findall(obj)
+        if refs:
+            f["ref"] = refs[0]
+        else:
+            f["obj"] = _norm_token(obj)
+    if all(isinstance(a.get(k), (int, float)) and not isinstance(a.get(k), bool)
+           for k in ("x", "y", "z")):
+        f["coords"] = (int(a["x"]), int(a["y"]), int(a["z"]))
+    if isinstance(a.get("count"), int) and not isinstance(a.get("count"), bool):
+        f["count"] = a["count"]
+    return f
+
+
+def _gen_features(action_text: str) -> dict:
+    """The same features parsed out of the generated ACTION line's argument text."""
+    f: dict = {}
+    refs = _TARGET_REF_RE.findall(action_text)
+    if refs:
+        f["ref"] = refs[0]
+    scrub = _TARGET_REF_RE.sub(" ", action_text)
+    nums = [int(n) for n in _INT_RE.findall(scrub)]
+    if nums:
+        f["numbers"] = nums
+    toks = [t for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", scrub)
+            if t.lower() not in _ARG_NOISE]
+    if toks:
+        f["obj"] = _norm_token(toks[0])
+    return f
 
 
 def actions_agree(logged_name: str, logged_args: dict,
-                  gen_name: str, gen_obj: str) -> bool:
+                  gen_name: str, gen_action_text: str) -> bool:
+    """Same tool AND no comparable argument disagrees.
+
+    Arguments compare NORMALIZED, never by substring (the old `lo in go`
+    accepted "Oak" == "OakLog"): object tokens case/punctuation-folded and
+    matched exactly, `#N` target refs exactly, coordinates and counts
+    numerically. A feature present on only one side is not a disagreement —
+    the generator is asked for the key argument, not the full call — but any
+    feature BOTH sides state must match."""
     if not gen_name or gen_name != logged_name:
         return False
-    lo = _obj_of(logged_args).lower()
-    go = gen_obj.lower()
-    if lo and go:
-        return lo == go or lo in go or go in lo
-    return True  # same tool, no conflicting object → same decision
+    lg = _logged_features(logged_args)
+    gn = _gen_features(gen_action_text)
+    if "obj" in lg and "obj" in gn and lg["obj"] != gn["obj"]:
+        return False
+    if "ref" in lg and "ref" in gn and lg["ref"] != gn["ref"]:
+        return False
+    nums = gn.get("numbers") or []
+    if "coords" in lg and nums:
+        if tuple(nums[:3]) != lg["coords"][:min(len(nums), 3)]:
+            return False
+    elif "count" in lg and nums and nums[0] != lg["count"]:
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------------
@@ -447,11 +444,42 @@ def _inventory_contradicted(turn: dict) -> bool:
                        .get("inventory", [])).lower()
     except (json.JSONDecodeError, TypeError):
         return False
-    for (_n, _a, r, _e) in turn["pairs"]:
-        m = re.search(r"don'?t have any (\w+)", str(r), re.I)
+    for p in turn["pairs"]:
+        m = re.search(r"don'?t have any (\w+)", str(p["result"]), re.I)
         if m and m.group(1).lower() in inv:
             return True
     return False
+
+
+def turn_primary(turn: dict) -> dict | None:
+    """The FIRST named call of the turn — the pair the synthesized think will
+    sit in front of (build attaches reasoning_content to the first assistant
+    message)."""
+    return next((p for p in turn["pairs"] if p["name"]), None)
+
+
+def turn_eligibility(turn: dict) -> tuple[bool, str]:
+    """Deterministic pre-LLM turn filter. Returns (eligible, reason).
+
+    `primary-errored`: a think can only ever justify the call it precedes; a
+    turn whose PRIMARY call the game rejected has no defensible decision to
+    synthesize, even when a LATER call in the same turn succeeded (the old
+    keepability check looked only at "any success anywhere" and accepted
+    errored-primary turns)."""
+    good = [p for p in turn["pairs"]
+            if not p["is_error"] and p["name"] and p["name"] not in _MOVEMENT_META]
+    if not good:
+        return False, "not-keepable"
+    primary = turn_primary(turn)
+    if primary is None:
+        return False, "not-keepable"
+    if primary["is_error"]:
+        return False, "primary-errored"
+    if _inventory_contradicted(turn):
+        return False, "stale-obs"
+    if not render_obs(turn["obs"]):
+        return False, "no-obs"
+    return True, ""
 
 
 # ---------------------------------------------------------------------------------
@@ -498,13 +526,14 @@ def main() -> int:
                 except (json.JSONDecodeError, KeyError):
                     continue
 
-    n_new = n_skip = n_disagree = n_gate = n_indefensible = n_notkeep = 0
+    n_new = n_skip = n_disagree = n_gate = 0
+    n_indefensible = n_notkeep = n_primary_error = 0
     out_f = None if args.dry_run else open(args.out, "a")
     try:
         for path in _episode_paths(args.episodes_dir):
             ep_id = _episode_id(path)
-            turns, sandboxed = _segment(_read_records(path))
-            if sandboxed:
+            turns, seg_meta = segment(_read_records(path))
+            if seg_meta["sandboxed"]:
                 continue
             frozen = _time_frozen(turns)
             for ti, turn in enumerate(turns):
@@ -513,40 +542,34 @@ def main() -> int:
                 if (ep_id, ti) in done:
                     n_skip += 1
                     continue
-                # keepability: build drops turns with no successful substantive action
-                good = [(n, a) for (n, a, r, e) in turn["pairs"]
-                        if not e and n and n not in _MOVEMENT_META]
-                if not good:
-                    n_notkeep += 1
+                ok, reason = turn_eligibility(turn)
+                if not ok:
+                    if reason == "primary-errored":
+                        n_primary_error += 1
+                    elif reason == "stale-obs":
+                        n_indefensible += 1  # let the neutral fallback cover it
+                    else:
+                        n_notkeep += 1
                     continue
-                if _inventory_contradicted(turn):
-                    n_indefensible += 1  # stale-obs turn — let the neutral fallback cover it
-                    continue
-                primary_name, primary_args = None, {}
-                for (n, a, r, e) in turn["pairs"]:  # think sits on the FIRST call
-                    if n:
-                        primary_name, primary_args = n, (a or {})
-                        break
+                primary = turn_primary(turn)  # think sits on the FIRST call
+                primary_name, primary_args = primary["name"], primary["arguments"] or {}
                 obs_s = render_obs(turn["obs"])
-                if not obs_s:
-                    n_notkeep += 1
-                    continue
-                rec_s = render_recall(turn["recall"])
+                rec_s = render_recall(turn["recall_snippets"])
                 evidence = f"{obs_s}\n{rec_s}".lower()
-                result_texts = [r for (_n, _a, r, _e) in turn["pairs"]]
+                result_texts = [p["result"] for p in turn["pairs"]]
 
                 accepted = None
                 agreed_once = False
                 for temp in temps[:args.max_attempts]:
                     try:
-                        thought, gname, gobj = forward(
+                        thought, gname, gtext = forward(
                             args.base, args.model, obs_s, rec_s, temp, thinking, gen_max)
                     except Exception as exc:  # noqa: BLE001
                         print(f"WARN {ep_id}:t{ti}: {exc}", file=sys.stderr)
                         continue
                     if not thought or not gname:
                         continue
-                    if not actions_agree(primary_name, primary_args, gname, gobj):
+                    if not actions_agree(primary_name, primary_args, gname, gtext):
                         continue  # forward pass chose otherwise ⇒ not a defensible/known target
                     agreed_once = True
                     # truncate over-long at a sentence boundary (as distill does)
@@ -572,11 +595,11 @@ def main() -> int:
                         n_disagree += 1
                     continue
                 thought, gname, temp = accepted
+                # primary_error is a FILTER now (turn_eligibility), not a
+                # recorded-but-never-read row field.
                 row = {"ep_id": ep_id, "turn": ti, "think": thought,
                        "source": "synth",
-                       "gen": {"temp": temp, "primary": primary_name,
-                               "primary_error": any(e for (n, a, r, e) in turn["pairs"]
-                                                    if n == primary_name)}}
+                       "gen": {"temp": temp, "primary": primary_name}}
                 if args.dry_run:
                     print(json.dumps({"ep": ep_id, "t": ti, "action": primary_name,
                                       "think": thought}, ensure_ascii=False))
@@ -594,6 +617,7 @@ def main() -> int:
     print(f"synthesized {n_new} thinks "
           f"({n_skip} already present, {n_disagree} skipped: forward pass disagreed "
           f"with logged action, {n_gate} skipped: failed a gate, "
+          f"{n_primary_error} skipped: primary call errored, "
           f"{n_indefensible} skipped: stale-obs, {n_notkeep} not keepable) "
           f"-> {'(dry-run)' if args.dry_run else args.out}")
     return 0

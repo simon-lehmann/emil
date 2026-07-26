@@ -42,8 +42,10 @@ succeeded and made progress. Five sources, one function each:
   (d) build_from_knowledge_qa — Q/A knowledge pairs -> tool-call-free in-persona chat
   (e) build_from_converted    — external corpora already converted to the served format
 
-Refuses to emit anything if any assembled tool call fails validation against the frozen
-tool vocabulary in bot/TOOLS.md.
+Refuses to emit anything if any assembled tool call fails validation against the tool
+vocabulary GENERATED from the live surface dump (data/mc/tools_controls1.json —
+docs/INTERFACES.md §1); TOOL_SURFACE=legacy swaps in the frozen pre-controls-1 table
+for archaeology builds only.
 """
 
 from __future__ import annotations
@@ -51,7 +53,6 @@ from __future__ import annotations
 import argparse
 import copy
 import glob
-import gzip
 import hashlib
 import json
 import os
@@ -59,19 +60,76 @@ import re
 import sys
 from dataclasses import dataclass, field
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_REPO_ROOT, "train"))
+# THE episode segmentation — (ep_id, turn) is defined in episode_turns and
+# nowhere else, so the thinks sidecars (distill/synthesize) key the exact
+# turns build_from_episodes attaches them to (T8).
+import episode_turns  # noqa: E402
+
 # --------------------------------------------------------------------------------------
-# Tool vocabulary — transcribed from the LIVE tool registration in bot/src/skills.rs
-# (the `spec(...)` JSON schemas; see also bot/TOOLS.md "Total tools: 21" amendment,
-# 2026-07-23 one-shape-per-verb redesign + constrained decoding). We validate every
-# emitted tool call against this: (1) name must be registered, (2) every argument key
-# must be allowed for that tool, (3) all `required` keys present, (4) the type/range
-# checks the runtime schema states explicitly. Under EMIL_TOOL_CHOICE=required these
-# schemas are xgrammar-enforced at serve time, so a call this gate rejects is a call
-# the served model could never emit — training on it would be a train/serve mismatch.
-# If skills.rs tool specs change, this table MUST be updated in lockstep — it is the
-# gate that stops a stale synthetic trace from poisoning the SFT set.
+# Tool vocabulary — GENERATED from the live tool-surface dump (T5).
+#
+# data/mc/tools_controls1.json is the exact `body["tools"]` value of a live request
+# (skills::dump_tool_schemas, serialized by lc_provider::tools_json — see
+# docs/INTERFACES.md §1). The builder's table is derived from that file at load time,
+# so it can never fall an era behind bot/src/skills.rs the way the old hand-written
+# dict did. We validate every emitted tool call against it: (1) name must be
+# registered, (2) every argument key must be allowed for that tool, (3) all `required`
+# keys present, (4) the type/range/enum checks the runtime schema states explicitly.
+# Under EMIL_TOOL_CHOICE=required these schemas are xgrammar-enforced at serve time,
+# so a call this gate rejects is a call the served model could never emit — training
+# on it would be a train/serve mismatch.
 # --------------------------------------------------------------------------------------
-TOOL_SCHEMAS: dict[str, dict] = {
+TOOLS_DUMP_PATH = os.path.join(_REPO_ROOT, "data", "mc", "tools_controls1.json")
+
+_JSON_TYPE_MAP = {"string": str, "integer": int, "boolean": bool,
+                  "array": list, "object": dict, "number": float}
+
+
+def load_tool_schemas_from_dump(path: str = TOOLS_DUMP_PATH) -> dict[str, dict]:
+    """Derive the validation table from the request-byte tools dump.
+
+    One entry per tool: required/optional key lists, per-arg Python types, and the
+    ranges/enums the runtime JSON schema states explicitly. Nested item schemas
+    (transfer put/take rows) are not deep-validated here — the runtime schema owns
+    that — so an `array` arg checks list-ness only."""
+    with open(path, encoding="utf-8") as fh:
+        dump = json.load(fh)
+    table: dict[str, dict] = {}
+    for entry in dump:
+        fn = entry["function"]
+        params = fn.get("parameters") or {}
+        props = params.get("properties") or {}
+        required = list(params.get("required") or [])
+        types, ranges, enums = {}, {}, {}
+        for arg, spec in props.items():
+            py = _JSON_TYPE_MAP.get(spec.get("type"))
+            if py is not None:
+                types[arg] = py
+            lo, hi = spec.get("minimum"), spec.get("maximum")
+            if lo is not None or hi is not None:
+                ranges[arg] = (lo if lo is not None else float("-inf"),
+                               hi if hi is not None else float("inf"))
+            if spec.get("enum"):
+                enums[arg] = list(spec["enum"])
+        sch: dict = {"required": required,
+                     "optional": sorted(set(props) - set(required)),
+                     "types": types}
+        if ranges:
+            sch["ranges"] = ranges
+        if enums:
+            sch["enums"] = enums
+        table[fn["name"]] = sch
+    return table
+
+
+# --------------------------------------------------------------------------------------
+# FROZEN legacy vocabulary — the pre-controls-1 surface (bot/TOOLS.md "Total tools: 21"
+# amendment, 2026-07-23), kept ONLY so `TOOL_SURFACE=legacy` archaeology builds can
+# still validate their era's calls. Never updated: the live surface is the dump above.
+# --------------------------------------------------------------------------------------
+LEGACY_TOOL_SCHEMAS: dict[str, dict] = {
     "chat":          {"required": ["message"], "optional": [],
                       "types": {"message": str}},
     "hunt_player":   {"required": ["name"], "optional": [],
@@ -142,7 +200,39 @@ TOOL_SCHEMAS: dict[str, dict] = {
                        "types": {"step": int}},
     "end_turn":      {"required": [], "optional": [], "types": {}},
 }
-TOOL_NAMES = frozenset(TOOL_SCHEMAS)
+
+# --------------------------------------------------------------------------------------
+# Active surface selection. Default: controls-1 (the live surface). `legacy` is an
+# EXPLICIT opt-in (TOOL_SURFACE=legacy) for archaeology builds only; nothing defaults
+# to it — an unstamped synthetic row is rejected, never assumed legacy (see the
+# per-source stamp gates).
+# --------------------------------------------------------------------------------------
+DEFAULT_TOOL_SURFACE = "controls-1"
+
+
+def resolve_tool_surface() -> str:
+    return os.environ.get("TOOL_SURFACE", DEFAULT_TOOL_SURFACE)
+
+
+def set_tool_surface(surface: str, dump_path: str = TOOLS_DUMP_PATH) -> None:
+    """Install the validation table for `surface` (module-global: validate_tool_call,
+    _normalize_args and the importers — synthesize_thinks — all read TOOL_SCHEMAS)."""
+    global ACTIVE_TOOL_SURFACE, TOOL_SCHEMAS, TOOL_NAMES
+    if surface == "controls-1":
+        TOOL_SCHEMAS = load_tool_schemas_from_dump(dump_path)
+    elif surface == "legacy":
+        TOOL_SCHEMAS = LEGACY_TOOL_SCHEMAS
+    else:
+        raise ValueError(f"unknown TOOL_SURFACE {surface!r} "
+                         f"(known: controls-1, legacy)")
+    ACTIVE_TOOL_SURFACE = surface
+    TOOL_NAMES = frozenset(TOOL_SCHEMAS)
+
+
+ACTIVE_TOOL_SURFACE: str = ""
+TOOL_SCHEMAS: dict[str, dict] = {}
+TOOL_NAMES: frozenset = frozenset()
+set_tool_surface(resolve_tool_surface())
 
 # Fallback system prompt: only used if no episode `session` record is found. The real
 # one is read from the episodes at runtime (get_system_prompt). Kept verbatim from a
@@ -174,7 +264,7 @@ def validate_tool_call(name: str, arguments: dict, where: str) -> None:
     """Raise ValidationError if (name, arguments) is not a legal call per TOOL_SCHEMAS."""
     if name not in TOOL_SCHEMAS:
         raise ValidationError(f"{where}: unknown tool name {name!r} "
-                              f"(not in bot/TOOLS.md vocabulary)")
+                              f"(not in the {ACTIVE_TOOL_SURFACE} tool vocabulary)")
     if not isinstance(arguments, dict):
         raise ValidationError(f"{where}: tool {name!r} arguments must be an object, "
                               f"got {type(arguments).__name__}")
@@ -203,6 +293,11 @@ def validate_tool_call(name: str, arguments: dict, where: str) -> None:
             if isinstance(v, (int, float)) and not (lo <= v <= hi):
                 raise ValidationError(f"{where}: tool {name!r} arg {key!r}={v} out of "
                                       f"range [{lo},{hi}]")
+    for key, allowed_vals in schema.get("enums", {}).items():
+        if key in arguments and arguments[key] is not None:
+            if arguments[key] not in allowed_vals:
+                raise ValidationError(f"{where}: tool {name!r} arg {key!r}="
+                                      f"{arguments[key]!r} not in enum {allowed_vals}")
 
 
 # --------------------------------------------------------------------------------------
@@ -299,7 +394,9 @@ def get_system_prompt(episodes_dir: str) -> str:
 # actions that returned ok score high. Errored actions score nothing (we never train the
 # model to repeat a call the game rejected).
 _HIGH_VALUE = {"goto", "mine_block", "place_block", "craft", "equip",
-               "hunt_player", "hunt_mob", "follow_player", "eat", "remember"}
+               "hunt_player", "hunt_mob", "follow_player", "eat", "remember",
+               # controls-1 surface (2026-07-26 overhaul): the world-changing verbs
+               "hit", "use", "hunt", "follow", "transfer", "smelt"}
 _LOW_VALUE = {"wait", "chat"}
 
 
@@ -387,7 +484,7 @@ def _is_meta_notice(text) -> bool:
 # RESPONDS to a player line present in the observation. `chat` is excluded from the first
 # clause on purpose — otherwise every idle/notice chat would pass; the second clause is
 # what admits genuinely social chat, gated on a real player utterance being visible.
-_MOVEMENT_ONLY = {"goto", "wait"}
+_MOVEMENT_ONLY = {"goto", "wait", "end_turn"}
 # A player chat line renders as "<name> …" in obs events/recent_chat.
 _PLAYER_LINE_RE = re.compile(r"<[^>\s][^>]*>")
 
@@ -449,73 +546,59 @@ def _apply_repairs(name, args: dict, repairs: list[dict], drops: dict) -> dict:
     return args
 
 
-def _merge_runs(pairs: list, obs_str: str, cap: int = 4) -> list[list]:
-    """Group consecutive (name, args, result, is_error) pairs into multi-call rounds
-    it is HONEST to claim the model could have committed together.
+def _round_groups(pairs: list) -> list[list]:
+    """Group (name, args, result, is_error, round) pairs by the episode's RECORDED
+    round boundaries (docs/INTERFACES.md `round` rows — 1-based, reset each turn).
 
-    WHY: rendering one call per assistant message taught the model "one call per
-    round" (nemotron emits reasoning -> one call -> stop), which starves
-    stream-dispatch of overlap (NEXT_STEPS P0 #5a). But merging blindly would lie:
-    in the source episode the model SAW call i's result before emitting call i+1 —
-    if that result informed the next call, a merged example teaches blind chaining
-    where feedback mattered. A pair extends the current run only when:
+    Consecutive pairs sharing a round number were ONE assistant message at serve
+    time — all its calls, then all their results in call order — and rebuild as
+    exactly that, cancelled/errored results intact. A mid-chain abort therefore
+    stays one assistant message + N results, never re-split into fabricated
+    re-emits the serve never produced.
 
-      * the run is under `cap` calls (no mega-commitments),
-      * the previous result was NOT an error (the model reacted to it),
-      * neither side is `wait` (a deliberate pause is a semantic barrier),
-      * it is not a `chat` (chat often reports the preceding result; chat merges
-        only at run START, where nothing precedes it),
-      * none of its argument values trace to the previous result: a string
-        (len>=3, case-insensitive) or non-trivial int that appears in the prior
-        result but NOT in the observation or earlier args of this run is
-        result-derived -> hard break. (Same stated-but-not-observed logic as
-        eval/audit_episodes.py, applied at the call boundary.)
-    """
-    def leaf_values(args):
-        out = []
-        stack = [args]
-        while stack:
-            v = stack.pop()
-            if isinstance(v, dict):
-                stack.extend(v.values())
-            elif isinstance(v, list):
-                stack.extend(v)
-            elif isinstance(v, str) and len(v) >= 3:
-                out.append(v.lower())
-            elif isinstance(v, (int, float)) and abs(int(v)) > 64:
-                out.append(str(int(v)))
-        return out
-
-    obs_l = (obs_str or "").lower()
-    runs: list[list] = []
+    Pairs without a marker (round=None: episodes recorded before `round` rows
+    existed) render one call per assistant message: their true grouping was never
+    recorded. The retired substring heuristic (_merge_runs) FABRICATED groupings
+    for them instead — and broke honest ones on accidents like an arg value "100"
+    substring-matching a prior result's "1000"."""
+    groups: list[list] = []
+    prev_round: object = None
     for pair in pairs:
-        name, args, _result, _err = pair
-        if runs:
-            run = runs[-1]
-            prev_name, _pa, prev_result, prev_err = run[-1]
-            prior_args_text = " ".join(
-                json.dumps(p[1] or {}).lower() for p in run)
-            prev_result_l = (prev_result or "").lower()
-            # Phase 6 acks ("queued: ...") are uninformative by construction —
-            # they echo the call's own args and carry no world feedback, so they
-            # can never make the next call result-dependent.
-            dependent = not prev_result_l.startswith("queued:") and any(
-                v in prev_result_l and v not in obs_l and v not in prior_args_text
-                for v in leaf_values(args or {}))
-            if (len(run) < cap and not prev_err
-                    and prev_name != "wait" and name != "wait"
-                    and name != "chat" and not dependent):
-                run.append(pair)
-                continue
-        runs.append([pair])
-    return runs
+        rid = pair[4]
+        if groups and rid is not None and rid == prev_round:
+            groups[-1].append(pair)
+        else:
+            groups.append([pair])
+        prev_round = rid
+    return groups
+
+
+# The EXACT bytes of lc-agent's recall injection (crates/lc-agent/src/assemble.rs,
+# assemble()): sha256 9c5c9a3b9d70… of this constant matches the Rust literal.
+# D-recall (HARNESS_FIXPLAN T9): the retrieval block stays IN the rebuilt example
+# with this framing verbatim — recorded=served — and completion masking keeps it
+# out of the loss. Any drift here is a byte-diff failure in train/verify_render.py.
+RECALL_FRAMING = (
+    "[memory recall — background reference your own memory surfaced just "
+    "now. Nobody said this to you and it is not part of the conversation: "
+    "use it silently to inform what you do next, and never thank, "
+    "acknowledge, or reply to it.]\n"
+)
+
+
+def render_recall_block(snippets: list) -> str:
+    """The recall user-message content exactly as assemble() builds it:
+    RECALL_FRAMING, then "\\n[{source}]\\n{text}\\n" per snippet."""
+    block = RECALL_FRAMING
+    for s in snippets:
+        block += f"\n[{s.get('source', '')}]\n{s.get('text', '')}\n"
+    return block
 
 
 def build_from_episodes(episodes_dir: str, system_prompt: str,
                         min_score: float,
                         min_epoch: int = DEFAULT_EPISODE_MIN_EPOCH,
                         keep_error_context: bool = True,
-                        multicall: bool = True,
                         thinks: dict | None = None
                         ) -> tuple[list[Example], dict[str, int]]:
     """Reconstruct served chat turns from scored episode logs, keeping only turns whose
@@ -550,7 +633,7 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
              "error_context_invalid_turns": 0, "recall_blocks_attached": 0,
              "sandboxed_episodes": 0, "obs_v2_episodes": 0, "tool_surface_mismatch": 0,
              "repair_rewrites": 0, "repair_unmatched": 0,
-             "multicall_runs": 0, "multicall_calls_merged": 0,
+             "multicall_rounds": 0, "multicall_round_calls": 0,
              "short_thinks_attached": 0}
     # Speculation telemetry (reasoning-mention rows) — summarized, never rendered.
     spec = {"mentions": 0, "resolve_ok": 0, "matched": 0, "headstarts_ms": []}
@@ -595,14 +678,18 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
         # pillar_up/use_block/use_chest/use_item*/interact_entity/eat and gets
         # prose results. Under EMIL_TOOL_CHOICE=required the grammar makes the
         # old shapes unsamplable, so training on a mixed corpus teaches calls the
-        # harness will refuse — and teaches them in the majority, since the old
-        # era is far larger. Keep ONE era per dataset: set
-        # TOOL_SURFACE=controls-1 to build from the new one (and CONTROLS_MIXED=1
-        # only for a deliberate experiment).
-        want_surface = os.environ.get("TOOL_SURFACE", "legacy")
+        # harness will refuse. Keep ONE era per dataset: the build's surface is
+        # ACTIVE_TOOL_SURFACE (default controls-1; TOOL_SURFACE=legacy is the
+        # explicit archaeology opt-in; CONTROLS_MIXED=1 only for a deliberate
+        # experiment). The stamp lives top-level in post-era-cut session headers
+        # (docs/INTERFACES.md §3) and inside `config` before the cut; an episode
+        # with neither predates the stamp entirely — a real legacy recording,
+        # unlike synthetic sources, which are never defaulted.
+        want_surface = ACTIVE_TOOL_SURFACE
         if os.environ.get("CONTROLS_MIXED", "0") == "0":
             ep_surface = next(
-                ((r.get("config") or {}).get("tool_surface", "legacy")
+                (r.get("tool_surface")
+                 or (r.get("config") or {}).get("tool_surface", "legacy")
                  for r in records if r.get("kind") == "session"),
                 "legacy",
             )
@@ -618,83 +705,33 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                           if r.get("kind") == "session" and r.get("system_prompt")),
                          system_prompt)
 
-        # Split the flat record stream into turns. A `turn` or a `step` record opens a
-        # turn; `session`/`event`/`text` records are boundaries/noise.
-        turns: list[dict] = []  # {"obs":str, "text":str, "pairs":[(name,args,result,err)]}
-        cur: dict | None = None
-
-        def _flush():
-            nonlocal cur
-            if cur is not None:
-                turns.append(cur)
-                cur = None
-
-        for rec in records:
-            kind = rec.get("kind")
-            if kind == "session":
-                _flush()
-            elif kind == "turn":
-                _flush()
-                cur = {"obs": rec.get("obs", ""), "text": "", "pairs": []}
-            elif kind == "reasoning":
-                # First reasoning block of the turn only — the distilled-thinks
-                # sidecar keys on it (later rounds' reasoning stays out of SFT).
-                if cur is not None and "reasoning" not in cur:
-                    cur["reasoning"] = rec.get("text", "")
-            elif kind == "step":
-                # self-contained obs+action+result: emit as its own single-action turn
-                _flush()
-                act = rec.get("action") or {}
-                cur = {"obs": rec.get("obs", ""), "text": rec.get("text", ""),
-                       "pairs": [(act.get("name"), act.get("arguments") or {},
-                                  rec.get("result", ""), bool(rec.get("is_error")))]}
-                _flush()
-            elif kind == "action":
-                if cur is not None:
-                    cur.setdefault("_pending", []).append(rec)
-            elif kind == "result":
-                if cur is not None and cur.get("_pending"):
-                    act = cur["_pending"].pop(0)
-                    args = _apply_repairs(act.get("name"), act.get("arguments") or {},
-                                          act.get("_repairs") or [], drops)
-                    cur["pairs"].append((act.get("name"), args,
-                                         rec.get("content", ""),
-                                         bool(rec.get("is_error"))))
-            elif kind == "repair":
-                # Emitted by the running tool, i.e. after its `action` row and
-                # before its `result` row — attach to the most recent action.
-                if cur is not None and cur.get("_pending"):
-                    cur["_pending"][-1].setdefault("_repairs", []).append(rec)
-            elif kind == "speculation":
-                spec["mentions"] += 1
-                if rec.get("resolve_ok"):
-                    spec["resolve_ok"] += 1
-                if rec.get("matched"):
-                    spec["matched"] += 1
-                    if rec.get("headstart_ms") is not None:
-                        spec["headstarts_ms"].append(rec["headstart_ms"])
-            elif kind == "recall":
-                # MEMORY GROUNDING (rewritten 2026-07-21): keep the FIRST round's
-                # snippets so the rebuilt example carries the exact retrieved-context
-                # block the model saw (lc-agent assemble.rs shape). The old guard
-                # DROPPED any diary-fed turn — but with the diary in daily use that
-                # was every live turn (episodes=0 in the v6.0 build), and omitting
-                # the block was itself a train/serve surface mismatch: the served
-                # model always sees recall. World facts stay out of the loss-free
-                # context; the assistant tokens that reference them are grounded.
-                if cur is not None and cur.get("recall_snippets") is None:
-                    snips = rec.get("snippets", [])
-                    if snips:
-                        cur["recall_snippets"] = snips
-            elif kind == "text":
-                if cur is not None and not cur["text"]:
-                    cur["text"] = rec.get("text", "")
-            # kind == "event": ignore (turn-boundary notice noise)
-        _flush()
+        # Split the flat record stream into turns — the SHARED segmentation
+        # (train/episode_turns.py): (ep_id, ti) below is the same key the
+        # thinks sidecars are written under (T8). Repairs stay raw on the
+        # shared pairs; applying them (with drop counting) is this builder's
+        # concern, so it happens here at consumption. pairs become
+        # (name, args, result, is_error, round) — `round` is the recorded
+        # model-round number (None before `round` rows existed), the
+        # structural boundary _round_groups rebuilds from.
+        turns, seg_meta = episode_turns.segment(records)
+        for turn in turns:
+            turn["pairs"] = [
+                (p["name"],
+                 _apply_repairs(p["name"], p["arguments"], p["repairs"], drops),
+                 p["result"], p["is_error"], p["round"])
+                for p in turn["pairs"]]
+        for rec in seg_meta["speculation"]:
+            spec["mentions"] += 1
+            if rec.get("resolve_ok"):
+                spec["resolve_ok"] += 1
+            if rec.get("matched"):
+                spec["matched"] += 1
+                if rec.get("headstart_ms") is not None:
+                    spec["headstarts_ms"].append(rec["headstart_ms"])
 
         # Turn each accepted turn into a chat example.
         for ti, turn in enumerate(turns):
-            good = [(n, a, r, e) for (n, a, r, e) in turn["pairs"] if not e and n]
+            good = [p for p in turn["pairs"] if not p[3] and p[0]]
             if not good:
                 drops["no_success_turns"] += 1
                 continue
@@ -703,11 +740,11 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             # (see _META_NOTICE_PATTERNS). Done before diversity/scoring so a notice-chat
             # can never keep an otherwise-empty turn alive.
             kept = []
-            for (n, a, r, e) in good:
-                if n == "chat" and _is_meta_notice((a or {}).get("message")):
+            for p in good:
+                if p[0] == "chat" and _is_meta_notice((p[1] or {}).get("message")):
                     drops["meta_chat_actions"] += 1
                     continue
-                kept.append((n, a, r, e))
+                kept.append(p)
             good = kept
             if not good:
                 drops["no_success_turns"] += 1
@@ -715,17 +752,17 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
 
             # DIVERSITY: require a real skill-body action, or a player-responsive chat.
             obs = turn["obs"]
-            has_substantive = any(n not in _MOVEMENT_ONLY and n != "chat"
-                                  for (n, a, r, e) in good)
-            has_responsive_chat = any(n == "chat" and _obs_has_player_line(obs)
-                                      for (n, a, r, e) in good)
+            has_substantive = any(p[0] not in _MOVEMENT_ONLY and p[0] != "chat"
+                                  for p in good)
+            has_responsive_chat = any(p[0] == "chat" and _obs_has_player_line(obs)
+                                      for p in good)
             if not (has_substantive or has_responsive_chat):
                 drops["diversity_turns"] += 1
                 continue
 
             # Scoring is over the SUCCESSES (`good`) only — the presence of a qualifying
             # success is what admits the turn; retained errors never earn score.
-            score = sum(_action_score(n, False) for (n, a, r, e) in good)
+            score = sum(_action_score(p[0], False) for p in good)
             if score < min_score:
                 drops["low_score_turns"] += 1
                 continue
@@ -737,9 +774,9 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             # error-level) and nameless/malformed pairs are dropped. Without it, fall back
             # to the successful `good` pairs (legacy behavior).
             if keep_error_context:
-                render = [(n, a, r, e) for (n, a, r, e) in turn["pairs"]
-                          if n and not (n == "chat"
-                                        and _is_meta_notice((a or {}).get("message")))]
+                render = [p for p in turn["pairs"]
+                          if p[0] and not (p[0] == "chat"
+                                           and _is_meta_notice((p[1] or {}).get("message")))]
             else:
                 render = good
 
@@ -750,7 +787,7 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             # validate_all exactly as before.
             if keep_error_context:
                 bad = None
-                for (name, args, _result, _err) in render:
+                for (name, args, _result, _err, _rid) in render:
                     try:
                         validate_tool_call(name, _normalize_args(name, args),
                                            where=f"episodes:{ep_id}:turn{ti}")
@@ -769,24 +806,23 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             msgs = [{"role": "system", "content": ep_system},
                     {"role": "user", "content": obs}]
             # Retrieved-context block, byte-matching lc-agent's assemble():
-            # "## Retrieved context\n" + "\n[{source}]\n{text}\n" per snippet,
-            # appended as a user message after the observation — where the model
-            # saw it when it produced this turn's first assistant message. (Later
+            # RECALL_FRAMING + "\n[{source}]\n{text}\n" per snippet, in a user
+            # message after the observation — exactly where assemble() appends it
+            # for the turn's FIRST request (recorded=served, D-recall). Later
             # rounds re-append it at the tail at serve time; the flat SFT
-            # conversation renders it once, at the first-round position.)
+            # conversation renders it once, at the first-round position.
+            # Completion masking keeps the block loss-free.
             if turn.get("recall_snippets"):
-                block = "## Retrieved context\n"
-                for s in turn["recall_snippets"]:
-                    block += f"\n[{s.get('source', '')}]\n{s.get('text', '')}\n"
-                msgs.append({"role": "user", "content": block})
+                msgs.append({"role": "user",
+                             "content": render_recall_block(turn["recall_snippets"])})
                 drops["recall_blocks_attached"] += 1
             # Attach any reasoning text to the FIRST assistant message only. `ci` keeps the
             # synthesized tool_call_id unique within a turn — with error context a retried
             # identical call (same name+args) would otherwise collide.
-            # MULTI-CALL: honest consecutive runs render as ONE assistant message with
-            # several tool_calls followed by their results in call order (see _merge_runs
-            # WHY) — this is what teaches chained rounds that stream-dispatch can overlap.
-            runs = _merge_runs(render, obs) if multicall else [[p] for p in render]
+            # STRUCTURAL ROUNDS (T6): each recorded round rebuilds as ONE assistant
+            # message with all its calls, then its results in call order — the shape
+            # the model actually committed, cancelled results intact (_round_groups).
+            runs = _round_groups(render)
             # SHORT-THINK TARGET (NEXT_STEPS P0 #2): the distilled 1–2-sentence
             # compression of THIS turn's own logged reasoning goes on the first
             # assistant message as `reasoning_content` (template-verified: renders
@@ -798,7 +834,7 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             ci = 0
             for run in runs:
                 calls, results_msgs = [], []
-                for (name, args, result, _err) in run:
+                for (name, args, result, _err, _rid) in run:
                     call_id = _synth_id(ep_id, ti, ci, name, args)
                     ci += 1
                     calls.append(_tool_call(name, args, call_id))
@@ -811,8 +847,8 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                 msgs.extend(results_msgs)
                 first = False
                 if len(run) > 1:
-                    drops["multicall_runs"] += 1
-                    drops["multicall_calls_merged"] += len(run) - 1
+                    drops["multicall_rounds"] += 1
+                    drops["multicall_round_calls"] += len(run)
             examples.append(Example(ex_id=ep_id, source="episodes",
                                     messages=msgs, score=score))
     if spec["mentions"]:
@@ -989,31 +1025,8 @@ def _movement_ack(label: str, step: int) -> str:
     return f"queued: {label} (step {step + 1} of the plan)"
 
 
-def _bodydone_obs(obs_str: str, done: list[tuple[str, dict, str]]) -> str | None:
-    """Synthesize the follow-up observation after a queued plan completes:
-    the original obs with events replaced by `{tool} done: {result}` lines and
-    `you.pos` moved to the last goto target. Returns None when the obs JSON
-    can't be parsed (the caller falls back to a single-turn render)."""
-    try:
-        obs = json.loads(obs_str)
-        if not isinstance(obs, dict):
-            return None
-    except json.JSONDecodeError:
-        return None
-    obs["events"] = [f"{tool} done: {result}" for (tool, _args, result) in done]
-    for (tool, args, _result) in reversed(done):
-        if tool == "goto" and all(k in (args or {}) for k in ("x", "y", "z")):
-            you = obs.get("you")
-            if isinstance(you, dict):
-                you["pos"] = [float(args["x"]), float(args["y"]), float(args["z"])]
-            break
-    obs.pop("body", None)  # plan finished — body is idle in the follow-up
-    return json.dumps(obs, sort_keys=True, separators=(",", ":"))
-
-
 def build_from_scenarios(scenarios_dir: str,
                          system_prompt: str,
-                         multicall: bool = True,
                          scenario_thinks: dict | None = None
                          ) -> tuple[list[Example], dict[str, int]]:
     """Render curated scenarios into served chat examples.
@@ -1033,8 +1046,8 @@ def build_from_scenarios(scenarios_dir: str,
     """
     examples: list[Example] = []
     drops = {"meta_chat_actions": 0, "scenario_ack_rewrites": 0,
-             "scenario_followup_turns": 0, "scenario_followup_unparseable": 0,
-             "scenario_thinks_attached": 0}
+             "scenario_thinks_attached": 0,
+             "scenario_unstamped": 0, "scenario_surface_mismatch": 0}
     if not os.path.isdir(scenarios_dir):
         return examples, drops
     # STAGED VISIBILITY GUARD: this build reads only scenarios_dir/*.json{,l} and
@@ -1054,6 +1067,21 @@ def build_from_scenarios(scenarios_dir: str,
     for path in paths:
         for obj in _read_scenario_objects(path):
             scn_id = obj.get("id") or os.path.splitext(os.path.basename(path))[0]
+
+            # TOOL-SURFACE STAMP GATE (T5): a synthetic row without an explicit
+            # `tool_surface` is rejected with a counted reason, NEVER defaulted —
+            # an unstamped scenario is exactly how a stale-era trace slips into a
+            # fresh-era build. A stamp from another surface is likewise rejected.
+            stamp = obj.get("tool_surface")
+            if not isinstance(stamp, str) or not stamp:
+                drops["scenario_unstamped"] += 1
+                print(f"WARN: scenario {scn_id}: no tool_surface stamp — rejected "
+                      f"(never defaulted)", file=sys.stderr)
+                continue
+            if stamp != ACTIVE_TOOL_SURFACE:
+                drops["scenario_surface_mismatch"] += 1
+                continue
+
             sys_prompt = obj.get("system_prompt") or system_prompt
 
             situation = obj.get("situation")
@@ -1103,81 +1131,49 @@ def build_from_scenarios(scenarios_dir: str,
 
             # PHASE 6 ASYNC CONTRACT (TOOLS.md amendment 2026-07-20): movement
             # results in the authored scenario are OUTCOMES ("arrived"), but at
-            # serve time movement returns an ACK and the outcome arrives as a
-            # BodyDone wake event. Re-render each scenario as the contract the
-            # model actually lives:
-            #   * segment the ideal plan into TURNS — a quick action after a
-            #     movement needs that movement DONE, so it opens a new turn;
-            #   * within a turn, movement results become the exact ack strings;
-            #   * between turns, synthesize the follow-up observation carrying
-            #     `{tool} done: {authored result}` events (pos moved to the last
-            #     goto target) — teaching queue → yield → wake → continue.
-            # Falls back to the flat single-turn ack render (no follow-up obs)
-            # when the obs JSON can't be parsed.
-            segments: list[list] = [[]]
-            for pair in pairs:
-                seg = segments[-1]
-                seg_has_movement = any(p[0] in MOVEMENT_TOOLS for p in seg)
-                if seg_has_movement and pair[0] not in MOVEMENT_TOOLS:
-                    segments.append([pair])
+            # serve time movement returns an ACK — render the acks the model
+            # actually sees. D-followup (T11): scenarios are SINGLE-turn
+            # examples. The retired _bodydone_obs synthesis fabricated a wake
+            # observation (stale inventory frozen at the pre-plan state, pos
+            # teleported to the last goto arg) — invented world state must
+            # never be a training context, so the authored plan renders flat
+            # in ONE turn and the per-target-turn split downstream makes each
+            # call its own example.
+            move_step = 0
+            rendered = []
+            for (name, args, result, err) in pairs:
+                if name in MOVEMENT_TOOLS:
+                    ack = _movement_ack(_movement_label(name, args), move_step)
+                    move_step += 1
+                    rendered.append((name, args, ack, False))
+                    drops["scenario_ack_rewrites"] += 1
                 else:
-                    seg.append(pair)
+                    rendered.append((name, args, result, err))
 
+            # Scenarios carry NO recorded round boundaries, so one call per
+            # assistant message is the only honest grouping — a synthesized
+            # multi-call round would fabricate a commit shape no serve produced
+            # (the retired _merge_runs heuristic did exactly that).
             ci = 0
-            cur_obs = obs_str
             first_asst = True
-            for si, seg in enumerate(segments):
-                # Movement results -> acks; remember the authored outcomes for
-                # the synthetic follow-up observation.
-                move_step = 0
-                rendered_seg = []
-                done: list[tuple[str, dict, str]] = []
-                for (name, args, result, err) in seg:
-                    if name in MOVEMENT_TOOLS:
-                        ack = _movement_ack(_movement_label(name, args), move_step)
-                        move_step += 1
-                        done.append((name, args, result))
-                        rendered_seg.append((name, args, ack, False))
-                        drops["scenario_ack_rewrites"] += 1
-                    else:
-                        rendered_seg.append((name, args, result, err))
-
-                runs = (_merge_runs(rendered_seg, cur_obs)
-                        if multicall else [[p] for p in rendered_seg])
-                for run in runs:
-                    calls, results_msgs = [], []
-                    for (name, args, result, _err) in run:
-                        call_id = _synth_id(scn_id, ci, name or "?", args)
-                        ci += 1
-                        calls.append(_tool_call(name, args, call_id))
-                        results_msgs.append(_tool_msg(result, call_id))
-                    amsg = _assistant_msg("", calls)
-                    # SCENARIO DECISION THINK: the authored `why`, rewritten first-person
-                    # (train/scenario_thinks.py), on the scenario's FIRST assistant message
-                    # — replaces the _fallback_think "Next: {action}" restatement this
-                    # builder used to fall back to after dropping the why. Mirrors the
-                    # episode think-attach; later same-scenario turns get the coverage-gate
-                    # fallback (never empty).
-                    if first_asst:
-                        th = (scenario_thinks or {}).get(scn_id)
-                        if th:
-                            amsg["reasoning_content"] = th
-                            drops["scenario_thinks_attached"] += 1
-                        first_asst = False
-                    msgs.append(amsg)
-                    msgs.extend(results_msgs)
-
-                # More turns follow: wake the model with the plan's outcomes.
-                if si + 1 < len(segments):
-                    follow = _bodydone_obs(obs_str, done) if done else None
-                    if follow is None:
-                        # Un-parseable obs (or no movement): can't fake a wake —
-                        # render the rest flat in this same turn.
-                        drops["scenario_followup_unparseable"] += 1
-                        continue
-                    msgs.append({"role": "user", "content": follow})
-                    cur_obs = follow
-                    drops["scenario_followup_turns"] += 1
+            for (name, args, result, _err) in rendered:
+                call_id = _synth_id(scn_id, ci, name or "?", args)
+                ci += 1
+                amsg = _assistant_msg("", [_tool_call(name, args, call_id)])
+                # SCENARIO DECISION THINK: the authored `why`, rewritten
+                # first-person (train/scenario_thinks.py), on the scenario's
+                # FIRST assistant message — replaces the _fallback_think
+                # "Next: {action}" restatement this builder used to fall back
+                # to after dropping the why. Later assistant messages get the
+                # coverage-gate fallback (never empty).
+                if first_asst:
+                    th = (scenario_thinks or {}).get(scn_id)
+                    if th:
+                        amsg["reasoning_content"] = th
+                        drops["scenario_thinks_attached"] += 1
+                    first_asst = False
+                msgs.append(amsg)
+                msgs.append(_tool_msg(result, call_id))
             examples.append(Example(ex_id=scn_id, source="scenarios",
                                     messages=msgs, score=1.0))
     return examples, drops
@@ -1213,11 +1209,17 @@ def build_from_knowledge_qa(qa_dir: str, system_prompt: str,
     prompt as every other source.
 
     Line schema (one object per line):
-        {"question": str, "answer": str, "source": "<url>", "bucket": "<topic>"?}
+        {"question": str, "answer": str, "source": "<url>", "bucket": "<topic>"?,
+         "tool_surface": "controls-1"}
 
     The example is system + user(question) + assistant(answer) — content only, never a
     tool_calls key, so the model learns to ANSWER from knowledge, not to act on it.
     Lines with an empty/whitespace question or answer are skipped (counted).
+
+    TOOL-SURFACE STAMP GATE (T5): QA rows are synthetic, so each line must carry an
+    explicit `tool_surface` matching the build's — no tool calls appear in them, but
+    they ride the same served system prompt and their era must be attested, not
+    assumed. Unstamped or mismatched lines are rejected with a counted reason.
 
     CAP + STRATIFICATION: at most `max_n` examples are taken, round-robin across the
     `bucket` values (missing bucket -> ""), so no single topic swamps the mix. Order is
@@ -1225,13 +1227,20 @@ def build_from_knowledge_qa(qa_dir: str, system_prompt: str,
 
     Like replays, an absent qa_dir is quietly zero examples. Returns (examples, drops)."""
     examples: list[Example] = []
-    drops = {"empty_qa_lines": 0}
+    drops = {"empty_qa_lines": 0, "qa_unstamped": 0, "qa_surface_mismatch": 0}
     if not os.path.isdir(qa_dir):
         return examples, drops
 
     buckets: dict[str, list[dict]] = {}
     for path in sorted(glob.glob(os.path.join(qa_dir, "*.jsonl"))):
         for rec in _read_jsonl(path):
+            stamp = rec.get("tool_surface")
+            if not isinstance(stamp, str) or not stamp:
+                drops["qa_unstamped"] += 1
+                continue
+            if stamp != ACTIVE_TOOL_SURFACE:
+                drops["qa_surface_mismatch"] += 1
+                continue
             q = rec.get("question")
             a = rec.get("answer")
             if (not isinstance(q, str) or not q.strip()
@@ -1298,7 +1307,8 @@ def build_from_converted(conv_dir: str,
     CAP: at most `max_n` lines, deterministic (sorted-path/line order). Like replays,
     an absent conv_dir is quietly zero examples. Returns (examples, drops)."""
     examples: list[Example] = []
-    drops = {"invalid_tool_calls": 0, "malformed_lines": 0}
+    drops = {"invalid_tool_calls": 0, "malformed_lines": 0,
+             "unstamped_lines": 0, "surface_mismatch_lines": 0}
     if not os.path.isdir(conv_dir):
         return examples, drops
 
@@ -1316,6 +1326,18 @@ def build_from_converted(conv_dir: str,
                       f"skipping line", file=sys.stderr)
                 continue
             meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+            # TOOL-SURFACE STAMP GATE (T5): converted corpora are synthetic —
+            # every line attests its surface in meta.tool_surface or is rejected
+            # with a counted reason, never defaulted into the build's era.
+            stamp = meta.get("tool_surface")
+            if not isinstance(stamp, str) or not stamp:
+                drops["unstamped_lines"] += 1
+                print(f"WARN: converted {path}:line{li}: no meta.tool_surface "
+                      f"stamp — rejected (never defaulted)", file=sys.stderr)
+                continue
+            if stamp != ACTIVE_TOOL_SURFACE:
+                drops["surface_mismatch_lines"] += 1
+                continue
             source = meta.get("source") or "converted"
             ex_id = meta.get("id") or ("conv-" + hashlib.sha1(
                 json.dumps(rec, sort_keys=True, ensure_ascii=False)
@@ -1339,19 +1361,59 @@ def build_from_converted(conv_dir: str,
 
 
 # --------------------------------------------------------------------------------------
+# Per-target-turn splitting (completion-only masking, builder side)
+# --------------------------------------------------------------------------------------
+def split_into_target_turns(examples: list[Example]
+                            ) -> tuple[list[Example], dict[str, int]]:
+    """Split every example into one example per target assistant message.
+
+    The trainer's completion-only masking (train/collation.py) labels exactly the
+    LAST message of an example, so the builder must guarantee every emitted example
+    ENDS with its target assistant message. A multi-round example [system, obs,
+    recall?, asst1, results1, asst2, results2, asst3] becomes three examples, each
+    messages[:i+1] up to one assistant message — context is everything before it.
+    Trailing non-assistant messages (the final round's tool results, which the model
+    had not seen when it produced the target) are excluded from every example by
+    construction. Single-target sources (knowledge_qa) pass through as one example.
+
+    ex_id is preserved, so all targets of one episode/scenario stay on one side of
+    the id-keyed split; meta gains {"target": k, "targets": n} for provenance.
+    Examples with no assistant message at all cannot carry a target and are dropped
+    (counted)."""
+    out: list[Example] = []
+    stats = {"examples_in": 0, "examples_out": 0, "multi_target_split": 0,
+             "no_assistant_dropped": 0}
+    for ex in examples:
+        stats["examples_in"] += 1
+        idxs = [i for i, m in enumerate(ex.messages)
+                if m.get("role") == "assistant"]
+        if not idxs:
+            stats["no_assistant_dropped"] += 1
+            continue
+        if len(idxs) > 1:
+            stats["multi_target_split"] += 1
+        for k, i in enumerate(idxs):
+            out.append(Example(ex_id=ex.ex_id, source=ex.source,
+                               messages=ex.messages[:i + 1], score=ex.score,
+                               meta={**ex.meta, "target": k,
+                                     "targets": len(idxs)}))
+        stats["examples_out"] += len(idxs)
+    return out, stats
+
+
+# --------------------------------------------------------------------------------------
 # Dedup gate (exact-duplicate collapse)
 # --------------------------------------------------------------------------------------
-def _dedup_key(messages: list) -> str:
-    """Canonical content key for an example's messages (meta is excluded by design).
+def _normalize_messages(messages: list) -> list:
+    """Canonical content form of an example's messages (meta excluded by design).
 
     Tool-call ids are synthesized (_synth_id hashes the episode/scenario id into them),
     so two examples with IDENTICAL content but different provenance would never collide
-    on a naive hash. Normalize first: deep-copy the messages, renumber each assistant
+    on a naive hash. Normalize: deep-copy the messages, renumber each assistant
     tool_calls[i].id to its 0-based sequence index within the example (as a string), and
     rewrite every tool message's tool_call_id through the same old->new mapping. Two
     passes so a tool message that references a call declared LATER (an ordering a future
-    source like replays could emit) still normalizes; unknown ids are left as-is. The key
-    is the sha256 of the normalized JSON."""
+    source like replays could emit) still normalizes; unknown ids are left as-is."""
     norm = copy.deepcopy(messages)
     # Pass 1: collect every assistant tool_call id in encounter order.
     id_map: dict = {}
@@ -1369,7 +1431,13 @@ def _dedup_key(messages: list) -> str:
             seq += 1
         if msg.get("role") == "tool" and "tool_call_id" in msg:
             msg["tool_call_id"] = id_map.get(msg["tool_call_id"], msg["tool_call_id"])
-    raw = json.dumps(norm, sort_keys=True, ensure_ascii=False)
+    return norm
+
+
+def _dedup_key(messages: list) -> str:
+    """sha256 of the normalized message JSON — the exact-duplicate key."""
+    raw = json.dumps(_normalize_messages(messages), sort_keys=True,
+                     ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -1392,28 +1460,148 @@ def dedup_examples(examples: list[Example]) -> tuple[list[Example], dict[str, in
 
 
 # --------------------------------------------------------------------------------------
+# Near-duplicate clustering (split-leakage guard, T10)
+# --------------------------------------------------------------------------------------
+# Exact-hash dedup catches byte-identical content only; a scenario variant one
+# coordinate apart sails through and can land on the OTHER side of the id-keyed
+# split — val then scores the model on a paraphrase of a training row. Minhash
+# over word shingles finds those near-dups; their ex_ids are unioned and the
+# split keys on the cluster representative, so near-dups always share a split
+# bucket (grouped exactly like turns of one episode). Over-grouping merely
+# coarsens the split; under-grouping leaks — the threshold errs toward grouping.
+NEARDUP_NUM_HASHES = 64          # minhash signature length
+NEARDUP_BAND_ROWS = 4            # 16 bands x 4 rows: candidate recall ~0.99 at J=0.7
+NEARDUP_THRESHOLD = 0.7          # estimated Jaccard to union a candidate pair
+_NEARDUP_SHINGLE_K = 5           # word-shingle width
+_NEARDUP_MAX_SHINGLES = 512      # bottom-k cap keeps signatures O(1) per example
+_MERSENNE61 = (1 << 61) - 1
+
+
+def _shingle_hashes(messages: list) -> list[int]:
+    """Deterministic 64-bit hashes of the example's word shingles, over the
+    same normalized content the exact-dedup key uses (synthesized call ids
+    normalized away). Bottom-k capped: the smallest `_NEARDUP_MAX_SHINGLES`
+    survive, a min-wise sample that keeps Jaccard estimable."""
+    raw = json.dumps(_normalize_messages(messages), sort_keys=True,
+                     ensure_ascii=False)
+    tokens = re.findall(r"[A-Za-z0-9_#-]+", raw)
+    if not tokens:
+        return []
+    k = _NEARDUP_SHINGLE_K
+    grams = ([" ".join(tokens)] if len(tokens) < k
+             else [" ".join(tokens[i:i + k]) for i in range(len(tokens) - k + 1)])
+    hashes = {int.from_bytes(hashlib.blake2b(g.encode("utf-8"),
+                                             digest_size=8).digest(), "big")
+              for g in grams}
+    return sorted(hashes)[:_NEARDUP_MAX_SHINGLES]
+
+
+def _minhash_params() -> list[tuple[int, int]]:
+    import random
+    rng = random.Random("emil-neardup-v1")  # fixed seed: signatures reproducible
+    return [(rng.randrange(1, _MERSENNE61), rng.randrange(0, _MERSENNE61))
+            for _ in range(NEARDUP_NUM_HASHES)]
+
+
+def near_dup_clusters(examples: list[Example]
+                      ) -> tuple[dict[str, str], dict]:
+    """Union near-duplicate examples' ex_ids; return (key_map, stats).
+
+    key_map maps every ex_id in a multi-id cluster to its representative (the
+    lexicographically smallest member) — split_examples keys on it. stats land
+    in the MANIFEST (`near_dup`)."""
+    params = _minhash_params()
+    sigs: list[tuple[str, tuple[int, ...]]] = []  # (ex_id, signature)
+    for ex in examples:
+        sh = _shingle_hashes(ex.messages)
+        if not sh:
+            continue
+        sigs.append((ex.ex_id, tuple(
+            min(((a * x + b) % _MERSENNE61) for x in sh) for a, b in params)))
+
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(x: str, y: str) -> None:
+        rx, ry = find(x), find(y)
+        if rx != ry:
+            # min-root so the representative is stable across input order
+            lo, hi = sorted((rx, ry))
+            parent[hi] = lo
+
+    # LSH banding proposes candidates; the full-signature agreement fraction
+    # (an unbiased Jaccard estimate) decides.
+    checked: set[tuple[int, int]] = set()
+    n_bands = NEARDUP_NUM_HASHES // NEARDUP_BAND_ROWS
+    for band in range(n_bands):
+        lo, hi = band * NEARDUP_BAND_ROWS, (band + 1) * NEARDUP_BAND_ROWS
+        buckets: dict[tuple, list[int]] = {}
+        for i, (_ex_id, sig) in enumerate(sigs):
+            buckets.setdefault(sig[lo:hi], []).append(i)
+        for members in buckets.values():
+            for ai in range(len(members)):
+                for bi in range(ai + 1, len(members)):
+                    i, j = members[ai], members[bi]
+                    if sigs[i][0] == sigs[j][0] or (i, j) in checked:
+                        continue  # same episode/scenario id is already grouped
+                    checked.add((i, j))
+                    est = sum(a == b for a, b in zip(sigs[i][1], sigs[j][1])) \
+                        / NEARDUP_NUM_HASHES
+                    if est >= NEARDUP_THRESHOLD:
+                        union(sigs[i][0], sigs[j][0])
+
+    clusters: dict[str, set[str]] = {}
+    for ex_id, _sig in sigs:
+        clusters.setdefault(find(ex_id), set()).add(ex_id)
+    multi = {rep: ids for rep, ids in clusters.items() if len(ids) > 1}
+    key_map = {ex_id: rep for rep, ids in multi.items() for ex_id in ids}
+    stats = {"threshold": NEARDUP_THRESHOLD,
+             "num_hashes": NEARDUP_NUM_HASHES,
+             "band_rows": NEARDUP_BAND_ROWS,
+             "clusters": len(multi),
+             "ids_in_clusters": sum(len(ids) for ids in multi.values()),
+             "largest_cluster": max((len(ids) for ids in multi.values()),
+                                    default=0)}
+    return key_map, stats
+
+
+# --------------------------------------------------------------------------------------
 # Real-data floor (train-side episode repetition)
 # --------------------------------------------------------------------------------------
 # Curated scenarios now outnumber real episode turns; without a floor the adapter can
 # drift toward scenario-only style. The floor repeats REAL (episode-sourced) train
-# examples until they make up at least --real-floor of the train split. Each example may
-# appear at most 10x total (the original + REAL_FLOOR_MAX_REPEATS copies).
-REAL_FLOOR_MAX_REPEATS = 9
+# examples until they make up at least --real-floor of the train split. Each example
+# may appear at most 2x total (the original + REAL_FLOOR_MAX_REPEATS copies): the old
+# 10x cap multiplied memorization of individual turns (T13) — completion masking and
+# per-source weighting are the balance levers, not repetition.
+REAL_FLOOR_MAX_REPEATS = 1
 
 
-def apply_real_floor(train: list[Example], real_floor: float) -> list[Example]:
+def apply_real_floor(train: list[Example],
+                     real_floor: float) -> tuple[list[Example], dict]:
     """Enforce a minimum fraction of episode-sourced examples in the TRAIN split by
     appending repeated copies round-robin. Runs AFTER the split, on train only — val is
     never touched — and a real_floor of 0 disables it entirely (the split itself is
-    unchanged either way). Copies carry meta {"repeat": k} for auditing."""
+    unchanged either way). Copies carry meta {"repeat": k} for auditing.
+
+    Returns (train, stats); stats land in the MANIFEST (`real_floor_repetition`)
+    so a checkpoint's repetition factor is auditable months later."""
+    stats = {"floor": real_floor, "real_examples": 0, "repeats_added": 0,
+             "max_copies_per_example": 1, "capped": False}
     if real_floor <= 0 or not train:
-        return train
+        return train, stats
     real = [ex for ex in train if ex.source == "episodes"]
     n_real, n_train = len(real), len(train)
+    stats["real_examples"] = n_real
     if not real:
         print(f"real-data floor: 0 episode examples in train — floor {real_floor} "
               f"unreachable, 0 repeats added")
-        return train
+        return train, stats
 
     def frac(r: int) -> float:
         return (n_real + r) / (n_train + r)
@@ -1427,26 +1615,34 @@ def apply_real_floor(train: list[Example], real_floor: float) -> list[Example]:
         repeats.append(Example(ex_id=src.ex_id, source=src.source,
                                messages=src.messages, score=src.score,
                                meta={"repeat": k}))
-    capped = " [10x repetition cap hit]" if (repeats and len(repeats) == cap
-                                             and frac(cap) < real_floor) else ""
+    stats["repeats_added"] = len(repeats)
+    stats["max_copies_per_example"] = \
+        1 + ((len(repeats) - 1) // len(real) + 1 if repeats else 0)
+    stats["capped"] = bool(repeats and len(repeats) == cap
+                           and frac(cap) < real_floor)
+    capped = " [2x repetition cap hit]" if stats["capped"] else ""
     print(f"real-data floor: floor={real_floor} real={n_real}/{n_train} "
           f"(frac {frac(0):.3f}) -> repeats_added={len(repeats)}, final "
           f"{n_real + len(repeats)}/{n_train + len(repeats)} "
           f"(frac {frac(len(repeats)):.3f}){capped}")
-    return train + repeats
+    return train + repeats, stats
 
 
 # --------------------------------------------------------------------------------------
 # Deterministic split
 # --------------------------------------------------------------------------------------
-def split_examples(examples: list[Example], val_frac: float,
-                   seed: str) -> tuple[list[Example], list[Example]]:
+def split_examples(examples: list[Example], val_frac: float, seed: str,
+                   key_map: dict[str, str] | None = None
+                   ) -> tuple[list[Example], list[Example]]:
     """Deterministic split keyed by ex_id (episode/scenario id) so every turn from one
-    episode lands entirely in train OR entirely in val — no leakage. Uses a stable hash
+    episode lands entirely in train OR entirely in val — no leakage. `key_map`
+    (near_dup_clusters) redirects near-duplicate ids to one cluster representative,
+    so paraphrase variants share a split bucket the same way. Uses a stable hash
     (hashlib, NOT Python's salted hash()) so re-runs reproduce the exact same split."""
     train, val = [], []
     for ex in examples:
-        h = hashlib.sha256(f"{seed}:{ex.ex_id}".encode()).hexdigest()
+        key = (key_map or {}).get(ex.ex_id, ex.ex_id)
+        h = hashlib.sha256(f"{seed}:{key}".encode()).hexdigest()
         bucket = int(h[:8], 16) / 0xFFFFFFFF  # in [0,1]
         (val if bucket < val_frac else train).append(ex)
     return train, val
@@ -1455,14 +1651,10 @@ def split_examples(examples: list[Example], val_frac: float,
 # --------------------------------------------------------------------------------------
 # IO helpers
 # --------------------------------------------------------------------------------------
-def _open_episode(path: str):
-    """Open a `.jsonl` episode file, transparently decompressing a rotated
-    `.jsonl.gz` twin (scripts/rotate_logs.sh gzips episodes untouched 48h+ in
-    place; episodes are never deleted, so a reader that ignores `.gz` silently
-    starves on old data instead of erroring loudly)."""
-    if str(path).endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8")
-    return open(path, encoding="utf-8")
+# Episode open/id are the shared module's (one definition — the sidecar keys
+# depend on _episode_id matching episode_turns.episode_id exactly).
+_open_episode = episode_turns.open_episode
+_episode_id = episode_turns.episode_id
 
 
 def _episode_glob(episodes_dir: str, pattern: str = "ep-*.jsonl") -> list[str]:
@@ -1480,31 +1672,9 @@ def _episode_glob(episodes_dir: str, pattern: str = "ep-*.jsonl") -> list[str]:
     return plain + gz
 
 
-def _episode_id(path: str) -> str:
-    """`ep-<epoch>-<name>` id from a `.jsonl` or `.jsonl.gz` episode path."""
-    base = os.path.basename(str(path))
-    return base[:-len(".jsonl.gz")] if base.endswith(".jsonl.gz") else os.path.splitext(base)[0]
-
-
-def _read_jsonl(path: str) -> list[dict]:
-    out = []
-    try:
-        with _open_episode(path) as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    out.append(json.loads(line))
-                except json.JSONDecodeError as exc:
-                    print(f"WARN: {path}: bad json line skipped ({exc})", file=sys.stderr)
-    except (EOFError, gzip.BadGzipFile, OSError) as exc:
-        # A truncated .gz (interrupted rotation) raises EOFError/BadGzipFile
-        # MID-iteration, not JSONDecodeError — one damaged file must degrade
-        # to a warning + partial read, never crash the whole dataset build.
-        print(f"WARN: {path}: unreadable/truncated ({exc}) — keeping the "
-              f"{len(out)} record(s) read before the error", file=sys.stderr)
-    return out
+# Tolerant JSONL read (also the shared module's; scenario/QA/converted files
+# ride the same reader — a damaged file degrades to a warning + partial read).
+_read_jsonl = episode_turns.read_records
 
 
 def _read_scenario_objects(path: str):
@@ -1544,6 +1714,57 @@ def _write_jsonl(path: str, examples: list[Example]) -> None:
             rec = {"messages": ex.messages,
                    "meta": json.dumps(meta, ensure_ascii=False, sort_keys=True)}
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+# --------------------------------------------------------------------------------------
+# Review-queue sampling + curation verdicts (T15)
+# --------------------------------------------------------------------------------------
+def review_sample(exs: list[Example], budget: int = 6000,
+                  max_turns: int = 5) -> str:
+    """Reviewer sample for one id: turns spread evenly across the id's
+    examples — first, last, and evenly between — never just the head. A flail
+    episode's repeated errors live in its LATER turns, which head-only
+    sampling kept off the reviewer's desk entirely (T15). System messages are
+    dropped from each pick (identical across picks; the rubric doesn't need
+    the persona prompt five times)."""
+    if len(exs) <= max_turns:
+        picks = list(enumerate(exs))
+    else:
+        idxs = sorted({round(i * (len(exs) - 1) / (max_turns - 1))
+                       for i in range(max_turns)})
+        picks = [(i, exs[i]) for i in idxs]
+    per = max(1, budget // len(picks))
+    parts = []
+    for i, ex in picks:
+        msgs = [m for m in ex.messages if m.get("role") != "system"]
+        parts.append(f"[turn {i + 1}/{len(exs)}] "
+                     + json.dumps(msgs, ensure_ascii=False, default=str)[:per])
+    return "\n".join(parts)
+
+
+def load_curation_verdicts(path: str) -> dict[str, dict]:
+    """id -> verdict row. The curation file is append-only across review runs,
+    so repeated identical verdicts are normal; a keep AND a drop for one id is
+    corrupted review state and fails the build loudly — the old last-writer-
+    wins load silently resolved it (T15)."""
+    verdicts: dict[str, dict] = {}
+    with open(path, encoding="utf-8") as fh:
+        for ln, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                v = json.loads(line)
+                vid, verdict = v["id"], v["verdict"]
+            except (json.JSONDecodeError, KeyError) as exc:
+                raise ValueError(f"{path}:{ln}: bad verdict line ({exc})") from exc
+            prev = verdicts.get(vid)
+            if prev is not None and prev["verdict"] != verdict:
+                raise ValueError(
+                    f"{path}:{ln}: conflicting verdicts for id {vid!r}: "
+                    f"{prev['verdict']!r} vs {verdict!r}")
+            verdicts[vid] = v
+    return verdicts
 
 
 # --------------------------------------------------------------------------------------
@@ -1601,7 +1822,9 @@ def _sha256_file(path: str) -> str:
 
 def build_manifest(args, train_path: str, val_path: str,
                    train: list[Example], val: list[Example],
-                   drops: dict[str, dict]) -> dict:
+                   drops: dict[str, dict],
+                   floor_stats: dict | None = None,
+                   near_dup: dict | None = None) -> dict:
     """Everything needed to say, months later, WHAT a checkpoint was trained on.
 
     dataset_id is derived purely from the emitted file contents, so rebuilding the
@@ -1629,19 +1852,32 @@ def build_manifest(args, train_path: str, val_path: str,
         except Exception:
             return ""
 
-    return {
+    manifest = {
         "dataset_id": dataset_id,
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "builder_rev": git("rev-parse", "--short", "HEAD") or "unknown",
         "builder_dirty": bool(git("status", "--porcelain")),
+        "tool_surface": ACTIVE_TOOL_SURFACE,
         "args": {
             "sources": args.sources, "min_score": args.min_score,
             "episode_min_epoch": args.episode_min_epoch,
             "keep_error_context": args.keep_error_context,
-            "multicall": args.multicall, "val_frac": args.val_frac,
+            "val_frac": args.val_frac,
+            "include_knowledge_qa": bool(args.include_knowledge_qa),
             "max_knowledge_qa": args.max_knowledge_qa,
             "max_converted": args.max_converted, "real_floor": args.real_floor,
             "split_seed": args.split_seed,
+        },
+        # D-qa (T12): knowledge-QA rows train a channel shape serve never
+        # produces (bare-English user turn, tool-free assistant prose); the
+        # corpus is RAG-first. The manifest states the cut explicitly so a
+        # mix without qa rows reads as a decision, not a missing dir.
+        "knowledge_qa": {
+            "included": bool(args.include_knowledge_qa),
+            "note": ("included via --include-knowledge-qa (experiment build)"
+                     if args.include_knowledge_qa else
+                     "cut from the default SFT mix (D-qa 2026-07-26); "
+                     "the corpus stays in RAG"),
         },
         "files": {
             "train": {"sha256": train_sha, "examples": len(train)},
@@ -1650,6 +1886,11 @@ def build_manifest(args, train_path: str, val_path: str,
         "mix": {"train": by_source(train), "val": by_source(val)},
         "drops": drops,
     }
+    if floor_stats is not None:
+        manifest["real_floor_repetition"] = floor_stats
+    if near_dup is not None:
+        manifest["near_dup"] = near_dup
+    return manifest
 
 
 # --------------------------------------------------------------------------------------
@@ -1721,24 +1962,25 @@ def main() -> int:
     ap.add_argument("--no-keep-error-context", dest="keep_error_context",
                     action="store_false",
                     help="revert to success-only rendering (legacy behavior)")
-    # MULTI-CALL rendering (NEXT_STEPS P0 #5a): honest consecutive calls merge into
-    # one assistant message with several tool_calls, teaching chained rounds that
-    # stream-dispatch can overlap. --no-multicall builds the one-call-per-round
-    # legacy shape (the A/B control dataset). Env MULTICALL=0 also disables.
-    ap.add_argument("--multicall", dest="multicall", action="store_true", default=None,
-                    help="merge honest consecutive calls into multi-call rounds "
-                         "(default: on)")
-    ap.add_argument("--no-multicall", dest="multicall", action="store_false",
-                    help="legacy one-call-per-round rendering")
+    # (--multicall/--no-multicall retired with the _merge_runs heuristic (T6):
+    # multi-call rounds now come only from the episode's recorded `round` markers —
+    # structural truth, not an opt-in rendering choice.)
     ap.add_argument("--thinks", default=None,
                     help="distilled-thinks sidecar (train/distill_thinks.py output); "
                          "default: train/data/thinks.jsonl when it exists. Attaches "
                          "short reasoning_content to episode assistant messages")
     ap.add_argument("--val-frac", type=float, default=0.1,
                     help="fraction of ids routed to the validation split")
+    # D-qa (T12): knowledge-QA leaves the default mix — its system+question+
+    # answer shape (bare-English user row, tool-free assistant prose) is a
+    # channel the serve loop never produces, and the corpus is RAG-first.
+    ap.add_argument("--include-knowledge-qa", action="store_true", default=False,
+                    help="EXPERIMENT opt-in: put knowledge-Q/A rows back into the "
+                         "SFT mix (cut by default — D-qa; the corpus stays in RAG)")
     ap.add_argument("--max-knowledge-qa", type=int, default=2000,
-                    help="cap on knowledge-Q/A examples, taken stratified round-robin "
-                         "across `bucket` values so no topic swamps the mix")
+                    help="cap on knowledge-Q/A examples when --include-knowledge-qa "
+                         "is set, taken stratified round-robin across `bucket` "
+                         "values so no topic swamps the mix")
     ap.add_argument("--max-converted", type=int, default=4000,
                     help="cap on converted-corpus examples (deterministic take in "
                          "sorted-path/line order)")
@@ -1781,9 +2023,6 @@ def main() -> int:
     if args.keep_error_context is None:
         env = os.environ.get("KEEP_ERROR_CONTEXT", "1").strip().lower()
         args.keep_error_context = env not in ("0", "false", "no", "off", "")
-    if args.multicall is None:
-        env = os.environ.get("MULTICALL", "1").strip().lower()
-        args.multicall = env not in ("0", "false", "no", "off", "")
 
     system_prompt = get_system_prompt(args.episodes_dir)
 
@@ -1814,10 +2053,8 @@ def main() -> int:
     try:
         episodes, ep_drops = build_from_episodes(
             args.episodes_dir, system_prompt, args.min_score, args.episode_min_epoch,
-            keep_error_context=args.keep_error_context, multicall=args.multicall,
-            thinks=thinks)
+            keep_error_context=args.keep_error_context, thinks=thinks)
         scenarios, scn_drops = build_from_scenarios(args.scenarios_dir, system_prompt,
-                                                    multicall=args.multicall,
                                                     scenario_thinks=scenario_thinks)
         replays = build_from_replays(args.replays_dir, system_prompt)
     except ObsSchemaError as exc:
@@ -1825,8 +2062,14 @@ def main() -> int:
         print("ERROR: observation schema gate failed; refusing to emit.", file=sys.stderr)
         print("  - " + str(exc), file=sys.stderr)
         return 1
-    knowledge, qa_drops = build_from_knowledge_qa(args.qa_dir, system_prompt,
-                                                  args.max_knowledge_qa)
+    if args.include_knowledge_qa:
+        knowledge, qa_drops = build_from_knowledge_qa(args.qa_dir, system_prompt,
+                                                      args.max_knowledge_qa)
+    else:
+        # D-qa (T12): the default mix carries zero bare-English user rows.
+        knowledge, qa_drops = [], {}
+        print("knowledge_qa: cut from the default mix (D-qa; "
+              "--include-knowledge-qa is the experiment opt-in)")
     converted, conv_drops = build_from_converted(args.conv_dir, args.max_converted)
 
     # --sources ablation filter. A token keeps a whole bucket; for `converted` it may
@@ -1836,6 +2079,11 @@ def main() -> int:
     sources_filter = None
     if args.sources.strip().lower() not in ("", "all"):
         sources_filter = {t.strip() for t in args.sources.split(",") if t.strip()}
+        if "knowledge_qa" in sources_filter and not args.include_knowledge_qa:
+            print("ERROR: --sources knowledge_qa without --include-knowledge-qa: "
+                  "knowledge-QA is cut from the default mix (D-qa).",
+                  file=sys.stderr)
+            return 1
         buckets = {"episodes": episodes, "scenarios": scenarios, "replays": replays,
                    "knowledge_qa": knowledge, "converted": converted}
         known = set(buckets) | {ex.source for ex in converted}
@@ -1856,24 +2104,19 @@ def main() -> int:
     all_examples = episodes + scenarios + replays + knowledge + converted
 
     # Curation verdicts (reviewed keep/drop + tags), applied before dedup/split.
+    # Conflicting verdicts for one id are an ERROR (T15), never last-writer-wins.
     curation_stats = None
     verdicts: dict[str, dict] = {}
     if args.curation:
-        with open(args.curation, encoding="utf-8") as fh:
-            for ln, line in enumerate(fh, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    v = json.loads(line)
-                    verdicts[v["id"]] = v
-                except (json.JSONDecodeError, KeyError) as exc:
-                    print(f"ERROR: {args.curation}:{ln}: bad verdict line ({exc})",
-                          file=sys.stderr)
-                    return 1
+        try:
+            verdicts = load_curation_verdicts(args.curation)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     # Review queue: ids with no verdict yet, one line each with a content sample
-    # for the reviewer model. Emitted BEFORE drops are applied so a re-run after
+    # for the reviewer model — turns spread across the id (review_sample), not
+    # the episode head. Emitted BEFORE drops are applied so a re-run after
     # review sees full coverage and emits an empty queue (the pipeline's
     # convergence signal).
     if args.emit_review_queue:
@@ -1884,10 +2127,9 @@ def main() -> int:
         with open(args.emit_review_queue, "w", encoding="utf-8") as fh:
             for ex_id in pending:
                 exs = by_id[ex_id]
-                sample = json.dumps(exs[0].messages, ensure_ascii=False,
-                                    default=str)[:6000]
                 fh.write(json.dumps({"id": ex_id, "source": exs[0].source,
-                                     "n_examples": len(exs), "sample": sample},
+                                     "n_examples": len(exs),
+                                     "sample": review_sample(exs)},
                                     ensure_ascii=False) + "\n")
         print(f"review queue: {len(pending)} unreviewed id(s) "
               f"-> {args.emit_review_queue}")
@@ -1942,6 +2184,13 @@ def main() -> int:
               file=sys.stderr)
         return 1
 
+    # PER-TARGET-TURN SPLIT: after the coverage gate (every target must carry its
+    # think), before dedup (prefix examples of duplicate sources still collapse).
+    # From here on, "example" means ONE target assistant message + its context.
+    all_examples, target_split = split_into_target_turns(all_examples)
+    print("target-turn split: "
+          + " ".join(f"{k}={v}" for k, v in sorted(target_split.items())))
+
     # DEDUP GATE: collapse exact duplicates (same canonical message content, tool-call
     # ids normalized away) before the split, keeping the first occurrence in input order.
     all_examples, dup_drops = dedup_examples(all_examples)
@@ -1961,10 +2210,9 @@ def main() -> int:
     print("dropped (scenarios): "
           + " ".join(f"{k}={v}" for k, v in sorted(scn_drops.items())))
     print("dropped (knowledge_qa): "
-          f"empty_qa_lines={qa_drops['empty_qa_lines']}")
+          + " ".join(f"{k}={v}" for k, v in sorted(qa_drops.items())))
     print("dropped (converted): "
-          f"invalid_tool_calls={conv_drops['invalid_tool_calls']} "
-          f"malformed_lines={conv_drops['malformed_lines']}")
+          + " ".join(f"{k}={v}" for k, v in sorted(conv_drops.items())))
     if not all_examples:
         print("ERROR: no examples assembled — nothing to write.", file=sys.stderr)
         return 2
@@ -1980,10 +2228,19 @@ def main() -> int:
             print(f"  ... and {len(errors) - 50} more", file=sys.stderr)
         return 1
 
-    train, val = split_examples(all_examples, args.val_frac, args.split_seed)
+    # NEAR-DUP SPLIT GUARD (T10): union near-duplicate ex_ids so paraphrase
+    # variants land on one side of the split (exact-dedup above only catches
+    # byte-identical content).
+    key_map, near_stats = near_dup_clusters(all_examples)
+    print(f"near-dup: {near_stats['clusters']} cluster(s), "
+          f"{near_stats['ids_in_clusters']} id(s) sharing split buckets, "
+          f"largest {near_stats['largest_cluster']}")
+
+    train, val = split_examples(all_examples, args.val_frac, args.split_seed,
+                                key_map=key_map)
     # REAL-DATA FLOOR: train-side only, after the deterministic split (which is
     # untouched); val never sees a repeated copy.
-    train = apply_real_floor(train, args.real_floor)
+    train, floor_stats = apply_real_floor(train, args.real_floor)
     print_stats(train, val)
 
     train_path = os.path.join(args.out_dir, "train.jsonl")
@@ -2000,7 +2257,9 @@ def main() -> int:
     manifest = build_manifest(args, train_path, val_path, train, val,
                               {"episodes": ep_drops, "scenarios": scn_drops,
                                "knowledge_qa": dict(qa_drops),
-                               "converted": dict(conv_drops), "dedup": dup_drops})
+                               "converted": dict(conv_drops), "dedup": dup_drops,
+                               "target_split": target_split},
+                              floor_stats=floor_stats, near_dup=near_stats)
     if curation_stats:
         manifest["curation"] = curation_stats
     manifest_path = os.path.join(args.out_dir, "MANIFEST.json")
