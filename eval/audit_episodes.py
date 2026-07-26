@@ -26,7 +26,12 @@ import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EPISODE_DIR = os.path.join(REPO, "data", "episodes")
-MIN_EPOCH = 1784292620          # DEFAULT_EPISODE_MIN_EPOCH (train/build_dataset.py)
+
+# The episode-era cutoff has exactly ONE definition (train/build_dataset.py);
+# a numeric copy here sat two era bumps stale while its comment claimed parity.
+sys.path.insert(0, os.path.join(REPO, "train"))
+from build_dataset import DEFAULT_EPISODE_MIN_EPOCH as MIN_EPOCH  # noqa: E402
+
 FIRST_RECALL_EPOCH = 1784493517  # first live episode carrying recall records
 
 # Two or three numbers separated by commas/spaces, e.g. "100, 64, -200" / "x=100 z=-33".
@@ -120,6 +125,10 @@ def audit_file(path):
 
 
 def default_targets():
+    # The default window [MIN_EPOCH, FIRST_RECALL_EPOCH) can be EMPTY: once the
+    # era cutoff moved past the first recall-logging episode, every pooled
+    # episode carries recall records and there is nothing left to audit blind.
+    # An empty audit is then the correct answer, not a bug.
     out = []
     plain = glob.glob(os.path.join(EPISODE_DIR, "ep-*.jsonl"))
     # Skip a .gz whose uncompressed twin survives (interrupted rotation left a
