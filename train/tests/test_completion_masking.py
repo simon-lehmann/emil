@@ -130,6 +130,7 @@ def test_scenario_with_followup_splits_into_single_target_examples_with_thinks()
     # into one example per target with no empty-think target anywhere.
     scenario = {
         "id": "scn-followup-1",
+        "tool_surface": "controls-1",  # T5: unstamped synthetic rows are rejected
         "situation": {"health": 20.0, "hunger": 20,
                       "inventory": {"OakLog": 3},
                       "position": {"x": 10, "y": 64, "z": -5}},

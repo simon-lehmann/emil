@@ -42,8 +42,10 @@ succeeded and made progress. Five sources, one function each:
   (d) build_from_knowledge_qa — Q/A knowledge pairs -> tool-call-free in-persona chat
   (e) build_from_converted    — external corpora already converted to the served format
 
-Refuses to emit anything if any assembled tool call fails validation against the frozen
-tool vocabulary in bot/TOOLS.md.
+Refuses to emit anything if any assembled tool call fails validation against the tool
+vocabulary GENERATED from the live surface dump (data/mc/tools_controls1.json —
+docs/INTERFACES.md §1); TOOL_SURFACE=legacy swaps in the frozen pre-controls-1 table
+for archaeology builds only.
 """
 
 from __future__ import annotations
@@ -59,19 +61,71 @@ import re
 import sys
 from dataclasses import dataclass, field
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 # --------------------------------------------------------------------------------------
-# Tool vocabulary — transcribed from the LIVE tool registration in bot/src/skills.rs
-# (the `spec(...)` JSON schemas; see also bot/TOOLS.md "Total tools: 21" amendment,
-# 2026-07-23 one-shape-per-verb redesign + constrained decoding). We validate every
-# emitted tool call against this: (1) name must be registered, (2) every argument key
-# must be allowed for that tool, (3) all `required` keys present, (4) the type/range
-# checks the runtime schema states explicitly. Under EMIL_TOOL_CHOICE=required these
-# schemas are xgrammar-enforced at serve time, so a call this gate rejects is a call
-# the served model could never emit — training on it would be a train/serve mismatch.
-# If skills.rs tool specs change, this table MUST be updated in lockstep — it is the
-# gate that stops a stale synthetic trace from poisoning the SFT set.
+# Tool vocabulary — GENERATED from the live tool-surface dump (T5).
+#
+# data/mc/tools_controls1.json is the exact `body["tools"]` value of a live request
+# (skills::dump_tool_schemas, serialized by lc_provider::tools_json — see
+# docs/INTERFACES.md §1). The builder's table is derived from that file at load time,
+# so it can never fall an era behind bot/src/skills.rs the way the old hand-written
+# dict did. We validate every emitted tool call against it: (1) name must be
+# registered, (2) every argument key must be allowed for that tool, (3) all `required`
+# keys present, (4) the type/range/enum checks the runtime schema states explicitly.
+# Under EMIL_TOOL_CHOICE=required these schemas are xgrammar-enforced at serve time,
+# so a call this gate rejects is a call the served model could never emit — training
+# on it would be a train/serve mismatch.
 # --------------------------------------------------------------------------------------
-TOOL_SCHEMAS: dict[str, dict] = {
+TOOLS_DUMP_PATH = os.path.join(_REPO_ROOT, "data", "mc", "tools_controls1.json")
+
+_JSON_TYPE_MAP = {"string": str, "integer": int, "boolean": bool,
+                  "array": list, "object": dict, "number": float}
+
+
+def load_tool_schemas_from_dump(path: str = TOOLS_DUMP_PATH) -> dict[str, dict]:
+    """Derive the validation table from the request-byte tools dump.
+
+    One entry per tool: required/optional key lists, per-arg Python types, and the
+    ranges/enums the runtime JSON schema states explicitly. Nested item schemas
+    (transfer put/take rows) are not deep-validated here — the runtime schema owns
+    that — so an `array` arg checks list-ness only."""
+    with open(path, encoding="utf-8") as fh:
+        dump = json.load(fh)
+    table: dict[str, dict] = {}
+    for entry in dump:
+        fn = entry["function"]
+        params = fn.get("parameters") or {}
+        props = params.get("properties") or {}
+        required = list(params.get("required") or [])
+        types, ranges, enums = {}, {}, {}
+        for arg, spec in props.items():
+            py = _JSON_TYPE_MAP.get(spec.get("type"))
+            if py is not None:
+                types[arg] = py
+            lo, hi = spec.get("minimum"), spec.get("maximum")
+            if lo is not None or hi is not None:
+                ranges[arg] = (lo if lo is not None else float("-inf"),
+                               hi if hi is not None else float("inf"))
+            if spec.get("enum"):
+                enums[arg] = list(spec["enum"])
+        sch: dict = {"required": required,
+                     "optional": sorted(set(props) - set(required)),
+                     "types": types}
+        if ranges:
+            sch["ranges"] = ranges
+        if enums:
+            sch["enums"] = enums
+        table[fn["name"]] = sch
+    return table
+
+
+# --------------------------------------------------------------------------------------
+# FROZEN legacy vocabulary — the pre-controls-1 surface (bot/TOOLS.md "Total tools: 21"
+# amendment, 2026-07-23), kept ONLY so `TOOL_SURFACE=legacy` archaeology builds can
+# still validate their era's calls. Never updated: the live surface is the dump above.
+# --------------------------------------------------------------------------------------
+LEGACY_TOOL_SCHEMAS: dict[str, dict] = {
     "chat":          {"required": ["message"], "optional": [],
                       "types": {"message": str}},
     "hunt_player":   {"required": ["name"], "optional": [],
@@ -142,7 +196,39 @@ TOOL_SCHEMAS: dict[str, dict] = {
                        "types": {"step": int}},
     "end_turn":      {"required": [], "optional": [], "types": {}},
 }
-TOOL_NAMES = frozenset(TOOL_SCHEMAS)
+
+# --------------------------------------------------------------------------------------
+# Active surface selection. Default: controls-1 (the live surface). `legacy` is an
+# EXPLICIT opt-in (TOOL_SURFACE=legacy) for archaeology builds only; nothing defaults
+# to it — an unstamped synthetic row is rejected, never assumed legacy (see the
+# per-source stamp gates).
+# --------------------------------------------------------------------------------------
+DEFAULT_TOOL_SURFACE = "controls-1"
+
+
+def resolve_tool_surface() -> str:
+    return os.environ.get("TOOL_SURFACE", DEFAULT_TOOL_SURFACE)
+
+
+def set_tool_surface(surface: str, dump_path: str = TOOLS_DUMP_PATH) -> None:
+    """Install the validation table for `surface` (module-global: validate_tool_call,
+    _normalize_args and the importers — synthesize_thinks — all read TOOL_SCHEMAS)."""
+    global ACTIVE_TOOL_SURFACE, TOOL_SCHEMAS, TOOL_NAMES
+    if surface == "controls-1":
+        TOOL_SCHEMAS = load_tool_schemas_from_dump(dump_path)
+    elif surface == "legacy":
+        TOOL_SCHEMAS = LEGACY_TOOL_SCHEMAS
+    else:
+        raise ValueError(f"unknown TOOL_SURFACE {surface!r} "
+                         f"(known: controls-1, legacy)")
+    ACTIVE_TOOL_SURFACE = surface
+    TOOL_NAMES = frozenset(TOOL_SCHEMAS)
+
+
+ACTIVE_TOOL_SURFACE: str = ""
+TOOL_SCHEMAS: dict[str, dict] = {}
+TOOL_NAMES: frozenset = frozenset()
+set_tool_surface(resolve_tool_surface())
 
 # Fallback system prompt: only used if no episode `session` record is found. The real
 # one is read from the episodes at runtime (get_system_prompt). Kept verbatim from a
@@ -174,7 +260,7 @@ def validate_tool_call(name: str, arguments: dict, where: str) -> None:
     """Raise ValidationError if (name, arguments) is not a legal call per TOOL_SCHEMAS."""
     if name not in TOOL_SCHEMAS:
         raise ValidationError(f"{where}: unknown tool name {name!r} "
-                              f"(not in bot/TOOLS.md vocabulary)")
+                              f"(not in the {ACTIVE_TOOL_SURFACE} tool vocabulary)")
     if not isinstance(arguments, dict):
         raise ValidationError(f"{where}: tool {name!r} arguments must be an object, "
                               f"got {type(arguments).__name__}")
@@ -203,6 +289,11 @@ def validate_tool_call(name: str, arguments: dict, where: str) -> None:
             if isinstance(v, (int, float)) and not (lo <= v <= hi):
                 raise ValidationError(f"{where}: tool {name!r} arg {key!r}={v} out of "
                                       f"range [{lo},{hi}]")
+    for key, allowed_vals in schema.get("enums", {}).items():
+        if key in arguments and arguments[key] is not None:
+            if arguments[key] not in allowed_vals:
+                raise ValidationError(f"{where}: tool {name!r} arg {key!r}="
+                                      f"{arguments[key]!r} not in enum {allowed_vals}")
 
 
 # --------------------------------------------------------------------------------------
@@ -299,7 +390,9 @@ def get_system_prompt(episodes_dir: str) -> str:
 # actions that returned ok score high. Errored actions score nothing (we never train the
 # model to repeat a call the game rejected).
 _HIGH_VALUE = {"goto", "mine_block", "place_block", "craft", "equip",
-               "hunt_player", "hunt_mob", "follow_player", "eat", "remember"}
+               "hunt_player", "hunt_mob", "follow_player", "eat", "remember",
+               # controls-1 surface (2026-07-26 overhaul): the world-changing verbs
+               "hit", "use", "hunt", "follow", "transfer", "smelt"}
 _LOW_VALUE = {"wait", "chat"}
 
 
@@ -387,7 +480,7 @@ def _is_meta_notice(text) -> bool:
 # RESPONDS to a player line present in the observation. `chat` is excluded from the first
 # clause on purpose — otherwise every idle/notice chat would pass; the second clause is
 # what admits genuinely social chat, gated on a real player utterance being visible.
-_MOVEMENT_ONLY = {"goto", "wait"}
+_MOVEMENT_ONLY = {"goto", "wait", "end_turn"}
 # A player chat line renders as "<name> …" in obs events/recent_chat.
 _PLAYER_LINE_RE = re.compile(r"<[^>\s][^>]*>")
 
@@ -449,73 +542,59 @@ def _apply_repairs(name, args: dict, repairs: list[dict], drops: dict) -> dict:
     return args
 
 
-def _merge_runs(pairs: list, obs_str: str, cap: int = 4) -> list[list]:
-    """Group consecutive (name, args, result, is_error) pairs into multi-call rounds
-    it is HONEST to claim the model could have committed together.
+def _round_groups(pairs: list) -> list[list]:
+    """Group (name, args, result, is_error, round) pairs by the episode's RECORDED
+    round boundaries (docs/INTERFACES.md `round` rows — 1-based, reset each turn).
 
-    WHY: rendering one call per assistant message taught the model "one call per
-    round" (nemotron emits reasoning -> one call -> stop), which starves
-    stream-dispatch of overlap (NEXT_STEPS P0 #5a). But merging blindly would lie:
-    in the source episode the model SAW call i's result before emitting call i+1 —
-    if that result informed the next call, a merged example teaches blind chaining
-    where feedback mattered. A pair extends the current run only when:
+    Consecutive pairs sharing a round number were ONE assistant message at serve
+    time — all its calls, then all their results in call order — and rebuild as
+    exactly that, cancelled/errored results intact. A mid-chain abort therefore
+    stays one assistant message + N results, never re-split into fabricated
+    re-emits the serve never produced.
 
-      * the run is under `cap` calls (no mega-commitments),
-      * the previous result was NOT an error (the model reacted to it),
-      * neither side is `wait` (a deliberate pause is a semantic barrier),
-      * it is not a `chat` (chat often reports the preceding result; chat merges
-        only at run START, where nothing precedes it),
-      * none of its argument values trace to the previous result: a string
-        (len>=3, case-insensitive) or non-trivial int that appears in the prior
-        result but NOT in the observation or earlier args of this run is
-        result-derived -> hard break. (Same stated-but-not-observed logic as
-        eval/audit_episodes.py, applied at the call boundary.)
-    """
-    def leaf_values(args):
-        out = []
-        stack = [args]
-        while stack:
-            v = stack.pop()
-            if isinstance(v, dict):
-                stack.extend(v.values())
-            elif isinstance(v, list):
-                stack.extend(v)
-            elif isinstance(v, str) and len(v) >= 3:
-                out.append(v.lower())
-            elif isinstance(v, (int, float)) and abs(int(v)) > 64:
-                out.append(str(int(v)))
-        return out
-
-    obs_l = (obs_str or "").lower()
-    runs: list[list] = []
+    Pairs without a marker (round=None: episodes recorded before `round` rows
+    existed) render one call per assistant message: their true grouping was never
+    recorded. The retired substring heuristic (_merge_runs) FABRICATED groupings
+    for them instead — and broke honest ones on accidents like an arg value "100"
+    substring-matching a prior result's "1000"."""
+    groups: list[list] = []
+    prev_round: object = None
     for pair in pairs:
-        name, args, _result, _err = pair
-        if runs:
-            run = runs[-1]
-            prev_name, _pa, prev_result, prev_err = run[-1]
-            prior_args_text = " ".join(
-                json.dumps(p[1] or {}).lower() for p in run)
-            prev_result_l = (prev_result or "").lower()
-            # Phase 6 acks ("queued: ...") are uninformative by construction —
-            # they echo the call's own args and carry no world feedback, so they
-            # can never make the next call result-dependent.
-            dependent = not prev_result_l.startswith("queued:") and any(
-                v in prev_result_l and v not in obs_l and v not in prior_args_text
-                for v in leaf_values(args or {}))
-            if (len(run) < cap and not prev_err
-                    and prev_name != "wait" and name != "wait"
-                    and name != "chat" and not dependent):
-                run.append(pair)
-                continue
-        runs.append([pair])
-    return runs
+        rid = pair[4]
+        if groups and rid is not None and rid == prev_round:
+            groups[-1].append(pair)
+        else:
+            groups.append([pair])
+        prev_round = rid
+    return groups
+
+
+# The EXACT bytes of lc-agent's recall injection (crates/lc-agent/src/assemble.rs,
+# assemble()): sha256 9c5c9a3b9d70… of this constant matches the Rust literal.
+# D-recall (HARNESS_FIXPLAN T9): the retrieval block stays IN the rebuilt example
+# with this framing verbatim — recorded=served — and completion masking keeps it
+# out of the loss. Any drift here is a byte-diff failure in train/verify_render.py.
+RECALL_FRAMING = (
+    "[memory recall — background reference your own memory surfaced just "
+    "now. Nobody said this to you and it is not part of the conversation: "
+    "use it silently to inform what you do next, and never thank, "
+    "acknowledge, or reply to it.]\n"
+)
+
+
+def render_recall_block(snippets: list) -> str:
+    """The recall user-message content exactly as assemble() builds it:
+    RECALL_FRAMING, then "\\n[{source}]\\n{text}\\n" per snippet."""
+    block = RECALL_FRAMING
+    for s in snippets:
+        block += f"\n[{s.get('source', '')}]\n{s.get('text', '')}\n"
+    return block
 
 
 def build_from_episodes(episodes_dir: str, system_prompt: str,
                         min_score: float,
                         min_epoch: int = DEFAULT_EPISODE_MIN_EPOCH,
                         keep_error_context: bool = True,
-                        multicall: bool = True,
                         thinks: dict | None = None
                         ) -> tuple[list[Example], dict[str, int]]:
     """Reconstruct served chat turns from scored episode logs, keeping only turns whose
@@ -550,7 +629,7 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
              "error_context_invalid_turns": 0, "recall_blocks_attached": 0,
              "sandboxed_episodes": 0, "obs_v2_episodes": 0, "tool_surface_mismatch": 0,
              "repair_rewrites": 0, "repair_unmatched": 0,
-             "multicall_runs": 0, "multicall_calls_merged": 0,
+             "multicall_rounds": 0, "multicall_round_calls": 0,
              "short_thinks_attached": 0}
     # Speculation telemetry (reasoning-mention rows) — summarized, never rendered.
     spec = {"mentions": 0, "resolve_ok": 0, "matched": 0, "headstarts_ms": []}
@@ -595,14 +674,18 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
         # pillar_up/use_block/use_chest/use_item*/interact_entity/eat and gets
         # prose results. Under EMIL_TOOL_CHOICE=required the grammar makes the
         # old shapes unsamplable, so training on a mixed corpus teaches calls the
-        # harness will refuse — and teaches them in the majority, since the old
-        # era is far larger. Keep ONE era per dataset: set
-        # TOOL_SURFACE=controls-1 to build from the new one (and CONTROLS_MIXED=1
-        # only for a deliberate experiment).
-        want_surface = os.environ.get("TOOL_SURFACE", "legacy")
+        # harness will refuse. Keep ONE era per dataset: the build's surface is
+        # ACTIVE_TOOL_SURFACE (default controls-1; TOOL_SURFACE=legacy is the
+        # explicit archaeology opt-in; CONTROLS_MIXED=1 only for a deliberate
+        # experiment). The stamp lives top-level in post-era-cut session headers
+        # (docs/INTERFACES.md §3) and inside `config` before the cut; an episode
+        # with neither predates the stamp entirely — a real legacy recording,
+        # unlike synthetic sources, which are never defaulted.
+        want_surface = ACTIVE_TOOL_SURFACE
         if os.environ.get("CONTROLS_MIXED", "0") == "0":
             ep_surface = next(
-                ((r.get("config") or {}).get("tool_surface", "legacy")
+                (r.get("tool_surface")
+                 or (r.get("config") or {}).get("tool_surface", "legacy")
                  for r in records if r.get("kind") == "session"),
                 "legacy",
             )
@@ -620,7 +703,10 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
 
         # Split the flat record stream into turns. A `turn` or a `step` record opens a
         # turn; `session`/`event`/`text` records are boundaries/noise.
-        turns: list[dict] = []  # {"obs":str, "text":str, "pairs":[(name,args,result,err)]}
+        # pairs are (name, args, result, is_error, round) — `round` is the recorded
+        # model-round number (docs/INTERFACES.md `round` rows; None before they
+        # existed), the structural boundary _round_groups rebuilds from.
+        turns: list[dict] = []  # {"obs":str, "text":str, "pairs":[(n,a,r,e,round)]}
         cur: dict | None = None
 
         def _flush():
@@ -636,6 +722,11 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             elif kind == "turn":
                 _flush()
                 cur = {"obs": rec.get("obs", ""), "text": "", "pairs": []}
+            elif kind == "round":
+                # Structural round marker: calls logged from here to the next
+                # marker were ONE assistant message (1-based, resets per turn).
+                if cur is not None:
+                    cur["_round"] = rec.get("n")
             elif kind == "reasoning":
                 # First reasoning block of the turn only — the distilled-thinks
                 # sidecar keys on it (later rounds' reasoning stays out of SFT).
@@ -647,10 +738,15 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                 act = rec.get("action") or {}
                 cur = {"obs": rec.get("obs", ""), "text": rec.get("text", ""),
                        "pairs": [(act.get("name"), act.get("arguments") or {},
-                                  rec.get("result", ""), bool(rec.get("is_error")))]}
+                                  rec.get("result", ""), bool(rec.get("is_error")),
+                                  None)]}
                 _flush()
             elif kind == "action":
                 if cur is not None:
+                    # The pair's round is the round current when its ACTION row
+                    # was written (results always land in the same round).
+                    rec = dict(rec)
+                    rec["_round"] = cur.get("_round")
                     cur.setdefault("_pending", []).append(rec)
             elif kind == "result":
                 if cur is not None and cur.get("_pending"):
@@ -659,7 +755,15 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                                           act.get("_repairs") or [], drops)
                     cur["pairs"].append((act.get("name"), args,
                                          rec.get("content", ""),
-                                         bool(rec.get("is_error"))))
+                                         bool(rec.get("is_error")),
+                                         act.get("_round")))
+            elif kind == "injection":
+                # Mid-turn event text lc-agent appended to the round's last tool
+                # message via raw push_str — splice it onto the result the model
+                # actually saw it in, byte-for-byte (docs/INTERFACES.md §2).
+                if cur is not None and cur["pairs"]:
+                    n, a, r, e, rid = cur["pairs"][-1]
+                    cur["pairs"][-1] = (n, a, (r or "") + rec.get("text", ""), e, rid)
             elif kind == "repair":
                 # Emitted by the running tool, i.e. after its `action` row and
                 # before its `result` row — attach to the most recent action.
@@ -694,7 +798,7 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
 
         # Turn each accepted turn into a chat example.
         for ti, turn in enumerate(turns):
-            good = [(n, a, r, e) for (n, a, r, e) in turn["pairs"] if not e and n]
+            good = [p for p in turn["pairs"] if not p[3] and p[0]]
             if not good:
                 drops["no_success_turns"] += 1
                 continue
@@ -703,11 +807,11 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             # (see _META_NOTICE_PATTERNS). Done before diversity/scoring so a notice-chat
             # can never keep an otherwise-empty turn alive.
             kept = []
-            for (n, a, r, e) in good:
-                if n == "chat" and _is_meta_notice((a or {}).get("message")):
+            for p in good:
+                if p[0] == "chat" and _is_meta_notice((p[1] or {}).get("message")):
                     drops["meta_chat_actions"] += 1
                     continue
-                kept.append((n, a, r, e))
+                kept.append(p)
             good = kept
             if not good:
                 drops["no_success_turns"] += 1
@@ -715,17 +819,17 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
 
             # DIVERSITY: require a real skill-body action, or a player-responsive chat.
             obs = turn["obs"]
-            has_substantive = any(n not in _MOVEMENT_ONLY and n != "chat"
-                                  for (n, a, r, e) in good)
-            has_responsive_chat = any(n == "chat" and _obs_has_player_line(obs)
-                                      for (n, a, r, e) in good)
+            has_substantive = any(p[0] not in _MOVEMENT_ONLY and p[0] != "chat"
+                                  for p in good)
+            has_responsive_chat = any(p[0] == "chat" and _obs_has_player_line(obs)
+                                      for p in good)
             if not (has_substantive or has_responsive_chat):
                 drops["diversity_turns"] += 1
                 continue
 
             # Scoring is over the SUCCESSES (`good`) only — the presence of a qualifying
             # success is what admits the turn; retained errors never earn score.
-            score = sum(_action_score(n, False) for (n, a, r, e) in good)
+            score = sum(_action_score(p[0], False) for p in good)
             if score < min_score:
                 drops["low_score_turns"] += 1
                 continue
@@ -737,9 +841,9 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             # error-level) and nameless/malformed pairs are dropped. Without it, fall back
             # to the successful `good` pairs (legacy behavior).
             if keep_error_context:
-                render = [(n, a, r, e) for (n, a, r, e) in turn["pairs"]
-                          if n and not (n == "chat"
-                                        and _is_meta_notice((a or {}).get("message")))]
+                render = [p for p in turn["pairs"]
+                          if p[0] and not (p[0] == "chat"
+                                           and _is_meta_notice((p[1] or {}).get("message")))]
             else:
                 render = good
 
@@ -750,7 +854,7 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             # validate_all exactly as before.
             if keep_error_context:
                 bad = None
-                for (name, args, _result, _err) in render:
+                for (name, args, _result, _err, _rid) in render:
                     try:
                         validate_tool_call(name, _normalize_args(name, args),
                                            where=f"episodes:{ep_id}:turn{ti}")
@@ -769,24 +873,23 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             msgs = [{"role": "system", "content": ep_system},
                     {"role": "user", "content": obs}]
             # Retrieved-context block, byte-matching lc-agent's assemble():
-            # "## Retrieved context\n" + "\n[{source}]\n{text}\n" per snippet,
-            # appended as a user message after the observation — where the model
-            # saw it when it produced this turn's first assistant message. (Later
+            # RECALL_FRAMING + "\n[{source}]\n{text}\n" per snippet, in a user
+            # message after the observation — exactly where assemble() appends it
+            # for the turn's FIRST request (recorded=served, D-recall). Later
             # rounds re-append it at the tail at serve time; the flat SFT
-            # conversation renders it once, at the first-round position.)
+            # conversation renders it once, at the first-round position.
+            # Completion masking keeps the block loss-free.
             if turn.get("recall_snippets"):
-                block = "## Retrieved context\n"
-                for s in turn["recall_snippets"]:
-                    block += f"\n[{s.get('source', '')}]\n{s.get('text', '')}\n"
-                msgs.append({"role": "user", "content": block})
+                msgs.append({"role": "user",
+                             "content": render_recall_block(turn["recall_snippets"])})
                 drops["recall_blocks_attached"] += 1
             # Attach any reasoning text to the FIRST assistant message only. `ci` keeps the
             # synthesized tool_call_id unique within a turn — with error context a retried
             # identical call (same name+args) would otherwise collide.
-            # MULTI-CALL: honest consecutive runs render as ONE assistant message with
-            # several tool_calls followed by their results in call order (see _merge_runs
-            # WHY) — this is what teaches chained rounds that stream-dispatch can overlap.
-            runs = _merge_runs(render, obs) if multicall else [[p] for p in render]
+            # STRUCTURAL ROUNDS (T6): each recorded round rebuilds as ONE assistant
+            # message with all its calls, then its results in call order — the shape
+            # the model actually committed, cancelled results intact (_round_groups).
+            runs = _round_groups(render)
             # SHORT-THINK TARGET (NEXT_STEPS P0 #2): the distilled 1–2-sentence
             # compression of THIS turn's own logged reasoning goes on the first
             # assistant message as `reasoning_content` (template-verified: renders
@@ -798,7 +901,7 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             ci = 0
             for run in runs:
                 calls, results_msgs = [], []
-                for (name, args, result, _err) in run:
+                for (name, args, result, _err, _rid) in run:
                     call_id = _synth_id(ep_id, ti, ci, name, args)
                     ci += 1
                     calls.append(_tool_call(name, args, call_id))
@@ -811,8 +914,8 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                 msgs.extend(results_msgs)
                 first = False
                 if len(run) > 1:
-                    drops["multicall_runs"] += 1
-                    drops["multicall_calls_merged"] += len(run) - 1
+                    drops["multicall_rounds"] += 1
+                    drops["multicall_round_calls"] += len(run)
             examples.append(Example(ex_id=ep_id, source="episodes",
                                     messages=msgs, score=score))
     if spec["mentions"]:
@@ -1013,7 +1116,6 @@ def _bodydone_obs(obs_str: str, done: list[tuple[str, dict, str]]) -> str | None
 
 def build_from_scenarios(scenarios_dir: str,
                          system_prompt: str,
-                         multicall: bool = True,
                          scenario_thinks: dict | None = None
                          ) -> tuple[list[Example], dict[str, int]]:
     """Render curated scenarios into served chat examples.
@@ -1034,7 +1136,8 @@ def build_from_scenarios(scenarios_dir: str,
     examples: list[Example] = []
     drops = {"meta_chat_actions": 0, "scenario_ack_rewrites": 0,
              "scenario_followup_turns": 0, "scenario_followup_unparseable": 0,
-             "scenario_thinks_attached": 0}
+             "scenario_thinks_attached": 0,
+             "scenario_unstamped": 0, "scenario_surface_mismatch": 0}
     if not os.path.isdir(scenarios_dir):
         return examples, drops
     # STAGED VISIBILITY GUARD: this build reads only scenarios_dir/*.json{,l} and
@@ -1054,6 +1157,21 @@ def build_from_scenarios(scenarios_dir: str,
     for path in paths:
         for obj in _read_scenario_objects(path):
             scn_id = obj.get("id") or os.path.splitext(os.path.basename(path))[0]
+
+            # TOOL-SURFACE STAMP GATE (T5): a synthetic row without an explicit
+            # `tool_surface` is rejected with a counted reason, NEVER defaulted —
+            # an unstamped scenario is exactly how a stale-era trace slips into a
+            # fresh-era build. A stamp from another surface is likewise rejected.
+            stamp = obj.get("tool_surface")
+            if not isinstance(stamp, str) or not stamp:
+                drops["scenario_unstamped"] += 1
+                print(f"WARN: scenario {scn_id}: no tool_surface stamp — rejected "
+                      f"(never defaulted)", file=sys.stderr)
+                continue
+            if stamp != ACTIVE_TOOL_SURFACE:
+                drops["scenario_surface_mismatch"] += 1
+                continue
+
             sys_prompt = obj.get("system_prompt") or system_prompt
 
             situation = obj.get("situation")
@@ -1124,7 +1242,6 @@ def build_from_scenarios(scenarios_dir: str,
                     seg.append(pair)
 
             ci = 0
-            cur_obs = obs_str
             first_asst = True
             for si, seg in enumerate(segments):
                 # Movement results -> acks; remember the authored outcomes for
@@ -1142,8 +1259,11 @@ def build_from_scenarios(scenarios_dir: str,
                     else:
                         rendered_seg.append((name, args, result, err))
 
-                runs = (_merge_runs(rendered_seg, cur_obs)
-                        if multicall else [[p] for p in rendered_seg])
+                # Scenarios carry NO recorded round boundaries, so one call per
+                # assistant message is the only honest grouping — a synthesized
+                # multi-call round would fabricate a commit shape no serve produced
+                # (the retired _merge_runs heuristic did exactly that).
+                runs = [[p] for p in rendered_seg]
                 for run in runs:
                     calls, results_msgs = [], []
                     for (name, args, result, _err) in run:
@@ -1176,7 +1296,6 @@ def build_from_scenarios(scenarios_dir: str,
                         drops["scenario_followup_unparseable"] += 1
                         continue
                     msgs.append({"role": "user", "content": follow})
-                    cur_obs = follow
                     drops["scenario_followup_turns"] += 1
             examples.append(Example(ex_id=scn_id, source="scenarios",
                                     messages=msgs, score=1.0))
@@ -1213,11 +1332,17 @@ def build_from_knowledge_qa(qa_dir: str, system_prompt: str,
     prompt as every other source.
 
     Line schema (one object per line):
-        {"question": str, "answer": str, "source": "<url>", "bucket": "<topic>"?}
+        {"question": str, "answer": str, "source": "<url>", "bucket": "<topic>"?,
+         "tool_surface": "controls-1"}
 
     The example is system + user(question) + assistant(answer) — content only, never a
     tool_calls key, so the model learns to ANSWER from knowledge, not to act on it.
     Lines with an empty/whitespace question or answer are skipped (counted).
+
+    TOOL-SURFACE STAMP GATE (T5): QA rows are synthetic, so each line must carry an
+    explicit `tool_surface` matching the build's — no tool calls appear in them, but
+    they ride the same served system prompt and their era must be attested, not
+    assumed. Unstamped or mismatched lines are rejected with a counted reason.
 
     CAP + STRATIFICATION: at most `max_n` examples are taken, round-robin across the
     `bucket` values (missing bucket -> ""), so no single topic swamps the mix. Order is
@@ -1225,13 +1350,20 @@ def build_from_knowledge_qa(qa_dir: str, system_prompt: str,
 
     Like replays, an absent qa_dir is quietly zero examples. Returns (examples, drops)."""
     examples: list[Example] = []
-    drops = {"empty_qa_lines": 0}
+    drops = {"empty_qa_lines": 0, "qa_unstamped": 0, "qa_surface_mismatch": 0}
     if not os.path.isdir(qa_dir):
         return examples, drops
 
     buckets: dict[str, list[dict]] = {}
     for path in sorted(glob.glob(os.path.join(qa_dir, "*.jsonl"))):
         for rec in _read_jsonl(path):
+            stamp = rec.get("tool_surface")
+            if not isinstance(stamp, str) or not stamp:
+                drops["qa_unstamped"] += 1
+                continue
+            if stamp != ACTIVE_TOOL_SURFACE:
+                drops["qa_surface_mismatch"] += 1
+                continue
             q = rec.get("question")
             a = rec.get("answer")
             if (not isinstance(q, str) or not q.strip()
@@ -1298,7 +1430,8 @@ def build_from_converted(conv_dir: str,
     CAP: at most `max_n` lines, deterministic (sorted-path/line order). Like replays,
     an absent conv_dir is quietly zero examples. Returns (examples, drops)."""
     examples: list[Example] = []
-    drops = {"invalid_tool_calls": 0, "malformed_lines": 0}
+    drops = {"invalid_tool_calls": 0, "malformed_lines": 0,
+             "unstamped_lines": 0, "surface_mismatch_lines": 0}
     if not os.path.isdir(conv_dir):
         return examples, drops
 
@@ -1316,6 +1449,18 @@ def build_from_converted(conv_dir: str,
                       f"skipping line", file=sys.stderr)
                 continue
             meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+            # TOOL-SURFACE STAMP GATE (T5): converted corpora are synthetic —
+            # every line attests its surface in meta.tool_surface or is rejected
+            # with a counted reason, never defaulted into the build's era.
+            stamp = meta.get("tool_surface")
+            if not isinstance(stamp, str) or not stamp:
+                drops["unstamped_lines"] += 1
+                print(f"WARN: converted {path}:line{li}: no meta.tool_surface "
+                      f"stamp — rejected (never defaulted)", file=sys.stderr)
+                continue
+            if stamp != ACTIVE_TOOL_SURFACE:
+                drops["surface_mismatch_lines"] += 1
+                continue
             source = meta.get("source") or "converted"
             ex_id = meta.get("id") or ("conv-" + hashlib.sha1(
                 json.dumps(rec, sort_keys=True, ensure_ascii=False)
@@ -1675,11 +1820,12 @@ def build_manifest(args, train_path: str, val_path: str,
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "builder_rev": git("rev-parse", "--short", "HEAD") or "unknown",
         "builder_dirty": bool(git("status", "--porcelain")),
+        "tool_surface": ACTIVE_TOOL_SURFACE,
         "args": {
             "sources": args.sources, "min_score": args.min_score,
             "episode_min_epoch": args.episode_min_epoch,
             "keep_error_context": args.keep_error_context,
-            "multicall": args.multicall, "val_frac": args.val_frac,
+            "val_frac": args.val_frac,
             "max_knowledge_qa": args.max_knowledge_qa,
             "max_converted": args.max_converted, "real_floor": args.real_floor,
             "split_seed": args.split_seed,
@@ -1762,15 +1908,9 @@ def main() -> int:
     ap.add_argument("--no-keep-error-context", dest="keep_error_context",
                     action="store_false",
                     help="revert to success-only rendering (legacy behavior)")
-    # MULTI-CALL rendering (NEXT_STEPS P0 #5a): honest consecutive calls merge into
-    # one assistant message with several tool_calls, teaching chained rounds that
-    # stream-dispatch can overlap. --no-multicall builds the one-call-per-round
-    # legacy shape (the A/B control dataset). Env MULTICALL=0 also disables.
-    ap.add_argument("--multicall", dest="multicall", action="store_true", default=None,
-                    help="merge honest consecutive calls into multi-call rounds "
-                         "(default: on)")
-    ap.add_argument("--no-multicall", dest="multicall", action="store_false",
-                    help="legacy one-call-per-round rendering")
+    # (--multicall/--no-multicall retired with the _merge_runs heuristic (T6):
+    # multi-call rounds now come only from the episode's recorded `round` markers —
+    # structural truth, not an opt-in rendering choice.)
     ap.add_argument("--thinks", default=None,
                     help="distilled-thinks sidecar (train/distill_thinks.py output); "
                          "default: train/data/thinks.jsonl when it exists. Attaches "
@@ -1822,9 +1962,6 @@ def main() -> int:
     if args.keep_error_context is None:
         env = os.environ.get("KEEP_ERROR_CONTEXT", "1").strip().lower()
         args.keep_error_context = env not in ("0", "false", "no", "off", "")
-    if args.multicall is None:
-        env = os.environ.get("MULTICALL", "1").strip().lower()
-        args.multicall = env not in ("0", "false", "no", "off", "")
 
     system_prompt = get_system_prompt(args.episodes_dir)
 
@@ -1855,10 +1992,8 @@ def main() -> int:
     try:
         episodes, ep_drops = build_from_episodes(
             args.episodes_dir, system_prompt, args.min_score, args.episode_min_epoch,
-            keep_error_context=args.keep_error_context, multicall=args.multicall,
-            thinks=thinks)
+            keep_error_context=args.keep_error_context, thinks=thinks)
         scenarios, scn_drops = build_from_scenarios(args.scenarios_dir, system_prompt,
-                                                    multicall=args.multicall,
                                                     scenario_thinks=scenario_thinks)
         replays = build_from_replays(args.replays_dir, system_prompt)
     except ObsSchemaError as exc:
@@ -2009,10 +2144,9 @@ def main() -> int:
     print("dropped (scenarios): "
           + " ".join(f"{k}={v}" for k, v in sorted(scn_drops.items())))
     print("dropped (knowledge_qa): "
-          f"empty_qa_lines={qa_drops['empty_qa_lines']}")
+          + " ".join(f"{k}={v}" for k, v in sorted(qa_drops.items())))
     print("dropped (converted): "
-          f"invalid_tool_calls={conv_drops['invalid_tool_calls']} "
-          f"malformed_lines={conv_drops['malformed_lines']}")
+          + " ".join(f"{k}={v}" for k, v in sorted(conv_drops.items())))
     if not all_examples:
         print("ERROR: no examples assembled — nothing to write.", file=sys.stderr)
         return 2
