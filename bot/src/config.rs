@@ -101,11 +101,11 @@ pub struct Config {
     /// `suite_version` before benching with it.
     pub obs_v2: bool,
     /// Whether `progression` may keep writing the model's call for it
-    /// ("mine_block{…} RIGHT NOW", "do this before any crafting"). P4 retires
-    /// those imperatives — the harness may improve what Emil can SEE, never say
-    /// what he should DO. Defaults to off whenever `obs_v2` is on, since the
-    /// layers are what replace them; `EMIL_PROGRESSION_IMPERATIVES=1` forces
-    /// them back on for an A/B.
+    /// ("mine_block{…} RIGHT NOW", "do this before any crafting"). P-O1
+    /// retires the imperative ladder for the world-truth stage pointer — the
+    /// harness may improve what Emil can SEE, never say what he should DO.
+    /// Off by default everywhere; `EMIL_PROGRESSION_IMPERATIVES=1` forces the
+    /// old ladder back for a final A/B, then it dies.
     pub progression_imperatives: bool,
 }
 
@@ -172,10 +172,7 @@ impl Config {
                 other => Some(other.to_string()),
             },
             obs_v2,
-            progression_imperatives: env_or(
-                "EMIL_PROGRESSION_IMPERATIVES",
-                if obs_v2 { "0" } else { "1" },
-            ) != "0",
+            progression_imperatives: env_or("EMIL_PROGRESSION_IMPERATIVES", "0") != "0",
         }
     }
 }

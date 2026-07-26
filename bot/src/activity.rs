@@ -2446,7 +2446,7 @@ fn ping_report(bot: &Client, snap: &Snapshot, radius: f64) -> (String, bool) {
     };
     let Ok(world) = bot.world() else {
         return controls::Outcome::fail(controls::Cause::NoTarget)
-            .hint("no world loaded yet")
+            .hint("can't see anything yet")
             .render();
     };
     let hits = {
@@ -2495,9 +2495,7 @@ fn ping_report(bot: &Client, snap: &Snapshot, radius: f64) -> (String, bool) {
         out = out.fact("kinds_more", more as i64);
     }
     if hits.is_empty() {
-        out = out.hint(
-            "nothing came back — you are enclosed, or the surrounding chunks are not loaded yet",
-        );
+        out = out.hint("nothing came back — you are enclosed, or everything around is too far to see");
     }
     out.render()
 }
@@ -3808,7 +3806,9 @@ fn horizon_sweep(bot: &Client, pos: Option<Vec3>) -> Vec<String> {
                 let kind = world
                     .get_block_state(hit)
                     .map(|s| format!("{:?}", s.as_block_kind()))
-                    .unwrap_or_else(|| "unloaded terrain".to_string());
+                    // Player terms (P-O5): terrain the eye can't resolve is
+                    // haze, never an engine state.
+                    .unwrap_or_else(|| "haze".to_string());
                 let dist = p.distance_to(hit.center()).round() as i64;
                 out.push(format!("{name}: {kind} ~{dist}m"));
             }

@@ -176,12 +176,46 @@ fn ranked_percepts(
 /// weight); players stay social-first. Membership is unchanged from Phase 1 —
 /// only the order within each list moves — so the ranking can be validated in
 /// eval before it is allowed to trim what the model sees.
-/// Coarse tech-tree pointer from inventory alone: the earliest milestone not
-/// yet reached, phrased as "have X — next: Y". Deliberately dumb and
-/// deterministic (substring checks on the aggregated inventory) — it is a
-/// compass for the planner, not a quest system, and it must never block
-/// anything. Item names include enchant/durability suffixes, hence
-/// starts-with/contains matching on the base name.
+/// World-truth stage pointer (P-O1): the highest tech-tree milestone the
+/// inventory witnesses, named, plus the item counts that witness it — e.g.
+/// `"wood (OakLog x3, OakPlanks x8)"`, or `"start"` with nothing on the tree
+/// yet. A fact about what he holds and nothing more: what a stage unlocks,
+/// what comes after it and how to get there is his knowledge (weights +
+/// diary + RAG), not the harness's. Substring matching because item names
+/// carry enchant/durability suffixes.
+fn progression_stage(inventory: &[(String, i32)]) -> String {
+    // (milestone name, witness items) — scanned top-down, highest reached wins.
+    const STAGES: [(&str, &[&str]); 12] = [
+        ("ender", &["EnderPearl", "EnderEye"]),
+        ("nether", &["BlazeRod", "BlazePowder"]),
+        ("obsidian", &["Obsidian"]),
+        ("diamond tools", &["DiamondPickaxe"]),
+        ("diamond", &["Diamond"]),
+        ("iron tools", &["IronPickaxe"]),
+        ("iron", &["IronIngot"]),
+        ("farm", &["Hoe", "Seeds", "Wheat", "Bread"]),
+        ("bed", &["Bed"]),
+        ("stone tools", &["StonePickaxe"]),
+        ("wooden tools", &["Pickaxe"]),
+        ("wood", &["Planks", "CraftingTable", "Log"]),
+    ];
+    for (name, witnesses) in STAGES {
+        let held: Vec<String> = inventory
+            .iter()
+            .filter(|(item, n)| *n > 0 && witnesses.iter().any(|w| item.contains(w)))
+            .map(|(item, n)| format!("{item} x{n}"))
+            .collect();
+        if !held.is_empty() {
+            return format!("{name} ({})", held.join(", "));
+        }
+    }
+    "start".into()
+}
+
+/// The RETIRED imperative ladder (P-O1): earliest milestone not yet reached,
+/// phrased as marching orders. Alive only under `EMIL_PROGRESSION_IMPERATIVES=1`
+/// for a final A/B against `progression_stage` + the v2 layers, then it dies —
+/// every line below is the harness teaching the game.
 fn progression_hint(inventory: &[(String, i32)]) -> String {
     let has = |name: &str| inventory.iter().any(|(item, n)| *n > 0 && item.starts_with(name));
     let any = |suffix: &str| inventory.iter().any(|(item, n)| *n > 0 && item.contains(suffix));
@@ -301,28 +335,20 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         if !plan.is_empty() {
             obs["plan"] = json!(plan);
         }
-        // Deterministic tech-tree pointer: keeps the plan aimed at game
-        // progression instead of orbiting the current biome forever. At night
-        // with no bed the pointer leads with survival — three deaths in one
-        // evening (Phantom, 2× Drowned) came from grinding the tech tree in
-        // the open after dark (2026-07-21).
-        let mut prog = progression_hint(&snap.inventory);
-        // AFFORDANCE IMPERATIVES (P4 of OBSERVATION_OVERHAUL.md).
-        //
-        // Each of the three blocks below locates the resource, picks the goal
-        // and writes the call — three violations of "the harness may improve
-        // what Emil can SEE, it must never say what he should DO" in one
-        // sentence. Every one of them was added because the model failed
-        // without it, and each fixed a symptom while deepening the dependence.
-        // With the v2 layers the information is in the observation instead, so
-        // `EMIL_OBS_V2=1` retires them (`EMIL_PROGRESSION_IMPERATIVES=1` forces
-        // them back for an A/B). Expect the score to drop before it rises —
-        // that number is exactly the measurement of how much of v10's behaviour
-        // was hint-driven.
-        //
-        // The recipe/tech-tree knowledge itself stays: that is the Knowledge
-        // tier, not a directive.
+        // World-truth stage pointer: where the inventory stands on the tech
+        // tree, as fact. The imperative ladder plus the three affordance
+        // blocks below it are the retired oracle (P-O1) — each located the
+        // resource, picked the goal and wrote the call, teaching the model to
+        // wait to be told. They survive only under
+        // `EMIL_PROGRESSION_IMPERATIVES=1` for a final A/B, then die. Expect
+        // the score to drop before it rises — that number is exactly the
+        // measurement of how much of v10's behaviour was hint-driven.
         let imperatives = shared.progression_imperatives();
+        let mut prog = if imperatives {
+            progression_hint(&snap.inventory)
+        } else {
+            progression_stage(&snap.inventory)
+        };
         // The wood rung with no tree in sight OR memory is the one milestone
         // that needs explicit exploration pressure: the model otherwise grinds
         // stone/dirt plans in place for hours (live, 2026-07-22 — deforested
@@ -447,29 +473,17 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                 ));
             }
         }
-        // An unrecovered death site outranks the tech tree: everything the NPC
-        // owned is lying on the ground there on a despawn clock. Without this,
-        // "cut another tree" scores as progress while the whole inventory rots
-        // (live, 2026-07-22). Cleared on arrival or after 15 min (types.rs).
+        // An unrecovered death is world truth the respawn cannot see, so the
+        // observation states it: where, how long ago (P-O3). What is lying
+        // there is for his eyes when he arrives — anything the eye does see
+        // renders in `items` — and despawn mechanics are his knowledge, not
+        // the harness's. Cleared on arrival or after 15 min (types.rs).
         if let Some((dpos, age_s)) = shared.active_death_site(snap.pos) {
             let (x, y, z) = (dpos.x.round() as i64, dpos.y.round() as i64, dpos.z.round() as i64);
             obs["death"] = json!(format!(
-                "you died at ({x},{y},{z}) about {} min ago — everything you were carrying \
-                 dropped there and despawns minutes after the spot is loaded",
-                (age_s / 60).max(1)
+                "you died at ({x},{y},{z}) {}",
+                sighting_age(std::time::Duration::from_secs(age_s))
             ));
-            prog = format!(
-                "FIRST recover your dropped items at ({x},{y},{z}) — goto there and pick them \
-                 up before they despawn; then {prog}"
-            );
-        }
-        let is_night = snap.day_time.is_some_and(|t| (13000..23000).contains(&(t % 24000)));
-        let has_bed = snap.inventory.iter().any(|(item, n)| *n > 0 && item.ends_with("Bed"));
-        if is_night && !has_bed {
-            prog = format!(
-                "survive the night first: stay out of water and away from mobs, dig into a \
-                 hillside or hole and seal yourself in until dawn — then {prog}"
-            );
         }
         obs["progression"] = json!(prog);
     }
@@ -973,21 +987,19 @@ fn approach(from: Vec3, to: Vec3, vel: Vec3) -> &'static str {
     }
 }
 
-/// Render the day-time tick (0..24000) as a model-facing phase string, e.g.
-/// `"night (tick 14200/24000 — hostile mobs spawn in the dark, beds work)"`.
-/// Vanilla boundaries: day 0–11999, dusk 12000–12999, night 13000–22999,
-/// dawn 23000–23999 (beds are usable ~12542–23459; "night" is the actionable
-/// approximation the model needs, not a bed-tick table).
+/// Render the day-time tick (0..24000) as phase + tick, e.g.
+/// `"night (tick 14200/24000)"`. Vanilla boundaries: day 0–11999, dusk
+/// 12000–12999, night 13000–22999, dawn 23000–23999. What a phase means —
+/// spawns, beds, sunrise — is his knowledge, not the harness's (P-O4).
 fn time_of_day(t: u64) -> String {
     let t = t % 24000;
-    match t {
-        0..=11999 => format!("day (tick {t}/24000)"),
-        12000..=12999 => format!("dusk (tick {t}/24000 — night is coming; beds work soon)"),
-        13000..=22999 => {
-            format!("night (tick {t}/24000 — hostile mobs spawn in the dark, beds work)")
-        }
-        _ => format!("dawn (tick {t}/24000 — sunrise soon)"),
-    }
+    let phase = match t {
+        0..=11999 => "day",
+        12000..=12999 => "dusk",
+        13000..=22999 => "night",
+        _ => "dawn",
+    };
+    format!("{phase} (tick {t}/24000)")
 }
 
 #[cfg(test)]
@@ -1104,7 +1116,10 @@ mod tests {
         let prog = new["progression"].as_str().unwrap();
         assert!(!prog.contains("hit{"), "P4: no pre-written call: {prog}");
         assert!(!prog.contains("RIGHT NOW"), "P4: no imperative: {prog}");
-        assert!(prog.contains("punch trees"), "…but the tech-tree knowledge stays: {prog}");
+        // Inverted at P-O1: the ladder's lesson is gone too — the pointer
+        // states the stage the inventory witnesses, nothing more.
+        assert!(!prog.contains("punch trees"), "P-O1: no lesson: {prog}");
+        assert_eq!(prog, "start", "empty inventory = the start of the tree");
 
         // The tree is a numbered object the model can act on.
         let objects = new["objects"].as_array().unwrap();
@@ -1438,6 +1453,129 @@ mod tests {
         assert!(time_of_day(23500).starts_with("dawn"));
         // Total world ticks wrap into the day.
         assert!(time_of_day(24000 + 100).starts_with("day"));
+    }
+
+    /// P-O4: phase + tick is the WHOLE string — the spawn/bed/sunrise lessons
+    /// are gone. Exact equality so a mechanics clause can't creep back in.
+    #[test]
+    fn time_of_day_is_phase_and_tick_only() {
+        assert_eq!(time_of_day(14200), "night (tick 14200/24000)");
+        assert_eq!(time_of_day(6000), "day (tick 6000/24000)");
+        assert_eq!(time_of_day(12500), "dusk (tick 12500/24000)");
+        assert_eq!(time_of_day(23500), "dawn (tick 23500/24000)");
+    }
+
+    /// P-O1: `progression` names the stage the inventory witnesses plus the
+    /// counts that witness it — never a recipe, a y-level, or an instruction.
+    #[test]
+    fn progression_is_a_stage_pointer_with_counts_not_a_lesson() {
+        fn inv(items: &[(&str, i32)]) -> Vec<(String, i32)> {
+            items.iter().map(|(s, n)| (s.to_string(), *n)).collect()
+        }
+        assert_eq!(progression_stage(&[]), "start");
+        assert_eq!(progression_stage(&inv(&[("Dirt", 7)])), "start");
+        assert_eq!(progression_stage(&inv(&[("OakLog", 3), ("Dirt", 7)])), "wood (OakLog x3)");
+        assert_eq!(
+            progression_stage(&inv(&[("OakPlanks", 8), ("WoodenPickaxe", 1)])),
+            "wooden tools (WoodenPickaxe x1)"
+        );
+        assert_eq!(
+            progression_stage(&inv(&[("StonePickaxe", 1), ("Cobblestone", 30)])),
+            "stone tools (StonePickaxe x1)"
+        );
+        assert_eq!(
+            progression_stage(&inv(&[("IronIngot", 2), ("StonePickaxe", 1)])),
+            "iron (IronIngot x2)"
+        );
+        // A depleted stack (x0) witnesses nothing.
+        assert_eq!(progression_stage(&inv(&[("OakPlanks", 0)])), "start");
+        // The retired ladder's prose never rides along, whatever the stage.
+        for items in [
+            vec![],
+            inv(&[("OakLog", 3)]),
+            inv(&[("StonePickaxe", 1)]),
+            inv(&[("Diamond", 2), ("IronPickaxe", 1)]),
+        ] {
+            let s = progression_stage(&items);
+            for lesson in ["punch", "craft a", "mine ", "dig ", "smelt", "next:", "y≈"] {
+                assert!(!s.contains(lesson), "lesson {lesson:?} in stage pointer: {s}");
+            }
+        }
+    }
+
+    /// P-O1: the imperative ladder answers only to
+    /// `EMIL_PROGRESSION_IMPERATIVES=1` — the same world renders the stage
+    /// pointer without the flag (v1 AND v2) and the old marching orders under
+    /// it, until the A/B retires it for good.
+    #[test]
+    fn the_ladder_lives_only_under_the_imperatives_flag() {
+        let (world, feet) = scene();
+        for obs_v2 in [false, true] {
+            let off = Shared::default();
+            off.set_observation_config(obs_v2, false);
+            *off.snapshot.lock() = snapshot_for(&off, &world, feet);
+            let obs = observation(&off, &[], &scratch_log());
+            assert_eq!(obs["progression"], "start", "obs_v2={obs_v2}: {obs}");
+        }
+        let on = Shared::default();
+        on.set_observation_config(false, true);
+        *on.snapshot.lock() = snapshot_for(&on, &world, feet);
+        let prog = observation(&on, &[], &scratch_log())["progression"].to_string();
+        assert!(prog.contains("punch trees"), "the A/B flag resurrects the ladder: {prog}");
+    }
+
+    /// P-O2: night with no bed adds NO tutorial — `time` states the phase and
+    /// that is the harness's whole contribution. Pinned on both sides of the
+    /// imperatives flag: the tutorial is deleted, not gated.
+    #[test]
+    fn night_without_a_bed_is_a_time_fact_not_a_tutorial() {
+        let (world, feet) = scene();
+        for imperatives in [false, true] {
+            let shared = Shared::default();
+            shared.set_observation_config(false, imperatives);
+            *shared.snapshot.lock() = {
+                let mut s = snapshot_for(&shared, &world, feet);
+                s.day_time = Some(18000); // no bed in the (empty) inventory
+                s
+            };
+            let obs = observation(&shared, &[], &scratch_log());
+            assert_eq!(obs["you"]["time"], "night (tick 18000/24000)", "{obs}");
+            let all = obs.to_string();
+            assert!(!all.contains("survive the night"), "imperatives={imperatives}: {all}");
+            assert!(!all.contains("seal yourself"), "imperatives={imperatives}: {all}");
+        }
+    }
+
+    /// P-O3: an unrecovered death renders as facts — where, how long ago —
+    /// with no marching orders and no despawn clock, and the progression
+    /// pointer is not hijacked into a recovery order.
+    #[test]
+    fn a_death_site_is_stated_not_ordered_recovered() {
+        let (world, feet) = scene();
+        let shared = Shared::default();
+        shared.set_observation_config(true, false);
+        shared.set_death_site(v(200.0, 64.0, -30.0));
+        *shared.snapshot.lock() = snapshot_for(&shared, &world, feet);
+        let obs = observation(&shared, &[], &scratch_log());
+        let death = obs["death"].as_str().unwrap();
+        assert!(death.contains("(200,64,-30)"), "where he died: {death}");
+        assert!(death.contains("just now"), "how long ago is a fact of the memory: {death}");
+        for order in ["FIRST", "goto", "despawn", "recover", "pick them up"] {
+            assert!(!death.contains(order), "marching order {order:?}: {death}");
+        }
+        assert_eq!(obs["progression"], "start", "the pointer is not hijacked: {obs}");
+    }
+
+    /// P-O5: the words the model reads describe what a player sees, never
+    /// engine state. Pins the phrases the review found (horizon's "unloaded
+    /// terrain", ping's "chunks are not loaded", the pre-spawn "no world
+    /// loaded") as gone from activity.rs's string literals for good.
+    #[test]
+    fn engine_speak_never_reaches_a_rendered_string() {
+        let activity = include_str!("activity.rs");
+        assert!(!activity.contains("\"unloaded terrain\""));
+        assert!(!activity.contains("chunks are not loaded"));
+        assert!(!activity.contains("no world loaded"));
     }
 
     fn fp(band: u8) -> PerceptFingerprint {
