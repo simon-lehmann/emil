@@ -28,3 +28,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.12"
 eyre = "0.6.12"
 reqwest.workspace = true
+# Per-turn context hash (docs/INTERFACES.md §2, `context` rows).
+sha2 = "0.10"

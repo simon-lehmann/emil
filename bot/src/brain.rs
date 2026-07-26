@@ -350,6 +350,18 @@ fn is_transport_message(msg: &str) -> bool {
     TRANSPORT_MARKERS.iter().any(|m| lower.contains(m))
 }
 
+/// The per-turn context hash (docs/INTERFACES.md §2, `context` rows): sha256,
+/// full 64 lowercase hex chars, over the UTF-8 bytes of the compact
+/// serialization of the request body's `"messages"` value — produced by
+/// lc-provider's own serializer, so the hashed bytes are the wire's, never a
+/// parallel rendering that could drift from it.
+pub(crate) fn context_hash(ctx: &lc_core::Context) -> String {
+    use sha2::{Digest, Sha256};
+    let msgs = lc_provider::messages_json(&ctx.system, &ctx.messages);
+    let bytes = serde_json::to_string(&msgs).unwrap_or_default();
+    Sha256::digest(bytes.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// One-shot liveness probe: is the LLM's OpenAI-compatible `/models` endpoint
 /// reachable right now? Mirrors live.sh's own preflight check.
 async fn probe_llm_alive(base_url: &str) -> bool {
@@ -679,6 +691,32 @@ impl EventSink for NpcSink<'_> {
         // the strength of a single real error.
     }
 
+    fn round_started(&mut self, n: usize) {
+        self.log.round(n);
+    }
+
+    fn window_op(&mut self, op: &lc_core::WindowOp) {
+        self.log.window(op);
+    }
+
+    fn context_sent(&mut self, ctx: &lc_core::Context) {
+        self.log.context(&context_hash(ctx), ctx.token_estimate());
+    }
+
+    fn injected(&mut self, text: &str) {
+        self.log.injection(text);
+    }
+
+    fn nudge(&mut self, text: &str) {
+        self.log.turn_nudge(text);
+    }
+
+    fn truncated_call(&mut self, id: &str, name: &str, raw_args: &str, _reason: &str) {
+        // The reason already rides in the error result row; the event row's
+        // job is the raw fragment (A10).
+        self.log.truncated_call(id, name, raw_args);
+    }
+
     fn notice(&mut self, msg: &str) {
         tracing::info!("agent: {msg}");
         self.log.event("notice", msg);
@@ -771,6 +809,34 @@ mod tests {
         ];
         let out = summarize_events(&raw, "Emil");
         assert!(out[0].contains("died"), "death sorts first, got {:?}", out[0]);
+    }
+
+    #[test]
+    fn context_hash_is_sha256_over_the_request_messages_bytes() {
+        // docs/INTERFACES.md §2: hash = sha256 over the compact serialization
+        // of the request body's "messages" value — system prompt at [0], then
+        // the history. The expected value is built from an independently
+        // constructed canonical messages array, so a drift in either the
+        // serializer framing or the hash derivation fails this test.
+        use sha2::{Digest, Sha256};
+        let ctx = lc_core::Context {
+            system: "you are Emil".into(),
+            messages: vec![lc_core::Message::user("obs")],
+            tools: vec![],
+        };
+        let canonical = serde_json::json!([
+            {"role": "system", "content": "you are Emil"},
+            {"role": "user", "content": "obs"},
+        ]);
+        let bytes = serde_json::to_string(&canonical).unwrap();
+        let expected: String =
+            Sha256::digest(bytes.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(context_hash(&ctx), expected);
+        assert_eq!(context_hash(&ctx).len(), 64, "full digest, never shortened");
+        // any served difference — even one byte of the system prompt — moves it
+        let mut other = ctx.clone();
+        other.system.push('!');
+        assert_ne!(context_hash(&other), expected);
     }
 
     #[test]

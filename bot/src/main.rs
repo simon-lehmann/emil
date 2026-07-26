@@ -372,8 +372,11 @@ fn start_brain(bot: Client, shared: Shared) {
     tracing::info!("episode log: {}", log.path.display());
 
     let cx = skills::SkillCx { bot: bot.clone(), shared: shared.clone(), log: log.clone() };
-    // The session file is the NPC's memory across restarts (and is already in
-    // the served message shape — the SFT source of truth).
+    // The session file is the NPC's memory across restarts — a live working
+    // copy the window backstop rewrites in place (evict/trim/reset), so it is
+    // NOT the SFT source of truth. Rebuilds come from the episode log, whose
+    // `window` rows record every mutation and whose per-turn `context` row
+    // hashes the exact served bytes (docs/INTERFACES.md §2).
     let session_path = PathBuf::from(&cfg.session_dir).join(format!("{}.jsonl", cfg.mc_username));
     tracing::info!("session: {}", session_path.display());
 
