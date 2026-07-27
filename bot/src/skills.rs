@@ -3675,22 +3675,22 @@ mod tests {
         ));
     }
 
-    /// Pin the documented Edit1 hazard: "Coal" (an ItemKind concept,
-    /// not a BlockKind) is one edit from "coral". Whatever this resolves to must
-    /// be a conscious choice — today `coal` isn't a block, `coral` is not unique
-    /// at distance 1? Document the actual behavior so a registry bump that
-    /// changes it fails loudly.
+    /// The documented Edit1 hazard, actually pinned (HARNESS_FIXPLAN D6: the
+    /// old body accepted Kind/DidYouMean/Miss alike, so the name overclaimed).
+    /// Measured 2026-07-27: `coal` is an ItemKind, not a BlockKind; no block
+    /// name is within one edit (`coral` alone is not a registry entry), and
+    /// the nearest block within the cap is `clay` at distance 2 — a
+    /// suggestion, never a silent auto-repair. A registry bump that moves any
+    /// of that fails here loudly.
     #[test]
     fn resolve_coal_vs_coral_edge_is_pinned() {
         match resolve_name::<BlockKind>("Coal") {
-            // If unique-d1 finds a single candidate it will auto-apply — record it.
-            NameHit::Kind(k, Some(RepairKind::Edit1)) => {
-                assert_eq!(format!("{k:?}"), "CoalOre".to_string(), "unexpected Edit1 target");
-            }
-            NameHit::Kind(k, r) => panic!("unexpected hit: {k:?} via {r:?}"),
-            // Tie or >1 edit: suggestion/miss are both acceptable, model decides.
-            NameHit::DidYouMean(_) | NameHit::Miss => {}
+            NameHit::DidYouMean(n) => assert_eq!(n, "Clay", "nearest block candidate moved"),
+            NameHit::Kind(k, r) => panic!("must stay a suggestion, got {k:?} via {r:?}"),
+            NameHit::Miss => panic!("must stay a suggestion, got Miss"),
         }
+        // The item side of the same word: an exact registry hit, no repair.
+        assert!(matches!(resolve_name::<ItemKind>("Coal"), NameHit::Kind(ItemKind::Coal, None)));
     }
 
     /// `hit` writes `format!("{k:?}")` into kind_display and craft into

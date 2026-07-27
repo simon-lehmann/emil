@@ -6,6 +6,11 @@ requiring the GPU could be run). It records **why** the ladder was rebuilt,
 happen** once the box is free. Read this before touching `eval/bench.sh`,
 `eval/bench_scenarios.json` or `eval/bench_score.py`.
 
+> **Update 2026-07-27: the suite is now v3 (§8).** The harness era cut
+> (`HARNESS_FIXPLAN.md`) voids every v2 score in this document — §3–§4g remain
+> as the v2-era record and their *mechanism* findings still hold, but no v2
+> number is comparable to anything measured from here on.
+
 ---
 
 ## 1. The problem with the old bench
@@ -593,11 +598,14 @@ The latency win only shows up against a real provider — measure it as
       Needs the GPU and a serve swap. This is the cheapest remaining item with
       real value.
 - [ ] Re-baseline npc-v10 after the observation overhaul and diff against §4g
-- [ ] **4 of 5 stages remain invalid.** The suite currently measures capability
-      on s2 alone. They are expected to stay that way until
-      `OBSERVATION_OVERHAUL.md` P3 lands — the oracle winning s1 and s3 is that
-      plan's acceptance test, and it is the same event that makes this suite
-      whole.
+- [~] **4 of 5 stages remain invalid** *(v2-era statement; partially resolved
+      2026-07-26)*: the observation overhaul (P0–P4, `EMIL_OBS_V2=1`) took the
+      s3 oracle from 0.00 to **1.00** (`bench-20260726-124259`, 4/4
+      milestones) — the blockers were a missing dig-down verb and Reach
+      pathfinding to blocks already in arm's reach, not the observation. s1,
+      s4, s5 have not been re-oracled since; the canopy `start_pos` (§4f-bis)
+      is *unchanged in v3* and remains the standing suspicion for them. The v3
+      calibration sweep (§8) settles this.
 - [ ] An **open-world stage that names no target** — drop him somewhere for 20
       minutes, score a basket (any tools / shelter / food / storage). The
       current ladder is five missions, so it rewards mission-following; if we
@@ -693,3 +701,52 @@ ladder doesn't saturate at stone. `bench_trend.py` already reads
   scoring fixes during a run are safe and take effect immediately.
 - eval touches **only** `mc-training` (:25566). Never the live server, never a
   GPU container, never delete a world.
+
+## 8. Suite v3 — the harness era cut (2026-07-26/27)
+
+`suite_version` is **3**. The bump fences the `HARNESS_FIXPLAN.md` era cut, not
+a ladder edit — scenario content (stages, kits, milestones, timeouts,
+`start_pos`) is byte-identical to v2. What changed is everything the model
+*sees*: a bot playing under v3 is playing a different game than the one every
+v2 score was measured against, so the scores cannot share a trend line.
+
+| suite | date | what changed | scores |
+| --- | --- | --- | --- |
+| v1 | ≤ 2026-07-24 | single pass/fail objective per stage; random spawn point per join | void — two observed values (0/5, 1/5), never calibrated, spawn luck conflated with capability |
+| v2 | 2026-07-25 | milestone partial credit, fixed `start_pos` teleport, `trace.jsonl`, oracle/floor/mock-LLM calibration, `history.jsonl` + trend | void across the era cut — measured against the pre-fixplan harness (a perfect oracle failed 4/5 stages *through that harness*, §4f) |
+| v3 | 2026-07-26 | **no scenario change** — fences the harness era cut: controls-1 tool surface (17 tools, `hit`/`use`, no `hint` field on any outcome), obs-v2 single visibility pass + sight cone + `sounds`, one cause constructor per failure family, oracle strip (progression ladder / night / death / time tutorials, coaching, tier hints all deleted), round-abort sync feedback | current era — **baseline pending** (V4 calibration below) |
+
+Enforcement, so the rule is not a convention:
+
+- `bench_trend.py` refuses to trend rows across suite versions.
+- `calibrate.py` refuses to compare an oracle and a floor run from different
+  versions, and refuses `--write-par` when the run's version differs from the
+  scenario file's.
+- The v2 `par_s` values were cleared at the bump (a par measured through the
+  old harness is not achievable-pace evidence for the new one). Re-record with
+  `./eval/calibrate.py --oracle <run> --write-par` on a v3 oracle run.
+- `meta.json` era stamps (E8): `harness_rev` (same derivation as the episode
+  header's), `obs_v2` / `progression_imperatives` flags, `tool_choice`,
+  served-weight lineage, and `stages_expected`.
+
+**Scoring semantics also changed at the bump (E1, denominator honesty).** The
+suite denominator is the expected stage list recorded in
+`meta.stages_expected` before the first stage runs — not the set of result
+rows that happened to survive. A missing result row scores 0 with
+`died: true`; summaries report `died_stages`, history rows carry the flag, and
+the trend table marks those points `†`. A run that crashes after two stages is
+a mostly-zero suite, not a two-stage suite.
+
+**What has NOT run yet at v3** (the V4 gate, in order):
+
+1. `./eval/check_criteria.py` against the current server;
+2. floor + oracle sweeps (`BENCH_SCRIPT_DIR=eval/floor_scripts|oracle_scripts`)
+   — this re-answers §4f for the fixed harness and re-records `par_s`;
+3. the mock-LLM calibration pass;
+4. only then a model baseline — untuned base first (§6B still stands: without
+   it there is no promotion gate).
+
+Until that sweep is recorded here, there are **no v3 numbers** — and quoting a
+v2 number as a baseline is exactly the mistake the version fence exists to
+prevent. Note the canopy `start_pos` (§4f-bis) rode into v3 unchanged;
+deciding it is still open and would force a v4.

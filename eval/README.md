@@ -1,9 +1,10 @@
 # eval/ — the emil measuring stick
 
 > **Read [`BENCH_PLAN.md`](BENCH_PLAN.md) before changing anything about the
-> bench.** It carries the redesign rationale, the calibration verdicts (s1
-> currently fails its own oracle), two harness defects that make some stage
-> scores unreliable, and the ordered next steps.
+> bench.** It carries the redesign rationale, the v2-era calibration verdicts
+> (a perfect oracle failed 4 of 5 stages through the pre-fixplan harness — and
+> the start-pos-in-canopy discovery behind it), the suite-v3 era cut that
+> voids v2 scores, and the ordered next steps.
 
 Spin up a fresh training world on the **disposable** `mc-training` server
 (:25566), run the NPC for a fixed wall-clock window against the locally-served
@@ -134,10 +135,15 @@ BENCH_SEED=emil-bench-2 ./eval/bench.sh
 
 Artifacts land in `results/bench-<ts>/`: per-scenario `bot.log` + episodes +
 `trace.jsonl` + `bench.json` / `bench.md`, and one summary line appended to
-`results/history.jsonl`. `meta.json` pins the conditions (model, bot rev,
-seed, tool_choice, suite_version) — **scores are only comparable when seed
-and suite_version match**. Peaceful difficulty by default: the ladder
-measures tool-use and progression, not combat.
+`results/history.jsonl`. `meta.json` pins the conditions — model + served-weight
+lineage (`dataset_id`/`train_run`), bot rev, `harness_rev` (the era stamp,
+docs/INTERFACES.md §3), seed, `tool_choice`, the `obs_v2` /
+`progression_imperatives` flags, `suite_version`, and `stages_expected` (the
+scorer's denominator, see below) — **scores are only comparable when seed and
+suite_version match**, and the tooling enforces it: `bench_trend.py` refuses
+to trend rows across suite versions (era cuts void older scores). Peaceful
+difficulty by default: the ladder measures tool-use and progression, not
+combat.
 
 ### Scoring: milestones, not pass/fail
 
@@ -148,7 +154,17 @@ one is flagged `completion` and is the stage objective. A stage scores
 
 and the suite score is the mean over stages.
 
-The reason is empirical. Under the old single-objective scoring, every run in
+**The denominator is what the run promised, not what survived.** `bench.sh`
+records the suite's expected stage list up front (`meta.stages_expected`), and
+`bench_score.py` scores every id on that list: a stage with no result row —
+runner crash, wedged bot — scores 0 and carries `died: true`. The summary
+reports `died_stages`, `history.jsonl` rows carry the flag, and
+`bench_trend.py` marks those points with `†` (a trend point with died stages is
+not a capability measurement). Before this, a run that crashed after two
+stages averaged over two stages — absence of evidence read as a smaller suite
+instead of as zeros.
+
+The reason for milestones is empirical. Under the old single-objective scoring, every run in
 this directory read either 0/5 or 1/5 — a metric with two observed values
 can't rank checkpoints, and "got four of the five steps" was indistinguishable
 from "stood still". Completion still carries half the weight by itself, so

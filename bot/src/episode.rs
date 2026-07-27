@@ -226,10 +226,11 @@ impl EpisodeLog {
     }
 
     /// A memory recall that fed snippets into the current turn's context.
-    /// Recorded so build_dataset can tell which turns were influenced by
-    /// per-world memory (diary) — those turns are excluded from SFT: the
-    /// retrieval block is not part of the rebuilt example, so training on
-    /// them would teach the model to state world facts ungrounded in obs.
+    /// Recorded so build_dataset can rebuild the turn exactly as it was
+    /// served (D-recall, HARNESS_FIXPLAN T9): the retrieval block goes INTO
+    /// the rebuilt example verbatim — same framing bytes as lc-agent's
+    /// injection — and completion-only masking keeps it out of the loss.
+    /// Recall turns are not dropped from SFT.
     pub fn recall(&self, snippets: &[(String, String)]) {
         let snips: Vec<Value> = snippets
             .iter()

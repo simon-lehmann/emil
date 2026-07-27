@@ -51,6 +51,25 @@ Looking → the harness may say it. Telling → it does not.
 Naming the *members of a family the recipe he just invoked accepts* is a fact
 about his call, not a lesson. Naming what he ought to do next is a lesson.
 
+## Derived advice is still advice (ruling, 2026-07-26 review)
+
+The second row of that table — the tier lesson — came back. It returned as
+`hint:"Stone needs a wooden pickaxe or better; you are holding …"`, derived at
+runtime from the server-jar tool-tier dump. Dump-derived, never hand-written,
+always current: every rot argument answered. It was still the skill's own ✗
+example wearing a dump-derived costume, and the review threw it out.
+
+The ruling: **provenance does not change the category.** The test is not "could
+this string go stale?" but "does it answer *what happened* or *what would
+work*?" A perfectly derived, perfectly current "what would work" is a lesson,
+and it trains the same dependence.
+
+Consequence, executed in the fixplan (D-hint): **`hint` is retired as a channel
+entirely.** No outcome carries the field — facts live in named fields (`cause`,
+`tool`, `got`, `have`/`need`), and `note` remains for plain factual sentences.
+A source-grep test in `bot/src/controls.rs` pins that the field cannot grow
+back. Do not reintroduce it under another name.
+
 ## Do not widen the parser at the first malformed call
 
 The mirror image of the same mistake. When a call comes back malformed —
@@ -84,9 +103,19 @@ information:
 - Remembers having seen → fine (`known_places`).
 - Is inside solid rock / behind him with no way to look → **not fine**.
 
-`underfoot`'s buried composition and the omnidirectional sight gate are both
-still leaks at the time of writing; `ping` is the honest replacement pattern —
-rays that stop at the first surface, so what is hidden stays hidden.
+The two leaks this section used to name are closed (2026-07-26 fixplan):
+
+- `underfoot`'s buried composition is **gone with its channel** — `ping`'s rays
+  stop at the first surface, and the surface map is line-of-sight gated, with
+  `?` for columns the eye cannot reach. "What is under this dirt" is
+  unanswerable until he digs, structurally.
+- The omnidirectional sight gate became a **sight cone** (P15): what is behind
+  him is not seen. A hostile behind him within earshot surfaces in `sounds` —
+  direction and loudness only, never a position. That is not a replacement
+  leak: the game gives players mob audio, and Emil had none.
+
+`ping` remains the pattern to copy when adding any observation channel — rays
+that stop at the first surface, so what is hidden stays hidden.
 
 ## When you catch yourself
 

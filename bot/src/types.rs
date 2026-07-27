@@ -1508,9 +1508,13 @@ impl Shared {
         }
     }
 
-    /// Load spatial memory saved by `save_spatial`. Sightings that would
-    /// already have expired under `remembered_block`'s 1h window are dropped;
-    /// the rest resume with their age preserved.
+    /// Load spatial memory saved by `save_spatial`. Live sightings have no
+    /// time window — they die by disproof (P4) or the per-kind cap — so the
+    /// 1h staleness cut below is this function's own restart policy: a
+    /// sighting more than an hour old at load time predates the downtime and
+    /// is dropped rather than resumed. The rest resume with age preserved.
+    /// (The old comment cited a `remembered_block` 1h window; no such
+    /// function or window exists — HARNESS_FIXPLAN D6.)
     pub fn load_spatial(&self, path: &std::path::Path) {
         use std::str::FromStr;
         let Ok(raw) = std::fs::read_to_string(path) else { return };

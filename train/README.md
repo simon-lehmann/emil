@@ -76,10 +76,13 @@ assistant message without `reasoning_content` as a literal empty
 `<think></think>` — training on that lobotomized v6/v7/v8 (broken think-closing
 + prior-locked no-think behavior). The builder now attaches a think to EVERY
 assistant message (distilled sidecar first, grounded one-line fallback
-otherwise) and refuses to emit gaps; `sft_lora.py` additionally raises on any
-`<think></think>` in rendered training text. Datasets are thinking-native;
-serve-time speed comes from the bot's two-speed profile (plan turns think
-explicitly, act turns don't), never from `NO_THINK`.
+otherwise) and refuses to emit gaps; `train/collation.py` additionally raises
+on an empty-think **target** (scoped to the target message since the T1
+masking rework: a history turn's collapsed `<think></think>` — template
+`truncate_history_thinking` — is masked context, exactly what serve shows, and
+only an empty-think target can train the lobotomy). Datasets are
+thinking-native; serve-time speed comes from the bot's two-speed profile (plan
+turns think explicitly, act turns don't), never from `NO_THINK`.
 
 The underlying builder is still callable directly:
 
@@ -89,8 +92,8 @@ python3 train/build_dataset.py            # defaults read data/, write train/dat
 #   --min-score 1.0            keep only episode turns with >=1 successful high-value action
 #   --val-frac 0.1             fraction of episode/scenario IDs held out for val
 #   --split-seed ...           stable seed for the deterministic, id-keyed split
-#   --episode-min-epoch N      drop pre-skill-body episodes below epoch N
-#                              (env EPISODE_MIN_EPOCH; default 1784292620; 0 disables)
+#   --episode-min-epoch N      drop episodes recorded below epoch N
+#                              (env EPISODE_MIN_EPOCH; default 1784722062; 0 disables)
 ```
 
 Sanitization gates (all counted in the build's `dropped (...)` line — verify it):
@@ -98,10 +101,12 @@ Sanitization gates (all counted in the build's `dropped (...)` line — verify i
   non-live port) never train; world facts belong to throwaway worlds.
 - **recall_blocks_attached** (was diary_recall_turns, changed 2026-07-21) — turns
   fed by RAG recall are no longer dropped: the builder renders the episode's logged
-  first-round snippets as the exact `## Retrieved context` user message the model
-  saw (lc-agent assemble shape), so facts the assistant states are grounded in
-  visible context. The old drop starved the flywheel (a diary-using NPC taints
-  every turn → episodes=0, the v6.0 failure) and was itself a train/serve mismatch.
+  first-round snippets byte-for-byte as lc-agent's recall injection (the
+  `[memory recall — …]` user message; D-recall, HARNESS_FIXPLAN T9), so the
+  rebuilt turn equals the served turn, and completion-only masking keeps the
+  retrieval block out of the loss. The old drop starved the flywheel (a
+  diary-using NPC taints every turn → episodes=0, the v6.0 failure) and was
+  itself a train/serve mismatch.
 - Era cutoff, tool-diversity, meta-chat, score filters (see script docstrings).
 - Suspect episodes: quarantine to `data/episodes/quarantine/` (+ MANIFEST.md entry);
   `eval/audit_episodes.py` flags stated-but-never-observed facts.
@@ -139,18 +144,22 @@ whatever npc-v7 records.
 
 Rendering shape (all knobs verified against the base's chat template 2026-07-20):
 - **Async movement contract** (Phase 6, TOOLS.md amendment 2026-07-20): episode
-  acks pass through as ordinary results; SCENARIOS are re-rendered to the
-  contract — authored movement outcomes become the exact serve-time ack
-  strings, plans segment into turns, and a synthetic follow-up observation
-  carries the `{tool} done: {result}` wake events (multi-turn
-  queue → yield → wake → continue examples; `scenario_ack_rewrites` /
-  `scenario_followup_turns` stats).
-- **Multi-call rounds** (default on; `--no-multicall` builds the A/B control):
-  honest consecutive calls merge into ONE assistant message with several
-  `tool_calls` — teaches chained rounds that stream-dispatch can overlap
-  (NEXT_STEPS P0 #5a). "Honest" = never across an errored/informative result,
-  `wait` is a barrier, chat only opens a run (see `_merge_runs` WHY).
-  Stats: `multicall_runs` / `multicall_calls_merged`.
+  acks pass through as ordinary results; scenario-authored movement outcomes are
+  still rewritten to the exact serve-time ack strings (`scenario_ack_rewrites`).
+  The follow-up-observation synthesis is **retired** (D-followup, T11): it
+  fabricated state — a stale inventory pasted onto the wrong base observation —
+  so scenarios are single-target-turn examples now; `scenario_followup_turns`
+  and the `_bodydone_obs` path are gone.
+- **Multi-call rounds are structural, not heuristic** (T6): an assistant message
+  carries several `tool_calls` exactly when the episode's recorded round
+  markers say it did, cancelled/errored results intact — a mid-chain abort
+  rebuilds to ONE assistant message + its N results, never re-split into fresh
+  assistant messages. The `_merge_runs` substring heuristic (with its
+  `"100" in "1000"` false positives) is retired, and the
+  `--multicall`/`--no-multicall` flags went with it.
+- **One segmentation** (T8): `train/episode_turns.py` defines `(ep_id, turn)`
+  once; build_dataset, distill_thinks and synthesize_thinks all import it, so
+  `step` records key identically through every consumer.
 - **Short thinks**: `train/distill_thinks.py` compresses each turn's own logged
   reasoning to 1–2 sentences via the local server (idempotent sidecar
   `train/data/thinks.jsonl`); the builder attaches them as `reasoning_content`
@@ -166,10 +175,54 @@ Rendering shape (all knobs verified against the base's chat template 2026-07-20)
   use the newest episode's (the alphabetically-first pick had been serving
   Hunter's persona to everything).
 
-The script **refuses to write anything** if any assembled tool call fails validation
-against the frozen vocabulary in `bot/TOOLS.md`. Output: `train/data/{train,val}.jsonl`
-— served-format `{"messages":[...]}` lines the tokenizer's chat template renders at
-train time (model-agnostic; a base swap needs no data rewrite).
+The script **refuses to write anything** if any assembled tool call fails
+validation against the active tool table — **generated from
+`data/mc/tools_controls1.json`**, the bot's own `skills::dump_tool_schemas`
+export of the exact `body["tools"]` array a live request carries (T0/T5; a
+lockstep test pins table == dump, so the builder can never trail the bot by an
+era again). `TOOL_SURFACE=controls-1` is the default; every synthetic source
+(scenarios, QA, converted corpora) must carry an explicit `tool_surface` stamp
+— unstamped lines are rejected with a counted reason, never defaulted — and
+unstamped/legacy episodes are dropped from a controls-1 build
+(`tool_surface_mismatch`). `TOOL_SURFACE=legacy` swaps in the frozen
+pre-controls-1 table for archaeology builds only. Output:
+`train/data/{train,val}.jsonl` — served-format `{"messages":[...]}` lines the
+tokenizer's chat template renders at train time (model-agnostic; a base swap
+needs no data rewrite). `split_into_target_turns` guarantees every emitted
+example ENDS with its target assistant message (a multi-round example becomes
+one example per assistant turn, context = everything before it) — the
+precondition the trainer's masking relies on.
+
+**The loss layer (post-fixplan, T1–T4 — `train/collation.py`):**
+
+- **Completion-only masking.** The trainer renders `messages[:-1]` + generation
+  prompt to find `prompt_len`, labels `[0..prompt_len)` as −100, and computes
+  loss on the target completion alone **including its `<|im_end|>`**. Obs JSON,
+  tool results, recall blocks and history thinks are context, never targets;
+  `eval_loss` moves on assistant target tokens only.
+- **Pad by attention mask, not token id.** `pad_batch` assigns pad labels
+  positionally — no `labels[labels==pad_id]` anywhere — so `pad==eos` can never
+  strip the label off a real mid-sequence `<|im_end|>`.
+- **Truncation policy: compact-or-drop, zero silent truncation.** No tokenizer
+  truncation anywhere; overlong rows are LEFT-compacted (oldest non-system
+  context units dropped first, system + target always kept — the live window
+  backstop's shape) or excluded entirely when system+target alone exceed
+  `--max-seq-len` (WARN with the row id). Per-split `ok`/`compacted`/`dropped`
+  counts land in `train/data/MANIFEST.json` under the run name.
+- **The tools block is in every render** (`apply_chat_template(..., tools=…)`
+  from the same `tools_controls1.json`), for measurement and encoding alike —
+  the serve-time request has it, so the training render must too.
+- **`train/verify_render.py`** (V2 gate) rebuilds live turns from episode rows
+  and byte-diffs them against captured vLLM request bodies, tools array
+  included. Zero diffs = recorded=served is a CI check, not a hope.
+
+MANIFEST additions from the same rework: `near_dup` (minhash/shingle clustering
+stats — near-duplicates share a split bucket via a cluster representative, so
+one-coordinate-apart scenario variants can never straddle train/val) and
+`real_floor_repetition` (the real-episode floor now caps repetition at **≤2×
+total** per example — `REAL_FLOOR_MAX_REPEATS = 1` extra copy — replacing the
+old 10× memorization multiplier; masking and per-source weights are the balance
+levers, not repetition).
 
 ### 2. Tear down the serving container (YOUR call)
 
@@ -255,7 +308,8 @@ into step 1.
 | `QUANT_SCHEME` | quantize_nvfp4.py | `NVFP4A16` (weight-only, use this) or `NVFP4` (W4A4). |
 | `QUANT_DEVICE_MAP` | quantize_nvfp4.py | default `cpu` — a `cuda` load of a big model double-resides and trips earlyoom. |
 | `CALIB_SAMPLES` / `CALIB_SEQ_LEN` | quantize_nvfp4.py | W4A4 calibration knobs (unused by A16). |
-| `EPISODE_MIN_EPOCH` | build_dataset.py | era cutoff. Default `1784292620`; `0` disables. |
+| `EPISODE_MIN_EPOCH` | build_dataset.py | era cutoff. Default `1784722062`; `0` disables. |
+| `TOOL_SURFACE` | build_dataset.py | tool table + stamp filter. Default `controls-1`; `legacy` for archaeology builds only. |
 | `LLM_MODEL` | eval/run_eval.sh | served model name the bot requests (`nemotron-nano`). |
 
 ## Expected durations (rough, this box)
