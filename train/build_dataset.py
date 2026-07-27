@@ -634,7 +634,7 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
              "sandboxed_episodes": 0, "obs_v2_episodes": 0, "tool_surface_mismatch": 0,
              "repair_rewrites": 0, "repair_unmatched": 0,
              "multicall_rounds": 0, "multicall_round_calls": 0,
-             "short_thinks_attached": 0}
+             "short_thinks_attached": 0, "unanchored_injections": 0}
     # Speculation telemetry (reasoning-mention rows) — summarized, never rendered.
     spec = {"mentions": 0, "resolve_ok": 0, "matched": 0, "headstarts_ms": []}
     for path in sorted(_episode_glob(episodes_dir)):
@@ -720,6 +720,10 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                  _apply_repairs(p["name"], p["arguments"], p["repairs"], drops),
                  p["result"], p["is_error"], p["round"])
                 for p in turn["pairs"]]
+        # Injections whose round contributed no pairs (all-truncated round):
+        # the segmentation drops the text with the message it rode on
+        # (bot/src/episode.rs injection()) — surfaced here as a drop stat.
+        drops["unanchored_injections"] += seg_meta.get("unanchored_injections", 0)
         for rec in seg_meta["speculation"]:
             spec["mentions"] += 1
             if rec.get("resolve_ok"):

@@ -100,11 +100,17 @@ def segment(records: list[dict]) -> tuple[list[dict], dict]:
     meta:
       sandboxed   : bool — any session header stamped sandboxed
       speculation : list — the raw speculation rows (episode-level telemetry)
+      unanchored_injections : int — injection rows whose round contributed no
+                    pairs (e.g. its only call arrived truncated, so its error
+                    result is unpairable and dropped); the text rode on a
+                    message the rebuild drops and is dropped with it, never
+                    spliced onto another round's result
     """
     meta = {
         "sandboxed": any(r.get("kind") == "session" and r.get("sandboxed")
                          for r in records),
         "speculation": [r for r in records if r.get("kind") == "speculation"],
+        "unanchored_injections": 0,
     }
     turns: list[dict] = []
     cur: dict | None = None
@@ -174,10 +180,23 @@ def segment(records: list[dict]) -> tuple[list[dict], dict]:
         elif kind == "injection":
             # Mid-turn event text lc-agent appended to the round's last tool
             # message via raw push_str — splice it onto the result the model
-            # actually saw it in, byte-for-byte (docs/INTERFACES.md §2).
-            if cur is not None and cur["pairs"]:
+            # actually saw it in, byte-for-byte (docs/INTERFACES.md §2). The
+            # target is the ROUND's last tool-result in rebuilt-history order
+            # (bot/src/episode.rs injection()): truncated-call error results
+            # precede executed results in history and are unpairable here (no
+            # action row — tool_started never fires for them), so the current
+            # round's last PAIR is that message — and it is never an earlier
+            # round's. When the round contributed no pairs (its only call(s)
+            # arrived truncated), the message the text rode on is one the
+            # rebuild drops (A10); the text drops with it, counted — splicing
+            # it backwards would fabricate bytes on a message the model saw
+            # WITHOUT them.
+            if (cur is not None and cur["pairs"]
+                    and cur["pairs"][-1]["round"] == cur["_round"]):
                 cur["pairs"][-1]["result"] = \
                     (cur["pairs"][-1]["result"] or "") + rec.get("text", "")
+            else:
+                meta["unanchored_injections"] += 1
         elif kind == "recall":
             # First round's snippets only — the rebuilt example carries the
             # exact retrieved-context block the model saw.

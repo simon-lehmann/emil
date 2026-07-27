@@ -146,5 +146,83 @@ def test_injection_rows_splice_into_the_result_they_rode_in():
     assert tool_msgs[1]["content"] == "ok", "later results untouched"
 
 
+def test_injection_targets_the_rounds_last_result_in_history_order():
+    # bot/src/episode.rs injection(): the splice target is the round's LAST
+    # tool-result message in rebuilt-history order. Truncated-call error
+    # results precede executed results in history, so "last" is the last
+    # executed call's result whenever the round had one — even though the
+    # truncated error's `result` row is recorded AFTER the executed results
+    # (stream end) and immediately precedes the injection row. The truncated
+    # result has no `action` row (tool_started never fires for it), so it is
+    # unpairable and drops out (A10); the splice must land on the executed
+    # result, never on row-order's nearest-preceding.
+    rows = [
+        session_row("controls-1"),
+        {"kind": "turn", "ts": 1, "obs": FIXTURE_OBS},
+        {"kind": "round", "ts": 1, "n": 1},
+        {"kind": "action", "ts": 1, "name": "hit", "arguments": {"target": "#3"}},
+        {"kind": "result", "ts": 1, "name": "hit",
+         "content": '{"broke":"OakLog","got":1}', "is_error": False},
+        # the same response then truncated mid-call: event row + error result,
+        # NO action row (bot/src/brain.rs truncated_call + tool_finished)
+        {"kind": "event", "ts": 1, "event": "truncated_call", "id": "call_7",
+         "name": "craft", "raw": '{"item": "CraftingT'},
+        {"kind": "result", "ts": 1, "name": "craft",
+         "content": "the response ended mid-call; the call did not run "
+                    "(response truncated at max_tokens (finish_reason=length))",
+         "is_error": True},
+        {"kind": "injection", "ts": 1, "ts_ms": 1000,
+         "text": "\n[meanwhile] <Simon> over here"},
+        {"kind": "round", "ts": 2, "n": 2},
+        {"kind": "action", "ts": 2, "name": "end_turn", "arguments": {}},
+        {"kind": "result", "ts": 2, "name": "end_turn", "content": "ok",
+         "is_error": False},
+    ]
+    examples, _ = _build(rows)
+    tool_msgs = [m for m in examples[0].messages if m.get("role") == "tool"]
+    assert tool_msgs[0]["content"] == \
+        '{"broke":"OakLog","got":1}\n[meanwhile] <Simon> over here'
+    assert tool_msgs[1]["content"] == "ok", "later results untouched"
+
+
+def test_injection_after_an_all_truncated_round_never_splices_backwards():
+    # A max_tokens response can cut off a round's ONLY call. The rebuild drops
+    # the unpairable truncated pair (A10), so the message the injection rode on
+    # does not exist in the rebuild. Splicing the text onto the PREVIOUS
+    # round's result would fabricate bytes on a message the model saw WITHOUT
+    # them — the text drops with its message, counted.
+    rows = [
+        session_row("controls-1"),
+        {"kind": "turn", "ts": 1, "obs": FIXTURE_OBS},
+        {"kind": "round", "ts": 1, "n": 1},
+        {"kind": "action", "ts": 1, "name": "hit", "arguments": {"target": "#3"}},
+        {"kind": "result", "ts": 1, "name": "hit",
+         "content": '{"broke":"OakLog","got":1}', "is_error": False},
+        # round 2: the response truncated mid-call — its error result is the
+        # round's ONLY tool message, and it never becomes a pair
+        {"kind": "round", "ts": 2, "n": 2},
+        {"kind": "event", "ts": 2, "event": "truncated_call", "id": "call_9",
+         "name": "craft", "raw": '{"item": "CraftingT'},
+        {"kind": "result", "ts": 2, "name": "craft",
+         "content": "the response ended mid-call; the call did not run "
+                    "(response truncated at max_tokens (finish_reason=length))",
+         "is_error": True},
+        {"kind": "injection", "ts": 2, "ts_ms": 2000,
+         "text": "\n[meanwhile] creeper NE7"},
+        {"kind": "round", "ts": 3, "n": 3},
+        {"kind": "action", "ts": 3, "name": "end_turn", "arguments": {}},
+        {"kind": "result", "ts": 3, "name": "end_turn", "content": "ok",
+         "is_error": False},
+    ]
+    examples, drops = _build(rows)
+    tool_msgs = [m for m in examples[0].messages if m.get("role") == "tool"]
+    assert all("[meanwhile]" not in m["content"] for m in tool_msgs), \
+        "injection text from a dropped truncated-error message must never " \
+        "be spliced onto another round's result"
+    assert tool_msgs[0]["content"] == '{"broke":"OakLog","got":1}'
+    assert tool_msgs[1]["content"] == "ok"
+    assert drops["unanchored_injections"] == 1
+
+
 if __name__ == "__main__":
     sys.exit(run_standalone(globals()))
