@@ -62,10 +62,19 @@ def main() -> int:
 
     oracle = load_run(args.oracle)
     o_st = stages(oracle)
-    f_st = stages(load_run(args.floor)) if args.floor else {}
+    floor = load_run(args.floor) if args.floor else None
+    if floor is not None and (floor["meta"]["suite_version"]
+                              != oracle["meta"]["suite_version"]):
+        # Comparing runs across an era cut is not calibration — refuse.
+        raise SystemExit(
+            f"oracle run is suite v{oracle['meta']['suite_version']} but the "
+            f"floor run is v{floor['meta']['suite_version']} — runs from "
+            f"different suite versions cannot calibrate one another")
+    f_st = stages(floor) if floor else {}
 
     spec = json.loads(pathlib.Path(args.scenarios).read_text())
-    if oracle["meta"]["suite_version"] != spec.get("suite_version"):
+    version_mismatch = oracle["meta"]["suite_version"] != spec.get("suite_version")
+    if version_mismatch:
         print(f"WARNING: oracle run is suite v{oracle['meta']['suite_version']} but the "
               f"scenario file is v{spec.get('suite_version')} — not comparable.",
               file=sys.stderr)
@@ -101,8 +110,8 @@ def main() -> int:
 
     print(f"scenario file: {args.scenarios}  (suite v{spec.get('suite_version')})")
     print(f"oracle run:    {oracle['meta']['run_id']}")
-    if args.floor:
-        print(f"floor run:     {load_run(args.floor)['meta']['run_id']}")
+    if floor is not None:
+        print(f"floor run:     {floor['meta']['run_id']}")
     print()
     ok = True
     for sid, o, f, problems in verdicts:
@@ -117,6 +126,14 @@ def main() -> int:
     print()
 
     if args.write_par:
+        if version_mismatch:
+            # A par measured under another era's harness is not a reference
+            # for this one — worse than no par, because it looks like one.
+            raise SystemExit(
+                f"refusing --write-par: oracle run is suite "
+                f"v{oracle['meta']['suite_version']} but the scenario file is "
+                f"v{spec.get('suite_version')} — re-run the oracle on the "
+                f"current suite first")
         if not par_updates:
             print("nothing to write — the oracle completed no stage.", file=sys.stderr)
             return 1

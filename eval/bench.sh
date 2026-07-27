@@ -132,11 +132,36 @@ done
 [ "$READY" = "1" ] || die "server did not become ready."
 rcon "difficulty $BENCH_DIFFICULTY" >/dev/null || true
 
+# Validate every scoreboard criterion AND inventory item id against the live
+# registry before any stage runs. A rejected name never fails at bench time —
+# its milestone just reads 0 for the whole run (check_criteria.py's docstring
+# has the mechanics), so a run that would be blind must not start.
+log "preflight: validating scenario criteria + item ids against the server"
+python3 "$SCRIPT_DIR/check_criteria.py" --scenarios "$SCENARIOS" \
+  || die "bench_scenarios.json contains names the server rejects — see above"
+
 mkdir -p "$RESULTS_DIR"
 
 # Record run conditions — a bench score without its conditions is a rumor.
 BOT_REV="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 BOT_DIRTY="$(git -C "$REPO_DIR" status --porcelain 2>/dev/null | grep -q . && echo true || echo false)"
+# Era stamp (docs/INTERFACES.md §3): same name and derivation as the episode
+# header's harness_rev, taken from the runner's checkout. The header's
+# build-time value — once A12 stamps it — is read back by bench_score.py,
+# which also derives prompt_rev from the served system prompt.
+HARNESS_REV="$(git -C "$REPO_DIR" describe --always --dirty 2>/dev/null || echo unknown)"
+
+# The scorer's denominator: what this run PROMISED to attempt. Recorded up
+# front so a runner that crashes mid-suite cannot score over just the stages
+# it happened to finish — bench_score.py scores every id listed here, and a
+# missing result row is a 0 with died:true, not a smaller suite.
+if [ -n "$BENCH_ONLY" ]; then
+  STAGES_EXPECTED="$(jq -c --arg only "$BENCH_ONLY" \
+    '[.scenarios[].id | select(. == $only)]' "$SCENARIOS")"
+  [ "$STAGES_EXPECTED" != "[]" ] || die "BENCH_ONLY='$BENCH_ONLY' matches no scenario id"
+else
+  STAGES_EXPECTED="$(jq -c '[.scenarios[].id]' "$SCENARIOS")"
+fi
 
 # Dataset lineage of the SERVED weights: resolve the model dir (env MODEL_PATH wins;
 # otherwise read --model out of the serving container's args and map the container's
@@ -161,17 +186,21 @@ jq -n \
   --arg run_id "$RUN_ID" --arg seed "$BENCH_SEED" --arg difficulty "$BENCH_DIFFICULTY" \
   --arg model "$LLM_MODEL" --arg base_url "$LLM_BASE_URL" \
   --arg bot_rev "$BOT_REV" --argjson bot_dirty "$BOT_DIRTY" \
+  --arg harness_rev "$HARNESS_REV" \
   --argjson suite_version "$(jq .suite_version "$SCENARIOS")" \
   --arg tool_choice "${EMIL_TOOL_CHOICE:-required}" \
   --argjson obs_v2 "$([ "$EMIL_OBS_V2" = "0" ] && echo false || echo true)" \
   --argjson imperatives "$([ "$EMIL_PROGRESSION_IMPERATIVES" = "0" ] && echo false || echo true)" \
   --arg model_path "$MODEL_PATH" \
   --argjson dataset_id "$DATASET_ID" --argjson train_run "$TRAIN_RUN" \
+  --argjson stages_expected "$STAGES_EXPECTED" \
   '{run_id:$run_id, seed:$seed, difficulty:$difficulty, model:$model, base_url:$base_url,
     model_path:(if $model_path == "" then null else $model_path end),
     train_run:$train_run, dataset_id:$dataset_id,
-    bot_rev:$bot_rev, bot_dirty:$bot_dirty, suite_version:$suite_version, tool_choice:$tool_choice,
-    obs_v2:$obs_v2, progression_imperatives:$imperatives}' \
+    bot_rev:$bot_rev, bot_dirty:$bot_dirty, harness_rev:$harness_rev,
+    suite_version:$suite_version, tool_choice:$tool_choice,
+    obs_v2:$obs_v2, progression_imperatives:$imperatives,
+    stages_expected:$stages_expected}' \
   > "$RESULTS_DIR/meta.json"
 
 # ---- helpers -----------------------------------------------------------------

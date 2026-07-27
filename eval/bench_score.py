@@ -21,6 +21,7 @@ The episode numbers (turns, calls, error mix, latency) explain *why* a stage
 went the way it did. They are never the score.
 """
 import argparse
+import hashlib
 import json
 import pathlib
 import re
@@ -176,6 +177,40 @@ def episode_stats(path: str) -> dict:
     return out
 
 
+def episode_era_stamps(path: str) -> dict:
+    """Era stamps from an episode's `session` header (docs/INTERFACES.md §3).
+
+    `prompt_rev` is DERIVED — sha256 over the exact system_prompt string,
+    first 12 hex — so pre-A12 headers still yield one; a header that carries
+    its own claim is checked against the derivation (the prompt bytes are the
+    ground truth, so the derived value wins on mismatch). `harness_rev` /
+    `result_shape` are read when the header (or its config) has them.
+    """
+    out = {"prompt_rev": None, "harness_rev": None, "result_shape": None,
+           "prompt_rev_mismatch": False}
+    if not path or not pathlib.Path(path).exists():
+        return out
+    for line in open(path, encoding="utf-8", errors="replace"):
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(r, dict) or r.get("kind") != "session":
+            continue
+        sp = r.get("system_prompt")
+        derived = (hashlib.sha256(sp.encode("utf-8")).hexdigest()[:12]
+                   if isinstance(sp, str) else None)
+        claimed = r.get("prompt_rev")
+        out["prompt_rev"] = derived or claimed
+        out["prompt_rev_mismatch"] = bool(claimed and derived
+                                          and claimed != derived)
+        out["harness_rev"] = r.get("harness_rev")
+        cfg = r.get("config") if isinstance(r.get("config"), dict) else {}
+        out["result_shape"] = r.get("result_shape") or cfg.get("result_shape")
+        return out
+    return out
+
+
 def stage_score(row: dict) -> dict:
     """Partial-credit score plus the progress-shape numbers that explain it."""
     ms = row.get("milestones", [])
@@ -185,8 +220,25 @@ def stage_score(row: dict) -> dict:
     done = 1.0 if row.get("pass") else 0.0
     hit_times = [m["at_s"] for m in ms if m.get("hit") and m.get("at_s") is not None]
     last = max(hit_times) if hit_times else None
+    # A row can arrive without `seconds` (runner killed between the poll loop
+    # and the jq append) — everything derived from it goes None, never KeyError.
+    sec = row.get("seconds")
+    if sec is None:
+        stall = None
+    elif last is not None:
+        stall = sec - last
+    else:
+        stall = sec
+    # Pace against the oracle's par (calibrate.py --write-par): 1.0× is oracle
+    # pace, latency-normalized so a slow-but-correct run is distinguishable
+    # from a fast one across stages of very different length. Defined only for
+    # completed stages — a timed-out stage's seconds measure the timeout, not
+    # the agent.
+    par = row.get("par_s")
+    par_ratio = round(sec / par, 2) if (done and par and sec is not None) else None
     return {
         "score": round(0.5 * frac + 0.5 * done, 3),
+        "par_ratio": par_ratio,
         "milestones_hit": hit,
         "milestones_total": total,
         "first_milestone_s": min(hit_times) if hit_times else None,
@@ -194,7 +246,7 @@ def stage_score(row: dict) -> dict:
         # How long the stage spun after its last bit of progress. A stage that
         # stalls at 30s and one that stalls at 500s fail identically under a
         # binary score but are completely different problems.
-        "stall_s": (row["seconds"] - last) if last is not None else row["seconds"],
+        "stall_s": stall,
     }
 
 
@@ -211,13 +263,45 @@ def main() -> int:
     run = pathlib.Path(args.run_dir)
 
     meta = json.loads((run / "meta.json").read_text())
-    rows = [json.loads(l) for l in (run / "results.jsonl").read_text().splitlines()
-            if l.strip()]
+    # Per-line parse: one truncated line (runner killed mid-append) used to
+    # throw the whole scoring run away. Malformed lines are counted, not
+    # silently dropped — the count is part of the run's honesty.
+    rows, malformed = [], 0
+    for line in (run / "results.jsonl").read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            malformed += 1
+            continue
+        if not isinstance(r, dict) or "id" not in r:
+            malformed += 1
+            continue
+        rows.append(r)
+
+    # The denominator is what the run PROMISED (meta.stages_expected), not the
+    # rows that survived: a runner that crashed after s1 used to score
+    # suite=1.0 off a one-row results file. A stage with no row scores 0 and
+    # carries died:true — absence of evidence is a zero, not a smaller suite.
+    # (Runs from before the field default to the old surviving-rows behavior.)
+    expected = list(meta.get("stages_expected") or [r["id"] for r in rows])
+    for r in rows:
+        if r["id"] not in expected:
+            expected.append(r["id"])
+    by_id = {r["id"]: r for r in rows}
+    rows = []
+    for sid in expected:
+        rows.append(by_id.get(sid) or {
+            "id": sid, "title": "(no result row)", "pass": False,
+            "seconds": None, "timeout_s": None, "par_s": None,
+            "bot_died": True, "died": True, "missing_row": True,
+            "milestones": [], "episode": "", "trace": ""})
     for row in rows:
         row["episode_stats"] = episode_stats(row.get("episode", ""))
         row.update(stage_score(row))
 
-    passed = sum(1 for r in rows if r["pass"])
+    passed = sum(1 for r in rows if r.get("pass"))
     ms_hit = sum(r["milestones_hit"] for r in rows)
     ms_total = sum(r["milestones_total"] for r in rows)
     results_total = sum(r["episode_stats"]["results"] for r in rows)
@@ -232,13 +316,38 @@ def main() -> int:
     latencies = [r["episode_stats"]["median_decision_s"] for r in rows
                  if r["episode_stats"]["median_decision_s"] is not None]
 
+    died_stages = [r["id"] for r in rows if r.get("bot_died") or r.get("died")]
+
+    # Era stamps (docs/INTERFACES.md §3): prompt_rev/result_shape come from
+    # the stage episodes' session headers; harness_rev from bench.sh's meta,
+    # falling back to the header's build-time value once A12 stamps it. A run
+    # whose stages disagree gets null — one run, one prompt.
+    stamp_sets: dict[str, set] = {"prompt_rev": set(), "harness_rev": set(),
+                                  "result_shape": set()}
+    prompt_rev_mismatches = 0
+    for r in rows:
+        st = episode_era_stamps(r.get("episode") or "")
+        prompt_rev_mismatches += 1 if st.pop("prompt_rev_mismatch") else 0
+        for k, v in st.items():
+            if v:
+                stamp_sets[k].add(v)
+
+    def _sole(vals: set):
+        return next(iter(vals)) if len(vals) == 1 else None
+
+    if not meta.get("harness_rev"):
+        meta["harness_rev"] = _sole(stamp_sets["harness_rev"])
+    meta["prompt_rev"] = _sole(stamp_sets["prompt_rev"])
+    meta["result_shape"] = _sole(stamp_sets["result_shape"])
+
     summary = {
         "suite_score": suite,
         "stages_passed": passed,
         "stages_total": len(rows),
         "milestones_hit": ms_hit,
         "milestones_total": ms_total,
-        "total_seconds": sum(r["seconds"] for r in rows),
+        "malformed_rows": malformed,
+        "total_seconds": sum(r.get("seconds") or 0 for r in rows),
         "tool_calls": sum(r["episode_stats"]["actions"] for r in rows),
         "tool_results": results_total,
         "tool_errors": errors_total,
@@ -248,8 +357,14 @@ def main() -> int:
                               if latencies else None),
         # Surfaced separately from the score: a crashed stage says nothing
         # about capability, and a run with any of these is not a clean result.
-        "stages_bot_died": sum(1 for r in rows if r.get("bot_died")),
+        # Covers both bot crashes bench.sh witnessed and stages with no result
+        # row at all (runner death).
+        "stages_bot_died": len(died_stages),
+        "died_stages": died_stages,
     }
+    if prompt_rev_mismatches:
+        # A header claiming a prompt_rev its own system_prompt doesn't hash to.
+        summary["prompt_rev_mismatches"] = prompt_rev_mismatches
     bench = {"meta": meta, "summary": summary, "scenarios": rows}
     (run / "bench.json").write_text(json.dumps(bench, indent=2) + "\n")
 
@@ -272,27 +387,33 @@ def main() -> int:
               f"  ·  {passed}/{len(rows)} stages complete"
               f"  ·  {ms_hit}/{ms_total} milestones")
     md.append("")
-    md.append("| stage | score | progress | done at | stalled | turns | calls "
-              "| err | decide |")
-    md.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    md.append("| stage | score | progress | done at | vs par | stalled | turns "
+              "| calls | err | decide |")
+    md.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for r in rows:
         es = r["episode_stats"]
         rate = f"{es['error_rate']:.0%}" if es["error_rate"] is not None else "—"
-        lat = f"{es['median_decision_s']}s" if es["median_decision_s"] else "—"
+        # `is not None`, not truthiness: a scripted stand-in decides in 0.0 s,
+        # and 0.0 rendering as "—" reads as "no data" instead of "instant".
+        lat = (f"{es['median_decision_s']}s"
+               if es["median_decision_s"] is not None else "—")
+        stall = f"{r['stall_s']}s" if r.get("stall_s") is not None else "—"
         # A stage the bot crashed out of is not a capability result, and must
         # not read like one in the table.
-        done_at = (f"{r['seconds']}s" if r["pass"]
+        done_at = (f"{r.get('seconds')}s" if r.get("pass")
                    else ("**died**" if r.get("bot_died") else "—"))
+        par_cell = f"{r['par_ratio']:.1f}×" if r.get("par_ratio") else "—"
         md.append(
             f"| {r['id']} | {r['score']:.2f} "
             f"| {bar(r['milestones_hit'], r['milestones_total'])} "
             f"{r['milestones_hit']}/{r['milestones_total']} "
-            f"| {done_at} | {r['stall_s']}s | {es['turns']} | {es['actions']} "
+            f"| {done_at} | {par_cell} | {stall} | {es['turns']} | {es['actions']} "
             f"| {rate} | {lat} |")
     md.append("")
-    if summary["stages_bot_died"]:
-        md.append(f"> ⚠ the bot died in {summary['stages_bot_died']} stage(s) — "
-                  f"those are not capability results; treat this run as unclean.")
+    if died_stages:
+        md.append(f"> ⚠ died (bot crash or no result row): "
+                  f"{', '.join(died_stages)} — those stages score 0 and are "
+                  f"not capability results; treat this run as unclean.")
         md.append("")
     if summary["errors_by_class"]:
         md.append("**Error mix:** " + "  ·  ".join(
@@ -302,6 +423,10 @@ def main() -> int:
     md.append("## Milestone timelines")
     md.append("")
     for r in rows:
+        if r.get("missing_row"):
+            md.append(f"- **{r['id']}** — no result row (runner or bot died "
+                      f"before this stage finished)")
+            continue
         marks = []
         for m in r["milestones"]:
             star = "*" if m.get("completion") else ""
@@ -345,6 +470,11 @@ def main() -> int:
                 "dataset_id": meta.get("dataset_id"),
                 "bot_rev": meta["bot_rev"],
                 "bot_dirty": meta.get("bot_dirty"),
+                # Era stamps (docs/INTERFACES.md §3) — what surface produced
+                # this point, so a trend row is auditable across the cut.
+                "harness_rev": meta.get("harness_rev"),
+                "prompt_rev": meta.get("prompt_rev"),
+                "result_shape": meta.get("result_shape"),
                 "suite_score": suite,
                 "stages_passed": passed,
                 "stages_total": len(rows),
@@ -353,6 +483,10 @@ def main() -> int:
                 "error_rate": summary["error_rate"],
                 "median_decision_s": summary["median_decision_s"],
                 "per_stage": {r["id"]: r["score"] for r in rows},
+                # A trend point with died stages is not a capability
+                # measurement — bench_trend.py flags it instead of letting it
+                # read as a regression (or hiding an inflated one).
+                "died_stages": died_stages,
             }) + "\n")
     return 0
 
