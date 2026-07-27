@@ -1,9 +1,19 @@
 # World-observation overhaul — implementation plan
 
-Status: **P0–P4 implemented 2026-07-26**, off by default behind `EMIL_OBS_V2=1`.
+Status: **P0–P4 implemented 2026-07-26**, off by default behind `EMIL_OBS_V2=1`
+(v2 is the live default since the controls cut — `run/live.sh` sets it).
 P5 remains design-only. Extends `PERCEPTION_ATTENTION.md` (salience) and is the
 prerequisite for the bench work in `eval/BENCH_PLAN.md`. See §9 for what landed,
 what the measurements said, and what is still open.
+
+> **Correction pass, 2026-07-27 (HARNESS_FIXPLAN.md lane D, task D2).** The
+> 2026-07-26 brutal review (`data/review/brutal-2026-07-26/observation.md`)
+> proved §9's P4 record false — the imperatives this doc recorded as retired
+> were never gated. The fixplan's lane P fixed the code (merged at 2fb7fc6,
+> gate f2e0da7); §9 below now corrects the record first and then states what
+> actually shipped (P-O1..O4), adds the post-review perception fixes (P1
+> notable starvation, P2 object identity, P4 sighting disproof) with their
+> test names, and closes §8.3.
 
 ---
 
@@ -254,8 +264,16 @@ home" capability. Needs its own plan once P1–P3 land.
 
 1. Grid extent — 15×15 assumed. Trade span against tokens once P2 renders.
 2. Does `underfoot` want a matching "overhead" line for cave ceilings?
-3. Object persistence: how long does a remembered object stay on the map before
-   it must be re-seen? `block_sightings` already validates against the world.
+3. ~~Object persistence: how long does a remembered object stay on the map
+   before it must be re-seen? `block_sightings` already validates against the
+   world.~~ **Closed 2026-07-27** — settled by the fixplan's P2 + P4 (see §9,
+   post-review fixes). While anything of it is visible, an object keeps its id
+   through the member-overlap registry, partial occlusion included. Out of
+   sight it drops from `objects` and persists as memory tier: `known_places`
+   columns with a rendered age. There is no timer — a memory lasts until a
+   pass's eye re-resolves the position and disproves it, and it says how old
+   it is. (The "already validates against the world" clause above was itself
+   false when written: nothing disproved anything until P4.)
 4. Should `?` cells feed the frontier in `explored` directly, unifying
    fog-of-war and exploration memory?
 
@@ -264,9 +282,13 @@ home" capability. Needs its own plan once P1–P3 land.
 ## 9. What landed (2026-07-26)
 
 Flags: `EMIL_OBS_V2=1` turns on the layers and the tool references;
-`EMIL_PROGRESSION_IMPERATIVES` defaults to the opposite of it and forces the old
-hints back for an A/B. Default-off, so no baseline moved. `bench.sh` records both
-in `meta.json` alongside `suite_version`.
+`EMIL_PROGRESSION_IMPERATIVES=1` forces the old hints back for an A/B.
+*(Updated 2026-07-27: both defaults moved since this was written. v2 is the
+live default — `run/live.sh` exports `EMIL_OBS_V2=1`, since the controls
+surface addresses objects v1 never renders — and `progression_imperatives`
+defaults to plain off in `config.rs`; only `bench.sh` still derives an
+imperatives default from the obs version for v1-baseline runs.)* `bench.sh`
+records both in `meta.json` alongside `suite_version`.
 
 ### P0 — the visibility contradiction, isolated
 
@@ -356,13 +378,77 @@ baselines are unaffected. It also now advances on `done:` as well as `failed:` �
 holds are a deadlock guard, and sitting out 180 s after the body has already
 reported back cost the first calibration run all but two of its actions.
 
-### P4 — imperatives retired
+### P4 — "imperatives retired": the record was FALSE, corrected 2026-07-27
 
-The three affordance blocks in `progression` (name the log, name the pickaxe
-craft, name the stone sweep) and the mine planner's dig-up/dig-down advice are
-gated off under `EMIL_OBS_V2=1`. The tech-tree/recipe text stays — that is the
-Knowledge tier. The death-site and night-survival prefixes stay too: they are
-salience, not affordance hints, and §6 named only the pre-written call.
+What this section originally recorded did not survive the review. It claimed
+the affordance blocks were "gated off under `EMIL_OBS_V2=1`" and that "the
+death-site and night-survival prefixes stay: they are salience, not affordance
+hints." Both halves were wrong (review findings, observation.md, at bbc6854):
+
+- the `progression_hint` ladder — "punch trees, craft planks + a crafting
+  table", "get 3 wool… craft a bed — sleeping skips the night", "dig deep
+  (y≈-58) and mine diamonds" — rode in EVERY observation, v1 AND v2, ungated
+  (observe.rs:132-155, 387). The `side_by_side` test asserted "punch trees"
+  as if it were knowledge.
+- the night override was a four-imperative survival tutorial, ungated in v2
+  too (observe.rs:379-386).
+- the death-site override wrote the plan, named the tool, and taught despawn
+  mechanics — "FIRST recover… goto there… before they despawn"
+  (observe.rs:367-377).
+- `time_of_day` taught mechanics every observation — "hostile mobs spawn in
+  the dark, beds work" (observe.rs:818-828).
+
+Calling the death/night prefixes "salience, not affordance hints" was the
+tell: they were imperatives wearing a salience justification. The actual
+retirement shipped with the fixplan merges (P-O1..O4, lane P at 2fb7fc6):
+
+- **`progression` is a world-truth stage pointer** — the inventory-witnessed
+  milestone plus counts, e.g. `"wood (OakLog x3)"` (`progression_stage`; test
+  `progression_is_a_stage_pointer_with_counts_not_a_lesson`). The imperative
+  ladder survives only under `EMIL_PROGRESSION_IMPERATIVES=1` for the final
+  A/B, then dies; the side-by-side assertion is inverted — v1-with-imperatives
+  must write the call, v2 must not.
+- **night**: no tutorial. `time` + `hostile_mobs` + `sounds` are the facts
+  (test `night_without_a_bed_is_a_time_fact_not_a_tutorial`).
+- **death**: facts only — where and how long ago (`"you died at (x,y,z)
+  ~4m ago"`). What is lying there is for his eyes when he arrives; despawn
+  mechanics are his knowledge (test
+  `a_death_site_is_stated_not_ordered_recovered`).
+- **`time_of_day`**: phase + tick only — `"night (tick 14200/24000)"` (test
+  `time_of_day_is_phase_and_tick_only`).
+
+The recipe/tech-tree text this section wanted to keep as "the Knowledge tier"
+went too: knowledge is his to recall, not the harness's to hand him.
+
+### Post-review perception fixes (fixplan lane P, merged 2fb7fc6)
+
+Three defects the 2026-07-26 review found in what P1–P3 shipped, all fixed
+with named regression tests:
+
+- **Notable starvation (fixplan P1).** Water/Lava competed as ordinary
+  candidates in the nearest-256 notable budget, so a pond consumed the list
+  and visible trees vanished from `objects`/`nearby_blocks`. Bulk fluids now
+  have their own candidate budget (`percept::FLUID_BUDGET` = 64) and summary
+  channel; solids compete only with solids. Test:
+  `a_pond_cannot_starve_the_forest_out_of_the_notable_budget`.
+- **Object identity under partial occlusion (fixplan P2).** Ids were keyed on
+  the lowest *visible* member, so hiding a trunk base renumbered the tree — a
+  reference the model wrote down last turn silently changed meaning. The
+  registry now matches components to last turn's by member-set overlap.
+  Tests: `object_id_survives_hiding_the_trunk_base`,
+  `a_disjoint_newcomer_never_inherits_an_id`,
+  `object_ids_are_stable_while_the_object_is_still_there`.
+- **Sightings never disproven (fixplan P4).** `block_sightings` never expired
+  or was disproven in-session — the test named
+  `…_and_forget_disproven` tested no disproof (the review called the name a
+  lie), and `known_places` printed exact coordinates with no age. Now the
+  perception pass decides: where this pass's eye re-resolves a remembered
+  position and the block is gone, the memory goes too
+  (`percept::disproven_sightings`, run before `known_places` renders), and
+  every remembered line carries its age (`"seen ~20m ago"`). Tests:
+  `disproof_requires_the_eye_to_resolve_the_position`, and
+  `block_sightings_remember_dedupe_and_forget_disproven` now actually forgets
+  a disproven sighting.
 
 ### The acceptance test — s3 PASSES, s1 does not
 
@@ -431,14 +517,14 @@ s3 did, so it is the obvious next thing to re-run — GPU-free, ~10 minutes.
 
 ### Still open
 
-- **A latent dead hint in v1, left alone deliberately.** The stone-rung
-  affordance tests `nearby_blocks` for `"Stone" | "Cobblestone"`, but neither is
-  in `NOTABLE_STATES`, so that branch can never have fired. Fixing it would move
-  the v1 baseline, and under v2 the whole block is gated off anyway — noted here
-  rather than changed.
+- **The imperative ladder's scheduled death.** Since the fixplan merges the
+  whole ladder (including the stone-rung branch a 2026-07-26 note here called
+  "latent and dead") exists only under `EMIL_PROGRESSION_IMPERATIVES=1`, kept
+  for one final A/B against the stage pointer. After that measurement it is
+  deleted. *(This supersedes the old bullet about leaving the dead branch
+  alone to protect the v1 baseline — v2 is the live default and suite v3
+  re-baselined everything anyway.)*
 - §8.2 (an `overhead` line) and §8.4 (`?` cells feeding the frontier) untouched.
-- §8.3 object persistence: objects are currently perception-only — an object out
-  of sight is simply gone from `objects`, and only its blocks survive in
-  `known_places`. Remembered objects want the `·` treatment the surface map
-  already gives columns.
+- ~~§8.3 object persistence~~ closed 2026-07-27 — see §8.3 and the
+  post-review fixes above (P2 identity + P4 disproof/age).
 - P5 (salience interrupting a standing plan) unstarted, as planned.

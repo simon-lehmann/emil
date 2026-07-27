@@ -1,9 +1,12 @@
 # Harness fix plan — 2026-07-26 brutal review, all findings
 
-Status: **plan only**, written 2026-07-26 from the four-lane review (agent loop,
-observation surface, tool/skills layer, training/eval pipeline). Sibling to
-`CONTROLS_OVERHAUL.md` / `OBSERVATION_OVERHAUL.md` / `BODY_QUEUE_OVERHAUL.md`;
-supersedes none of them, but Lane D corrects the claims in all three.
+Status: **Stages 0–2 EXECUTED and merged on master** (integration gate green
+at f2e0da7; see "Execution status" below). Written 2026-07-26 from the
+four-lane review (agent loop, observation surface, tool/skills layer,
+training/eval pipeline); findings archived pre-fix at
+`data/review/brutal-2026-07-26/`. Sibling to `CONTROLS_OVERHAUL.md` /
+`OBSERVATION_OVERHAUL.md` / `BODY_QUEUE_OVERHAUL.md`; supersedes none of
+them, but Lane D corrects the claims in all three.
 
 The one-sentence version: **enforce every invariant at the layer where it
 binds — loss/tokens for training, history bytes for recorded=served, one
@@ -20,6 +23,50 @@ Three review theses this plan is organized around:
 3. **The harness is still the oracle** (progression ladder, night/death
    tutorials, brain coaching, circuit-breaker advice, tier hints, five strings
    naming deleted tools — all riding into SFT every turn).
+
+---
+
+## Execution status — 2026-07-27
+
+| stage | status | refs |
+| --- | --- | --- |
+| Stage 0 (interfaces + tools dump) | **done** | 326b2a7 (`docs/INTERFACES.md` contracts), 26f2ead (types.rs hooks), merged at 8eae2e7; T0 dump `data/mc/tools_controls1.json`, regenerated for the lane-C surface at a669b1e |
+| Stage 1 (five worktree lanes) | **done** | per-lane V1 gates green before merge |
+| Stage 2 (serial merges) | **done** | A 46b6718 → C d8cba55 → P 2fb7fc6 → T 1f6f444 → E d67c0ef, integration-only fixes between (e.g. 1ff467f, a535db5); **gate green at f2e0da7** |
+| Stage 3 (docs + GPU-free bench) | in progress | Lane D: D1–D3 + this status landed 2026-07-27; D4–D8 pending |
+| Stage 4 (V5 re-review → V6 era cut) | open | |
+
+**Correction found during execution — the surface is 17 tools, not 16.**
+T0's "all 16 tools" repeated `CONTROLS_OVERHAUL.md` §4's stale count:
+`skills::all` has registered **17** since the controls cut (the doc's table
+omitted `ping`; `plan_step_done` rounds out the no-effect group). The dump is
+the authority — `data/mc/tools_controls1.json` carries 17 entries — and
+CONTROLS_OVERHAUL §4 is corrected. Read every "16" below as 17.
+
+Also landed as specified in §0: bench `suite_version` = **3**
+(`eval/bench_scenarios.json`; v2 scores void, `bench_trend.py` refuses
+cross-version trends), and D-hint executed to the letter — the `hint` field
+no longer exists on any outcome (pinned by a source-grep test in
+`controls.rs`).
+
+**Still open — manual, GPU, or live-session items:**
+
+- **V6, the era cut** — the live restart is Simon's call. Until it,
+  `run/live.sh` keeps serving the pre-fixplan surface and no episode carries
+  the new stamps; the merged code on master is not yet what Emil plays on.
+- **T16 re-train smoke** — needs the GPU free (serving container down) for a
+  short LoRA run on the rebuilt controls-1 set.
+- **Real-tokenizer masking check** —
+  `train/tests/test_real_tokenizer_masking.py` skips cleanly on the host (no
+  transformers); it must be run once inside the emil-train container to pin
+  the prompt-prefix assumption on the real Nemotron chat template.
+- **A16 live smoke** — D-text shipped (rounds speak their text via
+  `speak_round_text`), but "mid-round text reaches game chat; recorded ==
+  spoken" needs a live session to confirm.
+- **lc-rag `EMIL_DIARY_LIVE_WINDOW`** — still read via `std::env::var` in
+  `crates/lc-rag/src/diary.rs`; A12's env-var consolidation swept `bot/`
+  only. Move it into `Config` (or exempt it with a dated note) before the
+  A12 grep gate is called fully honest.
 
 ---
 
@@ -68,7 +115,7 @@ parallel with the Rust lanes.
 
 | id | task | done when |
 | --- | --- | --- |
-| T0 | **Bot exports the live tool surface.** A cargo test (`skills::dump_tool_schemas`) writes `data/mc/tools_controls1.json` — name, description, JSON schema for all 16 tools, exactly what lc-provider puts in `body["tools"]`. Single source of truth for builder AND trainer. | Byte-identical to a captured live request's `tools` array; regenerating is deterministic. |
+| T0 | **Bot exports the live tool surface.** A cargo test (`skills::dump_tool_schemas`) writes `data/mc/tools_controls1.json` — name, description, JSON schema for all 17 tools *(corrected from "16" — see Execution status)*, exactly what lc-provider puts in `body["tools"]`. Single source of truth for builder AND trainer. | Byte-identical to a captured live request's `tools` array; regenerating is deterministic. |
 
 ### Stage T-1 (parallel tasks)
 
@@ -235,9 +282,9 @@ updates it to the post-fix truth.
 
 | id | doc | corrections |
 | --- | --- | --- |
-| D1 | `CONTROLS_OVERHAUL.md` | §7: cause taxonomy was mostly unwired at review time — record that + the C6 constructor fix. Replace both `hint` examples (tier hint, "name a target like #3") with post-D-hint result shapes. §9 P3: note the `with_note` nesting defect and its fix; mark the awaited-family fact-lifting progress. §11: `hit`-on-entity boundary now real (D-hitent). |
-| D2 | `OBSERVATION_OVERHAUL.md` | §9 P4 claimed the imperatives were retired — the ladder, night, death, and time strings were never gated; correct the record, then document P-O1..O4 as the actual retirement. Add P1 (notable starvation) and P2 (anchor ids) as post-review fixes with test names. Close §8.3 (object persistence) if P2/P4 settle it. |
-| D3 | `BODY_QUEUE_OVERHAUL.md` | Its example completion carries `hint:"…approach from another side"` — rewrite all example payloads advice-free before any B-phase ships; align `cause` usage with the C6 enum; note the B2 cancelled-ids wording must match lc-agent's cancelled_result (already planned there). |
+| D1 ✅ 2026-07-27 | `CONTROLS_OVERHAUL.md` | §7: cause taxonomy was mostly unwired at review time — record that + the C6 constructor fix. Replace both `hint` examples (tier hint, "name a target like #3") with post-D-hint result shapes. §9 P3: note the `with_note` nesting defect and its fix; mark the awaited-family fact-lifting progress. §11: `hit`-on-entity boundary now real (D-hitent). *(Also corrected the tool count to 17 and the two `tier_hint` mentions — the derived hint died with C-O4.)* |
+| D2 ✅ 2026-07-27 | `OBSERVATION_OVERHAUL.md` | §9 P4 claimed the imperatives were retired — the ladder, night, death, and time strings were never gated; correct the record, then document P-O1..O4 as the actual retirement. Add P1 (notable starvation) and P2 (anchor ids) as post-review fixes with test names. Close §8.3 (object persistence) if P2/P4 settle it. *(Closed — P2 identity + P4 disproof/age settle it.)* |
+| D3 ✅ 2026-07-27 | `BODY_QUEUE_OVERHAUL.md` | Its example completion carries `hint:"…approach from another side"` — rewrite all example payloads advice-free before any B-phase ships; align `cause` usage with the C6 enum; note the B2 cancelled-ids wording must match lc-agent's cancelled_result (already planned there). *(Also fixed the stale `hit{intent:"mine"}` call shapes and recorded the D-hitent answer to the doc's open hit-at-15m question.)* |
 | D4 | `.claude/skills/harness-not-oracle/SKILL.md` | Add the ruling this review forced: **derived advice is still advice** (the tier hint was the skill's own ✗ example wearing a dump-derived costume); `hint` is retired as a channel. Update the "still a leak" list after P15 (sight gate) and the underfoot note if changed. |
 | D5 | `bot/src/prompt.rs` | System-prompt pass (era cut, with O-items): delete "`hint` is advice"; re-verify every prose constant against code ("~45 seconds", "~96 blocks", cap counts); drop rules made obsolete by fixes (e.g. if D-text ships, the speech rules simplify). Both PERCEPTION variants re-read for claims the fixes changed. |
 | D6 | code comments & test names that lie | `episode.rs` recall-exclusion comment (→ D-recall truth); `main.rs` "SFT source of truth" (→ A3 journal); `types.rs` `load_spatial` citing a nonexistent "1h window"; `audit_episodes.py` MIN_EPOCH comment (E7); test renames: `block_sightings_remember_dedupe_and_forget_disproven` (P4 makes it true), `resolve_coal_vs_coral_edge_is_pinned` (pin one behavior or rename), `object_ids_are_stable_…` (extend per P2). |
@@ -277,17 +324,15 @@ updates it to the post-fix truth.
 ### Stages
 
 ```
-Stage 0  (serial, small):   decisions sign-off · T0 tools dump · interface notes
-                            (types.rs sightings hook, era-stamp field names)
-Stage 1  (4 parallel worktree lanes): T · E · A · C∥P (C and P are disjoint,
-                            run as two agents; A runs alongside — types.rs is A's)
-   gate: V1 per lane
-Stage 2  (serial merges):   A → C → P → T → E, compile+test after each merge;
-                            cross-lane integration fixes only (no new scope)
-   gate: V1 on merged tree + V2 render-diff
-Stage 3  (parallel):        D lane (docs+prompt.rs+comments) · V4 GPU-free bench
+Stage 0  ✅ 326b2a7+26f2ead (merged 8eae2e7): T0 tools dump · interface notes
+Stage 1  ✅ five worktree lanes: T · E · A · C · P
+   gate: V1 per lane — green
+Stage 2  ✅ serial merges 46b6718 → d8cba55 → 2fb7fc6 → 1f6f444 → d67c0ef;
+            cross-lane integration fixes only
+   gate: V1 on merged tree + V2 render-diff (start version) — green at f2e0da7
+Stage 3  ⏳ D lane (D1–D3 done 2026-07-27; D4–D8 pending) · V4 GPU-free bench
    gate: V3 human checkpoint (Simon)
-Stage 4  (serial):          V5 adversarial re-review → fix residue → V6 era cut
+Stage 4  ⏳ V5 adversarial re-review → fix residue → V6 era cut (MANUAL)
 ```
 
 ### Workflow skeleton (for the run, when triggered)

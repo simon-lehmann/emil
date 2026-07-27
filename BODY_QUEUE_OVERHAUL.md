@@ -1,9 +1,27 @@
 # Body queue overhaul — queued actions as background shells
 
-Status: **design only**, written 2026-07-26. Sibling to `CONTROLS_OVERHAUL.md`
-and layered **on top of** it: the control surface (`hit`/`use`/`equip`/`drop`/
-`transfer` + the body macros) is what gets queued, and `controls::Outcome` is
-what carries the acks and completions described here. Read that doc first.
+Status: **design only**, written 2026-07-26; B0–B5 unshipped. Sibling to
+`CONTROLS_OVERHAUL.md` and layered **on top of** it: the control surface
+(`hit`/`use`/`equip`/`drop`/`transfer` + the body macros) is what gets queued,
+and `controls::Outcome` is what carries the acks and completions described
+here. Read that doc first.
+
+> **Correction pass, 2026-07-27 (HARNESS_FIXPLAN.md lane D, task D3).** The
+> example payloads in §4 were written pre-fixplan and carried three things the
+> merged code (gate f2e0da7) forbids, fixed in place below:
+>
+> - **Advice in a result.** The failure-completion example ended with
+>   `hint: "…approach from another side"`. The `hint` channel is retired
+>   (D-hint): the field no longer exists on any outcome, and pathfinding
+>   advice is exactly the string class the fixplan stripped (C-O2). No
+>   B-phase may ship an example, let alone a payload, with advice in it.
+> - **A stale call shape.** `hit` carries **no intent** (see the correction at
+>   the top of `CONTROLS_OVERHAUL.md`); the examples said
+>   `hit {intent:"mine"}`. Also `got` is an integer fact, not a map.
+> - **`cause` by vibes.** `cause` values here now anchor to the shipped
+>   closed enum `controls::Cause` (14 variants — `CONTROLS_OVERHAUL.md` §7),
+>   which queued completions share with awaited results (C6). The values used
+>   below (`unreachable`, `interrupted`, `bad_call`) are all real variants.
 
 The one-sentence version: **a queued body action should behave like a
 background shell in a Claude Code session — you get a handle, not a result; the
@@ -93,7 +111,7 @@ Added here:
 | this session | Emil |
 | --- | --- |
 | foreground `Bash` — result inline | awaited controls: `use`, `equip`, `drop`, `transfer`, `craft`, `smelt`, and `hit` on a target already in reach |
-| `Bash(run_in_background: true)` | queued body work: `goto`, `follow`, `hunt`, and `hit` on a target that needs walking |
+| `Bash(run_in_background: true)` | queued body work: `goto`, `follow`, `hunt`, and `hit` on a *block* that needs walking (an entity beyond ~6 m is refused `out_of_reach` — D-hitent) |
 | shell id `bash_1` | step handle `b7` |
 | harness re-invokes you when it exits | `BodyDone` wake — **on failure, or when the queue drains** |
 | `BashOutput(bash_id)` | the `body` observation layer — free, every turn, no tool call |
@@ -124,14 +142,15 @@ way.
 ### The ack (a handle, never a result)
 
 ```jsonc
-// hit {intent:"mine", target:"#3"} — 21 m away, so it queues
+// hit {target:"#3"} — 21 m away, so it queues
 {"ok": true, "queued": "b7", "position": 2, "after": ["b6"]}
 
-// hit {intent:"mine", target:"#3"} — 2 m away, so it runs now
-{"ok": true, "intent": "mine", "broke": [[30,68,0]], "got": {"cobblestone": 1}}
+// hit {target:"#3"} — 2 m away, so it runs now
+{"ok": true, "block": "Stone", "broke": [[30,68,0]], "got": 1}
 
 // the dedupe acks, by handle instead of by label string
-{"ok": true, "already": "b7", "running_s": 12}
+// (same fact keys the shipped label-based ack already uses — C11)
+{"ok": true, "already_running": "b7", "seconds_in": 12}
 ```
 
 `position: 0` means "starting now". The `after` list is what makes the chain
@@ -141,13 +160,17 @@ visible at the moment it is created rather than only when it breaks.
 
 ```jsonc
 // a step failed: the wake fires, and it names what it killed
-{"ok": false, "id": "b7", "tool": "hit", "cause": "unreachable",
- "cancelled": ["b8", "b9"],
- "hint": "the body could not path to (30,68,0) — approach from another side"}
+{"ok": false, "id": "b7", "tool": "hit", "target": [30,68,0],
+ "cause": "unreachable", "cancelled": ["b8", "b9"]}
 
 // the chain drained: one wake for the whole plan
 {"ok": true, "id": "b9", "tool": "goto", "finished": ["b7","b8","b9"]}
 ```
+
+The failure carries the facts — which step, what it was acting on, the cause,
+what it killed — and stops. (The first draft appended
+`hint:"…approach from another side"`; see the correction block at the top.
+If deleting the advice had left the result empty, the result was advice.)
 
 `cause` is `controls::Cause` — the same closed enum the synchronous controls
 already use, so the bench scores queued and awaited failures the same way.
@@ -279,6 +302,15 @@ appears exactly once in the following observation.
 Replace the dropped-count with the id list; align the wording with lc-agent's
 `cancelled_result()` so both timescales say the same thing.
 
+*Note (2026-07-27):* the wording to match is now pinned — lc-agent's shipped
+`cancelled_result` reads *"not executed — '{failed_tool}' failed earlier in
+this same response, so every call after it was cancelled: they assumed a state
+that never happened."* The queue's completion must say the same thing at its
+timescale (a queued step's premise died, not a call's), and the current
+prose-suffix *"— plan abandoned, N queued action(s) dropped"* (merged as
+`note` since C1, never glued after the brace) is what this phase replaces
+with the id list.
+
 *Done when:* a mid-chain failure's episode row carries the cancelled ids, and
 `eval/bench_score.py` can exclude them from error counts the way it already
 excludes `cancelled:true` rows.
@@ -331,11 +363,12 @@ here.
   so the turn-to-turn structure of episodes differs. This is an era boundary in
   the same sense as `tool_surface`: stamp `queue_model` in the episode header and
   filter on it in `build_dataset.py`.
-- **Open: does `hit{intent:"attack"}` ever queue?** `hunt` is the chase loop and
-  is clearly background. A single swing at something in reach is clearly
-  foreground. A swing at something 15 m away is neither — it is probably a
-  `hunt` the model mis-named, and the honest answer may be to refuse it rather
-  than to queue a walk-and-swing. Unresolved.
+- ~~**Open: does `hit` on an entity ever queue?**~~ **Resolved 2026-07-27 by
+  the fixplan (D-hitent/C8), in exactly the direction this bullet guessed:**
+  a swing at an entity beyond `HIT_ENTITY_BOUND` (arm's reach + 2 m) is
+  refused with `cause:"out_of_reach"` — never a queued walk-and-swing — and
+  within the bound `hit` lands exactly its `count` swings. `hunt` stays the
+  pursuit loop. Only block targets queue a walk for `hit`.
 - **Open: is `position`/`after` worth its tokens?** It makes the chain visible
   at creation, which is where the `&&` rule becomes intuitive. But it is two
   extra fields on every ack, and `body.queued` already shows the order next

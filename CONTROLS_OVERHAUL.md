@@ -5,6 +5,19 @@ Written after the live-log audit that produced the round-abort fix. Sibling to
 `OBSERVATION_OVERHAUL.md` (which gives the referenceable objects this depends
 on) and prerequisite for re-baselining `eval/BENCH_PLAN.md`.
 
+> **Correction pass, 2026-07-27 (HARNESS_FIXPLAN.md lane D, task D1).** The
+> 2026-07-26 brutal review (`data/review/brutal-2026-07-26/tools-skills.md`)
+> proved several of this doc's claims false; the fixplan's lane C fixed the
+> code (merged at d8cba55, gate f2e0da7), and this pass corrects the doc.
+> The specific corrections, each made in place below: the surface is **17**
+> tools, not 16 (§4); the `hint` channel is **retired** — the field no longer
+> exists on any result (D-hint; §5, §7); the `cause` taxonomy §7 presented as
+> shipped was mostly **unwired** at review time and is now constructed through
+> one module (C6; §7); the "universal, idempotent" result shape had a
+> JSON-nesting defect on its busiest paths (C1; §9 P3); and the
+> `hit`-on-entity boundary §11 said was merely "worth watching" is now
+> enforced (D-hitent/C8; §11).
+
 The one-sentence version: **Emil's tools should be the controls a player has,
 not a catalogue of the nouns the world contains — and a call should declare only
 what the game itself leaves ambiguous.**
@@ -148,7 +161,15 @@ lesson of the empty-think regression, so it is worth this much churn.
 
 ---
 
-## 4. Shipped surface — 24 → 16
+## 4. Shipped surface — 24 → 17
+
+> **Correction, 2026-07-27.** This section shipped saying "16", and
+> HARNESS_FIXPLAN.md T0 inherited the stale count. `skills::all` has registered
+> **17** tools since the cut: the table below omitted `ping`, which survived
+> the cut unchanged (and `plan_step_done`, in the no-effect line, is easy to
+> drop when counting). The authority is now the generated dump
+> `data/mc/tools_controls1.json` (fixplan T0) — 17 entries, byte-locked to
+> what lc-provider sends — not a hand count in a doc.
 
 **Controls (focus-driven, faithful)**
 
@@ -159,6 +180,7 @@ lesson of the empty-think regression, so it is worth this much churn.
 | `equip` | `item?` | `equip` (a real control: hotbar slot select) |
 | `drop` | `item`, `count?` | `drop_item` |
 | `transfer` | `target?`, `put?`, `take?` | `use_chest`'s item-movement half |
+| `ping` | — | nothing — kept as-is: the ray sweep that stops at first surfaces (the honest probe; not a click, but a control a player has: looking around) |
 
 **Body macros (deliberately not controls)**
 
@@ -174,7 +196,8 @@ lesson of the empty-think regression, so it is worth this much churn.
 
 `chat` · `wait` · `remember` · `set_plan` · `plan_step_done` · `end_turn`
 
-Sixteen, verifiable from `skills::all`. `pillar_up` disappeared without its
+Seventeen, verifiable from `skills::all` and pinned by
+`data/mc/tools_controls1.json`. `pillar_up` disappeared without its
 technique being lost: the model asks for
 `use {intent:"hand", item:"Dirt", target:"underfoot"}` and the **body** owns the
 jump timing, exactly as it owns pathfinding. Descending is the mirror image,
@@ -216,14 +239,29 @@ acquisition half is reported as fact:
 
 ```jsonc
 {"ok": true, "block": "Stone", "broke": [[30,68,0],[30,68,1]], "got": 0,
- "still_there": [[31,68,0]], "wanted": 3, "tool": "WoodenSword",
- "hint": "Stone needs a wooden pickaxe or better to drop anything"}
+ "still_there": [[31,68,0]], "wanted": 3, "tool": "WoodenSword"}
 ```
 
 `"got": 0` sitting in a fixed field is the signal the old prose buried inside
 `"mined 3 Stone (got 0 — stone-type blocks…)"`. Digging down through stone
-bare-handed is a perfectly good swing and reports `ok: true`; the hint says what
-would change the `got`. Nobody has to declare which they meant.
+bare-handed is a perfectly good swing and reports `ok: true` with `got: 0`;
+what would change the `got` is his knowledge, not the harness's. Nobody has to
+declare which they meant.
+
+> **Correction, 2026-07-27.** The example above originally carried
+> `hint: "Stone needs a wooden pickaxe or better to drop anything"` — the
+> `harness-not-oracle` skill's own ✗ example, wearing a dump-derived costume.
+> Deriving the tier from the item rules did not change what the sentence was:
+> derived advice is still advice. The fixplan retired the `hint` channel
+> entirely (decision D-hint, task C-O4): there is no `hint` key on ANY outcome,
+> and the field is gone at the type level —
+> `controls::tests::wrong_tool_tier_reports_facts_and_no_hint_key_exists`
+> greps this module's non-test source to pin that it stays gone. A break the
+> held tool class can never pay off is additionally *classified* now: when
+> nothing broke and the tool is the wrong class, the result is
+> `ok:false, cause:"wrong_tool_tier"` (and a dig that times out against the
+> wrong class stops the sweep with that cause instead of grinding the
+> timeout per block).
 
 ### `use {intent: "hand" | "focus"}`
 
@@ -299,15 +337,23 @@ version of autocorrect that does not violate principle §2 of
 ## 7. Result shape
 
 Calls are JSON; results become JSON. Fixed keys, so a field means the same thing
-in every result: `ok`, the world facts, a machine `cause`, and `hint` for the one
-piece of prose that is genuinely advice.
+in every result: `ok`, the world facts, a machine `cause`, plus `note` (a plain
+factual sentence — the prose of not-yet-lifted families and precursor records)
+and `repair` (the name-repair record, machine-findable on its own key).
+
+> **Correction, 2026-07-27 (D-hint).** The first version of this section
+> reserved a `hint` key "for the one piece of prose that is genuinely advice".
+> That reservation was the defect, not a feature: a result field whose charter
+> is advice is the oracle with a JSON key. The fixplan retired the channel —
+> facts moved to named fields, `note` carries factual sentences only, and the
+> `hint` field does not exist on any outcome (see §5's correction for the test
+> that pins its absence). The examples below are the shipped shapes.
 
 ```jsonc
 // hit {target:"#7", count:3} — a swing that broke two of three and yielded nothing
 {"ok": true, "block": "Stone",
  "broke": [[30,68,0], [30,68,1]], "got": 0,
- "still_there": [[31,68,0]], "wanted": 3, "tool": "WoodenSword",
- "hint": "Stone needs a wooden pickaxe or better to drop anything"}
+ "still_there": [[31,68,0]], "wanted": 3, "tool": "WoodenSword"}
 
 // hit {target:"#7"} — nothing broke, and there is a named reason
 {"ok": false, "block": "IronOre", "broke": [], "got": 0,
@@ -316,10 +362,10 @@ piece of prose that is genuinely advice.
 // use {intent:"hand", item:"OakPlanks", target:"15,68,18"}
 {"ok": true, "intent": "hand", "at": [15,68,18], "left": 3}
 
-// use {intent:"focus"} with the crosshair on nothing
+// use {intent:"focus"} with the crosshair on nothing and no target named
 {"ok": false, "intent": "focus", "focus": "none",
  "cause": "no_target",
- "hint": "your crosshair is not on anything — name a target like \"#3\", or look at something first"}
+ "note": "your crosshair is not on anything, and no target was named"}
 ```
 
 Note what `ok` means for `hit`: **the block broke**. The acquisition half lives
@@ -327,10 +373,25 @@ in `got`, as a fact. That is what replaces the mine/dig declaration the first
 draft wanted — the harness reports both halves and lets the model decide which
 one it cared about.
 
-`cause` is a closed enum — `controls::Cause`: `wrong_tool_tier`, `unreachable`,
-`out_of_reach`, `missing_item`, `missing_station`, `focus_mismatch`,
-`screen_closed`, `no_target`, `no_effect`, `interrupted`, `timeout`, `bad_call`.
-The bench scores against `cause`, not against English.
+`cause` is a closed enum — `controls::Cause`, 14 variants: `wrong_tool_tier`,
+`unreachable`, `out_of_reach`, `missing_item`, `missing_station`, `no_fuel`,
+`focus_mismatch`, `screen_closed`, `no_target`, `no_effect`, `interrupted`,
+`timeout`, `bad_call`, `repeated_call`. The bench scores against `cause`, not
+against English.
+
+> **Correction, 2026-07-27 (C6).** At review time this section presented the
+> taxonomy as shipped while most of it was **unwired**: `WrongToolTier`,
+> `OutOfReach`, `ScreenClosed` and `Interrupted` were never constructed
+> anywhere, missing-item failures had five different phrasings, `goto`
+> timeouts were prose while mine timeouts carried a cause, and the circuit
+> breaker bent `bad_call` to cover well-formed calls. The fixplan's C6 wired
+> it structurally: every failure site builds `Outcome::fail(Cause)` /
+> `fail_phrased(Cause)` — the constructor takes the enum, so a free-prose
+> failure has nowhere to come from — `repeated_call` was added for the
+> breaker, facts (positions, counts, names) travel as fields and are never
+> interpolated into the sentence, and
+> `controls::tests::one_phrasing_per_cause_is_pinned` holds every variant to
+> exactly one phrase with no imperative and no named tool.
 
 Key order is insertion order, not alphabetical: `serde_json::Map` is a
 `BTreeMap` in this build, which would put `at`/`broke` ahead of `ok`, and a
@@ -354,9 +415,13 @@ gone from the tree, not deprecated:
 
 - 9 use-family tools collapsed into `use`, `mine_block` into `hit`, the two
   `hunt_*` into one `hunt` — and `mine_block`'s three addressing modes with
-  them. Net 24 → 16, with `transfer` as the only addition.
-- `zero_drop_note`'s hand-maintained ore list → `controls::tier_hint`, derived
-  from the item rules.
+  them. Net 24 → 17, with `transfer` as the only addition (see the §4 count
+  correction).
+- `zero_drop_note`'s hand-maintained ore list → deleted. *(Corrected
+  2026-07-27: the first replacement was `controls::tier_hint`, "derived from
+  the item rules" — the fixplan's C-O4 deleted that too, because derived
+  advice is still advice. What survives is the fact channel: `got: 0`, the
+  `tool` held, and `cause:"wrong_tool_tier"` when nothing broke.)*
 - The hand-written "cobblestone is mined, not crafted" paragraph →
   `drops::block_dropping`, the loot tables read backwards.
 - The `exact`-flag inference about whether drops mattered, along with `expect`,
@@ -419,8 +484,10 @@ time, and "stone drops nothing by hand" is derived with no new dump at all.
 *Done when — met:* `controls::tests::the_tool_pick_prefers_the_drop_then_the_speed`
 and `tier_ladder_is_derived_not_hand_written` cover the ladder end to end
 (hand → wooden → stone → iron → diamond, plus axe/shovel/hoe/shears fallbacks).
-A break that collects nothing reports `got: 0` with a derived tier hint, and
-`ok: true`, because the block did break.
+A break that collects nothing reports `got: 0` and `ok: true`, because the
+block did break. *(Corrected 2026-07-27: "with a derived tier hint" was the
+original wording — the tier hint is dead, see §5/§8. The tier ladder itself
+survives; it picks the tool, it no longer writes sentences.)*
 
 ### P2 — `use {intent}` absorbs the nine, plus `transfer` ✅
 
@@ -456,14 +523,35 @@ of a flag day. Queued acks got their own shape (`queued`/`position`, never
 `ok:true` with facts) because reading an ack as a completion is the standing
 failure mode that this whole overhaul started from.
 
-**Still owed — the facts, not the shape.** The awaited families (craft, smelt,
-equip, chest, place, use-block, use-item, interact, goto, hunt, drop, eat) still
-carry their outcome as a prose `note` rather than as named fields. Those results
-are also SFT surface, so each family needs a deliberate choice of which facts to
-expose — `{"ok":true,"crafted":"WoodenPickaxe","count":1,"used":{…}}` rather than
-a mechanical `format!` → `json!` rewrite. Deliberately, a wrapped failure carries
-**no `cause`**: nothing classified it, and the bench falls back to its regexes for
-exactly those rows rather than being handed a machine field with a guess inside.
+> **Correction, 2026-07-27 (C1).** "Universal and idempotent" shipped with a
+> hole, and the review found it on the busiest paths (tools-skills finding
+> #1): three sites — `skills.rs`'s `with_note` (every name-repaired call),
+> the craft-chain precursor notes, and `activity.rs`'s "plan abandoned, N
+> queued action(s) dropped" suffix — **concatenated prose after a rendered
+> outcome's closing brace**. The glued string no longer parsed as JSON, so
+> the next shaping pass wrapped the whole object as an escaped string inside
+> a fresh `note` — JSON nested in JSON, with `cause` invisible to the bench,
+> on exactly the calls that mattered most. Fixed structurally: `Outcome` grew
+> first-class `note` and `repair` fields, `controls::merge_note` /
+> `merge_repair` fold late prose into the object in place, the plan-abandoned
+> suffix merges as `note` at its one call site, and the idempotence test now
+> covers noted results. A name-repaired craft failure renders as ONE flat
+> JSON object with its `cause` intact.
+
+**Fact-lifting — progressed (C7), not finished.** The review's sharper finding
+was that six awaited families *asserted* success (pillar counted its own
+placements, `use_block` reported "used Lever" after click+sleep, `drop` counted
+clicks, `interact` returned "(unconfirmed)… may be fed/tamed" speculation, hunt
+attributed the whole chase's pickups to the kill). The shipped rule: read a
+postcondition where the client can see one — pillar re-reads the blocks,
+`use_block` re-reads state and reports `changed:true`, `drop` verifies by
+inventory delta (`dropped` vs `clicks`) — and where it can't, report the click
+as a click with an explicit `verified:false` and no speculation text; the
+"may be fed/tamed" string is gone. What remains prose rides as a flat `note`
+on a shaped outcome — one shape, never two. Deliberately, a wrapped
+unclassified failure still carries **no `cause`**: nothing classified it, and
+the bench falls back to its regexes for exactly those rows rather than being
+handed a machine field with a guess inside.
 
 The measured token comparison still waits on a live turn — note the circularity,
 since that needs the restart this doc gates.
@@ -551,14 +639,20 @@ least prior art, and the part a bench would have been slowest to find.
   13-intent design was going to flag these per intent; with two intents the
   honest report is what the client can see — the item left the hand. Not solved,
   just no longer pretending to be.
-- **`hit` on a distant entity queues a chase.** Naming a mob 15 m away routes to
-  the `HuntMob` activity, which walks to it — arguably `hunt`'s job, and a
-  quiet way for `hit` to become a search after all. The boundary as shipped:
-  `hit` is one target, `hunt` is pursuit-until-dead. Worth watching in the logs.
-- **P3 is half-done.** The awaited activities (craft, smelt, equip, chest, place,
-  use) still return prose; only `hit` and the `use` refusals emit JSON. A model
-  reading two result shapes in one turn is exactly the mixed-signal problem §1e
-  complains about, so this should not sit half-finished for long.
+- **`hit` on a distant entity queues a chase.** ~~Worth watching in the logs.~~
+  **Resolved 2026-07-27 (D-hitent/C8).** The watching found worse than the
+  bullet feared: `hit`-on-entity WAS `hunt` — identical `HuntMob`, `count`
+  silently dropped, 120 s chase — while both specs claimed a boundary the code
+  lacked. The boundary is now enforced: `hit` honors `count` as a swing count
+  (`swings_done`), steps in only within `HIT_ENTITY_BOUND` (= `ENTITY_REACH`
+  + 2 m), and refuses anything farther with `cause:"out_of_reach"` — no
+  pointer to `hunt`; he knows his tools. `hunt` stays pursuit-until-dead.
+  Pinned by `activity::tests::hit_on_entity_is_bounded_and_stops_at_its_swing_count`.
+- **P3 is half-done.** *(Updated 2026-07-27: the shape half closed — every
+  result is one flat JSON object (C1's merge fix ended the nesting), failures
+  are cause-classified through one constructor (C6), and asserted successes
+  are verified-or-flagged (C7). What remains is deliberate per-family fact
+  design for the prose still riding as `note` — see §9 P3.)*
 - **Interim edits resolved.** The two uncommitted `activity.rs` edits from
   earlier on 2026-07-26 (zero-drop mine → `is_error`, no-hunger eat → error) are
   **gone**, replaced rather than extended: the mine arm was rewritten wholesale
