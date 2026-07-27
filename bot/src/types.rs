@@ -1865,10 +1865,6 @@ mod tests {
         assert!(s.check_call_blocked("use_chest", &args).is_none());
     }
 
-    /// The name used to overclaim — nothing in here ever disproved anything
-    /// (the review's D6 finding). Now it does: the forget half runs the real
-    /// decision path (`percept::disproven_sightings` on a revisit pass) into
-    /// the removal hook.
     #[test]
     fn breaker_refusals_state_call_count_and_last_error_without_advice() {
         // A-O3: both breaker stages report facts — the call name, the
@@ -1897,6 +1893,10 @@ mod tests {
         }
     }
 
+    /// The name used to overclaim — nothing in here ever disproved anything
+    /// (the review's D6 finding). Now it does: the forget half runs the real
+    /// decision path (`percept::disproven_sightings` on a revisit pass) into
+    /// the removal hook.
     #[test]
     fn block_sightings_remember_dedupe_and_forget_disproven() {
         let s = Shared::default();

@@ -238,6 +238,13 @@ pub fn request_ping(radius: f64) -> tokio::sync::oneshot::Receiver<(String, bool
     rx
 }
 
+/// Take the pending look request, if any. The tick serves it (below); the
+/// ping regression test in skills.rs stands in for the tick with this same
+/// entry point, so what it exercises is the real probe hand-off.
+pub(crate) fn take_ping_probe() -> Option<(f64, tokio::sync::oneshot::Sender<(String, bool)>)> {
+    PING_PROBE.lock().take()
+}
+
 /// Runs on every Event::Tick, on the tick task — the ONLY place that queries
 /// the ECS. Rebuilds the world snapshot, then steps the active activity.
 pub fn tick(bot: &Client, shared: &Shared) {
@@ -256,7 +263,7 @@ pub fn tick(bot: &Client, shared: &Shared) {
 
     // Serve a pending look before the body work: it reads the world and
     // touches nothing, so a walk in the slot keeps walking through it (C21).
-    if let Some((radius, tx)) = PING_PROBE.lock().take() {
+    if let Some((radius, tx)) = take_ping_probe() {
         let _ = tx.send(ping_report(bot, &snap, radius));
     }
 
@@ -4976,39 +4983,12 @@ mod tests {
         }
     }
 
-    /// C21: a ping is a look, not a body action — requesting one leaves the
-    /// activity slot and the body queue exactly as they were, so a walk in
-    /// progress keeps walking (the old install_action path pushed the run back
-    /// to the queue and restarted its clock on resume).
-    #[test]
-    fn a_ping_probe_leaves_the_walk_untouched() {
-        use crate::types::{ActivityRun, Shared};
-        let shared = Shared::default();
-        *shared.activity.lock() = Some(ActivityRun {
-            kind: crate::types::Activity::Goto {
-                pos: Vec3::new(10.5, 64.0, -3.5),
-                radius: 2.0,
-                started_nav: true,
-                timeout_s: 60,
-                allow_break: true,
-                saw_partial: false,
-                progress: None,
-            },
-            started: Instant::now(),
-            done: None,
-            is_movement: true,
-            from_queue: Some(("goto", 1)),
-            queue_label: Some("walking to (10, 64, -4)".into()),
-        });
-
-        let _rx = super::request_ping(32.0);
-
-        let slot = shared.activity.lock();
-        let run = slot.as_ref().expect("the walk is still in the slot");
-        assert!(matches!(run.kind, crate::types::Activity::Goto { started_nav: true, .. }));
-        assert_eq!(run.from_queue, Some(("goto", 1)));
-        assert!(shared.body_queue.lock().is_empty(), "nothing was pushed back to the queue");
-    }
+    // C21's "a ping is a look, not a body action" pin lives in skills.rs
+    // (ping_run_answers_via_the_probe_and_leaves_the_walk_untouched): it
+    // drives the real Ping tool against a slot holding a walk. The old pin
+    // here called request_ping directly — a function that never receives
+    // Shared — and asserted the slot unchanged: assertions that could not
+    // fail, green even if Ping::run reverted to install_action.
 
     /// C21: a ping before the client knows where it stands never ran — that
     /// is `interrupted` with the missing piece as a fact, not `no_target`

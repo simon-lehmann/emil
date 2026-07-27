@@ -1897,7 +1897,7 @@ impl Tool for Hit {
             "Left-click: break a block, or strike a mob/player. Say WHAT to hit — \
              target=\"#3\" for a numbered object in your observation (best: it's the exact \
              thing you're looking at), target=\"underfoot\" with a count to dig straight down \
-             through the column your `underfoot` line describes, target=\"12,68,-4\" for a \
+             through the column of blocks under your feet, target=\"12,68,-4\" for a \
              remembered spot you can still see, or a name you can see like target=\"Zombie\". \
              The body equips the best tool you are CARRYING (backpack included) before swinging \
              and picks up what drops. On a mob or player it lands `count` swings (default 1) \
@@ -2368,13 +2368,13 @@ impl Tool for Use {
              open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, \
              see a villager's trades. Both take an optional target (\"#3\", \"x,y,z\", \
              \"underfoot\" to build under your feet, or a mob/player name); with no target, \
-             \"hand\" uses the item on yourself and \"focus\" uses whatever your observation's \
-             `focus` line shows.",
+             \"hand\" uses the item on yourself and \"focus\" operates the thing your \
+             crosshair is on.",
             json!({"type":"object","properties":{
                 "intent":{"type":"string","enum":["hand","focus"],"description":"\"hand\" = use the held item; \"focus\" = operate the thing you're aimed at"},
                 "item":{"type":"string","description":"hand intent only; defaults to what you're already holding"},
                 "target":{"type":"string","description":"\"#3\" | \"x,y,z\" | \"underfoot\" | a mob/player name; default: whatever is in focus"},
-                "count":{"type":"integer","minimum":1,"maximum":8,"description":"placing only: blocks to place, default 1, cap 8 (\"underfoot\" climbs you that many up)"}
+                "count":{"type":"integer","minimum":1,"maximum":8,"description":"\"underfoot\" placement only: blocks to place, default 1, cap 8 (each climbs you one up); a targeted placement places one block"}
             },"required":["intent"]}),
         )
     }
@@ -3870,5 +3870,94 @@ mod tests {
                 assert_ne!(a.output, b.output, "duplicate recipe for {:?}", a.output);
             }
         }
+    }
+
+    /// A `SkillCx` for tools whose run path never touches the world: a headless
+    /// `Client` over an empty ECS and a throwaway episode log.
+    fn headless_cx(tag: &str) -> super::SkillCx {
+        use std::sync::Arc;
+        let ecs = Arc::new(parking_lot::RwLock::new(azalea::ecs::world::World::new()));
+        let entity = ecs.write().spawn_empty().id();
+        let dir = std::env::temp_dir().join(format!("emil-{tag}-{}", std::process::id()));
+        let log = crate::episode::EpisodeLog::create(
+            dir.to_str().unwrap(),
+            "Emil",
+            "none",
+            "",
+            true,
+            0,
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        super::SkillCx {
+            bot: azalea::Client::new(entity, ecs),
+            shared: crate::types::Shared::default(),
+            log: Arc::new(log),
+        }
+    }
+
+    /// C21: a ping is a look, not a body action. The REAL run path — the Ping
+    /// tool itself — must hand off through the probe cell and leave the
+    /// activity slot and body queue exactly as they were, so a walk in
+    /// progress keeps walking. The test stands in for the tick with
+    /// `take_ping_probe` (the tick's own entry point): if `Ping::run` ever
+    /// reverts to `install_action`, the probe never appears (the wait below
+    /// fails) AND the Goto is pushed back to the queue (the slot assertions
+    /// fail). Replaces a tautological pin that called `request_ping` directly
+    /// and asserted state `request_ping` cannot reach.
+    #[tokio::test]
+    async fn ping_run_answers_via_the_probe_and_leaves_the_walk_untouched() {
+        use crate::types::{Activity, ActivityRun};
+        use lc_core::Tool as _;
+
+        let cx = headless_cx("ping-probe-test");
+        let shared = cx.shared.clone();
+        *shared.activity.lock() = Some(ActivityRun {
+            kind: Activity::Goto {
+                pos: azalea::Vec3::new(10.5, 64.0, -3.5),
+                radius: 2.0,
+                started_nav: true,
+                timeout_s: 60,
+                allow_break: true,
+                saw_partial: false,
+                progress: None,
+            },
+            started: std::time::Instant::now(),
+            done: None,
+            is_movement: true,
+            from_queue: Some(("goto", 1)),
+            queue_label: Some("walking to (10, 64, -4)".into()),
+        });
+
+        let ping = super::Ping(cx);
+        let tool_cx = lc_core::ToolCx { cwd: std::env::temp_dir() };
+        let task = tokio::spawn(async move { ping.run(serde_json::json!({"radius": 8}), &tool_cx).await });
+
+        // Serve the probe as the tick would. Bounded: on the install_action
+        // regression nothing ever reaches the probe cell.
+        let mut probe = None;
+        for _ in 0..1000 {
+            probe = crate::activity::take_ping_probe();
+            if probe.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let (radius, tx) = probe.expect("Ping::run must hand off through the probe cell");
+        assert_eq!(radius, 8.0);
+
+        // The walk never left the slot and nothing was pushed back to the queue.
+        {
+            let slot = shared.activity.lock();
+            let run = slot.as_ref().expect("the walk is still in the slot");
+            assert!(matches!(run.kind, Activity::Goto { started_nav: true, .. }));
+            assert_eq!(run.from_queue, Some(("goto", 1)));
+        }
+        assert!(shared.body_queue.lock().is_empty(), "nothing was pushed back to the queue");
+
+        tx.send((r#"{"ok":true}"#.into(), false)).unwrap();
+        let res = task.await.unwrap();
+        assert!(!res.is_error, "the served probe resolves the tool call: {}", res.content);
     }
 }

@@ -143,7 +143,7 @@
   },
   {
     "function": {
-      "description": "Left-click: break a block, or strike a mob/player. Say WHAT to hit — target=\"#3\" for a numbered object in your observation (best: it's the exact thing you're looking at), target=\"underfoot\" with a count to dig straight down through the column your `underfoot` line describes, target=\"12,68,-4\" for a remembered spot you can still see, or a name you can see like target=\"Zombie\". The body equips the best tool you are CARRYING (backpack included) before swinging and picks up what drops. On a mob or player it lands `count` swings (default 1) and only steps in from within ~6 m — farther is out_of_reach; chasing is hunt. One call is enough — it continues after your turn ends; wait for the result.",
+      "description": "Left-click: break a block, or strike a mob/player. Say WHAT to hit — target=\"#3\" for a numbered object in your observation (best: it's the exact thing you're looking at), target=\"underfoot\" with a count to dig straight down through the column of blocks under your feet, target=\"12,68,-4\" for a remembered spot you can still see, or a name you can see like target=\"Zombie\". The body equips the best tool you are CARRYING (backpack included) before swinging and picks up what drops. On a mob or player it lands `count` swings (default 1) and only steps in from within ~6 m — farther is out_of_reach; chasing is hunt. One call is enough — it continues after your turn ends; wait for the result.",
       "name": "hit",
       "parameters": {
         "properties": {
@@ -356,12 +356,12 @@
   },
   {
     "function": {
-      "description": "Right-click. intent=\"hand\" uses what you are HOLDING — eat food, place a block, fill/empty a bucket, till dirt with a hoe, bone-meal a crop, light a fire, draw a bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, see a villager's trades. Both take an optional target (\"#3\", \"x,y,z\", \"underfoot\" to build under your feet, or a mob/player name); with no target, \"hand\" uses the item on yourself and \"focus\" uses whatever your observation's `focus` line shows.",
+      "description": "Right-click. intent=\"hand\" uses what you are HOLDING — eat food, place a block, fill/empty a bucket, till dirt with a hoe, bone-meal a crop, light a fire, draw a bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, see a villager's trades. Both take an optional target (\"#3\", \"x,y,z\", \"underfoot\" to build under your feet, or a mob/player name); with no target, \"hand\" uses the item on yourself and \"focus\" operates the thing your crosshair is on.",
       "name": "use",
       "parameters": {
         "properties": {
           "count": {
-            "description": "placing only: blocks to place, default 1, cap 8 (\"underfoot\" climbs you that many up)",
+            "description": "\"underfoot\" placement only: blocks to place, default 1, cap 8 (each climbs you one up); a targeted placement places one block",
             "maximum": 8,
             "minimum": 1,
             "type": "integer"

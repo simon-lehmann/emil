@@ -290,6 +290,14 @@ impl Agent {
                     // provisional user messages must not stay banked — the
                     // embedder's retry builds a FRESH observation instead.
                     self.discard_provisional_input(&mut provisional_users, input, sink);
+                    // On round ≥2 earlier rounds already executed tools and
+                    // wrote history, and discard_provisional_input saves only
+                    // when it popped something (round ≥2 pops nothing) — so
+                    // persist here too, symmetric with the mid-stream error
+                    // path below: the process may die next.
+                    if let Some(p) = &self.session_path {
+                        let _ = session::save(p, &self.history);
+                    }
                     return Err(e);
                 }
             };
@@ -881,11 +889,15 @@ impl Agent {
         // newest user message and everything after it survive (A5): those are
         // the current turn's observation and its already-executed rounds —
         // real actions whose results the model must still see. A marker in
-        // front tells the model why its earlier past is gone.
+        // front tells the model why its earlier past is gone. The empty-retry
+        // nudge doesn't count as that anchor: on a retry round it IS the
+        // newest user message, and keeping from it would serve
+        // [RESET_NOTE][nudge] with no world state — anchor on the newest user
+        // message that is not the nudge (the current observation) instead.
         let keep_from = self
             .history
             .iter()
-            .rposition(|m| m.role == Role::User)
+            .rposition(|m| m.role == Role::User && m.content != EMPTY_RETRY_NOTE)
             .unwrap_or(self.history.len());
         let removed: Vec<usize> = (0..keep_from).collect();
         let kept = self.history.split_off(keep_from);
@@ -2530,6 +2542,61 @@ mod tests {
         assert!(!h.iter().any(|m| m.content == "old1" || m.content == "old2"));
     }
 
+    #[tokio::test]
+    async fn hard_reset_on_a_retry_round_keeps_the_observation_not_the_nudge() {
+        // Sibling of hard_reset_preserves_current_turn_rounds, covering the
+        // empty-retry interleaving: after an empty/reasoning-only round the
+        // newest user message is EMPTY_RETRY_NOTE, and stage 5 used to anchor
+        // its keep-from on it — an overflow landing on a retry round then
+        // served [RESET_NOTE][nudge] with no world state. The anchor is the
+        // newest NON-nudge user message: the observation survives, and so
+        // does everything after it (executed rounds + the nudge itself).
+        // History is seeded exactly as a retry round leaves it (the empty
+        // assistant already popped, the nudge appended) and the guard driven
+        // directly — the retry round's next enforcement point.
+        let fat = "A".repeat(600);
+        let mut a = agent_with(ScriptModel { scripts: Mutex::new(Default::default()) });
+        a.set_context_window(Some(300));
+        a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
+        let obs = format!("obs {}", "O".repeat(100));
+        let asst = |text: String, id: &str| {
+            let mut m = Message::assistant(text);
+            m.tool_calls = vec![Call {
+                id: id.into(), name: "echo".into(), arguments: json!({"msg": id}),
+            }];
+            m
+        };
+        a.seed_history_for_test(vec![
+            Message::user("old1"),
+            Message::assistant("old2"),
+            Message::user(&obs),
+            asst(format!("r1 {fat}"), "c1"),
+            Message::tool_result("c1", "c1"),
+            asst(format!("r2 {fat}"), "c2"),
+            Message::tool_result("c2", "c2"),
+            Message::user(EMPTY_RETRY_NOTE),
+        ]);
+        let mut sink = CollectSink::default();
+        let mut snippets = vec![];
+        a.enforce_window(&mut snippets, &mut sink);
+        let (removed, note) = sink.window_ops.iter().find_map(|op| match op {
+            WindowOp::Reset { removed, note } => Some((removed.clone(), note.clone())),
+            _ => None,
+        }).expect("the overflow must hard-reset");
+        assert_eq!(removed, vec![0, 1], "only history before the observation is removed");
+        assert_eq!(note, RESET_NOTE);
+        let h = a.debug_history();
+        assert_eq!(h[0].content, RESET_NOTE, "marker leads: {}", h[0].content);
+        assert_eq!(h[1].content, obs, "the OBSERVATION anchors the keep, not the retry nudge");
+        assert!(h.iter().any(|m| m.role == Role::Assistant && m.content.starts_with("r1")),
+            "round 1 survives the reset");
+        assert!(h.iter().any(|m| m.role == Role::Assistant && m.content.starts_with("r2")),
+            "round 2 survives the reset");
+        assert_eq!(h.last().unwrap().content, EMPTY_RETRY_NOTE,
+            "the nudge survives too — after the observation, never instead of it");
+        assert!(!h.iter().any(|m| m.content == "old1" || m.content == "old2"));
+    }
+
     /// Round 1: text, one executed call, then a mid-stream transport error.
     /// Round 2 (next turn): a plain answer. Records every request's Context.
     struct ErrMidStreamModel {
@@ -2597,6 +2664,68 @@ mod tests {
         assert!(
             seen[1].messages.iter().any(|m| m.role == Role::Tool && m.content == "a ok"),
             "next turn's context must contain the executed action's result"
+        );
+    }
+
+    /// Round 1: a full, successful tool round. Round 2: the send itself fails
+    /// (Err from complete — the transport, not the stream).
+    struct ErrOnSecondSendModel { round: Mutex<usize> }
+    #[async_trait]
+    impl Model for ErrOnSecondSendModel {
+        async fn complete(&self, _req: Request) -> Result<EventStream, Error> {
+            let mut round = self.round.lock().unwrap();
+            *round += 1;
+            if *round == 1 {
+                let call = Call {
+                    id: "s1".into(), name: "act".into(),
+                    arguments: json!({"step": "a", "fail": false}),
+                };
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(Event::TextDelta("round one".into())),
+                    Ok(Event::ToolCall(call)),
+                    Ok(Event::Done { usage: Usage::default() }),
+                ])))
+            } else {
+                Err(Error::Provider("connection refused".into()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_error_after_executed_rounds_persists_the_session() {
+        // Round 1 executed a tool and wrote history; the round-2 SEND fails.
+        // discard_provisional_input pops nothing here (the observation stopped
+        // being provisional when round 1 recorded a real response), so it also
+        // saves nothing — the transport-error path must persist the executed
+        // rounds itself, symmetric with the mid-stream error path: the process
+        // may die next.
+        let tool = StepTool::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let session_path = tmp.path().join("session.jsonl");
+        let mut a = Agent::new(
+            Box::new(ErrOnSecondSendModel { round: Mutex::new(0) }),
+            Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![Box::new(tool.clone())], Box::new(AllowAll), "sys".into(),
+            Some(session_path.clone()),
+        );
+        let mut sink = CollectSink::default();
+        assert!(a.turn("go", &mut sink).await.is_err(), "the transport error still fails the turn");
+        assert_eq!(*tool.ran.lock().unwrap(), vec!["a"], "round 1's call executed");
+        let saved = session::load(&session_path);
+        assert_eq!(saved, a.debug_history().to_vec(), "session file matches in-memory history");
+        assert!(
+            saved.iter().any(|m| m.role == Role::User && m.content == "go"),
+            "the delivered observation is persisted"
+        );
+        assert!(
+            saved.iter().any(|m| m.role == Role::Assistant && m.content == "round one"
+                && m.tool_calls.iter().any(|c| c.id == "s1")),
+            "round 1's assistant message is persisted"
+        );
+        assert!(
+            saved.iter().any(|m| m.role == Role::Tool
+                && m.tool_call_id.as_deref() == Some("s1") && m.content == "a ok"),
+            "round 1's executed result is persisted"
         );
     }
 

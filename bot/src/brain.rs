@@ -40,11 +40,14 @@ const IDLE_WAKE_NOTE: &str = "(idle wake)";
 const PLAN_NUDGE: &str = "safe moment — nothing urgent is happening.";
 
 /// Event line for the forced-reasoning escalation (A-O1): the streak as
-/// facts — how many, that the premises never changed, and the last error
-/// verbatim. The old wording diagnosed the loop for him and prescribed the
-/// set_plan fix.
+/// facts the counter actually establishes — how many calls hit the same
+/// (normalized) error signature, and the last error verbatim. NOT "the last
+/// n calls" (the count accumulates across interleaved successes and other
+/// tools until a plan turn clears it) and NOT "the same premises" (nothing
+/// here verifies premises). The old wording diagnosed the loop for him and
+/// prescribed the set_plan fix.
 fn escalation_note(n: u32, last_error: &str) -> String {
-    format!("the last {n} calls failed with the same premises; last error: {last_error}")
+    format!("{n} calls failed with the same error; last error: {last_error}")
 }
 
 /// The event lines a plan-mode turn carries. PLAN_NUDGE is a WORLD-TRUTH
@@ -903,9 +906,13 @@ mod tests {
         // "fix your plan with set_plan") must fail here, not slide through.
         assert_eq!(IDLE_WAKE_NOTE, "(idle wake)");
         assert_eq!(PLAN_NUDGE, "safe moment — nothing urgent is happening.");
+        // Exact wording matters here twice over: "the last N calls" would
+        // over-claim sequencing (the counter accumulates per error signature
+        // across interleaved successes), and "the same premises" would claim
+        // a verification this layer never performs.
         assert_eq!(
             escalation_note(3, "no OakLog within 9m"),
-            "the last 3 calls failed with the same premises; last error: no OakLog within 9m"
+            "3 calls failed with the same error; last error: no OakLog within 9m"
         );
     }
 

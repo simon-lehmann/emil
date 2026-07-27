@@ -71,9 +71,7 @@ pub struct PingHit {
 pub fn ping<W: WorldView + ?Sized>(world: &W, eye: Vec3, radius: f64) -> Vec<PingHit> {
     let radius = radius.clamp(1.0, MAX_RADIUS);
     // Nearest-wins per voxel: many rays converge on the same block, and the
-    // shortest one carries the honest distance. A surface hit also beats a
-    // pass-through for the same voxel (a ray that grazed a leaf corner should
-    // not downgrade a ray that stopped on it).
+    // shortest one carries the honest distance.
     let mut found: std::collections::HashMap<BlockPos, PingHit> = std::collections::HashMap::new();
     for dir in directions(RAYS) {
         march(world, eye, dir, radius, &mut |hit: PingHit| {

@@ -807,49 +807,6 @@ fn is_ore_kind(kind: BlockKind) -> bool {
     name.ends_with("Ore") || name == "AncientDebris"
 }
 
-/// Ordinary ground the `underfoot` probe may report through. Anything else is a
-/// *discovery* and stops the probe: air (a cave), fluid, ore, a structure.
-fn is_plain_ground(kind: BlockKind) -> bool {
-    let name = format!("{kind:?}");
-    if is_ore_kind(kind) {
-        return false;
-    }
-    matches!(
-        name.as_str(),
-        "Dirt"
-            | "CoarseDirt"
-            | "RootedDirt"
-            | "GrassBlock"
-            | "Podzol"
-            | "Mycelium"
-            | "Mud"
-            | "Clay"
-            | "Farmland"
-            | "DirtPath"
-            | "Sand"
-            | "RedSand"
-            | "Sandstone"
-            | "RedSandstone"
-            | "Gravel"
-            | "Stone"
-            | "Deepslate"
-            | "Cobblestone"
-            | "Andesite"
-            | "Diorite"
-            | "Granite"
-            | "Tuff"
-            | "Calcite"
-            | "Basalt"
-            | "Blackstone"
-            | "Netherrack"
-            | "EndStone"
-            | "Bedrock"
-            | "SnowBlock"
-            | "PackedIce"
-            | "Terracotta"
-    ) || name.ends_with("Terracotta")
-}
-
 // ---------------------------------------------------------------------------
 // Tests — a fake world, so every rule above is checkable without a server.
 // ---------------------------------------------------------------------------
