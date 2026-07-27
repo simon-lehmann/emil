@@ -14,15 +14,6 @@ NAME=qwen-npc
 # serve it with  MODEL=/root/.cache/huggingface/<run>-nvfp4 ./serve/qwen.sh
 MODEL="${MODEL:-RedHatAI/Qwen3.6-35B-A3B-NVFP4}"
 
-# Marlin is the proven low-batch NVFP4 path on sm_121 (CUTLASS FP4 historically
-# NaN'd here; Marlin dequants FP4->BF16, which is free on a bandwidth-bound box).
-# The model card recommends flashinfer_cutlass instead — that recommendation is
-# written for compute-rich parts, not for this one. MOE_BACKEND=flashinfer_cutlass
-# to A/B it, MOE_BACKEND=auto to drop the flag entirely.
-MOE_BACKEND="${MOE_BACKEND:-marlin}"
-EXTRA=()
-[ "$MOE_BACKEND" != "auto" ] && EXTRA+=(--moe-backend "$MOE_BACKEND")
-
 # MTP speculative decoding — OFF by default, deliberately.
 # The box rule (emil-nvfp4-serving) is that ngram spec decode on cu130-nightly
 # corrupts tool calls. MTP is a different mechanism (the checkpoint's own draft
@@ -31,6 +22,33 @@ EXTRA=()
 # the failure this NPC cannot absorb. MTP=3 turns it on; the bench A/Bs tool-call
 # validity with it on and off before it becomes a default.
 MTP="${MTP:-0}"
+
+# Marlin is the proven low-batch NVFP4 path on sm_121 (CUTLASS FP4 historically
+# NaN'd here; Marlin dequants FP4->BF16, which is free on a bandwidth-bound box).
+# The model card recommends flashinfer_cutlass instead — that recommendation is
+# written for compute-rich parts, not for this one.
+#
+# MTP forces the default back to `auto`, and that is not a preference. The MTP
+# head ships UNQUANTIZED (llm-compressor's save_mtp_tensors_to_checkpoint copies
+# those tensors as-is; only the main model is NVFP4), --moe-backend is GLOBAL, and
+# marlin is not a legal backend for an unquantized MoE:
+#   ValueError: moe_backend='marlin' is not supported for unquantized MoE.
+#               Expected one of ['triton','flashinfer_trtllm','flashinfer_cutlass','aiter']
+# EngineCore dies on that during draft-model init and the container crash-loops
+# (measured 2026-07-27: 9 restarts before the loop was cut). Under `auto` vLLM
+# picks per-model — measured, it takes FLASHINFER_CUTLASS for the quantized main
+# model and FlashInfer CUTLASS Unquantized for the draft. Pinning still works and
+# still overrides this; pinning marlin WITH MTP is the combination that cannot.
+#
+# Measured on this box, no-think 512-token decode (2026-07-27, vLLM 0.19.2):
+#   marlin,             no MTP  44.1 tok/s
+#   flashinfer_cutlass, no MTP  42.3 tok/s
+#   auto (=fi_cutlass), MTP=3   47.0 tok/s   45% draft acceptance, 2.35 tok/step
+# marlin stays the no-MTP default on measurement, not just on prior box lore.
+MOE_BACKEND="${MOE_BACKEND:-$([ "$MTP" != "0" ] && echo auto || echo marlin)}"
+
+EXTRA=()
+[ "$MOE_BACKEND" != "auto" ] && EXTRA+=(--moe-backend "$MOE_BACKEND")
 [ "$MTP" != "0" ] && EXTRA+=(--speculative-config \
   "{\"method\":\"qwen3_5_mtp\",\"num_speculative_tokens\":$MTP}")
 
