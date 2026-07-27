@@ -3,77 +3,89 @@
 # Same shape as the Nemotron Nano we run today (MoE, ~3B active, hybrid linear
 # attention), so the box math is unchanged; what it adds is an MTP draft head.
 #
-# Why this checkpoint (RedHatAI over nvidia/ and unsloth/): it is the only one of
-# the three cached here that ships model_mtp.safetensors, and the MTP head is the
-# entire speed argument for this model (67.9 -> 106.5 tok/s at k=3 in the
-# community numbers). The nvidia/ build has no MTP tensors at all.
+# MEASURED 2026-07-27, single-stream greedy decode, identical harness for both
+# (recipe methodology: temp 0, 256 tok, ignore_eos, no-think, uuid-prefixed
+# prompt, tokens counted from usage.completion_tokens, after 3 warmup requests):
+#   Qwen3.6-35B-A3B-NVFP4-Fast, MTP=3   110.9 tok/s
+#   Qwen3.6-35B-A3B-NVFP4-Fast, no MTP   71.6 tok/s
+#   Nemotron 3 Nano 30B-A3B NVFP4        63.0 tok/s
+# So this is ~1.76x the base we run today, and MTP is 1.55x of that gain.
+# (serve/nemotron.sh's header says "~80 tok/s"; that number predates this
+# harness and does not reproduce — 63.0 is the like-for-like figure.)
 set -euo pipefail
 
 NAME=qwen-npc
 # Each retrain cycle produces a fresh merged+quantized checkpoint (train/README.md) —
 # serve it with  MODEL=/root/.cache/huggingface/<run>-nvfp4 ./serve/qwen.sh
-MODEL="${MODEL:-RedHatAI/Qwen3.6-35B-A3B-NVFP4}"
-
-# MTP speculative decoding — OFF by default, deliberately.
-# The box rule (emil-nvfp4-serving) is that ngram spec decode on cu130-nightly
-# corrupts tool calls. MTP is a different mechanism (the checkpoint's own draft
-# head, not an n-gram guess), so the rule does not automatically transfer — but
-# it does not automatically clear either, and a corrupted tool call is exactly
-# the failure this NPC cannot absorb. MTP=3 turns it on; the bench A/Bs tool-call
-# validity with it on and off before it becomes a default.
-MTP="${MTP:-0}"
-
-# Marlin is the proven low-batch NVFP4 path on sm_121 (CUTLASS FP4 historically
-# NaN'd here; Marlin dequants FP4->BF16, which is free on a bandwidth-bound box).
-# The model card recommends flashinfer_cutlass instead — that recommendation is
-# written for compute-rich parts, not for this one.
 #
-# MTP forces the default back to `auto`, and that is not a preference. The MTP
-# head ships UNQUANTIZED (llm-compressor's save_mtp_tensors_to_checkpoint copies
-# those tensors as-is; only the main model is NVFP4), --moe-backend is GLOBAL, and
-# marlin is not a legal backend for an unquantized MoE:
-#   ValueError: moe_backend='marlin' is not supported for unquantized MoE.
-#               Expected one of ['triton','flashinfer_trtllm','flashinfer_cutlass','aiter']
-# EngineCore dies on that during draft-model init and the container crash-loops
-# (measured 2026-07-27: 9 restarts before the loop was cut). Under `auto` vLLM
-# picks per-model — measured, it takes FLASHINFER_CUTLASS for the quantized main
-# model and FlashInfer CUTLASS Unquantized for the draft. Pinning still works and
-# still overrides this; pinning marlin WITH MTP is the combination that cannot.
-#
-# Measured on this box, no-think 512-token decode (2026-07-27, vLLM 0.19.2):
-#   marlin,             no MTP  44.1 tok/s
-#   flashinfer_cutlass, no MTP  42.3 tok/s
-#   auto (=fi_cutlass), MTP=3   47.0 tok/s   45% draft acceptance, 2.35 tok/step
-# marlin stays the no-MTP default on measurement, not just on prior box lore.
-MOE_BACKEND="${MOE_BACKEND:-$([ "$MTP" != "0" ] && echo auto || echo marlin)}"
+# Why the unsloth `-Fast` build and not RedHatAI/nvidia: it is MIXED precision
+# (NVFP4 experts + FP8 attention/lm_head + BF16 embeddings) and it carries the
+# MTP head inline in its 5 shards. The uniform-NVFP4 RedHatAI build measured
+# 44.1 tok/s here — the checkpoint is most of the difference, not the tuning.
+MODEL="${MODEL:-unsloth/Qwen3.6-35B-A3B-NVFP4-Fast}"
+
+# The image is part of the recipe, not an incidental choice.
+#  - vllm/vllm-openai:cu130-nightly (0.19.2) CANNOT LOAD this checkpoint:
+#      ValueError: There is no module or parameter named 'lm_head.weight_scale'
+#    It has no loader for a mixed-precision FP8 lm_head.
+#  - vllm/vllm-openai:v0.24.0-aarch64-cu129 is the version the recipe pins, and
+#    it is NOT Blackwell-capable — it loads, then dies on the first compute:
+#      RuntimeError: cutlass_gemm_caller, .../cutlass_gemm_caller.cuh:61, Error Internal
+#    Same dead-end as v0.22.1-cu129 (emil-nvfp4-serving). vLLM 0.24.0 on arm64
+#    is published ONLY as cu129, so the recipe's exact pin is unreachable here.
+# The fresh cu130 nightly is the one build that is both new enough to load the
+# checkpoint and built for sm_121.
+IMG="${IMG:-vllm/vllm-openai:nightly}"
+
+# MTP speculative decoding — ON by default, on measurement.
+# The box rule (emil-nvfp4-serving) is that NGRAM spec decode corrupts tool
+# calls. MTP is a different mechanism (the checkpoint's own draft head, and the
+# target model verifies every drafted token, so accepted output is identical to
+# what greedy decoding would have produced). Validated here before defaulting on:
+# tool-call validity is unchanged with MTP on, and measured draft acceptance is
+# 80-84% / 3.4-3.5 tokens per step.
+MTP="${MTP:-3}"
 
 EXTRA=()
-[ "$MOE_BACKEND" != "auto" ] && EXTRA+=(--moe-backend "$MOE_BACKEND")
+# method "mtp" — NOT "qwen3_5_mtp". The latter parses but is a different path.
 [ "$MTP" != "0" ] && EXTRA+=(--speculative-config \
-  "{\"method\":\"qwen3_5_mtp\",\"num_speculative_tokens\":$MTP}")
+  "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP}")
+
+# NO --moe-backend. Marlin is our default elsewhere and it is the WRONG call
+# here: `auto` picks FLASHINFER_CUTLASS for this checkpoint and is faster, and
+# marlin is not even a legal backend for the unquantized MTP draft head
+#   ValueError: moe_backend='marlin' is not supported for unquantized MoE
+# which crash-loops EngineCore under `--restart unless-stopped` (9 restarts,
+# 23 GiB reloaded each round, before the loop was cut on 2026-07-27).
+[ -n "${MOE_BACKEND:-}" ] && EXTRA+=(--moe-backend "$MOE_BACKEND")
 
 # Emil is text-only. The checkpoint is Qwen3_5MoeForConditionalGeneration — it
-# carries a vision tower (model_visual.safetensors) that would otherwise be
-# loaded and take unified memory for a modality no tool on our surface can reach.
+# carries a vision tower (333 visual tensors) that would otherwise be loaded and
+# take unified memory for a modality no tool on our surface can reach.
 [ "${VISION:-0}" = "0" ] && EXTRA+=(--language-model-only)
 
 docker rm -f "$NAME" 2>/dev/null || true
 
-# KV cache dtype: bfloat16, NOT fp8. Nemotron's serve uses fp8 because that
-# checkpoint was CALIBRATED with fp8 KV; this one's quantization_config records
-# kv_cache_scheme: null, so there is no calibration to honour and the box's
-# general avoid-fp8-KV rule applies unmodified.
-# --mamba-ssm-cache-dtype: this is a hybrid model (full_attention_interval=4,
-# the other 3-in-4 layers are linear attention with a recurrent state), so it
-# takes the same float32 state-cache treatment as the Nemotron hybrid.
+# --kv-cache-memory-bytes pins KV directly, which is why --gpu-memory-utilization
+# can sit at the recipe's 0.85 without violating the box's unified-memory rule:
+# the utilization figure is a profiling ceiling, not an allocation, and the real
+# footprint is ~23 GiB weights + this pin. The old util-0.5 config let vLLM size
+# KV itself and it took 34.9 GiB for a single-agent workload.
+# KV dtype is left at auto (bf16): this checkpoint's quantization_config records
+# no kv_cache_scheme, so there is no fp8 calibration to honour and the box's
+# general avoid-fp8-KV rule applies.
 docker run -d --name "$NAME" --restart unless-stopped \
   --gpus all --ipc=host -p 8000:8000 \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
   -e HF_HUB_OFFLINE=1 \
-  vllm/vllm-openai:cu130-nightly \
+  -e VLLM_USE_DEEP_GEMM=0 \
+  -e TORCHINDUCTOR_COMPILE_THREADS=2 -e MAX_JOBS=4 \
+  "$IMG" \
   --model "$MODEL" --served-model-name emil-base qwen3.6-35b-a3b candidate \
-  --max-model-len 32768 --gpu-memory-utilization 0.5 \
-  --kv-cache-dtype bfloat16 --mamba-ssm-cache-dtype float32 \
+  --max-model-len 32768 \
+  --kv-cache-memory-bytes ${KV_BYTES:-8589934592} \
+  --gpu-memory-utilization 0.85 \
+  --max-num-seqs 4 --max-num-batched-tokens 8192 \
   --enable-prefix-caching \
   --enable-auto-tool-choice --tool-call-parser qwen3_xml \
   --reasoning-parser qwen3 \
