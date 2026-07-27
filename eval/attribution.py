@@ -97,6 +97,24 @@ def _mix_str(mix: dict[str, int]) -> str:
     return " ".join(f"{k}:{v}({100 * v // total}%)" for k, v in sorted(mix.items()))
 
 
+# Preferred display order — the args build_dataset.py::build_manifest writes to the
+# MANIFEST today. The roster renders whatever a manifest actually RECORDED: known
+# keys in this order, then any unknown/retired key it carries (e.g. the
+# pre-_merge_runs `multicall`), so old manifests stay faithful and new ones never
+# render keys the builder no longer writes.
+_ARG_ORDER = ("sources", "min_score", "episode_min_epoch", "keep_error_context",
+              "include_knowledge_qa", "max_knowledge_qa", "max_converted",
+              "real_floor", "val_frac", "split_seed")
+
+
+def _args_str(a: dict) -> str:
+    if not a:
+        return "(none recorded)"
+    keys = [k for k in _ARG_ORDER if k in a] + \
+        sorted(k for k in a if k not in _ARG_ORDER)
+    return " ".join(f"{k}={a[k]}" for k in keys)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--json", action="store_true", help="machine-readable dump")
@@ -125,9 +143,7 @@ def main() -> int:
               f"{' (dirty)' if man.get('builder_dirty') else ''}")
         print(f"    train mix: {_mix_str(man.get('mix', {}).get('train', {}))}")
         a = man.get("args") or {}  # null in reconstructed manifests
-        print(f"    args: sources={a.get('sources', 'all')} "
-              f"real_floor={a.get('real_floor')} multicall={a.get('multicall')} "
-              f"min_score={a.get('min_score')} split_seed={a.get('split_seed')}")
+        print(f"    args: {_args_str(a)}")
         print(f"    trained runs: {', '.join(sorted(entry['train_runs'])) or '(none)'}")
 
     print()

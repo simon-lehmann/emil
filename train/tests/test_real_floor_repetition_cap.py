@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 import tempfile
 from collections import Counter
@@ -51,6 +52,18 @@ def test_disabled_floor_and_no_real_examples_report_factor_one():
     assert out == train and stats["max_copies_per_example"] == 1
     out, stats = bd.apply_real_floor(train, 0.5)
     assert out == train and stats["repeats_added"] == 0
+
+
+def test_help_text_states_the_actual_cap_not_the_old_10x():
+    # The --real-floor help kept claiming "10x cap per example" after T13 cut
+    # the cap to REAL_FLOOR_MAX_REPEATS=1 (<=2x total). The help now derives
+    # from the constant; this pins both the derivation and the stale claim.
+    out = subprocess.run(
+        [sys.executable, bd.__file__, "--help"],
+        capture_output=True, text=True, check=True).stdout
+    blob = " ".join(out.split())
+    assert "10x" not in blob, "help still claims the pre-T13 cap"
+    assert f"{bd.REAL_FLOOR_MAX_REPEATS + 1}x total" in blob, blob
 
 
 def test_manifest_records_the_repetition_stats():

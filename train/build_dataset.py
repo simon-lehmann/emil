@@ -2086,7 +2086,9 @@ def main() -> int:
     ap.add_argument("--real-floor", type=float, default=0.15,
                     help="minimum fraction of real (episode-sourced) examples in the "
                          "TRAIN split, enforced after the split by repeating episode "
-                         "examples round-robin (10x cap per example; 0 disables; val is "
+                         "examples round-robin (each example appears at most "
+                         f"{REAL_FLOOR_MAX_REPEATS + 1}x total: the original + "
+                         f"{REAL_FLOOR_MAX_REPEATS} repeat(s); 0 disables; val is "
                          "never touched)")
     ap.add_argument("--split-seed", default="emil-sft-v1",
                     help="stable seed string for the deterministic id-keyed split")

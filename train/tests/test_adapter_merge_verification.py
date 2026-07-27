@@ -8,7 +8,9 @@
 * ADAPTER-path lineage carries dataset_id from the adapter dir
   (merge_lora.adapter_lineage -> build_lineage), not from the source model;
 * W4A4 calibration hard-fails when the chat template rejects a row — no
-  json.dumps fallback text ever calibrates activation scales.
+  json.dumps fallback text ever calibrates activation scales;
+* every calibration render carries the serve-time tools block (T4: the served
+  format always does — a tools-free render is a distribution shift).
 
 Stub tensors/modules stand in for torch (unavailable outside the container);
 the verification math is the same arithmetic either way.
@@ -164,7 +166,11 @@ class _RejectingTokenizer:
 
 
 class _OkTokenizer:
+    def __init__(self):
+        self.calls = []  # kwargs of every render, for argument-level asserts
+
     def apply_chat_template(self, msgs, **kw):
+        self.calls.append(kw)
         return "rendered:" + json.dumps(msgs)
 
 
@@ -183,6 +189,27 @@ def test_w4a4_calibration_hard_fails_on_template_exception():
         else:
             raise AssertionError("template rejection must abort calibration, "
                                  "not fall back to raw JSON")
+
+
+def test_w4a4_calibration_renders_with_the_served_tools_block():
+    # T4: serve sends body["tools"] on every request — the served format always
+    # carries the tools block, so a calibration render without it calibrates on
+    # bytes serve never produces. Stub-level: asserts the render-call arguments;
+    # no transformers needed.
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "train.jsonl")
+        with open(path, "w") as fh:
+            fh.write(json.dumps({"messages": [{"role": "user", "content": "x"}]})
+                     + "\n")
+        tok = _OkTokenizer()
+        texts = qn.calib_texts(tok, path=path, max_n=8)
+        assert texts and tok.calls
+        for kw in tok.calls:
+            assert kw.get("tools"), \
+                "calibration render must pass tools= (the served format, T4)"
+        names = {t["function"]["name"] for t in tok.calls[0]["tools"]}
+        assert {"hit", "use", "craft"} <= names, \
+            f"tools must be the controls-1 dump, got {sorted(names)}"
 
 
 if __name__ == "__main__":

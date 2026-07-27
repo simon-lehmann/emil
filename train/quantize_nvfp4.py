@@ -14,6 +14,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import collation   # noqa: E402  (load_tools: the serve-time tools block, T4)
 import merge_lora  # noqa: E402  (delta-verified ADAPTER path + lineage, T14)
 
 MODEL = os.environ.get("MODEL", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16")
@@ -26,6 +27,10 @@ OUT_DIR = os.environ.get("OUT_DIR", "/root/.cache/huggingface/nemotron-nvfp4")
 CALIB_FILE = os.environ.get("CALIB_FILE", "/data/train.jsonl")
 NUM_SAMPLES = int(os.environ.get("CALIB_SAMPLES", "128"))
 MAX_SEQ_LEN = int(os.environ.get("CALIB_SEQ_LEN", "2048"))
+# The served format always carries the tools block (T4): serve sends body["tools"]
+# on every request, so calibration must render with it too. quantize_nvfp4.sh
+# mounts the dump and sets this; outside the container the repo default resolves.
+CALIB_TOOLS = os.environ.get("CALIB_TOOLS", collation.DEFAULT_TOOLS_PATH)
 
 
 def resolve_model_class(config):
@@ -46,14 +51,21 @@ def resolve_model_class(config):
     raise RuntimeError("no loadable model class found")
 
 
-def calib_texts(tokenizer, path: str | None = None, max_n: int | None = None):
+def calib_texts(tokenizer, path: str | None = None, max_n: int | None = None,
+                tools: list | None = None):
     """Render calibration prompts from our served-format SFT data via the chat
-    template. A row the template rejects HARD-FAILS the quant (T14): the old
-    json.dumps fallback calibrated activation scales on raw JSON bytes the
-    served renderer never produces — a silent distribution shift in exactly
-    the samples that exist to match serving."""
+    template, WITH the serve-time tools block (T4: serve sends body["tools"] on
+    every request, so the served format always carries it — a tools-free render
+    calibrates activation scales on bytes serve never produces). tools=None
+    loads the dump from CALIB_TOOLS; load_tools hard-fails on a missing/empty
+    dump, never a tools-free fallback. A row the template rejects HARD-FAILS
+    the quant (T14): the old json.dumps fallback calibrated activation scales
+    on raw JSON bytes the served renderer never produces — a silent
+    distribution shift in exactly the samples that exist to match serving."""
     path = CALIB_FILE if path is None else path
     max_n = NUM_SAMPLES if max_n is None else max_n
+    if tools is None:
+        tools = collation.load_tools(CALIB_TOOLS)
     texts = []
     with open(path) as f:
         for li, line in enumerate(f):
@@ -63,7 +75,8 @@ def calib_texts(tokenizer, path: str | None = None, max_n: int | None = None):
                 continue
             try:
                 texts.append(tokenizer.apply_chat_template(
-                    msgs, tokenize=False, add_generation_prompt=False))
+                    msgs, tools=tools, tokenize=False,
+                    add_generation_prompt=False))
             except Exception as exc:
                 raise RuntimeError(
                     f"{path}:line{li}: chat template rejected a training row "

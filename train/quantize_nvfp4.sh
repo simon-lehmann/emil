@@ -22,9 +22,11 @@ docker run --rm --gpus all --ipc=host \
   -v "$HF_CACHE_HOST":/root/.cache/huggingface \
   -v "$REPO_ROOT/train":/work \
   -v "$REPO_ROOT/train/data":/data \
+  -v "$REPO_ROOT/data/mc":/mc:ro \
   -e MODEL="${MODEL:-nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16}" \
   -e ADAPTER="${ADAPTER:+/root/.cache/huggingface/$ADAPTER}" \
   -e OUT_DIR="/root/.cache/huggingface/$OUT_NAME" \
+  -e CALIB_TOOLS=/mc/tools_controls1.json \
   -e HF_HUB_OFFLINE=1 \
   ${QUANT_SCHEME:+-e QUANT_SCHEME="${QUANT_SCHEME}"} \
   ${QUANT_DEVICE_MAP:+-e QUANT_DEVICE_MAP="${QUANT_DEVICE_MAP}"} \

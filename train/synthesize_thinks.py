@@ -222,8 +222,8 @@ _SYSTEM = (
     "not just name the action. Use only facts shown above. Never mention how it "
     "turns out.>\n"
     "ACTION: <one action name from the list followed by its key argument, e.g. "
-    "'mine_block Cobblestone' or 'craft WoodenPickaxe' or 'pillar_up Dirt' or "
-    "'eat RottenFlesh'>")
+    "'hit Cobblestone' or 'craft WoodenPickaxe' or 'use hand RottenFlesh' or "
+    "'hit underfoot'>")
 
 
 def _post(url: str, body: dict, timeout: int = 300) -> dict:
@@ -276,7 +276,11 @@ def forward(base: str, model: str, obs_s: str, rec_s: str, temp: float,
 
 
 # Arg-key and glue tokens in a generated ACTION line that are not the object.
+# "hand"/"focus" are `use`'s intent enum — mode selectors, not the object; without
+# them here 'use hand RottenFlesh' would compare "hand" against the logged item
+# and force a disagreement on every use turn.
 _ARG_NOISE = frozenset({"kind", "item", "name", "entity", "count", "target",
+                        "hand", "focus",
                         "the", "a", "an", "to", "of", "at", "x", "y", "z"})
 _TARGET_REF_RE = re.compile(r"#\d+")
 _INT_RE = re.compile(r"-?\d+")

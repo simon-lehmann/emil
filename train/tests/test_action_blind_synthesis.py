@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -98,6 +99,30 @@ def test_agreement_compares_target_refs_and_counts():
     assert not st.actions_agree("hit", {"target": "Cow", "count": 2}, "hit", "Cow 5")
     # a side that states no comparable feature does not disagree
     assert st.actions_agree("hit", {"target": "Cow", "count": 2}, "hit", "Cow")
+
+
+def test_system_prompt_action_examples_name_only_live_tools():
+    # The ACTION-line examples once named mine_block/pillar_up/eat — verbs off
+    # the controls-1 surface the same prompt's cheatsheet lists. A generator
+    # imitating them emits names outside TOOL_NAMES, wasting every attempt as
+    # a forced disagreement and biasing toward legacy verbs.
+    examples = re.findall(r"'([^']+)'", st._SYSTEM)
+    assert examples, "the ACTION line keeps concrete examples"
+    for ex in examples:
+        head = ex.split()[0]
+        assert head in st.bd.TOOL_NAMES, \
+            f"prompt example names a tool off the live surface: {ex!r}"
+
+
+def test_agreement_treats_use_intent_tokens_as_glue_not_the_object():
+    # 'use hand RottenFlesh' (the prompt's own example shape): the intent enum
+    # is a mode selector, never the object the call acts on.
+    assert st.actions_agree("use", {"intent": "hand", "item": "RottenFlesh"},
+                            "use", "hand RottenFlesh")
+    assert not st.actions_agree("use", {"intent": "hand", "item": "Bread"},
+                                "use", "hand RottenFlesh")
+    # a bare intent states no object -> not a disagreement
+    assert st.actions_agree("use", {"intent": "focus"}, "use", "focus")
 
 
 def test_causal_gate_rejects_glue_word_only_thinks():
