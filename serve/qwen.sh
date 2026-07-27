@@ -66,6 +66,20 @@ EXTRA=()
 
 docker rm -f "$NAME" 2>/dev/null || true
 
+# --max-model-len is 65536, not the 32768 every other serve script pins, and that
+# is a correctness fix rather than a luxury. The harness sizes its window with a
+# fixed 4-chars-per-token estimate (lc-core char_estimate), which is
+# TOKENIZER-BLIND — so its meaning moves when the base model does. Measured on
+# Emil's own live content, Qwen3.6 runs ~2.6-3.4 chars/token (tool results 2.64,
+# call args 2.60, reasoning 3.41), against the assumed 4.00. Result: live.sh
+# trims to an "18000 estimate" window and actually ships ~26.6k real tokens,
+# which plus 6144 output cleared 32768 and 400'd every turn in a hard retry loop
+# (2026-07-27 20:43-20:49, ep-1785181677).
+# Raising the ceiling is the robust fix because it does not require re-deriving a
+# chars-per-token constant for every base we try. It is also nearly free: KV is
+# pinned by BYTES below, and 8 GiB buys 375,246 tokens, so the old 32768 pin was
+# using 8.7% of the cache. At 65536 there is still ~5.7x concurrency headroom.
+#
 # --kv-cache-memory-bytes pins KV directly, which is why --gpu-memory-utilization
 # can sit at the recipe's 0.85 without violating the box's unified-memory rule:
 # the utilization figure is a profiling ceiling, not an allocation, and the real
@@ -82,7 +96,7 @@ docker run -d --name "$NAME" --restart unless-stopped \
   -e TORCHINDUCTOR_COMPILE_THREADS=2 -e MAX_JOBS=4 \
   "$IMG" \
   --model "$MODEL" --served-model-name emil-base qwen3.6-35b-a3b candidate \
-  --max-model-len 32768 \
+  --max-model-len ${MAX_LEN:-65536} \
   --kv-cache-memory-bytes ${KV_BYTES:-8589934592} \
   --gpu-memory-utilization 0.85 \
   --max-num-seqs 4 --max-num-batched-tokens 8192 \
