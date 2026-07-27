@@ -10,8 +10,8 @@
 #     (The pip line below is a no-op re-install on emil-train; on a plain cu130-nightly
 #     image it still makes non-Mamba models trainable.)
 #   * 128 GB UNIFIED memory shared CPU+GPU, no separate VRAM, OOM-killer can take the box
-#     down. This script REFUSES to start if the serving container (nemotron-npc) or any
-#     other GPU job is up — teardown is the human's call, never automated here.
+#     down. This script REFUSES to start if any serving container (nemotron-npc, qwen-npc,
+#     ...) or other GPU job is up — teardown is the human's call, never automated here.
 #
 # Static-verify: bash -n train/sft_lora.sh
 set -euo pipefail
@@ -162,4 +162,4 @@ echo "done. adapter at: ${HF_CACHE_HOST}/${ADAPTER_NAME}"
 echo "next (see train/README.md steps 4-6): merge -> quantize -> serve"
 echo "  merge:    train/merge_lora.py --base ${MODEL} --adapter ${CKPT_DIR_HOST}/checkpoint-<N> --out .../\\${RUN_NAME}-merged"
 echo "  quantize: QUANT_IMAGE=emil-train QUANT_SCHEME=NVFP4A16 MODEL=.../${RUN_NAME}-merged OUT_NAME=${RUN_NAME}-nvfp4 ./train/quantize_nvfp4.sh"
-echo "  serve:    MODEL=/root/.cache/huggingface/${RUN_NAME}-nvfp4 ./serve/nemotron.sh"
+echo "  serve:    MODEL=/root/.cache/huggingface/${RUN_NAME}-nvfp4 ./serve/<base>.sh   # nemotron.sh | qwen.sh"

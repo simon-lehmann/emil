@@ -186,9 +186,12 @@ impl Config {
             mc_username: env_or("MC_USERNAME", "Emil"),
             mc_auth: env_or("MC_AUTH", "offline"),
             llm_base_url: env_or("LLM_BASE_URL", "http://127.0.0.1:8000/v1"),
-            llm_model: env_or("LLM_MODEL", "nemotron-nano"),
+            // Base-agnostic alias: every serve/*.sh answers to `emil-base`, so
+            // swapping the base model is a serve-script swap and the harness
+            // does not name a vendor it has no reason to know about.
+            llm_model: env_or("LLM_MODEL", "emil-base"),
             llm_api_key: env_or("LLM_API_KEY", "none"),
-            // serve/nemotron.sh max_model_len is 32768. Budget: estimated context +
+            // Every serve/*.sh pins max_model_len to 32768. Budget: estimated context +
             // output must fit under it INCLUDING the compressor's ~15% char-based
             // token-estimate error (proven live 2026-07-17: estimate 13.9k = real 15.9k).
             // 20480 estimated ≈ 23.6k real + 4096 output ≤ 32768 with ~5k slack.

@@ -28,7 +28,7 @@ BENCH_FRESH_WORLD="${BENCH_FRESH_WORLD:-1}"
 BENCH_ONLY="${BENCH_ONLY:-}"
 MC_USERNAME="${MC_USERNAME:-Emil}"
 LLM_BASE_URL="${LLM_BASE_URL:-http://localhost:8000/v1}"
-LLM_MODEL="${LLM_MODEL:-nemotron-nano}"
+LLM_MODEL="${LLM_MODEL:-emil-base}"
 
 # Calibration mode: replace the model with a scripted stand-in
 # (eval/mock_llm.py), one script per scenario at $BENCH_SCRIPT_DIR/<id>.json.
@@ -168,9 +168,14 @@ fi
 # HF cache back to the host's) and pick up its lineage.json (written by the
 # merge/quantize steps). Base models and pre-lineage checkpoints record nulls —
 # "unknown" is data too.
+# SERVE_NAME is auto-detected rather than defaulted to one script's container
+# name: the serving container is whichever serve/*.sh was started (nemotron-npc,
+# qwen-npc, ...), and hardcoding one of them silently records model_path:null —
+# a run that looks lineage-free instead of one pointed at the wrong container.
 MODEL_PATH="${MODEL_PATH:-}"
 if [[ -z "$MODEL_PATH" ]]; then
-  CONTAINER_MODEL="$(docker inspect "${SERVE_NAME:-nemotron-npc}" \
+  SERVE_NAME="${SERVE_NAME:-$(docker ps --filter publish=8000 --format '{{.Names}}' | head -1)}"
+  CONTAINER_MODEL="$(docker inspect "$SERVE_NAME" \
       --format '{{json .Args}}' 2>/dev/null \
     | jq -r 'index("--model") as $i | if $i then .[$i+1] else empty end' || true)"
   [[ -n "$CONTAINER_MODEL" ]] && \

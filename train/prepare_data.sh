@@ -30,7 +30,7 @@ die() { echo "[prepare_data ABORT] $*" >&2; exit 1; }
 # ---- 0. distilled thinks (idempotent; needs the OpenAI-compat server) -------
 if [ "${SKIP_THINKS:-0}" != "1" ]; then
   curl -sf http://127.0.0.1:8000/v1/models >/dev/null \
-    || die "no model serving on :8000 — distill_thinks.py needs it. Start one (serve/nemotron.sh) or SKIP_THINKS=1."
+    || die "no model serving on :8000 — distill_thinks.py needs it. Start one (serve/*.sh) or SKIP_THINKS=1."
   python3 train/distill_thinks.py
   # 0b. OPT-IN decision-reasoning synthesis. Runs AFTER distill so authentic
   #     distilled thinks always win the (ep_id,turn) gap-fill; only turns distill

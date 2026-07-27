@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Serve emil's base model — Nemotron 3 Nano 30B-A3B NVFP4 — on the DGX Spark.
+# Serve Nemotron 3 Nano 30B-A3B NVFP4 on the DGX Spark.
 # cu130-nightly image, pinned ctx + mem-util (unified memory!), OpenAI-compat on :8000.
 # ~80 tok/s batch-1 decode on this box (Marlin backend).
+#
+# `emil-base` is the alias the harness asks for by default, and every serve
+# script in here answers to it — so which base the NPC runs on is decided by
+# which of these scripts you started, not by an env var the caller has to
+# remember to match. serve/qwen.sh is the Qwen3.6-35B-A3B candidate.
 set -euo pipefail
 
 NAME=nemotron-npc
@@ -34,7 +39,7 @@ docker run -d --name "$NAME" --restart unless-stopped \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
   -e HF_HUB_OFFLINE=1 \
   vllm/vllm-openai:cu130-nightly \
-  --model "$MODEL" --served-model-name nemotron-nano candidate \
+  --model "$MODEL" --served-model-name emil-base nemotron-nano candidate \
   --max-model-len 32768 --gpu-memory-utilization 0.5 \
   --kv-cache-dtype fp8 --mamba-ssm-cache-dtype float32 \
   --enable-prefix-caching \
@@ -47,4 +52,4 @@ until curl -sf http://127.0.0.1:8000/v1/models >/dev/null; do
   docker ps --format '{{.Names}}' | grep -qx "$NAME" || { echo "container died:"; docker logs "$NAME" 2>&1 | tail -30; exit 1; }
   sleep 5
 done
-echo "ready: http://127.0.0.1:8000/v1 (model: nemotron-nano)"
+echo "ready: http://127.0.0.1:8000/v1 (model: emil-base)"
