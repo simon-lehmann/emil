@@ -47,6 +47,26 @@ fn escalation_note(n: u32, last_error: &str) -> String {
     format!("the last {n} calls failed with the same premises; last error: {last_error}")
 }
 
+/// The event lines a plan-mode turn carries. PLAN_NUDGE is a WORLD-TRUTH
+/// claim ("safe moment — nothing urgent is happening."), so it may only go
+/// out when the turn IS safe: the unsafe escalation bar (the higher
+/// `take_failure_escalation_at` threshold) forces plan mode with monsters
+/// visible / low vitals / damage this burst, and stamping those turns "safe"
+/// was the harness stating a falsehood on exactly the stuck-while-threatened
+/// turns where grounding matters most (A-O1 residue, re-review 2026-07-27).
+/// An unsafe escalated turn carries the escalation note alone — that note
+/// already states why the turn escalated.
+fn plan_turn_notes(safe: bool, stuck: Option<(u32, String)>) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some((n, last_error)) = stuck {
+        notes.push(escalation_note(n, &last_error));
+    }
+    if safe {
+        notes.push(PLAN_NUDGE.into());
+    }
+    notes
+}
+
 /// Layer 3: the deliberation loop. Event-driven and perpetual; each wake is
 /// one lc-agent turn in which the model may chain several tool calls.
 pub struct Brain {
@@ -215,10 +235,7 @@ impl Brain {
                     self.agent.set_params(self.plan_params.clone());
                     self.shared.clear_failure_counts();
                     self.log.event("turn_mode", "plan");
-                    if let Some((n, last_error)) = stuck {
-                        events.push(escalation_note(n, &last_error));
-                    }
-                    events.push(PLAN_NUDGE.into());
+                    events.extend(plan_turn_notes(safe, stuck));
                 } else {
                     self.agent.set_params(self.act_params.clone());
                     self.log.event("turn_mode", if safe { "act" } else { "act (unsafe)" });
@@ -889,6 +906,32 @@ mod tests {
         assert_eq!(
             escalation_note(3, "no OakLog within 9m"),
             "the last 3 calls failed with the same premises; last error: no OakLog within 9m"
+        );
+    }
+
+    #[test]
+    fn plan_nudge_is_only_pushed_on_actually_safe_turns() {
+        // A-O1 residue (re-review 2026-07-27): `stuck` can force a plan turn
+        // via the UNSAFE escalation bar (monsters visible, health < 14, damage
+        // this burst), and PLAN_NUDGE — a world-truth claim of safety — went
+        // out with it. The nudge is gated on `safe`; an unsafe escalated turn
+        // carries the escalation facts alone.
+        let unsafe_escalated =
+            plan_turn_notes(false, Some((6, "no OakLog within 9m".into())));
+        assert_eq!(
+            unsafe_escalated,
+            vec![escalation_note(6, "no OakLog within 9m")],
+            "an unsafe escalated turn must not claim a safe moment"
+        );
+        assert_eq!(
+            plan_turn_notes(true, Some((3, "no OakLog within 9m".into()))),
+            vec![escalation_note(3, "no OakLog within 9m"), PLAN_NUDGE.to_string()],
+            "a safe escalated turn keeps escalation facts first, then the nudge"
+        );
+        assert_eq!(
+            plan_turn_notes(true, None),
+            vec![PLAN_NUDGE.to_string()],
+            "an ordinary due plan turn carries only the nudge"
         );
     }
 

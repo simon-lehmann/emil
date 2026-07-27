@@ -1525,26 +1525,17 @@ impl Tool for Goto {
                 }
                 // Walking to a creature is a moving target: take its position
                 // now and let the walk end where it stood, exactly as
-                // `follow` does. Chasing is `hunt`.
-                Ok(Target::Entity { display, .. }) => {
+                // `follow` does. Chasing is `hunt`. The position comes from
+                // the SAME unified lookup that resolved the entity (C4
+                // residue, re-review 2026-07-27): a private players/monsters/
+                // animals re-search here dropped villagers and vehicles, so
+                // `goto {target:"Villager"}` resolved fine and then claimed
+                // "lost sight of Villager" against an observation rendering
+                // the villager in plain view.
+                Ok(Target::Entity { entity, display }) => {
                     let at = {
                         let snap = self.0.shared.snapshot.lock();
-                        snap.players
-                            .iter()
-                            .find(|p| p.name == display)
-                            .map(|p| p.pos)
-                            .or_else(|| {
-                                snap.monsters
-                                    .iter()
-                                    .find(|m| format!("{:?}", m.kind) == display)
-                                    .map(|m| m.pos)
-                            })
-                            .or_else(|| {
-                                snap.animals
-                                    .iter()
-                                    .find(|a| format!("{:?}", a.kind) == display)
-                                    .map(|a| a.pos)
-                            })
+                        activity::snap_entity_pos(&snap, entity).map(|(pos, _)| pos)
                     };
                     let Some(at) = at else {
                         return no_target_err(format!("lost sight of {display}"));
@@ -3299,6 +3290,26 @@ mod tests {
         assert_eq!(resolve("Simon"), Ok((simon, "Simon".into())));
         // The miss is still the whole answer.
         assert_eq!(resolve("Creeper"), Err("no 'Creeper' in sight".into()));
+
+        // C4 residue (re-review 2026-07-27): goto's entity branch is the
+        // composition resolve → snap_entity_pos. Its old private lookup
+        // covered players/monsters/animals only, so a RESOLVED villager or
+        // vehicle "lost sight" while rendered in plain view — the position
+        // must come back from the same five-list lookup for every entity the
+        // resolver can hand out.
+        for (raw, want_pos) in [
+            ("Villager", at(4.0)),
+            ("OakBoat", at(5.0)),
+            ("Cow", at(3.0)),
+            ("Zombie", at(10.0)),
+            ("Simon", at(6.0)),
+        ] {
+            let (entity, display) = resolve(raw).unwrap();
+            let pos = crate::activity::snap_entity_pos(&snap, entity)
+                .map(|(pos, _)| pos)
+                .unwrap_or_else(|| panic!("goto would report 'lost sight of {display}'"));
+            assert_eq!(pos, want_pos, "{raw}");
+        }
     }
 
     /// C10: ONE movement policy across hit / use / transfer / goto / follow —
@@ -3389,6 +3400,13 @@ mod tests {
         assert_eq!(v["queued"], "breaking #3");
         assert_eq!(v["position"], 0);
         assert_eq!(v["note"], "nothing has happened yet; the result arrives when it finishes");
+        // Exact bytes: train/build_dataset.py::_queue_ack mirrors this shape
+        // for scenario synthesis — a byte drift here silently trains a result
+        // string the serve never produced (re-review 2026-07-27).
+        assert_eq!(
+            json,
+            r#"{"ok":true,"queued":"breaking #3","position":0,"note":"nothing has happened yet; the result arrives when it finishes"}"#
+        );
 
         let (json, err) =
             ack_outcome(Ok(Ack::AlreadyRunning(12)), "walking to (3, 64, 9)".into()).render();
@@ -3469,13 +3487,14 @@ mod tests {
     /// redirect, a try-again order, a coaching tail, or the tier hint.
     #[test]
     fn oracle_strings_stay_dead_in_result_paths() {
-        const NEEDLES: [&str; 14] = [
+        const NEEDLES: [&str; 15] = [
             "use_chest",
             "mine_block",
             "with interact_entity",
             "try again",
             "go act on your plan",
             "stand beside an existing",
+            "approach from another side",
             "check spelling/case",
             "pickaxe or better",
             "need Coal",

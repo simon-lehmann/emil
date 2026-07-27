@@ -81,6 +81,40 @@ def test_unstamped_or_mismatched_qa_lines_are_rejected_with_counted_reasons():
     assert drops["qa_surface_mismatch"] == 1
 
 
+def test_system_prompt_comes_from_the_newest_era_matching_episode():
+    # T5 residue (re-review 2026-07-27): get_system_prompt scanned ALL episodes
+    # newest-first with no sandbox/obs_v2/tool-surface gate, so every synthetic
+    # example inherited whatever era the newest episode happened to be — a
+    # controls-1 prompt on a TOOL_SURFACE=legacy archaeology build, a sandboxed
+    # or obs_v2 prompt on a live-era build. The prompt now comes from the
+    # newest episode the builder's own era gates would accept.
+    bd.set_tool_surface("controls-1")
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            # Newest → oldest: sandboxed, obs_v2, legacy, plain controls-1.
+            write_episode(d, [session_row("controls-1", sandboxed=True,
+                                          system_prompt="SANDBOX PROMPT")],
+                          name="ep-1784800400-Emil.jsonl")
+            v2 = session_row("controls-1", system_prompt="V2 PROMPT")
+            v2["config"]["obs_v2"] = True
+            write_episode(d, [v2], name="ep-1784800300-Emil.jsonl")
+            write_episode(d, [session_row(None, system_prompt="LEGACY PROMPT")],
+                          name="ep-1784800200-Emil.jsonl")
+            write_episode(d, [session_row("controls-1",
+                                          system_prompt="LIVE PROMPT")],
+                          name="ep-1784800100-Emil.jsonl")
+
+            assert bd.get_system_prompt(d) == "LIVE PROMPT", \
+                "a controls-1 build must skip sandboxed/obs_v2/legacy episodes"
+
+            # The archaeology build keeps its own era's prompt too — not the
+            # newest controls-1 one.
+            bd.set_tool_surface("legacy")
+            assert bd.get_system_prompt(d) == "LEGACY PROMPT"
+    finally:
+        bd.set_tool_surface("controls-1")
+
+
 def test_controls1_build_ingests_a_live_episode_and_rejects_other_eras():
     bd.set_tool_surface("controls-1")
     rows_live = [

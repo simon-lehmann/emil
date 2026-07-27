@@ -103,16 +103,22 @@ information:
 - Remembers having seen → fine (`known_places`).
 - Is inside solid rock / behind him with no way to look → **not fine**.
 
-The two leaks this section used to name are closed (2026-07-26 fixplan):
+Of the two leaks this section used to name, one is closed and one is half-closed
+(2026-07-26 fixplan; scope corrected in the 2026-07-27 re-review):
 
 - `underfoot`'s buried composition is **gone with its channel** — `ping`'s rays
   stop at the first surface, and the surface map is line-of-sight gated, with
   `?` for columns the eye cannot reach. "What is under this dirt" is
   unanswerable until he digs, structurally.
-- The omnidirectional sight gate became a **sight cone** (P15): what is behind
-  him is not seen. A hostile behind him within earshot surfaces in `sounds` —
-  direction and loudness only, never a position. That is not a replacement
-  leak: the game gives players mob audio, and Emil had none.
+- **Hostile** sight became a **sight cone** (P15): a hostile behind him is not
+  seen; within earshot it surfaces in `sounds` — direction and loudness only,
+  never a position. That is not a replacement leak: the game gives players mob
+  audio, and Emil had none. The cone gates `hostile_mobs` ONLY — players,
+  animals, dropped items, villagers and vehicles still render behind his back,
+  which by this section's own test ("behind him with no way to look → not
+  fine") is a **still-open leak**. Closing it needs the per-channel audio
+  design D-cone specified for hostiles alone; do not extend the cone without
+  one, or the fix trades a leak for blindness.
 
 `ping` remains the pattern to copy when adding any observation channel — rays
 that stop at the first surface, so what is hidden stays hidden.

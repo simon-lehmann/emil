@@ -3472,10 +3472,12 @@ fn place_targeted_step(
                 return None;
             }
             if phase_start.elapsed() > PLACE_LOOK_TIMEOUT {
-                return Some((
-                    "no clear line of sight to that face — approach from another side".to_string(),
-                    true,
-                ));
+                // The crosshair never settled on a face bordering the target:
+                // the eye cannot see it from here. The one LOS refusal (C6/C9)
+                // — the old prose appended "approach from another side", the
+                // exact imperative C-O2 retired everywhere else (residue,
+                // re-review 2026-07-27).
+                return Some(controls::los_refusal(target).render());
             }
             None
         }

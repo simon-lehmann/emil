@@ -3,10 +3,15 @@
 //! Everything the model perceives (blocks, mobs, animals, items, players) must
 //! pass a voxel raycast from Emil's eye — no x-ray, no through-wall targeting.
 //! BLOCK vision is omnidirectional: a player scans terrain freely, and a
-//! flickering cone tied to pathfinder-controlled yaw would be noise. ENTITY
+//! flickering cone tied to pathfinder-controlled yaw would be noise. HOSTILE
 //! sight additionally passes a yaw-anchored cone at render time
 //! (`observe::in_fov`, P15/D-cone) — a hostile behind the back is heard, not
-//! seen. What walls hide, Emil does not know.
+//! seen. The cone applies to `hostile_mobs` ONLY: players, animals, dropped
+//! items, villagers and vehicles are still rendered omnidirectionally — a
+//! KNOWN open leak (re-review 2026-07-27; extending the cone needs a
+//! per-channel audio design D-cone never specified, and silently deleting
+//! what is behind him without one would blind, not honest-perceive). What
+//! walls hide, Emil does not know.
 //!
 //! Occlusion rule: a voxel blocks sight iff its collision shape is a full
 //! 1×1×1 cube AND it is not see-through (glass, leaves, ice, ...). Water,

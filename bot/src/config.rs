@@ -157,7 +157,19 @@ pub struct Config {
     pub craft_chain: bool,
 }
 
+/// The one process-wide Config (A12 residue): `main()` and `start_brain()`
+/// each ran `Config::from_env()`, so the env was parsed twice — benign while
+/// both reads happened at startup, but two constructions means two chances for
+/// the parse-WARN lines to fire and, worse, two Configs that could diverge the
+/// moment anything mutates the environment between them. `global()` builds
+/// exactly once; `from_env` stays public for tests that stage the env.
+static GLOBAL: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
+
 impl Config {
+    pub fn global() -> &'static Config {
+        GLOBAL.get_or_init(Config::from_env)
+    }
+
     pub fn from_env() -> Self {
         let mc_port: u16 = parse_env("MC_PORT", 25566);
         let obs_v2 = env_or("EMIL_OBS_V2", "0") != "0";
@@ -310,6 +322,37 @@ mod tests {
         let cfg = Config::from_env();
         unsafe { std::env::remove_var("EMIL_MEMORY_RECALL_BUDGET") };
         assert_eq!(cfg.memory_recall_budget, 777);
+    }
+
+    #[test]
+    fn config_is_built_once_via_the_global() {
+        // A12 residue: main() at startup AND start_brain() each ran
+        // Config::from_env(), parsing (and WARN-ing) twice. Runtime code goes
+        // through Config::global() — the only from_env() call sites outside
+        // config.rs may live in #[cfg(test)] sections.
+        assert!(
+            std::ptr::eq(Config::global(), Config::global()),
+            "global() must hand out one instance"
+        );
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(&src_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs")
+                || path.file_name().and_then(|n| n.to_str()) == Some("config.rs")
+            {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            let runtime = match src.find("#[cfg(test)]") {
+                Some(i) => &src[..i],
+                None => &src[..],
+            };
+            assert!(
+                !runtime.contains("Config::from_env"),
+                "{} constructs a second Config (use Config::global())",
+                path.display()
+            );
+        }
     }
 
     #[test]

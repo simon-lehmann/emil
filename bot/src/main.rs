@@ -47,7 +47,7 @@ async fn main() -> AppExit {
         )
         .init();
 
-    let cfg = Config::from_env();
+    let cfg = Config::global();
     // Install the full recipe table (server-jar dump) before anything can
     // query it; on failure the curated fallback in skills.rs serves.
     match recipes::init(&cfg.mc_data_path) {
@@ -281,7 +281,8 @@ fn disconnect_notice(note: &str) -> String {
 }
 
 fn start_brain(bot: Client, shared: Shared) {
-    let cfg = Config::from_env();
+    // The SAME Config main() built — never a second from_env() (A12 residue).
+    let cfg = Config::global();
     shared.set_move_config(cfg.goto_timeout_cap_s);
     shared.set_observation_config(cfg.obs_v2, cfg.progression_imperatives);
     shared.set_craft_chain(cfg.craft_chain);

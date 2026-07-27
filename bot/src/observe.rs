@@ -1733,4 +1733,43 @@ mod tests {
         }
         assert!(led.records.is_empty(), "unseen record should be pruned");
     }
+
+    /// P15 residue (re-review 2026-07-27): the sight cone gates `hostile_mobs`
+    /// ONLY — players, animals, dropped items, villagers and vehicles still
+    /// render omnidirectionally, an OPEN leak that the docs briefly claimed
+    /// closed ("what is behind him is not seen"). This test ties the claims to
+    /// the code: the moment `in_fov` gains or loses a call site, the doc scope
+    /// in visibility.rs and the skill must be revisited together with it.
+    #[test]
+    fn sight_cone_scope_matches_what_the_docs_claim() {
+        let src = include_str!("observe.rs");
+        let runtime = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        let call_sites = runtime
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains("in_fov(") && !l.contains("fn in_fov"))
+            .count();
+        assert_eq!(
+            call_sites, 2,
+            "in_fov call sites changed (was: hostile_mobs render + sounds fallback). \
+             Update the cone-scope claims in visibility.rs and \
+             .claude/skills/harness-not-oracle/SKILL.md to match, then this count."
+        );
+        // Both docs state the honest scope: hostiles-only, leak still open.
+        let vis = include_str!("visibility.rs");
+        assert!(
+            vis.contains("`hostile_mobs` ONLY") && vis.contains("KNOWN open leak"),
+            "visibility.rs no longer scopes the cone claim to hostiles"
+        );
+        let skill = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../.claude/skills/harness-not-oracle/SKILL.md"),
+        )
+        .expect("harness-not-oracle skill doc");
+        assert!(
+            skill.contains("still-open leak"),
+            "SKILL.md must not claim the omnidirectional-entity leak closed while \
+             players/animals/items/villagers/vehicles render behind his back"
+        );
+    }
 }

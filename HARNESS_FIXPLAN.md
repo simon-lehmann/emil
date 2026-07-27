@@ -67,6 +67,13 @@ no longer exists on any outcome (pinned by a source-grep test in
   `crates/lc-rag/src/diary.rs`; A12's env-var consolidation swept `bot/`
   only. Move it into `Config` (or exempt it with a dated note) before the
   A12 grep gate is called fully honest.
+- **P15 cone scope (residue round 1, 2026-07-27)** — the sight cone gates
+  `hostile_mobs` ONLY; players, animals, dropped items, villagers and
+  vehicles still render omnidirectionally. The docs (visibility.rs, the
+  harness-not-oracle skill) are scoped honestly and pinned by
+  `observe::tests::sight_cone_scope_matches_what_the_docs_claim`; extending
+  the cone to the other entity channels needs the per-channel audio design
+  D-cone specified for hostiles alone — deliberately NOT done piecemeal.
 
 ---
 

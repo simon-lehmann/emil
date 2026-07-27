@@ -356,12 +356,36 @@ def _tool_msg(content: str, call_id: str) -> dict:
 # --------------------------------------------------------------------------------------
 # System prompt sourcing
 # --------------------------------------------------------------------------------------
+def _session_matches_build(rec: dict) -> bool:
+    """Whether an episode `session` record belongs to THIS build's era — the same
+    three gates build_from_episodes applies to whole episodes (sandbox guard,
+    obs_v2 guard, tool-surface guard), on one record. T5 residue (re-review
+    2026-07-27): get_system_prompt took the newest episode's prompt with NO era
+    filter, so a TOOL_SURFACE=legacy archaeology build stamped every synthetic
+    example with the newest controls-1-era prompt, and a sandboxed or obs_v2
+    newest episode would hand its prompt to a live-era build."""
+    if rec.get("sandboxed"):
+        return False
+    if os.environ.get("OBS_V2_EPISODES", "0") == "0" and \
+            (rec.get("config") or {}).get("obs_v2"):
+        return False
+    if os.environ.get("CONTROLS_MIXED", "0") == "0":
+        surface = (rec.get("tool_surface")
+                   or (rec.get("config") or {}).get("tool_surface", "legacy"))
+        if surface != ACTIVE_TOOL_SURFACE:
+            return False
+    return True
+
+
 def get_system_prompt(episodes_dir: str) -> str:
-    """Return the canonical system prompt from the NEWEST episode `session` record.
+    """Return the canonical system prompt from the NEWEST *era-matching* episode
+    `session` record.
 
     Newest-first matters: alphabetically-first was a pre-cutoff Hunter episode, so
     every synthetic example (scenarios/QA/converted) trained "You are Hunter" until
-    2026-07-20. The newest episode carries the current era's persona and prompt.
+    2026-07-20. Era-matching matters too (T5 residue): the newest episode outright
+    could be sandboxed, obs_v2, or another tool surface than this build's — its
+    prompt then belongs to a corpus every other gate in this builder rejects.
     (Episode-sourced examples use their own episode's prompt — see PERSONA FIX.)"""
     def _epoch(p):
         e = _episode_epoch(_episode_id(p))
@@ -374,13 +398,17 @@ def get_system_prompt(episodes_dir: str) -> str:
                     if not line:
                         continue
                     rec = json.loads(line)
-                    if rec.get("kind") == "session" and rec.get("system_prompt"):
+                    if rec.get("kind") != "session":
+                        continue
+                    if not _session_matches_build(rec):
+                        break  # other-era episode — skip the whole file
+                    if rec.get("system_prompt"):
                         return rec["system_prompt"]
         # EOFError: truncated .gz from an interrupted rotation (BadGzipFile is
         # already an OSError subclass) — skip the damaged file, keep looking.
         except (OSError, EOFError, json.JSONDecodeError):
             continue
-    print("WARN: no episode `session` record with system_prompt found; "
+    print("WARN: no era-matching episode `session` record with system_prompt found; "
           "using FALLBACK_SYSTEM_PROMPT", file=sys.stderr)
     return FALLBACK_SYSTEM_PROMPT
 
@@ -999,13 +1027,21 @@ def render_situation_to_obs(situation: dict) -> str:
     return json.dumps(obs, sort_keys=True, separators=(",", ":"))
 
 
-# Tools that ENQUEUE under the Phase 6 body-action queue (TOOLS.md amendment
-# 2026-07-20): their serve-time result is an ack, never the outcome.
-MOVEMENT_TOOLS = frozenset({"goto", "follow_player", "hunt_player", "hunt_mob", "mine_block"})
+# Tools that ENQUEUE under the body-action queue: their serve-time result is an
+# ack, never the outcome. PER SURFACE (T-scenario residue, re-review 2026-07-27):
+# the legacy names died in the 2026-07-26 controls cut, and controls-1's movement
+# verbs are goto/follow/hunt (skills.rs: `hunt` always enqueues; `goto`/`follow`
+# queue beyond arm's reach — where every authored scenario walk lands).
+MOVEMENT_TOOLS_BY_SURFACE = {
+    "legacy": frozenset({"goto", "follow_player", "hunt_player", "hunt_mob",
+                         "mine_block"}),
+    "controls-1": frozenset({"goto", "follow", "hunt"}),
+}
 
 
 def _movement_label(name: str, args: dict) -> str:
-    """The human plan label — mirrors bot/src/skills.rs enqueue call sites."""
+    """The human plan label — mirrors the LEGACY-era bot/src/skills.rs enqueue
+    call sites. Legacy builds only; controls-1 labels come from _c1_movement_label."""
     a = args or {}
     if name == "goto":
         return f"walking to ({a.get('x', 0)}, {a.get('y', 64)}, {a.get('z', 0)})"
@@ -1022,11 +1058,53 @@ def _movement_label(name: str, args: dict) -> str:
 
 
 def _movement_ack(label: str, step: int) -> str:
-    """The exact serve-time ack wording (bot/src/skills.rs::enqueue_body)."""
+    """The LEGACY-era ack wording (pre-cut bot/src/skills.rs::enqueue_body).
+    RETIRED on controls-1 — since the cut the harness emits the C11 JSON fact
+    ack (_queue_ack below), and bot/src/prompt.rs pins the "queued: ..." prose
+    as dead. Only a TOOL_SURFACE=legacy archaeology build may render this."""
     if step == 0:
         return (f"queued: {label} — starting now; you'll wake when the plan finishes "
                 f"or something happens. You can keep talking or end the turn.")
     return f"queued: {label} (step {step + 1} of the plan)"
+
+
+def _c1_movement_label(name: str, args: dict) -> str:
+    """The queue label — mirrors the controls-1 bot/src/skills.rs enqueue call
+    sites (Goto/Follow/Hunt). A coordinate goto reproduces the exact serve
+    label; reference/name forms carry the target string (the live label's
+    extra detail — object block lists, player-vs-mob hunt phrasing — needs
+    world state a scenario does not have)."""
+    a = args or {}
+    if name == "goto":
+        if all(k in a for k in ("x", "y", "z")):
+            return f"walking to ({a['x']}, {a['y']}, {a['z']})"
+        return f"walking to {a.get('target', '?')}"
+    if name == "follow":
+        return f"walking to {a.get('target', '?')}"
+    return f"hunting the {a.get('target', '?')}"
+
+
+def _queue_ack(label: str, position: int) -> str:
+    """The controls-1 queue ack EXACTLY as bot/src/skills.rs::ack_outcome
+    renders Ack::Queued (C11): JSON facts — `queued`, `position` — plus the one
+    factual note. Byte-shape parity with controls::Outcome::render (key order
+    ok/facts/note, compact separators, unescaped unicode)."""
+    return json.dumps(
+        {"ok": True, "queued": label, "position": position,
+         "note": "nothing has happened yet; the result arrives when it finishes"},
+        ensure_ascii=False, separators=(",", ":"))
+
+
+def _as_result_json(msg: str, ok: bool = True) -> str:
+    """Python mirror of bot/src/skills.rs::as_result — the single boundary where
+    a body outcome becomes the JSON result the model reads. Every controls-1
+    result is JSON: shaped results pass through byte-identical, prose wraps as
+    {"ok":…,"note":…}. Scenario results must go through here on controls-1
+    builds or they train a prose shape the serve stopped producing at the cut."""
+    if msg.startswith("{") and msg.endswith("}") and '"ok":' in msg:
+        return msg
+    return json.dumps({"ok": ok, "note": msg}, ensure_ascii=False,
+                      separators=(",", ":"))
 
 
 def build_from_scenarios(scenarios_dir: str,
@@ -1045,7 +1123,9 @@ def build_from_scenarios(scenarios_dir: str,
     render_situation_to_obs. Actions use keys `tool`/`args` (not name/arguments).
     Assistant `content` is left empty: `why` is authored rationale in imperative voice,
     not first-person model text, so it is deliberately not trained as reasoning.
-    Tool results are synthesized as "ok" (scenarios carry no result strings).
+    Unauthored tool results default to the surface's bare success shape, and every
+    result renders in the ACTIVE surface's serve shape (controls-1: C11 JSON acks +
+    as_result-wrapped JSON; legacy prose only under TOOL_SURFACE=legacy).
     FORMAT-VERIFY: see render_situation_to_obs re: observation field set.
     """
     examples: list[Example] = []
@@ -1126,8 +1206,11 @@ def build_from_scenarios(scenarios_dir: str,
                     drops["meta_chat_actions"] += 1
                     continue
                 # results align to the ORIGINAL ideal index (a dropped action must not
-                # shift later results)
-                result = results[ai] if ai < len(results) else "ok"
+                # shift later results). The unauthored default is the surface's own
+                # bare success: controls-1's Outcome::ok() renders {"ok":true} — a
+                # bare prose "ok" is a legacy-era shape.
+                default = "ok" if ACTIVE_TOOL_SURFACE == "legacy" else '{"ok":true}'
+                result = results[ai] if ai < len(results) else default
                 pairs.append((name, args, result, False))
             if not pairs:
                 # every action was dropped (e.g. a lone meta chat) — nothing to train.
@@ -1143,15 +1226,27 @@ def build_from_scenarios(scenarios_dir: str,
             # never be a training context, so the authored plan renders flat
             # in ONE turn and the per-target-turn split downstream makes each
             # call its own example.
+            # RESULT-SHAPE PARITY (re-review 2026-07-27): render the result
+            # shapes THIS build's surface serves. controls-1 has emitted the
+            # C11 JSON fact ack and as_result-wrapped JSON for every outcome
+            # since the cut — synthesizing the pre-cut "queued: ..." prose (or
+            # bare-prose results) would train strings the harness retired.
+            movement = MOVEMENT_TOOLS_BY_SURFACE.get(ACTIVE_TOOL_SURFACE,
+                                                     frozenset())
             move_step = 0
             rendered = []
             for (name, args, result, err) in pairs:
-                if name in MOVEMENT_TOOLS:
-                    ack = _movement_ack(_movement_label(name, args), move_step)
+                if name in movement:
+                    if ACTIVE_TOOL_SURFACE == "legacy":
+                        ack = _movement_ack(_movement_label(name, args), move_step)
+                    else:
+                        ack = _queue_ack(_c1_movement_label(name, args), move_step)
                     move_step += 1
                     rendered.append((name, args, ack, False))
                     drops["scenario_ack_rewrites"] += 1
                 else:
+                    if ACTIVE_TOOL_SURFACE != "legacy" and isinstance(result, str):
+                        result = _as_result_json(result, ok=not err)
                     rendered.append((name, args, result, err))
 
             # Scenarios carry NO recorded round boundaries, so one call per

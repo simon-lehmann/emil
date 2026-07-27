@@ -122,6 +122,13 @@ def encode_example(tokenizer, messages: list, tools: list | None = None) -> dict
 # --------------------------------------------------------------------------------------
 # T3 — truncation policy: LEFT-compact or drop, never token-truncate
 # --------------------------------------------------------------------------------------
+# First bytes of lc-agent's recall injection (assemble.rs / build_dataset.py's
+# RECALL_FRAMING, which mirrors it verbatim — a lockstep test pins the prefix
+# against that constant). Used to recognize recall units: they are the FIRST
+# thing compaction sheds, never the observation.
+RECALL_PREFIX = "[memory recall — background reference"
+
+
 def _units(messages: list) -> list:
     """Group messages into droppable units. A round = an assistant message + its
     following tool results, dropped atomically so no orphaned tool_call_id survives
@@ -140,22 +147,48 @@ def _units(messages: list) -> list:
     return units
 
 
+def _is_recall(unit: dict) -> bool:
+    m = unit["msgs"][0]
+    return (unit["kind"] == "context"
+            and str(m.get("content", "")).startswith(RECALL_PREFIX))
+
+
 def compact_to_budget(messages: list, measure, max_len: int) -> tuple:
-    """LEFT-compact an overlong example: drop the OLDEST non-system unit first,
-    re-measure, repeat — keeping system + the target (the final unit) — mirroring
-    the live window backstop. `measure` is a callable messages -> rendered token
-    count (a closure over the tokenizer/template, so this stays stub-testable).
+    """LEFT-compact an overlong example, shedding the least load-bearing units
+    first — in an order the live window backstop could actually have served
+    (crates/lc-agent enforce_window):
+
+      1. recall units (stage 4 sheds snippets; re-derived fresh every turn),
+      2. the remaining non-system units OLDEST-first (stages 1/3 evict and trim
+         from the front) — except the newest observation,
+      3. NEVER the newest non-recall user message: even the stage-5 hard reset
+         preserves the newest user message and everything after it, so a served
+         request never lacks the observation its target answers. A row that
+         cannot fit without it is dropped whole.
+
+    The pre-fix order dropped oldest-unit-first flat, which shed the current
+    turn's OBSERVATION before any tool round — every compacted row trained
+    act-without-observation, a serve-impossible context shape (T3 residue,
+    re-review 2026-07-27).
+
+    `measure` is a callable messages -> rendered token count (a closure over the
+    tokenizer/template, so this stays stub-testable).
 
     Returns (messages, "ok") when within budget, (compacted_messages, "compacted")
-    when dropping context made it fit, or (None, "dropped") when even the
-    system+target floor exceeds max_len — that row is excluded, never truncated.
+    when shedding context made it fit, or (None, "dropped") when even the
+    system+observation+target floor exceeds max_len — excluded, never truncated.
     """
     if measure(messages) <= max_len:
         return messages, "ok"
     units = _units(messages)
     kept = list(units)
-    droppable = [u for u in units[:-1] if u["kind"] != "system"]
-    for u in droppable:
+    # The newest non-recall context unit is the observation the target answers.
+    protected = next((u for u in reversed(units[:-1])
+                      if u["kind"] == "context" and not _is_recall(u)), None)
+    recall = [u for u in units[:-1] if _is_recall(u)]
+    rest = [u for u in units[:-1]
+            if u["kind"] != "system" and u is not protected and not _is_recall(u)]
+    for u in recall + rest:
         kept.remove(u)
         msgs = [m for unit in kept for m in unit["msgs"]]
         if measure(msgs) <= max_len:
