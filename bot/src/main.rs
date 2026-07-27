@@ -445,8 +445,21 @@ fn start_brain(bot: Client, shared: Shared) {
     // no-think by design: that's the fast lane, and its latency is the point.
     // Plan-turn latency is managed by the harness (one-think-per-turn in
     // lc-agent, think-overrun retry, turn fuse), never by disabling thinking.
+    // The two lanes get DIFFERENT sampling profiles, because the base publishes
+    // different ones for thinking and non-thinking and our lanes are exactly that
+    // split. Qwen3.6 recommends temp 0.6 / top_p 0.95 / top_k 20 while thinking,
+    // and temp 0.7 / top_p 0.80 / top_k 20 while not.
+    //
+    // top_p/top_k are sent EXPLICITLY rather than left off. Omitting them does not
+    // leave sampling "at the default" — vLLM falls back to the checkpoint's
+    // generation_config.json, so the profile changes under us whenever the base
+    // changes. That is how the plan lane ended up running the base's 0.95 top_p
+    // with our 0.7 temperature after the Nemotron -> Qwen swap: one profile that
+    // matched neither of the vendor's.
     let plan_params = SamplingParams {
-        temperature: 0.7,
+        temperature: 0.6,
+        top_p: Some(0.95),
+        top_k: Some(20),
         max_tokens: cfg.llm_max_tokens,
         stop: None,
         seed: None,
@@ -454,6 +467,8 @@ fn start_brain(bot: Client, shared: Shared) {
         tool_choice: cfg.tool_choice.clone(),
     };
     let act_params = SamplingParams {
+        temperature: 0.7,
+        top_p: Some(0.80),
         max_tokens: cfg.act_max_tokens,
         thinking: Some(false),
         ..plan_params.clone()

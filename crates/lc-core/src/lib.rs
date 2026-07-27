@@ -132,6 +132,15 @@ impl Context {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SamplingParams {
     pub temperature: f64,
+    /// Nucleus / top-k truncation. `None` omits the field, which does NOT mean
+    /// "unset" at the server: vLLM then falls back to the checkpoint's own
+    /// `generation_config.json`, so the sampling profile silently changes when
+    /// the base model changes. Qwen3.6 ships top_p 0.95 / top_k 20 that way.
+    /// Send them explicitly so the profile is the harness's decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
     pub max_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<Vec<String>>,
@@ -152,7 +161,8 @@ pub struct SamplingParams {
 }
 impl Default for SamplingParams {
     fn default() -> Self {
-        Self { temperature: 0.2, max_tokens: 4096, stop: None, seed: None, thinking: None, tool_choice: None }
+        Self { temperature: 0.2, top_p: None, top_k: None, max_tokens: 4096,
+               stop: None, seed: None, thinking: None, tool_choice: None }
     }
 }
 

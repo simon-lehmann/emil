@@ -81,6 +81,14 @@ pub(crate) fn build_body(model: &str, req: &Request) -> Value {
         body["prompt_cache_key"] = json!(key);
     }
 
+    if let Some(top_p) = req.params.top_p {
+        body["top_p"] = json!(top_p);
+    }
+    // top_k is not in the OpenAI schema; vLLM accepts it as an extra sampling
+    // field, and other providers ignore unknown keys.
+    if let Some(top_k) = req.params.top_k {
+        body["top_k"] = json!(top_k);
+    }
     if let Some(stop) = &req.params.stop {
         body["stop"] = json!(stop);
     }
@@ -274,6 +282,35 @@ mod tests {
         assert_eq!(body["seed"], 7);
         // thinking: Some(false) → per-request template kwarg (two-speed act turns)
         assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false}));
+    }
+
+    #[test]
+    fn emits_top_p_and_top_k_when_set() {
+        // These must reach the wire. Leaving them off is NOT equivalent to a
+        // neutral default: vLLM then applies the checkpoint's own
+        // generation_config.json, so the sampling profile follows whatever base
+        // is being served instead of what the harness asked for.
+        let req = Request {
+            context: Context { system: "s".into(), messages: vec![Message::user("hi")], tools: vec![] },
+            params: SamplingParams { temperature: 0.6, top_p: Some(0.95), top_k: Some(20),
+                max_tokens: 256, ..Default::default() },
+            cache_key: None,
+        };
+        let body = build_body("m", &req);
+        assert_eq!(body["top_p"], json!(0.95));
+        assert_eq!(body["top_k"], json!(20));
+    }
+
+    #[test]
+    fn omits_top_p_and_top_k_when_none() {
+        let req = Request {
+            context: Context { system: "s".into(), messages: vec![Message::user("hi")], tools: vec![] },
+            params: SamplingParams::default(),
+            cache_key: None,
+        };
+        let body = build_body("m", &req);
+        assert!(body.get("top_p").is_none());
+        assert!(body.get("top_k").is_none());
     }
 
     #[test]
