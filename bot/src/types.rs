@@ -1688,7 +1688,9 @@ impl Shared {
             stamp.push(format!("at ({x},{y},{z})"));
         }
         if meta.from_previous_session {
-            stamp.push("you've disconnected since — check it still applies".to_string());
+            // Fact only (harness-not-oracle): what to do about a stale plan is
+            // his call — "check it still applies" was advice.
+            stamp.push("you've disconnected since".to_string());
         }
         if !stamp.is_empty() {
             out.push(format!("(plan {})", stamp.join(", ")));
@@ -2100,6 +2102,12 @@ mod tests {
         assert!(r.contains("set 0m ago"), "{r}");
         assert!(r.contains("at (-15,56,23)"), "{r}");
         assert!(!r.contains("disconnected"), "{r}");
+        // A reloaded plan stamps the disconnect as a fact only — no advice
+        // clause riding the provenance line (harness-not-oracle).
+        s.plan_meta.lock().from_previous_session = true;
+        let r = s.plan_rendered();
+        assert!(r.contains("you've disconnected since"), "{r}");
+        assert!(!r.contains("check"), "advice clause survived: {r}");
     }
 
     #[test]
