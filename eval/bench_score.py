@@ -378,7 +378,10 @@ def main() -> int:
     # point of printing the version is to stop someone comparing them anyway
     # (OBSERVATION_OVERHAUL.md §7, "suite comparability").
     shape = "obs v2 (4 layers)" if meta.get("obs_v2") else "obs v1 (flat list)"
-    if not meta.get("progression_imperatives", True):
+    # Missing field defaults to False: EMIL_PROGRESSION_IMPERATIVES defaults
+    # to 0 in config.rs and run/live.sh never sets it, so a meta that doesn't
+    # record the knob is an imperative-free run (the v2 flip retired them).
+    if not meta.get("progression_imperatives", False):
         shape += ", no imperatives"
     md.append(f"- seed: `{meta['seed']}`  ·  difficulty: {meta['difficulty']}"
               f"  ·  suite v{meta['suite_version']}  ·  {shape}")
@@ -463,8 +466,10 @@ def main() -> int:
                 # Same comparability class as suite_version — bench_trend.py
                 # groups on it so a hint-free v2 run can't average in with v1.
                 "obs_v2": bool(meta.get("obs_v2")),
+                # Default False = the merged-tree reality (config.rs env
+                # default 0; live.sh leaves it unset).
                 "progression_imperatives": bool(
-                    meta.get("progression_imperatives", True)),
+                    meta.get("progression_imperatives", False)),
                 "model": meta["model"],
                 "model_path": meta.get("model_path"),
                 "dataset_id": meta.get("dataset_id"),

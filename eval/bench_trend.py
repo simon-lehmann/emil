@@ -125,7 +125,10 @@ def main() -> int:
     for r in rows:
         key = (r.get("seed", "?"), r.get("suite_version", 0),
                bool(r.get("obs_v2", False)),
-               bool(r.get("progression_imperatives", True)))
+               # Default False, matching bench_score.py's history writer and
+               # the harness reality (EMIL_PROGRESSION_IMPERATIVES defaults
+               # to 0 in config.rs; run/live.sh never sets it).
+               bool(r.get("progression_imperatives", False)))
         groups.setdefault(key, []).append(r)
 
     if args.all:
@@ -136,9 +139,13 @@ def main() -> int:
         render(latest, groups[latest], args.last)
         skipped = [g for g in groups if g != latest]
         if skipped:
+            # Keys are 4-tuples (seed, suite, obs_v2, imperatives) — the old
+            # 2-way unpack here crashed the moment a second group existed.
             print(f"\n{len(skipped)} other (seed, suite, obs-shape) group(s) not comparable "
                   f"with this one: " +
-                  ", ".join(f"{s}/v{v}" for s, v in sorted(skipped)) +
+                  ", ".join(f"{s}/v{v}/{'v2' if o else 'v1'}"
+                            f"{'' if imp else ' no-imp'}"
+                            for s, v, o, imp in sorted(skipped)) +
                   "  — use --all")
     return 0
 
