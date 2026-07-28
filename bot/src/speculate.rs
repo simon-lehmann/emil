@@ -193,16 +193,25 @@ fn candidate_tokens(window: &str) -> Vec<(String, bool)> {
     // junk spans like "ll craft a Stick. Let" (A19).
     while i < bytes.len() {
         let b = bytes[i];
-        let word_internal =
-            window[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
-        if (b == b'\'' || b == b'"' || b == b'`') && !word_internal {
-            if let Some(rel) = window[i + 1..].find(b as char) {
-                let inner = &window[i + 1..i + 1 + rel];
-                if (1..=48).contains(&inner.len()) && !inner.contains('\n') {
-                    out.push((inner.to_string(), true));
+        if b == b'\'' || b == b'"' || b == b'`' {
+            // Only slice once we know byte `i` holds a quote. The quotes are
+            // ASCII and no UTF-8 continuation byte is < 0x80, so a quote byte
+            // can never sit inside a multibyte char — `i` is a char boundary
+            // here, and `window[..i]` cannot panic. Computing this one line
+            // earlier, before the check, panicked on any window containing a
+            // multibyte char: an em dash killed the brain task and froze the
+            // live run for eight hours (2026-07-27).
+            let word_internal =
+                window[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
+            if !word_internal {
+                if let Some(rel) = window[i + 1..].find(b as char) {
+                    let inner = &window[i + 1..i + 1 + rel];
+                    if (1..=48).contains(&inner.len()) && !inner.contains('\n') {
+                        out.push((inner.to_string(), true));
+                    }
+                    i += rel + 2;
+                    continue;
                 }
-                i += rel + 2;
-                continue;
             }
         }
         i += 1;
@@ -231,6 +240,23 @@ mod tests {
             .into_iter()
             .map(|m| (m.tool.to_string(), m.raw, m.resolved))
             .collect()
+    }
+
+    #[test]
+    fn multibyte_chars_do_not_panic() {
+        // The em dash is 3 bytes, and the scanner walks bytes. Slicing at a
+        // byte offset inside it panicked the brain task and froze the live run
+        // (2026-07-27). Emil writes em dashes constantly; so does the harness.
+        for text in [
+            "I'm trapped — no pickaxe — and I should craft a WoodenPickaxe",
+            "—",
+            "'—'",
+            "craft a Stick — then equip 'OakLog' — ok",
+            "naïve café… 東 — equip the 'Torch'",
+        ] {
+            let _ = candidate_tokens(text);
+            let _ = mentions_of(text);
+        }
     }
 
     #[test]

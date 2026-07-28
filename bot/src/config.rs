@@ -148,9 +148,17 @@ pub struct Config {
     /// old ladder back for a final A/B, then it dies.
     pub progression_imperatives: bool,
     /// Turn fuse (`EMIL_TURN_FUSE`, 0 disables): after this many repeats of
-    /// the same (digit-stripped) tool result within one turn, the turn ends —
+    /// the same (digit-stripped) tool ERROR within one turn, the turn ends —
     /// fixation costs one turn, not a stage.
     pub turn_fuse: u32,
+    /// The same fuse for repeated SUCCESSES (`EMIL_TURN_FUSE_OK`, 0 disables).
+    /// Deliberately far looser than `turn_fuse`, because a repeated success is
+    /// usually a job that takes more than one call rather than a loop: breaking
+    /// a block by hand reports the same honest `broke:[] got:0` on every swing
+    /// until the one that lands. Sharing the failure budget capped him at four
+    /// swings and made anything he lacked the right tool for unfinishable
+    /// (live 2026-07-27, hand-mining deepslate at 15s a block).
+    pub turn_fuse_ok: u32,
     /// Craft prerequisite chain (`EMIL_CRAFT_CHAIN=0` disables): the recipe
     /// book's auto-fill as a body skill — "craft WoodenPickaxe" with only
     /// logs held runs logs→planks→sticks first and says so.
@@ -235,6 +243,10 @@ impl Config {
             obs_v2,
             progression_imperatives: env_or("EMIL_PROGRESSION_IMPERATIVES", "0") != "0",
             turn_fuse: parse_env("EMIL_TURN_FUSE", 4),
+            // 20: enough swings to finish a hand-mined block within one turn
+            // (deepslate is ~15s bare-handed) while still bounding a genuine
+            // success-loop. `turn_round_cap` bounds the turn regardless.
+            turn_fuse_ok: parse_env("EMIL_TURN_FUSE_OK", 20),
             craft_chain: env_or("EMIL_CRAFT_CHAIN", "1") != "0",
         }
     }
@@ -301,7 +313,7 @@ mod tests {
             "memory_index_max", "memory_index_chars", "live", "stream_dispatch", "speculate",
             "abort_on_error", "transport_fail_threshold", "two_speed", "act_max_tokens",
             "plan_every", "tool_choice", "obs_v2", "progression_imperatives",
-            "turn_fuse", "craft_chain",
+            "turn_fuse", "turn_fuse_ok", "craft_chain",
             // era stamps riding beside the config fields
             "tool_surface", "result_shape", "bot_built",
         ] {

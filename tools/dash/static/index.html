@@ -45,6 +45,52 @@
             Switches itself off after 15 minutes.
           </p>
           <img id="cam-frame" alt="" hidden />
+          <!-- Orbit controls. Quick-selects are compass bearings of the camera,
+               not of Emil: "N" puts the cam north of him looking south. They
+               stay put while he turns, which is the point. -->
+          <div id="cam-ctl" class="camctl" hidden>
+            <div class="camctl-row">
+              <span class="camctl-label">view</span>
+              <button class="btn cam-act" data-act="auto" title="hand the framing back to the automatic line-of-sight follow">auto</button>
+              <button class="btn cam-act" data-act="behind" title="snap once to over his shoulder, then hold that bearing">behind</button>
+              <button class="btn cam-act" data-act="n" title="camera north of Emil">N</button>
+              <button class="btn cam-act" data-act="e" title="camera east of Emil">E</button>
+              <button class="btn cam-act" data-act="s" title="camera south of Emil">S</button>
+              <button class="btn cam-act" data-act="w" title="camera west of Emil">W</button>
+              <button class="btn cam-act" data-act="top" title="straight down">top</button>
+            </div>
+            <div class="camctl-row">
+              <span class="camctl-label">orbit</span>
+              <button class="btn cam-act" data-act="orbit_l" title="45° anticlockwise">⟲</button>
+              <button class="btn cam-act" data-act="orbit_r" title="45° clockwise">⟳</button>
+              <span class="camctl-label">tilt</span>
+              <button class="btn cam-act" data-act="up" title="raise the camera">▲</button>
+              <button class="btn cam-act" data-act="down" title="lower the camera">▼</button>
+              <span class="camctl-label">zoom</span>
+              <button class="btn cam-act" data-act="in" title="closer">＋</button>
+              <button class="btn cam-act" data-act="out" title="further out">−</button>
+              <button class="btn cam-act" id="cam-xray" data-act="xray" title="wallhack: see-through terrain, and the camera clips into it rather than being pushed off your angle">xray</button>
+              <span class="dim" id="cam-view">auto</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card wide" id="card-chat">
+        <h2>
+          Talk to Emil
+          <span class="dim" id="chat-state"></span>
+        </h2>
+        <div class="body">
+          <div id="chat-log" class="chatlog"></div>
+          <form id="chat-form" class="chatbox" autocomplete="off">
+            <input id="chat-text" type="text" maxlength="256" placeholder="say something to him…" />
+            <button type="submit" class="btn" id="chat-send">send</button>
+          </form>
+          <p class="dim" id="chat-hint">
+            Goes to the server as ordinary chat, so he hears it the same way he
+            hears any player — and so does anyone else logged in.
+          </p>
         </div>
       </section>
 

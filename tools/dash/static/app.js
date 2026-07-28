@@ -249,6 +249,8 @@ function renderCam(c) {
       "Switches itself off after 15 minutes.";
   }
 
+  renderCamView(c.view, camOn);
+
   // Frame refresh runs only while the camera is on.
   if (hasFrame && !camTimer) {
     camTimer = setInterval(() => {
@@ -258,6 +260,69 @@ function renderCam(c) {
   } else if (!hasFrame && camTimer) {
     clearInterval(camTimer);
     camTimer = null;
+  }
+}
+
+// Which quick-select, if any, describes the view we are actually in. The camera
+// reports a bearing, so "N" lights up whether you got there by pressing N or by
+// orbiting round to it — the buttons read as state, not as a log of clicks.
+const CAM_COMPASS = { 0: "n", 90: "e", 180: "s", 270: "w" };
+
+function camActive(v) {
+  if (!v || v.mode !== "orbit") return "auto";
+  if (v.anchor === "behind") return "behind"; // still snapping; the bearing isn't real yet
+  if (v.el >= 89) return "top";
+  return CAM_COMPASS[Math.round(v.az) % 360] || null;
+}
+
+function renderCamView(v, on) {
+  $("cam-ctl").hidden = !on;
+  if (!on) return;
+  const act = camActive(v);
+  for (const b of document.querySelectorAll(".cam-act")) {
+    // xray is a setting, not one of the mutually-exclusive quick selects, so it
+    // lights up on its own state and never goes dark because you picked a view.
+    if (b.dataset.act !== "xray") b.classList.toggle("on", b.dataset.act === act);
+    b.disabled = false;
+  }
+  $("cam-xray").classList.toggle("on", !!(v && v.xray));
+  // A view we asked for but the camera has not placed yet is shown greyed: the
+  // frame on screen is still the old angle, and saying otherwise would read as
+  // the controls having no effect.
+  const pending = v && !v.applied;
+  $("cam-view").classList.toggle("pending", !!pending);
+  $("cam-view").textContent =
+    (!v || v.mode !== "orbit"
+      ? "auto — follows him from whichever angle is unobstructed"
+      : v.anchor === "behind" && !v.applied
+        ? "swinging round behind him…"
+        : `from ${compassName(v.az)} ${Math.round(v.az)}° · ${Math.round(v.el)}° up · ${Math.round(v.dist)}m` +
+          (pending ? " …" : "")) + (v && v.xray ? " · xray" : "");
+}
+
+function compassName(az) {
+  const names = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+  return names[Math.round((((az % 360) + 360) % 360) / 45) % 8];
+}
+
+async function camAct(action) {
+  const btns = [...document.querySelectorAll(".cam-act")];
+  btns.forEach((b) => (b.disabled = true));
+  try {
+    const r = await fetch("/api/cam/view", {
+      method: "POST",
+      headers: { "X-Emil-Dash": "1", "Content-Type": "application/json" },
+      body: JSON.stringify({ action }),
+    });
+    const d = await r.json();
+    // An error body parses just as well as a good one, and feeding it to
+    // renderCam would read as `unit: undefined` — the whole panel would vanish
+    // and claim the camera is off while it is plainly still filming.
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    renderCam(d);
+  } catch (e) {
+    $("cam-view").textContent = `view failed: ${e.message}`;
+    btns.forEach((b) => (b.disabled = false));
   }
 }
 
@@ -390,6 +455,106 @@ function appendRecords(records) {
   if ($("follow").checked) el.scrollTop = el.scrollHeight;
 }
 
+/* ------------------------------------------------------------ chat */
+
+// Both halves of the conversation, merged by timestamp. Ours comes from
+// /api/chat (what the delivery unit actually managed to send); his comes from
+// the transcript we are already tailing — a `chat` action IS him speaking, and
+// there is no second place to read it from.
+let chatSent = [];
+let chatHeard = [];
+let chatMeta = { from: "you", npc_running: true };
+
+// An `action` row is written when a call STARTS, so it is also there for the
+// chat lines that never left his mouth: the ones the repeat-chat guard refused
+// ("not sent — nearly identical to something you just said") and the ones a
+// round abort cancelled. Printing those would put exactly the spam that guard
+// exists to suppress back on screen, so pair each call with its result and keep
+// only what the world actually heard.
+let pendingSaid = null;
+
+function noteHisChat(records) {
+  let added = false;
+  for (const r of records) {
+    if (r.kind === "action" && r.name === "chat" && r.arguments && r.arguments.message) {
+      pendingSaid = { ts: r.ts, text: r.arguments.message };
+    } else if (r.kind === "result" && r.name === "chat" && pendingSaid) {
+      if (!r.is_error) {
+        chatHeard.push(pendingSaid);
+        added = true;
+      }
+      pendingSaid = null;
+    }
+  }
+  if (!added) return;
+  chatHeard = chatHeard.slice(-100);
+  renderChat();
+}
+
+function renderChat() {
+  const rows = [
+    ...chatSent.map((m) => ({ ts: m.ts, who: chatMeta.from, text: m.text, mine: true, ok: m.ok })),
+    ...chatHeard.map((m) => ({ ts: m.ts, who: "Emil", text: m.text, mine: false, ok: true })),
+  ].sort((a, b) => a.ts - b.ts);
+
+  const el = $("chat-log");
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  el.innerHTML = rows.length
+    ? rows
+        .map(
+          (r) =>
+            `<div class="${r.mine ? "mine" : ""} ${r.ok ? "" : "failed"}">` +
+            `<span class="who">&lt;${esc(r.who)}&gt;</span> ${esc(r.text)}` +
+            (r.ok ? "" : " <span class='dim'>— not delivered</span>") +
+            `</div>`,
+        )
+        .join("")
+    : `<div class="empty">nothing said yet</div>`;
+  if (atBottom) el.scrollTop = el.scrollHeight;
+
+  $("chat-state").textContent = chatMeta.npc_running
+    ? `as ${chatMeta.from}`
+    : `as ${chatMeta.from} · he is not running — nobody will answer`;
+}
+
+async function pollChat() {
+  try {
+    const d = await getJSON("/api/chat");
+    chatMeta = d;
+    chatSent = d.sent || [];
+    renderChat();
+  } catch {}
+}
+
+async function sendChat(e) {
+  e.preventDefault();
+  const input = $("chat-text");
+  const text = input.value.trim();
+  if (!text) return;
+  const btn = $("chat-send");
+  btn.disabled = true;
+  input.disabled = true;
+  try {
+    const r = await fetch("/api/chat/send", {
+      method: "POST",
+      headers: { "X-Emil-Dash": "1", "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    chatMeta = d;
+    chatSent = d.sent || [];
+    input.value = "";
+    renderChat();
+  } catch (err) {
+    $("chat-state").textContent = `send failed: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+    input.disabled = false;
+    input.focus();
+  }
+}
+
 function renderLegend() {
   $("legend").innerHTML = Object.entries(SOURCES)
     .map(([k, desc]) => `<span><b class="src-${k}">${k}</b> — ${desc}</span>`)
@@ -464,6 +629,7 @@ async function pollTail() {
     const records = tailPos === 0 ? d.records.slice(-600) : d.records;
     tailPos = d.pos;
     appendRecords(records);
+    noteHisChat(records);
   } catch {}
 }
 
@@ -472,11 +638,18 @@ async function pollTail() {
   renderLegend();
   renderFilters();
   $("cam-toggle").addEventListener("click", toggleCam);
-  await Promise.all([pollStatus(), pollHealth(), pollBench(), pollTail(), pollCam(), pollContext()]);
+  for (const b of document.querySelectorAll(".cam-act")) {
+    b.addEventListener("click", () => camAct(b.dataset.act));
+  }
+  $("chat-form").addEventListener("submit", sendChat);
+  await Promise.all([
+    pollStatus(), pollHealth(), pollBench(), pollTail(), pollCam(), pollContext(), pollChat(),
+  ]);
   setInterval(pollTail, 2000);
   setInterval(pollStatus, 4000);
   setInterval(pollHealth, 5000);
   setInterval(pollCam, 3000);
+  setInterval(pollChat, 5000);
   setInterval(pollContext, 6000);
   setInterval(pollBench, 60000);
 })();

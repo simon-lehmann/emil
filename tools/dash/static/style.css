@@ -101,6 +101,35 @@ pre {
   display: block; width: 100%; max-width: 854px; border-radius: 8px;
   border: 1px solid var(--line); background: #000; image-rendering: auto;
 }
+/* Orbit controls. .btn defaults to margin-left:auto (it is normally the lone
+   right-aligned button in a card head); here they are a dense row, so undo it. */
+.camctl { max-width: 854px; margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.camctl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.camctl .btn { margin-left: 0; padding: 3px 9px; min-width: 30px; }
+.camctl-label {
+  font: 11px var(--mono); color: var(--dim); margin-left: 10px; margin-right: 2px;
+}
+.camctl-row > .camctl-label:first-child { margin-left: 0; width: 34px; }
+#cam-view { margin-left: auto; font: 11px var(--mono); }
+#cam-view.pending { opacity: 0.55; font-style: italic; }
+
+.chatlog {
+  max-height: 240px; overflow-y: auto; font: 12.5px/1.7 var(--mono);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.chatlog .who { color: var(--dim); }
+.chatlog .mine .who { color: var(--fg); }
+.chatlog .failed { color: var(--bad); }
+.chatlog .pending { opacity: 0.55; font-style: italic; }
+.chatlog .empty { color: var(--dim); }
+.chatbox { display: flex; gap: 8px; margin-top: 10px; }
+.chatbox input {
+  flex: 1; min-width: 0; font: 12.5px var(--mono); color: var(--fg);
+  background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px;
+}
+.chatbox input:focus { outline: none; border-color: rgba(203, 213, 225, 0.35); }
+.chatbox .btn { margin-left: 0; }
+#chat-hint { margin-top: 8px; }
 
 .filters { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 10px; font-size: 12px; color: var(--dim); }
 .filters label { display: flex; align-items: center; gap: 5px; cursor: pointer; }

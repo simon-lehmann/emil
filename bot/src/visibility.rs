@@ -32,6 +32,33 @@ pub fn eye(feet: Vec3) -> Vec3 {
     feet.up(EYE_HEIGHT)
 }
 
+/// Is this block one of the six touching the player's own body — the walls,
+/// floor and ceiling of the cell he is standing in?
+///
+/// THE LOS GATE DOES NOT APPLY TO THESE. Sight-testing a block you are already
+/// touching is a category error: there is nothing that could be between you
+/// and a block whose face you share, and a ray from the eye to its centre can
+/// still fail when the eye is itself buried inside a solid cell. Entombed in a
+/// deepslate pocket at (67,-58,6) — the observation's own `focus` line reading
+/// `Deepslate (66,-57,6) 1.0m` — `hit` on all four surrounding blocks came back
+/// `no_target: "not in sight"`, so the six blocks forming his prison were the
+/// exact six he was forbidden to touch (live 2026-07-28). Vanilla lets a buried
+/// player mine straight out; the harness must not be stricter than the game.
+///
+/// Deliberately face-adjacency only, from the feet cell and the head cell. This
+/// cannot re-open x-ray mining: you cannot see through a block you are inside.
+pub fn touching(feet: Vec3, target: BlockPos) -> bool {
+    let f = feet.to_block_pos_floor();
+    for body in [f, BlockPos::new(f.x, f.y + 1, f.z)] {
+        let (dx, dy, dz) =
+            ((target.x - body.x).abs(), (target.y - body.y).abs(), (target.z - body.z).abs());
+        if dx + dy + dz <= 1 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Full-cube blocks the eye can nevertheless see through. Matched on the
 /// `BlockKind` debug name so one substring covers whole families (16 stained
 /// glass colors, all leaf types, ...). Only consulted for collision-full
@@ -263,6 +290,41 @@ mod tests {
 
     fn wall_at_x(wx: i32) -> impl FnMut(BlockPos) -> bool {
         move |bp: BlockPos| bp.x == wx
+    }
+
+    /// The six blocks forming the cell he stands in are always addressable.
+    /// Sealed at (67,-58,6) on 2026-07-28, every one of them answered "not in
+    /// sight" and he could not dig out of a pocket vanilla would have let him
+    /// dig out of.
+    #[test]
+    fn the_blocks_touching_him_never_need_line_of_sight() {
+        let feet = Vec3::new(67.5, -58.0, 6.5);
+        let f = BlockPos::new(67, -58, 6);
+        let head = BlockPos::new(67, -57, 6);
+        // The cell he occupies, and its floor/ceiling/walls.
+        for t in [
+            f,
+            head,
+            BlockPos::new(67, -59, 6),
+            BlockPos::new(66, -58, 6),
+            BlockPos::new(68, -58, 6),
+            BlockPos::new(67, -58, 5),
+            BlockPos::new(67, -58, 7),
+            BlockPos::new(66, -57, 6),
+            BlockPos::new(67, -56, 6),
+        ] {
+            assert!(touching(feet, t), "{t:?} touches his body and must be addressable");
+        }
+        // Two blocks out is NOT touching — that still has to earn its sightline,
+        // or the exemption becomes x-ray mining.
+        for t in [
+            BlockPos::new(65, -58, 6),
+            BlockPos::new(67, -60, 6),
+            BlockPos::new(67, -55, 6),
+            BlockPos::new(66, -57, 5),
+        ] {
+            assert!(!touching(feet, t), "{t:?} is beyond arm's length");
+        }
     }
 
     #[test]

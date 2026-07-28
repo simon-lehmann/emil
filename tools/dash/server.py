@@ -5,11 +5,15 @@ Binds 127.0.0.1 by default and is meant to be reached ONLY through a Cloudflare
 tunnel with an Access policy in front (see tools/dash/README.md). The security
 model rests on three things, in order of importance:
 
-  1. This process exposes no way to change anything. Every endpoint is a GET
-     that reads files, runs a fixed read-only probe (nvidia-smi, docker ps,
-     free, df), or curls the local vLLM /v1/models. There is no command
-     endpoint, no path traversal (episode ids are regex-validated against the
-     episode directory), no shell interpolation of anything a client sends.
+  1. Almost every endpoint is a GET that reads files, runs a fixed read-only
+     probe (nvidia-smi, docker ps, free, df), or curls the local vLLM
+     /v1/models. There is no command endpoint, no path traversal (episode ids
+     are regex-validated against the episode directory), no shell interpolation
+     of anything a client sends. The five POSTs — camera on, camera off, camera
+     view, chat to Emil, dataset review flag — are enumerated at do_POST and
+     each is bounded to one named effect; see the camera section for why the
+     view is a name and not an angle, and the chat section for why the one
+     free-form string in this service never reaches a command.
   2. It listens on loopback. Nothing on the LAN reaches it either; cloudflared
      is the only client, and cloudflared's ingress maps exactly one hostname to
      exactly this port. vLLM (:8000) and the Minecraft server (:25565) are NOT
@@ -23,7 +27,9 @@ Endpoints:
     GET /api/health              box + serve: GPU, RAM, disk, vLLM, containers
     GET /api/bench               bench ladder history + latest run
     GET /api/context             window budget, fill, and the compression ladder
-    GET /api/cam                 camera state;  POST /api/cam/start|stop toggles
+    GET /api/cam                 camera state;  POST /api/cam/start|stop toggles,
+                                 POST /api/cam/view {action} orbits/zooms it
+    GET /api/chat                what we've said to him;  POST /api/chat/send {text}
     GET /api/episodes            every episode, newest first
     GET /api/train               dataset files + MANIFEST;  /api/train/rows, /stats
     GET /api/train/flags         current review flags;  POST /api/train/flag|unflag
@@ -669,10 +675,14 @@ def api_context() -> dict:
 # ---------------------------------------------------------------- camera
 #
 # The one place this service is not read-only. Its entire power is: start or
-# stop the systemd user unit named below — nothing else. The client sends no
-# arguments (the action comes from the URL path, matched against two literals),
-# so there is no value a caller can influence. The unit itself is what holds
-# the docker reach, and it self-terminates via RuntimeMaxSec.
+# stop the systemd user unit named below, and write a small JSON file of camera
+# angles into the runtime dir — nothing else. The toggle takes no arguments at
+# all (the action is the URL path, matched against two literals). The view
+# controls take one, and it is a NAME, not a value: matched against a literal
+# set of actions, with every number written to disk computed here from fixed
+# stops. No caller-supplied string or number reaches the file, the unit, or a
+# command line. The unit itself is what holds the docker reach, and it
+# self-terminates via RuntimeMaxSec.
 CAM_UNIT = "emil-cam"
 CAM_DIR = Path(os.environ.get("CAM_DIR", f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/emil-cam"))
 
@@ -682,14 +692,19 @@ def systemctl(*args: str) -> tuple[int, str]:
     return p.returncode, (p.stdout + p.stderr).strip()
 
 
+def cam_raw_status() -> dict:
+    """What livecam.js last wrote. A torn read is treated as no status at all."""
+    try:
+        st = json.loads((CAM_DIR / "status.json").read_text())
+        return st if isinstance(st, dict) else {}
+    except Exception:
+        return {}
+
+
 def cam_status() -> dict:
     rc, active = systemctl("is-active", CAM_UNIT)
     frame = CAM_DIR / "frame.jpg"
-    st = {}
-    try:
-        st = json.loads((CAM_DIR / "status.json").read_text())
-    except Exception:
-        pass
+    st = cam_raw_status()
     # RuntimeMaxSec is the deadline; surface it so the toggle is honest about
     # switching itself off rather than appearing to die on its own.
     remaining = None
@@ -709,10 +724,251 @@ def cam_status() -> dict:
         "error": st.get("error"),
         "frame_age_s": round(time.time() - frame.stat().st_mtime, 1) if frame.exists() else None,
         "auto_stop_in_s": remaining,
+        # What the camera is doing, or — while it catches up, or while it is off
+        # entirely — what it will do. The dashboard renders the readout from this.
+        "view": cam_view_now() if active == "active" else {**CAM_VIEW, "applied": False},
     }
 
 
 CAM_MAX_S = 900  # keep in step with RuntimeMaxSec in emil-cam.service
+
+# ------------------------------------------------------------- camera view
+#
+# An orbit around Emil, driven the way a CAD viewcube is: named quick-selects
+# plus nudges, never a free-form angle. Azimuth is the compass BEARING of the
+# camera relative to him (0 = the cam stands north of him and looks south), so
+# the shot holds still while he turns. livecam.js reads control.json and does
+# the placement; this side only ever picks from the stops below.
+CAM_DIST = [3, 5, 8, 12, 18, 26]  # zoom stops, blocks from his head
+CAM_EL = [0, 15, 30, 50, 75, 89]  # elevation stops, degrees above eye level
+CAM_COMPASS = {"n": 0.0, "e": 90.0, "s": 180.0, "w": 270.0}
+CAM_ACTIONS = set(CAM_COMPASS) | {
+    "auto",      # hand the framing back to livecam's line-of-sight search
+    "behind",    # one-shot snap to over-the-shoulder, then world-anchored again
+    "top",       # straight down
+    "orbit_l", "orbit_r",  # 45 degrees around
+    "up", "down",          # one elevation stop
+    "in", "out",           # one zoom stop
+    "xray",      # see-through terrain: a render setting, not a view
+    "reset",
+}
+CAM_VIEW_DEFAULT = {"mode": "auto", "az": 180.0, "el": 30.0, "dist": 8.0, "anchor": "world", "xray": True}
+CAM_VIEW = dict(CAM_VIEW_DEFAULT)
+CAM_REV = 0
+CAM_LOCK = threading.Lock()
+
+
+def _cam_load_control() -> None:
+    """Adopt the view already on disk, so restarting the dashboard doesn't jerk
+    a running camera back to the default the moment someone presses a button."""
+    global CAM_REV
+    try:
+        c = json.loads((CAM_DIR / "control.json").read_text())
+        CAM_REV = int(c.get("rev", 0))
+        CAM_VIEW.update(_cam_sane(c) or {})
+    except Exception:
+        pass
+
+
+def _cam_sane(v: object) -> dict | None:
+    """Coerce a view dict (from disk, ours or livecam's) into our own vocabulary
+    or reject it. Nothing from outside this function is trusted to be a number."""
+    if not isinstance(v, dict):
+        return None
+    try:
+        return {
+            "mode": "orbit" if v.get("mode") == "orbit" else "auto",
+            "az": float(v["az"]) % 360,
+            "el": max(-30.0, min(89.0, float(v["el"]))),
+            "dist": max(1.5, min(48.0, float(v["dist"]))),
+            "anchor": "behind" if v.get("anchor") == "behind" else "world",
+            # A dict without the key predates the wallhack; on is its default,
+            # in livecam too.
+            "xray": bool(v.get("xray", True)),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def cam_view_now() -> dict:
+    """The view to report and to nudge from.
+
+    livecam echoes the rev it actually placed the camera for. While it is behind
+    us — the ~0.3s between the click and the teleport — the truthful answer is
+    what we just asked for, not the frame still on screen: reporting the applied
+    view there would make the buttons render one click behind, and would make
+    two quick clicks both nudge from the same starting angle. `applied` says
+    which of the two the caller is looking at, because after a `behind` snap the
+    bearing is only real once livecam has resolved it.
+    """
+    raw = cam_raw_status().get("view")
+    if isinstance(raw, dict) and raw.get("rev") == CAM_REV:
+        eff = _cam_sane(raw)
+        if eff:
+            return {**eff, "applied": True}
+    return {**CAM_VIEW, "applied": False}
+
+
+def _cam_step(stops: list[int], cur: float, d: int) -> float:
+    """Move one stop from wherever the camera actually is — after a `behind`
+    snap it sits between stops, and a nudge should still land on the next one."""
+    i = min(range(len(stops)), key=lambda k: abs(stops[k] - cur))
+    if stops[i] == cur or (d > 0 and stops[i] < cur) or (d < 0 and stops[i] > cur):
+        i += d
+    return float(stops[max(0, min(len(stops) - 1, i))])
+
+
+def cam_apply(action: str) -> dict:
+    """Apply one named action and publish the result. Called only with a string
+    already matched against CAM_ACTIONS."""
+    global CAM_REV
+    with CAM_LOCK:
+        # Nudge from where the camera actually is, so orbiting on from a
+        # `behind` snap continues from the bearing livecam resolved rather than
+        # from the placeholder we sent it. That bearing only exists once livecam
+        # has placed the shot, so for the one gesture where it matters —
+        # "behind", then orbit round from there — wait briefly for it. Every
+        # other action either sets the angle outright or moves a stop we already
+        # know the value of, so none of them ever wait.
+        if CAM_VIEW["anchor"] == "behind" and action in ("orbit_l", "orbit_r"):
+            deadline = time.monotonic() + 1.5
+            while not cam_view_now()["applied"] and time.monotonic() < deadline:
+                time.sleep(0.1)
+        eff = cam_view_now()
+        v = dict(CAM_VIEW)
+        if eff["applied"] and eff["mode"] == "orbit" and v["mode"] == "orbit":
+            v |= {k: eff[k] for k in ("az", "el", "dist")}
+        # The wallhack is not an orientation and must change none of it — not
+        # even a `behind` snap that has been asked for but not yet placed, which
+        # dropping the anchor here would silently cancel.
+        if not (action == "xray" and not eff["applied"]):
+            v["anchor"] = "world"
+
+        if action == "reset":
+            v = dict(CAM_VIEW_DEFAULT)
+        elif action == "auto":
+            v["mode"] = "auto"
+        elif action == "xray":
+            v["xray"] = not v["xray"]
+        else:
+            v["mode"] = "orbit"
+            if action in CAM_COMPASS:
+                v["az"] = CAM_COMPASS[action]
+            elif action == "behind":
+                v["anchor"] = "behind"  # livecam resolves it from his yaw
+            elif action == "top":
+                v["el"] = float(CAM_EL[-1])
+            elif action == "orbit_l":
+                v["az"] = (v["az"] - 45) % 360
+            elif action == "orbit_r":
+                v["az"] = (v["az"] + 45) % 360
+            elif action == "up":
+                v["el"] = _cam_step(CAM_EL, v["el"], +1)
+            elif action == "down":
+                v["el"] = _cam_step(CAM_EL, v["el"], -1)
+            elif action == "in":
+                v["dist"] = _cam_step(CAM_DIST, v["dist"], -1)
+            elif action == "out":
+                v["dist"] = _cam_step(CAM_DIST, v["dist"], +1)
+
+        CAM_VIEW.clear()
+        CAM_VIEW.update(v)
+        CAM_REV += 1
+        # Atomic swap: livecam polls this file and must never read half of it.
+        # It also survives the camera being off — a view chosen now applies when
+        # the camera is next switched on.
+        CAM_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = CAM_DIR / ".control.tmp.json"
+        tmp.write_text(json.dumps({"rev": CAM_REV, **v}))
+        tmp.replace(CAM_DIR / "control.json")
+        return dict(v)
+
+
+# ---------------------------------------------------------------- chat
+#
+# Talking to Emil from the dashboard. Same split as the camera, for the same
+# reason: this process cannot reach docker, so it writes the message into a
+# file in the runtime dir and asks systemd to start emil-chat, which holds the
+# rcon reach and turns it into ordinary in-game chat (see chatctl.py).
+#
+# The message text is the only free-form thing a client can put anywhere in
+# this service. It is never run, never interpolated into a command, and never
+# reaches rcon from here — it is sanitized into a single chat line, written as
+# a JSON string, and sanitized again on the far side.
+CHAT_UNIT = "emil-chat"
+CHAT_DIR = Path(os.environ.get("CHAT_DIR", f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/emil-chat"))
+CHAT_MAX_LEN = 256  # vanilla's own chat limit
+NAME_RE = re.compile(r"^\w{1,16}$")
+CHAT_LOCK = threading.Lock()  # two sends at once must not interleave in the outbox
+
+
+def _operator() -> str:
+    """Who the message is from. Not client-settable — a name from the client
+    would let the dashboard impersonate any player on the server. It also must
+    not be Emil: the bot drops chat from itself (the self-chat loop guard), so
+    a message sent under his own name would vanish without a trace."""
+    who = os.environ.get("DASH_OPERATOR", "Simon")
+    return who if NAME_RE.match(who) and who != NPC else "Simon"
+
+
+CHAT_FROM = _operator()
+
+
+def clean_chat(text: str) -> str:
+    """One chat line: no control characters, no section-sign formatting codes,
+    no whitespace runs, length-capped. Kept in step with chatctl.py."""
+    text = "".join(" " if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in text)
+    return " ".join(text.replace("§", "").split())[:CHAT_MAX_LEN]
+
+
+def api_chat() -> dict:
+    """What we have sent and how it went. His side of the conversation is not
+    here — it arrives in the transcript as a `chat` action, and the page merges
+    the two."""
+    sent = []
+    try:
+        for line in (CHAT_DIR / "sent.jsonl").read_text().splitlines()[-50:]:
+            try:
+                sent.append(json.loads(line))
+            except ValueError:
+                pass
+    except OSError:
+        pass
+    # The same liveness signal api_status reports, taken straight from the
+    # episode's mtime rather than by calling it: this endpoint polls alongside
+    # /api/status and only needs the one boolean, not a 400-record tail parse.
+    ep = live_episode()
+    return {
+        "from": CHAT_FROM,
+        "max_len": CHAT_MAX_LEN,
+        "sent": sent,
+        # Chat goes to the server, not to the bot process: it is delivered
+        # whether or not Emil is running, and if he is not, nobody answers.
+        # Say so rather than letting a message look accepted and ignored.
+        "npc_running": bool(ep) and (time.time() - ep.stat().st_mtime) < 120,
+        "queued": (CHAT_DIR / "outbox.jsonl").exists(),
+    }
+
+
+def chat_send(text: str) -> dict:
+    CHAT_DIR.mkdir(parents=True, exist_ok=True)
+    outbox = CHAT_DIR / "outbox.jsonl"
+    line = json.dumps({"ts": time.time(), "from": CHAT_FROM, "text": text}) + "\n"
+    with CHAT_LOCK:
+        with outbox.open("a") as f:
+            f.write(line)
+        rc, out = systemctl("start", "--no-block", CHAT_UNIT)
+        if rc != 0:
+            # Take it back out. The caller is told the send failed and will
+            # retype it; leaving it queued means the next successful send
+            # delivers both, and Emil hears the same thing twice.
+            try:
+                body = outbox.read_text()
+                if body.endswith(line):
+                    outbox.write_text(body[: -len(line)])
+            except OSError:
+                pass
+    return {"ok": rc == 0, "error": None if rc == 0 else (out or "systemctl failed")}
 
 
 def api_episodes() -> dict:
@@ -764,11 +1020,26 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_POST(self):
-        """The camera toggle — the only non-GET on this service.
+    def read_body(self, limit: int) -> str:
+        """The request body, or empty. Content-Length is client-supplied and is
+        not to be trusted as a number: a non-integer would otherwise raise out
+        of do_POST (which, unlike do_GET, has no catch-all), and a negative one
+        would become read(-1) — a read to EOF that pins this worker thread for
+        as long as the client cares to hold the connection open."""
+        try:
+            length = max(0, min(int(self.headers.get("Content-Length") or 0), limit))
+        except ValueError:
+            return ""
+        return self.rfile.read(length).decode("utf-8", "replace")
 
-        Two literal paths, no request body is read, no parameter reaches any
-        command. The X-Emil-Dash header is a CSRF guard: a cross-origin form
+    def do_POST(self):
+        """The camera toggle, the camera view, and dataset review flags — the
+        only non-GETs on this service.
+
+        Literal paths; no parameter reaches any command line. Bodies are read
+        for exactly two of them, and both validate every field against something
+        this server already knows (a directory listing, a row count, a fixed set
+        of names). The X-Emil-Dash header is a CSRF guard: a cross-origin form
         post cannot set a custom header without a CORS preflight, and this
         server answers no preflight, so only the dashboard's own fetch works.
         """
@@ -782,8 +1053,7 @@ class Handler(BaseHTTPRequestHandler):
             # against a directory listing, the index against the row count, the
             # reason against a fixed set. The note is the sole free text and is
             # length-capped and never interpreted.
-            length = min(int(self.headers.get("Content-Length") or 0), 64 * 1024)
-            body = safe_json(self.rfile.read(length).decode("utf-8", "replace")) or {}
+            body = safe_json(self.read_body(64 * 1024)) or {}
             path = resolve_train(str(body.get("file", "")))
             if not path:
                 return self.send_json({"error": "unknown file"}, 404)
@@ -799,6 +1069,29 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": f"reason must be one of {sorted(FLAG_REASONS)}"}, 400)
             rec = add_flag(path, i, reason, str(body.get("note", "")), "unflag" if unflagging else "flag")
             return self.send_json({"ok": True, "record": rec, **api_flags()})
+
+        if u.path == "/api/chat/send":
+            body = safe_json(self.read_body(8 * 1024)) or {}
+            text = clean_chat(str(body.get("text", "")))
+            if not text:
+                return self.send_json({"error": "empty message"}, 400)
+            r = chat_send(text)
+            if not r["ok"]:
+                return self.send_json({"error": r["error"]}, 500)
+            time.sleep(0.5)  # let the oneshot land so the reply carries the outcome
+            return self.send_json(api_chat())
+
+        if u.path == "/api/cam/view":
+            # The camera call that does carry a parameter. It is a name, not a
+            # value: rejected unless it is one of a fixed set of actions, and
+            # every number that reaches control.json is computed by cam_apply
+            # from CAM_DIST / CAM_EL. Nothing here is interpolated anywhere.
+            body = safe_json(self.read_body(1024)) or {}
+            action = str(body.get("action", ""))
+            if action not in CAM_ACTIONS:
+                return self.send_json({"error": f"action must be one of {sorted(CAM_ACTIONS)}"}, 400)
+            cam_apply(action)
+            return self.send_json(cam_status())
 
         if u.path == "/api/cam/start":
             rc, out = systemctl("start", CAM_UNIT)
@@ -870,6 +1163,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(api_context())
             if u.path == "/api/cam":
                 return self.send_json(cam_status())
+            if u.path == "/api/chat":
+                return self.send_json(api_chat())
             if u.path == "/cam/frame.jpg":
                 frame = CAM_DIR / "frame.jpg"
                 if not frame.is_file():
@@ -904,6 +1199,7 @@ def main() -> None:
                     help="bind address — keep this on loopback; the tunnel is the only front door")
     ap.add_argument("--port", type=int, default=int(os.environ.get("DASH_PORT", 8787)))
     args = ap.parse_args()
+    _cam_load_control()
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         print(f"!! binding {args.host} exposes the dashboard beyond loopback — "
               f"only do this if you know why", flush=True)

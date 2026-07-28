@@ -32,6 +32,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// restart loop and its LLM preflight (curl .../models) gate a restart on the
 /// server actually coming back, instead of respawning into the same wall.
 pub const LLM_UNREACHABLE_EXIT_CODE: i32 = 42;
+/// Distinct process exit code for "the brain task is gone" — a panic inside it,
+/// or the run loop returning. The brain is a spawned task, so its death kills
+/// only the task: without this the process stays up, stays connected, and keeps
+/// answering every liveness check the supervisor has while Emil stands still.
+/// Live 2026-07-27: a UTF-8 slice panic in the mention recognizer (speculate.rs)
+/// froze the run for eight hours, reported as "running" throughout.
+pub const BRAIN_DEAD_EXIT_CODE: i32 = 43;
 /// Event line for a timer-driven wake (A-O1): the fact that nothing prompted
 /// this turn. What to do with a quiet moment is his call.
 const IDLE_WAKE_NOTE: &str = "(idle wake)";
@@ -195,6 +202,15 @@ impl Brain {
             // the first enqueue supersedes any older plan (Phase 6 re-plan rule).
             self.shared.interrupt.store(false, std::sync::atomic::Ordering::Relaxed);
             self.shared.bump_turn_seq();
+            // Both circuit breakers disarm here too. They are within-turn
+            // devices: a streak carried across the boundary refuses the first
+            // call of a turn the model has just reasoned its way into, off
+            // premises from before it read this observation — Emil worked out
+            // that the crafting table was in his backpack and got
+            // `repeated_call` on the opening call of the turn that acted on it
+            // (live 2026-07-28). Fixation ACROSS turns stays covered by
+            // `failure_counts`, which forces a plan turn rather than refusing.
+            self.shared.clear_call_breakers();
 
             // Coalesce/rank/cap the drained burst into a compact, importance-ordered
             // event list — repeated damage/reflex lines are the dominant token cost,

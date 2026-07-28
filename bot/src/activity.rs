@@ -49,8 +49,41 @@ use crate::types::{
 pub(crate) const REACH_DIST: f64 = 5.0;
 /// Per-target walk timeout inside a mine sweep.
 const MINE_REACH_TIMEOUT: Duration = Duration::from_secs(30);
-/// Per-block dig timeout inside a mine sweep.
+/// Per-block dig timeout inside a mine sweep — the floor, for blocks whose own
+/// destroy time says they should be quick. See `dig_budget`.
 const MINE_DIG_TIMEOUT: Duration = Duration::from_secs(20);
+/// Hard ceiling on a single block's dig, however slow the block says it is.
+/// Obsidian bare-handed is ~250s; nothing in a sweep may hold the body that
+/// long. Past this the block IS effectively out of reach of the current tool,
+/// and `wrong_tool_tier` is the honest classification.
+const MINE_DIG_CEILING: Duration = Duration::from_secs(75);
+
+/// How long this block should actually take to break with what is held, from
+/// the block's own `destroy_time` and vanilla's harvest divisor (30 with a
+/// harvesting tool, 100 without) at 20 ticks/s. Bare-handed deepslate is
+/// 3.0 × 100 / 20 = 15 seconds: slow, dropless — and completely legal.
+///
+/// The flat 20s timeout treated that as failure. Sealed in a deepslate pocket
+/// with no pickaxe, every escape swing timed out a few seconds short and came
+/// back `wrong_tool_tier`, which reads as "you cannot break this" and stopped
+/// the sweep outright. He could not dig out of a hole the game would have let
+/// him dig out of, and spent two days in it (live 2026-07-27/28). The tier
+/// rule governs DROPS, not whether the block breaks; only the ceiling above
+/// decides what is impractical.
+fn dig_budget(state: BlockState, held: Option<ItemKind>) -> Duration {
+    let destroy_time = state.behavior().destroy_time;
+    // Negative destroy_time is vanilla's "indestructible" (bedrock, barriers).
+    if destroy_time < 0.0 {
+        return Duration::ZERO;
+    }
+    let divisor = if controls::yields_drops(state, held) { 30.0 } else { 100.0 };
+    let secs = f64::from(destroy_time) * divisor / 20.0;
+    // Generous slack over the theoretical time: server latency, the look-at
+    // settle, and a tick or two of restart are all real and none of them mean
+    // the block is unbreakable.
+    let budget = Duration::from_secs_f64(secs * 1.5 + 3.0);
+    budget.clamp(MINE_DIG_TIMEOUT, MINE_DIG_CEILING)
+}
 /// Hard bound on the one bounded step onto a mined block's cell to grab a drop
 /// that landed outside vanilla's auto-pickup radius. One attempt, never a loop.
 const MINE_COLLECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -815,19 +848,19 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         bot.look_at(target.center());
                         bot.start_mining(target);
                     }
-                    if phase_start.elapsed() > MINE_DIG_TIMEOUT {
+                    // The budget is the BLOCK's, not a flat number (see
+                    // `dig_budget`): a slow block is slow, not impossible.
+                    if phase_start.elapsed() > dig_budget(block_at(bot, target), *tool) {
                         // Cancel the in-flight dig first: Mining is a persistent
                         // force=true action that would otherwise keep progressing
                         // on this abandoned block and stall every remaining target.
                         stop_mining(bot);
-                        // A dig that can't finish inside the timeout while the
-                        // held tool is the WRONG CLASS for the block is the
-                        // wrong-tool-tier failure, not a fluke: correct tools
-                        // are fast, and every remaining target of this sweep
-                        // (one kind of thing in practice) would time out the
-                        // same way. Stop the sweep with the classified cause
-                        // instead of grinding cap_ms 20s at a time (obsidian
-                        // by hand: 250s/block against a 20s timeout).
+                        // Having spent the block's OWN estimated time and still
+                        // not broken it, the held tool really is the wrong class
+                        // for it — every remaining target of this sweep (one
+                        // kind of thing in practice) would grind the same way.
+                        // Stop with the classified cause rather than holding the
+                        // body for minutes a block at a time.
                         let state = block_at(bot, target);
                         let withheld = state.behavior().requires_correct_tool_for_drops
                             && !controls::yields_drops(state, *tool);
@@ -2509,7 +2542,12 @@ fn inv_gain(before: &[(String, i32)], after: &[(String, i32)]) -> Vec<String> {
 fn sees_from_here(bot: &Client, snap: &Snapshot, target: BlockPos) -> bool {
     match (snap.pos, bot.world()) {
         (Some(p), Ok(world)) => {
-            crate::visibility::sees_block(&world.read(), crate::visibility::eye(p), target)
+            // Arm's length beats the raycast (see `visibility::touching`): a
+            // block he is already touching needs no line of sight, and testing
+            // one from an eye buried inside solid rock is how a sealed pocket
+            // became inescapable.
+            crate::visibility::touching(p, target)
+                || crate::visibility::sees_block(&world.read(), crate::visibility::eye(p), target)
         }
         _ => false,
     }
@@ -4606,6 +4644,7 @@ mod tests {
     use super::{inv_gain, is_adjacent, notable_tier, rescan_due, roman_numeral};
     use super::{drop_tally, got_delta, hunt_kill_report, hunt_lost_report, snap_entity_pos};
     use super::{Duration, Instant, Snapshot, Vec3, ENGAGE_DIST, NEARBY_THROTTLE, REACH_DIST};
+    use super::{dig_budget, MINE_DIG_CEILING, MINE_DIG_TIMEOUT};
     use crate::types::{AnimalSnap, MonsterSnap};
     use azalea::registry::builtin::{BlockKind, EntityKind, ItemKind};
     use azalea::BlockPos;
@@ -4743,6 +4782,38 @@ mod tests {
     /// reaches, so the "got N" baseline must WAIT for the kind — baselining
     /// the whole inventory and then diffing a per-kind count against it is how
     /// a full-inventory dig-down reported "got -158".
+    /// A slow block is slow, not impossible. Bare-handed deepslate is 15s of
+    /// real vanilla mining; the flat 20s timeout kept expiring a few seconds
+    /// short and returning `wrong_tool_tier`, which stopped the sweep and left
+    /// him unable to dig out of a deepslate pocket the game would have let him
+    /// dig out of (live 2026-07-27/28, two days in the same hole).
+    #[test]
+    fn the_dig_budget_comes_from_the_block_not_a_flat_timeout() {
+        let deepslate = crate::controls::a_state_of(BlockKind::Deepslate);
+        // Bare-handed: 3.0 destroy_time × 100 / 20 = 15s of actual mining, so
+        // the budget must comfortably exceed it.
+        let barehand = dig_budget(deepslate, None);
+        assert!(
+            barehand > Duration::from_secs(15),
+            "bare-handed deepslate needs more than its own 15s break time, got {barehand:?}"
+        );
+        assert!(barehand <= MINE_DIG_CEILING, "and still bounded, got {barehand:?}");
+
+        // A harvesting tool is ~3.3× faster, and the floor still applies so
+        // quick blocks keep the old generous timeout rather than a tight one.
+        let with_pick = dig_budget(deepslate, Some(ItemKind::IronPickaxe));
+        assert!(with_pick < barehand, "the right tool must not cost more time");
+        assert!(with_pick >= MINE_DIG_TIMEOUT, "the floor holds for fast blocks");
+
+        // Obsidian bare-handed is ~250s — that one really is out of reach, and
+        // the ceiling is what says so rather than an accident of timing.
+        let obsidian = dig_budget(crate::controls::a_state_of(BlockKind::Obsidian), None);
+        assert_eq!(obsidian, MINE_DIG_CEILING, "impractical blocks clamp to the ceiling");
+
+        // Indestructible blocks get no budget at all.
+        assert_eq!(dig_budget(crate::controls::a_state_of(BlockKind::Bedrock), None), Duration::ZERO);
+    }
+
     #[test]
     fn dig_got_baseline_waits_for_the_kind_and_never_mixes_counters() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../data/mc/loot_tables.json");

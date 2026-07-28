@@ -480,6 +480,7 @@ fn start_brain(bot: Client, shared: Shared) {
     // Fixation costs one turn, not a stage: `turn_fuse` repeats of the same
     // (digit-stripped) tool result end the turn (Config::turn_fuse, 0 disables).
     agent.set_turn_fuse((cfg.turn_fuse > 0).then_some(cfg.turn_fuse));
+    agent.set_turn_fuse_ok((cfg.turn_fuse_ok > 0).then_some(cfg.turn_fuse_ok));
     agent.set_recall_budget(cfg.memory_recall_budget);
     agent.set_params(plan_params.clone());
     agent.set_cache_key(Some(format!("emil-{}", cfg.mc_username)));
@@ -488,6 +489,7 @@ fn start_brain(bot: Client, shared: Shared) {
     let (tx, rx) = mpsc::unbounded_channel::<()>();
     *shared.tx.lock() = Some(tx);
 
+    let log_brain = log.clone();
     let brain = brain::Brain {
         bot,
         shared,
@@ -502,11 +504,22 @@ fn start_brain(bot: Client, shared: Shared) {
         plan_params,
     };
     let handle = tokio::spawn(brain.run(rx));
+    // A BRAINLESS BOT MUST NOT OUTLIVE ITS BRAIN. Both arms are fatal: a
+    // panicked brain and a returned brain leave the same thing behind — a
+    // process still logged into the server, still holding the username, still
+    // passing `kill -0`, and no longer taking a single turn. That is strictly
+    // worse than a crash, because nothing upstream can tell it apart from a
+    // healthy run (live 2026-07-27, eight hours). Exit and let run/live.sh do
+    // the one thing that recovers him; the log is flushed under the writer
+    // lock first, exactly as the SIGTERM path does, so the episode's last
+    // JSONL line is whole.
     tokio::spawn(async move {
         match handle.await {
-            Ok(()) => tracing::warn!("brain task ended"),
-            Err(e) => tracing::error!("brain task died: {e}"),
+            Ok(()) => tracing::error!("brain task ended — exiting for a supervisor restart"),
+            Err(e) => tracing::error!("brain task died: {e} — exiting for a supervisor restart"),
         }
+        let _guard = log_brain.flush_and_lock();
+        std::process::exit(brain::BRAIN_DEAD_EXIT_CODE);
     });
 }
 

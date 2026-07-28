@@ -1,0 +1,31 @@
+# emil-chat — deliver dashboard messages to Emil as in-game chat, on demand.
+#
+#   ln -sf /home/simon/repo/emil/tools/dash/emil-chat.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#
+# NOT enabled: started on demand, once per send, by the dashboard's chat box
+# (or `systemctl --user start emil-chat`). It drains the outbox, waits a second
+# to be sure nothing else arrived, and exits — nothing idles between messages.
+#
+# This unit exists for exactly the reason emil-cam does: it needs the docker
+# socket to reach rcon, and the web-facing dashboard must never have that. The
+# dashboard's whole power here is "write a JSON line into %t and ask systemd to
+# start this" — it cannot choose the container, the command, or anything but
+# the text of a chat message.
+[Unit]
+Description=emil dashboard chat delivery (on demand)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/simon/repo/emil
+Environment=CHAT_DIR=%t/emil-chat
+Environment=RCON_CONTAINER=minecraft
+ExecStart=/usr/bin/python3 /home/simon/repo/emil/tools/dash/chatctl.py
+# A send that cannot reach the server must not leave the unit wedged; the next
+# send starts it again.
+TimeoutStartSec=120
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

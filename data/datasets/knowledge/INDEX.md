@@ -58,6 +58,7 @@ Generated: 2026-07-21
 - **stone-coal-smelting-torches** — Wood-to-stone age bridge prerequisites, stone tool crafting, furnace crafting/smelting mechanics and times, coal vs. charcoal, torch crafting and light-level basing. 10 sections.
 - **vertical-movement-escape** — Pillar-jumping (place_block under_self) to climb out of holes/ravines and scout from height, stair-mining up/down (safe permanent mine entrances), never-dig-straight-down/up rules, trap escapes, recognizing being enclosed underground. 6 sections.
 - **threats-combat-survival** — Version-note caveat on 26.2, critical-hit mechanics, shield recipe/durability/mechanics, armor points by material, creeper HP/explosion/damage-by-difficulty, fall-damage negation list (including elytra gliding, mentioned briefly), general hostile-mob threat summary. 8 sections.
+- **death-item-recovery** — What drops on death (full inventory + armor, partial XP), the 5-minute/6000-tick item despawn clock and that it starts at the moment of death, respawn point vs. death point distance, judging whether the return trip is possible, hazards that destroy drops early (lava/void/fire/water drift), chunk-unload timer pause, and reducing the cost of the next death (beds, chests, spares). 6 sections.
 
 ### Added 2026-07-17 (gap-filling batch — online-sourced, grounded on minecraft.wiki)
 

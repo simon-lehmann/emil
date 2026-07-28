@@ -126,6 +126,14 @@ pub struct Shared {
     /// ever observes health≤0), so the tick thread consumes this flag instead of
     /// edge-detecting `dead`. The handler only touches this atomic, never the ECS.
     pub death_signal: Arc<AtomicBool>,
+    /// The last position observed while alive with no death in flight — i.e.
+    /// WHERE HE DIED, once one is. The tick that drains `death_signal` cannot
+    /// use `snapshot.pos` for this: AutoRespawnPlugin has already put him back
+    /// at spawn by then, so the death site recorded the RESPAWN point, sat
+    /// within the 3-block "arrived" radius of itself, and cleared on the very
+    /// first observation after every death. The pointer that exists to send
+    /// him back for his items fired 0 times in the 2026-07-27 drowning.
+    pub last_alive_pos: Arc<Mutex<Option<Vec3>>>,
     /// Distance-scaled `goto` timeout ceiling, in seconds (EMIL_GOTO_TIMEOUT_CAP_S).
     /// Set once at startup; 0 until then.
     pub goto_cap_s: Arc<AtomicU64>,
@@ -243,14 +251,45 @@ pub struct Shared {
     /// (`failure_counts`) waits for a safe moment; this one works mid-loop —
     /// the 485× identical `use_item` night loop (live, 2026-07-22) ran
     /// entirely in unsafe turns where escalation never fired.
+    ///
+    /// WITHIN-TURN ONLY: cleared at every turn boundary (`clear_call_breakers`).
+    /// What it exists to stop is a model hammering one call across the rounds of
+    /// a single response, blind to results it hasn't re-read. Once the turn ends
+    /// the premises it held are gone: the next turn opens with a fresh
+    /// observation and a fresh decision, and refusing that decision's first call
+    /// on a streak from before it was made is the harness answering a question
+    /// the model never asked again.
     pub call_breaker: Arc<Mutex<std::collections::HashMap<u64, CallFailure>>>,
     /// Second breaker stage, keyed by (tool, item-ish arg, digit-stripped
     /// error) instead of exact args: coordinate-varying spam evades the exact
     /// breaker entirely (247× `place_block Torch` at climbing y — "you don't
     /// have any Torch" — live 2026-07-23, zero exact repeats). Same premises
-    /// rule (position/inventory unchanged), higher threshold.
+    /// rule (position/inventory unchanged), higher threshold. Within-turn only,
+    /// same as `call_breaker`.
     pub error_breaker: Arc<Mutex<std::collections::HashMap<(String, String), CallFailure>>>,
 }
+
+/// How long a breaker entry stays armed with no fresh failure feeding it. Past
+/// this, the streak is stale: the world has moved on (mobs wander, gravity
+/// blocks fall, water spreads, the light changes) even when the bot's own
+/// position and inventory have not, and a call that was hopeless a minute ago
+/// deserves another attempt. This is the escape hatch that makes the breaker
+/// un-deadlockable — see `CallFailure::last_at`.
+pub const BREAKER_STALE_AFTER: Duration = Duration::from_secs(60);
+
+/// Same-error failures across DIFFERENT targets before the error-signature
+/// breaker refuses the verb. Raised from 4: this key is (tool, subject), and
+/// for the position-addressed verbs there IS no subject — `hit {target:...}`
+/// carries no item/kind/entity/name, so every `hit` in the world shares one
+/// entry and four unlucky coordinates disable the verb outright. Probing a few
+/// wrong blocks is how anyone finds the right one; it should cost patience,
+/// not the tool.
+pub const ERROR_BREAKER_THRESHOLD: u32 = 8;
+
+/// How long a dropped item survives on the ground before it despawns (vanilla:
+/// 6000 ticks = 5 minutes). This is the entire budget for walking back after a
+/// death, and it is why the death site is surfaced in the observation at all.
+pub const ITEM_DESPAWN_S: u64 = 5 * 60;
 
 /// A death we haven't dealt with yet (see `Shared::death_site`).
 #[derive(Debug, Clone)]
@@ -358,6 +397,16 @@ pub struct CallFailure {
     /// Inventory hash at the last failure — a changed inventory invalidates
     /// prerequisite premises ("don't have X", "not enough Y").
     pub last_inv: u64,
+    /// When the last failure landed. The premise checks above (moved, inventory
+    /// changed) are both things the bot must ACT to satisfy — and when the
+    /// blocked verb is the only one that could act, they are unreachable and
+    /// the block is permanent. That is not hypothetical: walled into deepslate
+    /// at (66,-46,4) with four failed `hit`s behind him, Emil could not move
+    /// without breaking a block and could not break a block without moving, so
+    /// every `hit` for the next seventeen minutes was refused before dispatch
+    /// (live 2026-07-27). A breaker gets to say "not like that, not right now";
+    /// it does not get to say "never again".
+    pub last_at: Instant,
 }
 
 /// One villager trade offer, flattened from `ClientboundMerchantOffers` into
@@ -1240,6 +1289,21 @@ impl Shared {
         self.turn_seq.load(Ordering::Relaxed)
     }
 
+    /// Remember a position observed while alive. Called from the tick ONLY when
+    /// no death is in flight, so the value survives the death/respawn window
+    /// intact and still names the spot where the items dropped.
+    pub fn note_alive_pos(&self, pos: Option<Vec3>) {
+        if let Some(p) = pos {
+            *self.last_alive_pos.lock() = Some(p);
+        }
+    }
+
+    /// Where he was standing before the death that is being reported now.
+    /// `None` only if he died before any tick ever saw him alive.
+    pub fn last_alive_pos(&self) -> Option<Vec3> {
+        *self.last_alive_pos.lock()
+    }
+
     /// Record a death and return whether `victim` is among the deaths we just
     /// drained (used by the hunt to detect its own kills).
     pub fn note_death(&self, victim: String) {
@@ -1326,6 +1390,17 @@ impl Shared {
     /// Plan turns start with a clean slate — the whole point of forcing one.
     pub fn clear_failure_counts(&self) {
         self.failure_counts.lock().clear();
+        self.clear_call_breakers();
+    }
+
+    /// Disarm both breakers. Called at every turn boundary (see the field docs):
+    /// a breaker is a within-turn device, and a streak that outlives the turn
+    /// that built it refuses the FIRST call of a turn the model just reasoned
+    /// its way into — the model reads a fresh observation, decides, and is told
+    /// "already failed 3 times" before anything ran (live 2026-07-28). Cross-turn
+    /// fixation is `failure_counts`' job, and that survives this: it escalates to
+    /// a plan turn instead of refusing the call.
+    pub fn clear_call_breakers(&self) {
         self.call_breaker.lock().clear();
         self.error_breaker.lock().clear();
     }
@@ -1375,6 +1450,9 @@ impl Shared {
         if f.count < 3 {
             return None;
         }
+        if f.last_at.elapsed() > BREAKER_STALE_AFTER {
+            return None; // stale streak — the world has had time to change
+        }
         let pos = self.snapshot.lock().pos;
         let moved = match (pos, f.last_pos) {
             (Some(a), Some(b)) => a.distance_to(b) > 2.0,
@@ -1399,8 +1477,11 @@ impl Shared {
         let key = Self::subject_sig(name, args);
         let breaker = self.error_breaker.lock();
         let f = breaker.get(&key)?;
-        if f.count < 4 {
+        if f.count < ERROR_BREAKER_THRESHOLD {
             return None;
+        }
+        if f.last_at.elapsed() > BREAKER_STALE_AFTER {
+            return None; // stale streak — the world has had time to change
         }
         let pos = self.snapshot.lock().pos;
         let moved = match (pos, f.last_pos) {
@@ -1445,11 +1526,19 @@ impl Shared {
             last_error: String::new(),
             last_pos: pos,
             last_inv: inv,
+            last_at: Instant::now(),
         });
+        // A streak that went quiet long enough to go stale starts over rather
+        // than resuming where it left off — otherwise a single fresh failure
+        // re-arms a block built minutes ago, and the decay buys nothing.
+        if e.last_at.elapsed() > BREAKER_STALE_AFTER {
+            e.count = 0;
+        }
         e.count += 1;
         e.last_error = content.chars().take(160).collect();
         e.last_pos = pos;
         e.last_inv = inv;
+        e.last_at = Instant::now();
         // Error-signature stage: count same-tool/same-subject/same-error
         // failures across DIFFERENT args. A changed error text resets the
         // streak (progress of a sort — a new failure mode is new information).
@@ -1459,14 +1548,16 @@ impl Shared {
             last_error: String::new(),
             last_pos: pos,
             last_inv: inv,
+            last_at: Instant::now(),
         });
-        if Self::err_sig(&e.last_error) != sig_now {
+        if Self::err_sig(&e.last_error) != sig_now || e.last_at.elapsed() > BREAKER_STALE_AFTER {
             e.count = 0;
         }
         e.count += 1;
         e.last_error = content.chars().take(160).collect();
         e.last_pos = pos;
         e.last_inv = inv;
+        e.last_at = Instant::now();
     }
 
     /// Mark the bot's current column visited (cheap; called from the tick
@@ -1599,14 +1690,20 @@ impl Shared {
 
     /// The unresolved death site, if it is still worth acting on. Clears
     /// itself once the bot has reached it (within 3 blocks — the reminder's
-    /// job is done; the `items` percepts take over from there) or after 15
-    /// minutes (the drops are gone; stop steering at a ghost).
+    /// job is done; the `items` percepts take over from there) or once the
+    /// drops are gone (stop steering at a ghost).
+    ///
+    /// That deadline is the vanilla despawn timer, 5 minutes from the moment
+    /// the items hit the ground — not the 15 it used to be, which kept the
+    /// pointer up for ten minutes after there was anything left to walk back
+    /// to. The window is genuinely short: it is the whole reason the pointer
+    /// exists rather than being left to memory.
     pub fn active_death_site(&self, bot_pos: Option<Vec3>) -> Option<(Vec3, u64)> {
         let mut slot = self.death_site.lock();
         let site = slot.as_ref()?;
         let age_s = site.at.elapsed().as_secs();
         let arrived = bot_pos.is_some_and(|p| p.distance_to(site.pos) <= 3.0);
-        if arrived || age_s > 15 * 60 {
+        if arrived || age_s > ITEM_DESPAWN_S {
             *slot = None;
             return None;
         }
@@ -1815,22 +1912,30 @@ mod tests {
         let s = Shared::default();
         s.snapshot.lock().pos = Some(Vec3 { x: 0.0, y: 64.0, z: 0.0 });
         let err = "you don't have any Torch — get some first";
-        for y in 57..61 {
+        let first = 57;
+        let last = first + ERROR_BREAKER_THRESHOLD as i64;
+        for y in first..last {
             let args = serde_json::json!({"item": "Torch", "x": -16, "y": y, "z": 22});
             assert!(s.check_call_blocked("place_block", &args).is_none(), "exact breaker can't see this");
             assert!(s.check_error_blocked("place_block", &args).is_none(), "under threshold at y={y}");
             s.note_call_outcome("place_block", &args, err, true);
         }
-        let next = serde_json::json!({"item": "Torch", "x": -16, "y": 61, "z": 22});
-        let msg = s.check_error_blocked("place_block", &next).expect("4 same-error failures block");
-        assert!(msg.contains("Torch") && msg.contains("4 times"), "{msg}");
+        let next = serde_json::json!({"item": "Torch", "x": -16, "y": last, "z": 22});
+        let msg = s
+            .check_error_blocked("place_block", &next)
+            .expect("the threshold-th same-error failure blocks");
+        assert!(
+            msg.contains("Torch") && msg.contains(&format!("{ERROR_BREAKER_THRESHOLD} times")),
+            "{msg}"
+        );
         // A different item is a different subject — allowed.
         let dirt = serde_json::json!({"item": "Dirt", "x": -16, "y": 61, "z": 22});
         assert!(s.check_error_blocked("place_block", &dirt).is_none());
         // Numbers inside the error must not defeat the signature.
         let s2 = Shared::default();
         s2.snapshot.lock().pos = Some(Vec3 { x: 0.0, y: 64.0, z: 0.0 });
-        for (i, d) in [14, 9, 11, 7].iter().enumerate() {
+        for i in 0..ERROR_BREAKER_THRESHOLD as usize {
+            let d = [14, 9, 11, 7][i % 4];
             let args = serde_json::json!({"item": "Bucket", "x": i, "y": 60, "z": 0});
             s2.note_call_outcome("use_item_on_block", &args, &format!("too far to use Bucket there ({d}m, reach ~4.5m)"), true);
         }
@@ -1865,6 +1970,75 @@ mod tests {
         assert!(s.check_call_blocked("use_chest", &args).is_none());
     }
 
+    /// A breaker is a within-turn device. Live 2026-07-28: Emil reasoned out
+    /// that his CraftingTable was in the backpack rather than the hotbar,
+    /// opened the next turn acting on that, and the FIRST call of that turn
+    /// came back `repeated_call` — refused on a streak built before he had
+    /// read the observation he was now answering. The turn boundary disarms it.
+    #[test]
+    fn a_breaker_streak_does_not_survive_the_turn_that_built_it() {
+        let s = Shared::default();
+        s.snapshot.lock().pos = Some(Vec3 { x: 0.0, y: 64.0, z: 0.0 });
+        let args = serde_json::json!({"intent": "hand", "item": "CraftingTable", "target": "underfoot"});
+        let err = r#"{"ok":false,"note":"CraftingTable is in your backpack, not your hotbar"}"#;
+        for _ in 0..ERROR_BREAKER_THRESHOLD {
+            s.note_call_outcome("use", &args, err, true);
+        }
+        assert!(s.check_call_blocked("use", &args).is_some(), "blocked inside the turn");
+        assert!(s.check_error_blocked("use", &args).is_some(), "blocked inside the turn");
+
+        // Next turn. Nothing about the world has changed — he has not moved and
+        // his inventory is identical — but the decision behind the call has.
+        s.clear_call_breakers();
+        assert!(s.check_call_blocked("use", &args).is_none(), "a new turn's first call runs");
+        assert!(s.check_error_blocked("use", &args).is_none(), "a new turn's first call runs");
+    }
+
+    /// A breaker may say "not like that, not right now". It may not say "never
+    /// again". Live 2026-07-27: sealed in deepslate at (66,-46,4), `hit` was
+    /// blocked, and both release conditions — move more than 2 blocks, change
+    /// inventory — required the blocked verb to satisfy. Seventeen minutes of
+    /// pre-dispatch refusals with no path out that did not run through the one
+    /// tool he was banned from. Time alone has to lift it.
+    #[test]
+    fn a_breaker_block_goes_stale_instead_of_lasting_forever() {
+        let s = Shared::default();
+        s.snapshot.lock().pos = Some(Vec3 { x: 66.0, y: -46.0, z: 4.0 });
+        let args = serde_json::json!({"target": "66,-45,4"});
+        let err = r#"{"ok":false,"at":[66,-45,4],"cause":"no_target","note":"not in sight"}"#;
+        for _ in 0..ERROR_BREAKER_THRESHOLD {
+            s.note_call_outcome("hit", &args, err, true);
+        }
+        assert!(s.check_call_blocked("hit", &args).is_some(), "fresh streak blocks the exact call");
+        assert!(s.check_error_blocked("hit", &args).is_some(), "fresh streak blocks the verb");
+
+        // He has not moved and has gained nothing — he cannot, without `hit`.
+        // Only the clock advances.
+        let stale = Instant::now() - BREAKER_STALE_AFTER - Duration::from_secs(1);
+        for f in s.call_breaker.lock().values_mut() {
+            f.last_at = stale;
+        }
+        for f in s.error_breaker.lock().values_mut() {
+            f.last_at = stale;
+        }
+        assert!(
+            s.check_call_blocked("hit", &args).is_none(),
+            "a stale exact-call block lifts on its own"
+        );
+        assert!(
+            s.check_error_blocked("hit", &args).is_none(),
+            "a stale verb block lifts on its own"
+        );
+
+        // And the streak restarts from zero rather than re-arming on one more
+        // failure — otherwise the decay buys a single attempt and nothing more.
+        s.note_call_outcome("hit", &args, err, true);
+        assert!(
+            s.check_error_blocked("hit", &args).is_none(),
+            "the next failure starts a new streak, it does not resume the old one"
+        );
+    }
+
     #[test]
     fn breaker_refusals_state_call_count_and_last_error_without_advice() {
         // A-O3: both breaker stages report facts — the call name, the
@@ -1883,11 +2057,20 @@ mod tests {
         for a in advice {
             assert!(!msg.contains(a), "advice residue {a:?} in: {msg}");
         }
-        // one more failure reaches the error-signature stage's bar of 4
-        s.note_call_outcome("craft", &args, err, true);
+        // further failures reach the error-signature stage's own, higher bar
+        for _ in 3..ERROR_BREAKER_THRESHOLD {
+            s.note_call_outcome("craft", &args, err, true);
+        }
         let other = serde_json::json!({"item": "Stick", "count": 2});
-        let msg = s.check_error_blocked("craft", &other).expect("error breaker trips at 4");
-        assert!(msg.contains("craft") && msg.contains("4 times") && msg.contains(err), "{msg}");
+        let msg = s
+            .check_error_blocked("craft", &other)
+            .expect("error breaker trips at its threshold");
+        assert!(
+            msg.contains("craft")
+                && msg.contains(&format!("{ERROR_BREAKER_THRESHOLD} times"))
+                && msg.contains(err),
+            "{msg}"
+        );
         for a in advice {
             assert!(!msg.contains(a), "advice residue {a:?} in: {msg}");
         }
@@ -1993,6 +2176,33 @@ mod tests {
         let near = Some(Vec3 { x: -14.0, y: 66.0, z: 8.0 });
         assert!(s.active_death_site(near).is_none(), "arrival clears the site");
         assert!(s.active_death_site(far).is_none(), "cleared for good");
+    }
+
+    /// The 2026-07-27 regression, at the layer that caused it: the death site
+    /// must be the place he DIED, not the place he woke up. Stamping the
+    /// respawn point put the site inside its own 3-block arrival radius, so
+    /// `active_death_site` cleared it against the very next observation and the
+    /// pointer never rendered once across 66 post-death turns.
+    #[test]
+    fn death_site_stamped_at_the_respawn_point_would_clear_itself_immediately() {
+        let s = Shared::default();
+        let spawn = Vec3 { x: 8.0, y: 70.0, z: -2.0 };
+        let where_he_died = Vec3 { x: 18.0, y: 12.0, z: 1.0 };
+
+        // What the bug did: stamp where he is NOW (already respawned).
+        s.set_death_site(spawn);
+        assert!(
+            s.active_death_site(Some(spawn)).is_none(),
+            "a site stamped at the respawn point is dead on arrival — this is the bug"
+        );
+
+        // What the fix does: stamp the last position seen alive.
+        s.note_alive_pos(Some(where_he_died));
+        s.set_death_site(s.last_alive_pos().expect("a live tick recorded a position"));
+        let (pos, _) = s
+            .active_death_site(Some(spawn))
+            .expect("the site survives the respawn and points back at the drops");
+        assert_eq!((pos.x, pos.y, pos.z), (18.0, 12.0, 1.0));
     }
 
     #[test]

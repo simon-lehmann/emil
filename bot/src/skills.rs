@@ -610,6 +610,21 @@ pub(crate) fn recipes_for(item: ItemKind) -> Vec<&'static Recipe> {
     v
 }
 
+/// One auto-chain step, priced: `4x BirchPlanks from 1x birch logs`. The same
+/// shape the terminal craft reports for itself (activity.rs `craft_report`), so
+/// a chained craft states every material it spends rather than only the ones
+/// the model asked for by name.
+fn craft_step_cost(r: &Recipe, made_kind: ItemKind, made: u32) -> String {
+    let batches = (made / r.yield_.max(1)).max(1);
+    let from = r
+        .ingredients()
+        .iter()
+        .map(|(ing, per)| format!("{}x {}", per * batches, ing.label))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    format!("{made}x {made_kind:?} from {from}")
+}
+
 /// The recipes a verb may run (C18): `smelt` owns the furnace family, every
 /// other verb (`craft`) the grid family. An item whose recipes all live in the
 /// other family is a bad call for this verb, not a silent forward.
@@ -2209,12 +2224,12 @@ async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
             if plan_craft_chain(kind, wanted, &mut have, 0, &mut steps).is_ok() && steps.len() > 1 {
                 let mut made: Vec<String> = vec![];
                 for &(k, n) in steps.iter().take(steps.len() - 1) {
-                    let Some(st) =
-                        recipes_for(k).into_iter().find(|r| r.station != Station::Furnace).map(|r| r.station)
+                    let Some(step_recipe) =
+                        recipes_for(k).into_iter().find(|r| r.station != Station::Furnace)
                     else {
                         break;
                     };
-                    let res = cx.run_action(craft_activity(k, n, st)).await;
+                    let res = cx.run_action(craft_activity(k, n, step_recipe.station)).await;
                     if res.is_error {
                         return with_note(
                             with_plain_note(
@@ -2224,7 +2239,15 @@ async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
                             note,
                         );
                     }
-                    made.push(format!("{n}x {k:?}"));
+                    // WHAT THE STEP COST, not just what it produced. The chain
+                    // spends materials the model never named — the terminal
+                    // craft reports its own inputs, and these silent ones must
+                    // too. Live 2026-07-27: after a death took his tools, six
+                    // `craft CraftingTable` calls each reported "(first crafted
+                    // 4x BirchPlanks)" and every one of them quietly ate one of
+                    // his last four logs. Reading only the results, the run
+                    // that stranded him was five consecutive successes.
+                    made.push(craft_step_cost(step_recipe, k, n));
                 }
                 if !made.is_empty() {
                     chain_note = format!("(first crafted {})", made.join(", "));
@@ -2958,7 +2981,7 @@ mod tests {
     use super::goto_timeout_s;
     use super::fold_name;
     use super::{canon, resolve_name, NameHit, RepairKind};
-    use super::{fallback_recipes, recipe_for, Ingredient};
+    use super::{craft_step_cost, fallback_recipes, recipe_for, recipes_for, Ingredient};
     use crate::types::Station;
     use azalea::registry::builtin::{BlockKind, EntityKind, ItemKind};
     use std::str::FromStr;
@@ -3841,6 +3864,26 @@ mod tests {
     #[test]
     fn unknown_item_has_no_recipe() {
         assert!(recipe_for(ItemKind::Diamond).is_none());
+    }
+
+    /// An auto-chained step states what it SPENT, not only what it produced.
+    /// The 2026-07-27 run turned four birch logs into five crafting tables and
+    /// reported "(first crafted 4x BirchPlanks)" every time — true, and silent
+    /// about the log each call consumed. He never got a pickaxe again.
+    #[test]
+    fn a_chained_craft_step_is_priced_not_just_named() {
+        let planks = recipes_for(ItemKind::BirchPlanks)
+            .into_iter()
+            .find(|r| r.station != Station::Furnace)
+            .expect("birch planks are grid-craftable");
+        let line = craft_step_cost(planks, ItemKind::BirchPlanks, 4);
+        assert!(line.starts_with("4x BirchPlanks from "), "step names its output: {line}");
+        let (_, from) = line.split_once(" from ").expect("every step states its inputs");
+        assert!(!from.trim().is_empty(), "the cost is never blank: {line}");
+        assert!(
+            from.split(" + ").all(|part| part.contains('x')),
+            "every input carries a count: {line}"
+        );
     }
 
     /// Grid patterns must be exactly 2×2 or 3×3; smelts are a single input cell.

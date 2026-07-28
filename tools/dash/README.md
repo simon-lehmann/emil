@@ -33,21 +33,35 @@ DGX Spark                                Cloudflare edge          you
    execs, or takes a path from the client (episode ids are regex-validated and
    resolved against a directory listing, never joined onto a path).
 
-   The one exception is the camera toggle, and it is worth being precise about
-   what it costs. `POST /api/cam/start|stop` lets the web-facing process do
-   exactly one thing: ask systemd to start or stop the unit named `emil-cam`.
-   The action is matched against two string literals in the URL path, no
-   request body is read, and no client-supplied value reaches any command. The
-   dashboard process is **not** given the docker socket — that would be
-   root-equivalent reach from a web endpoint. `emil-cam.service` holds that
-   reach instead, and it runs one fixed script with no arguments. The sandbox
-   grants `ReadWritePaths=%t` (the runtime dir, for the D-Bus socket and the
-   frames) and nothing else.
+   The exceptions are the camera and the chat box, and they are worth being
+   precise about. All of them work the same way, and the shape is the point:
+   **the dashboard writes data into `%t` and asks systemd to start a unit; the
+   unit decides what to do about it.** The dashboard process is **not** given
+   the docker socket — that would be root-equivalent reach from a web endpoint.
+   `emil-cam.service` and `emil-chat.service` hold that reach instead, and each
+   runs one fixed script. The sandbox grants `ReadWritePaths=%t` (the runtime
+   dir: the D-Bus socket, the frames, the camera's `control.json`, the chat
+   outbox) and nothing else.
+
+   * `POST /api/cam/start|stop` — matched against two string literals in the
+     URL path; no request body is read at all.
+   * `POST /api/cam/view` — carries a parameter, but it is a **name**, not a
+     value: rejected unless it is one of fourteen literal actions, and every
+     number that reaches `control.json` is computed server-side from the fixed
+     stops in `CAM_DIST` / `CAM_EL`. There is no angle a caller can type.
+   * `POST /api/chat/send` — the one genuinely free-form string in this
+     service. It is stripped of control characters and `§` codes, collapsed to
+     one line, capped at 256 chars, and written as a JSON *string* into the
+     outbox. `chatctl.py` sanitizes it again, builds the `tellraw` itself, and
+     passes it to `rcon-cli` as a single argv element. It is never a command,
+     never interpolated, and never reaches a shell. The sender name is taken
+     from the server's own environment, never the client — otherwise the
+     dashboard could impersonate any player on the server.
 
    `POST` additionally requires an `X-Emil-Dash: 1` header. A cross-origin form
    post cannot set a custom header without a CORS preflight, and this server
    answers no preflight, so a malicious page cannot ride your Access cookie to
-   switch the camera on.
+   switch the camera on or put words in your mouth.
 4. **Access authenticates at the edge.** With a policy attached, an
    unauthenticated request is rejected by Cloudflare and never reaches your
    line at all.
@@ -70,6 +84,13 @@ Already done on this box:
 - `~/.local/bin/cloudflared` — 2026.7.3
 - `emil-dash.service` enabled and running on 127.0.0.1:8787
 - `loginctl enable-linger simon` — user services start at boot
+- `emil-cam.service` and `emil-chat.service` symlinked into
+  `~/.config/systemd/user/` — **not** enabled, both are started on demand:
+
+  ```bash
+  ln -sf /home/simon/repo/emil/tools/dash/emil-{cam,chat}.service ~/.config/systemd/user/
+  systemctl --user daemon-reload
+  ```
 
 What's left:
 
@@ -116,7 +137,8 @@ Re-run it after any ingress change.
 `nav.js` holds the page list; adding a page is one entry there plus an entry in
 the server's `PAGES` allowlist.
 
-* **`/` overview** — live state, box, camera, context window, transcript.
+* **`/` overview** — live state, box, camera (with orbit controls), context
+  window, the chat box, transcript.
 * **`/training` training data** — the SFT dataset: MANIFEST lineage (dataset_id,
   builder rev, curation verdicts, per-split source mix), every `train/data/*.jsonl`
   with row counts, and a paged/searchable row browser that renders a row as the
@@ -261,11 +283,118 @@ journalctl --user -u emil-cam -f
 FPS=2 systemctl --user start emil-cam   # via an override; 1 fps is the default
 ```
 
+### Pointing it
+
+The controls under the frame are a CAD viewcube, not a flight stick: quick
+selects plus nudges, no dragging. SpecCam is a spectator body, so "moving the
+camera" is an rcon teleport — an angle you can name is worth far more than an
+angle you have to fly to.
+
+| | |
+|---|---|
+| `auto` | the default. livecam fans out around him and takes the first angle with a clear line of sight, so a forest canopy walks the cam down instead of parking it above the leaves. Unattended, this is the one you want. |
+| `N` `E` `S` `W` | the camera's own compass bearing — `N` stands north of him and looks south. **World-anchored**: the shot holds still while he turns, which is the whole reason to pick an angle. |
+| `behind` | a one-shot snap to over his shoulder, resolved from his facing at the moment you click and then held as a plain bearing. Deliberately not continuous — a camera that swings every time he looks around is unwatchable at 1 fps. Click it again after he turns. |
+| `top` | straight down. |
+| `⟲ ⟳` | orbit 45°. |
+| `▲ ▼` | elevation, through `0° 15° 30° 50° 75° 89°` above his eye line. |
+| `＋ −` | zoom, through `3 5 8 12 18 26` blocks. |
+| `xray` | the wallhack: see-through terrain. On by default, and **not a view** — it changes no angle, and no angle changes it. |
+
+**Once you have named an angle, nothing moves the camera off it but you.** An
+orbit consults no block: it clips straight into the hillside if that is where
+your angle lands, because a camera that dodges obstacles is a camera that
+re-frames your shot on its own. Only `auto` still hunts for a clear line of
+sight, which is its whole job.
+
+Clipping in is watchable for two separate reasons, and they stack:
+
+* chunk meshes carry only the faces that touch air, and those face away from
+  you — so from inside rock you are looking straight out at the cave system,
+  in full colour, lava and ore and all.
+* `xray` draws chunk terrain translucent (20%, darkened so the haze it
+  saturates to stays out of the way) and draws entities with depth testing off
+  and last, so Emil and the mobs around him read through anything in front of
+  them. It is a `page.evaluate` into the viewer page, re-applied twice a second
+  because chunk sections and entities keep arriving.
+
+Two more things that used to move the shot on their own, both fixed: a
+world-anchored orbit is a fixed **offset**, so livecam places it with `execute at
+<target> run tp SpecCam ~dx ~dy ~dz` and the framing survives him walking out of
+mineflayer's entity-tracking range — where the old fallback teleported the camera
+into his head. And the orbit follow tick re-places every 1.5 s rather than
+waiting for two blocks of movement, so he no longer drifts across the frame
+between jumps.
+
+Above ground `xray` is worth turning off: a couple of translucent layers over a
+bright sky is haze without information, and the crisp view is the better one.
+Transparency also costs fill rate on SwiftShader — at 1 fps and view distance 6
+that is nowhere near mattering, but if you raise `FPS` it is the first thing to
+turn off.
+
+The transport is a file, for the same reason the toggle is a unit: the
+dashboard writes `control.json` into `$XDG_RUNTIME_DIR/emil-cam/`, livecam
+polls its mtime every 300 ms and re-places on change. livecam echoes back the
+rev it actually placed the shot for, which is what lets the dashboard nudge
+from where the camera *is* rather than from what it last asked for — without
+that, two quick clicks both compute from the pre-first-click angle and the
+second silently undoes the first.
+
+A view chosen while the camera is off is remembered and applied when it starts.
+
 Teardown is belt-and-braces on purpose: `camctl.sh` traps EXIT to remove the
 proxy container, and `emil-cam.service` has an `ExecStopPost` that removes it
 again in case the script is SIGKILLed. An earlier version used `exec node`,
 which replaced the shell and skipped the trap entirely — the camera stopped but
 left the 780 MB JVM running forever. If you ever refactor this, don't `exec`.
+
+## Talking to him
+
+The chat box on the overview sends a line to the **Minecraft server**, not to
+the bot process. It arrives at Emil as ordinary player chat and travels the
+ordinary chat path: it wakes the brain, gets ranked for salience, lands in
+`recent_chat`, and can be injected mid-turn as a `[meanwhile]` line. Anyone
+else logged in sees it too, because it is chat.
+
+That it needs no bot code at all is a happy accident of azalea's chat parsing.
+`tellraw` produces a *system* message, and azalea runs a regex over system
+messages to recover a sender (`^<(\w{1,16})> (.+)$` in `split_sender_and_content`),
+because that is what vanilla chat looks like on the wire. So
+
+```sh
+docker exec minecraft rcon-cli 'tellraw @a {"text":"<Simon> come back up"}'
+```
+
+reaches the bot as a genuine chat message from `Simon` — indistinguishable, by
+design, from a person typing it. The dashboard's chat box is that one command
+with the escaping done properly.
+
+The delivery split mirrors the camera exactly. `server.py` sanitizes the line
+and appends it to `outbox.jsonl` in `$XDG_RUNTIME_DIR/emil-chat/`, then starts
+`emil-chat.service`; `chatctl.py` is what holds the rcon reach. It renames the
+outbox before draining it (atomic, so a message written mid-drain lands in a
+fresh file rather than being truncated away), delivers each line, and appends
+the outcome to `sent.jsonl` — which is the "sent" half of what the page shows.
+It keeps draining until a pass comes back empty twice, because systemd merges a
+start request into an already-running job and a second request cannot be relied
+on to come back for a straggler. Nothing idles between messages.
+
+His side of the conversation is not in `sent.jsonl` and never will be: a reply
+is a `chat` action in the transcript, which the page is already tailing, so it
+merges the two by timestamp.
+
+**Who you are** is `DASH_OPERATOR` in the dashboard's environment, default
+`Simon`, validated against `\w{1,16}`. It is never client-settable, and it must
+not be Emil's own name — the bot drops chat from itself (the self-chat loop
+guard), so a message sent under his name would vanish silently.
+
+Chat is delivered whether or not the bot is running. The page says so rather
+than letting a message look accepted and unanswered.
+
+```sh
+systemctl --user start emil-chat        # drain the outbox by hand
+journalctl --user -u emil-chat -n 20
+```
 
 ## Coupled to the live run
 

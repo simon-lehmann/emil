@@ -26,13 +26,26 @@ pub fn tick(bot: &Client, shared: &Shared) {
         if died && !was_dead {
             shared.was_dead.store(true, Ordering::Relaxed);
             let cause = shared.death_cause.lock().take();
-            shared.send(GameEvent::Died { cause, pos: snap.pos });
+            // WHERE HE DIED, NOT WHERE HE WOKE UP. By the time this drains,
+            // AutoRespawnPlugin has already moved him to the spawn point — the
+            // very race documented above — so `snap.pos` names the respawn, and
+            // reporting it made both the death event and the death-site pointer
+            // point at his own feet (live 2026-07-27: "drowned at (8,70,-2)"
+            // while the items were at (18,12,1), and the pointer self-cleared
+            // on the next observation). The last position seen with no death in
+            // flight is the honest answer, and it is what the drops fell at.
+            shared.send(GameEvent::Died { cause, pos: shared.last_alive_pos() });
             // Resolve any in-flight goto/hunt now so the model reacts to the
             // death this turn instead of waiting out the activity's timeout.
             activity::abort(shared, bot, "you died");
         } else if was_dead && !snap.dead {
             shared.was_dead.store(false, Ordering::Relaxed);
             shared.send(GameEvent::Respawned { pos: snap.pos });
+        } else if !was_dead && !snap.dead {
+            // Alive, nothing in flight: this tick's position is a candidate
+            // death site. Deliberately NOT updated on the death or respawn
+            // ticks — those both read as the spawn point.
+            shared.note_alive_pos(snap.pos);
         }
     }
 

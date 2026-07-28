@@ -25,6 +25,16 @@ pub const DENY_MSG: &str = "permission denied — the call did not run and will 
 /// [`Agent::set_recall_budget`].
 const DEFAULT_RECALL_BUDGET: usize = 2000;
 const EVICTED_PREFIX: &str = "[evicted:";
+/// Smallest tool output worth evicting. The replacement stub is itself ~48
+/// chars, so stubbing a short result frees almost nothing — and stubbing one
+/// shorter than the stub GROWS the context. Live 2026-07-28: a session pinned
+/// at the guard limit evicted `0 KB` outputs (the one-line breaker refusals)
+/// two at a time, every single round, 80 window ops in one episode — each pass
+/// destroying real tool history for a few dozen tokens while never getting
+/// under the limit. Below this floor, eviction is not the right tool and the
+/// ladder should fall through to compaction and trimming, which actually
+/// converge.
+const MIN_EVICTABLE_CHARS: usize = 512;
 /// Window-backstop trim (stage 3) keeps at least this many recent messages so
 /// the current exchange survives; the hard reset (stage 5) may go below it.
 const TRIM_FLOOR_MESSAGES: usize = 8;
@@ -101,7 +111,21 @@ pub struct Agent {
     /// fixated model otherwise re-emits the same failing call all turn, every
     /// turn — refusing each call is not enough, the fixation must cost the
     /// turn (176× drop_item against a circuit breaker, bench 2026-07-23).
+    ///
+    /// This counts FAILURES. Repeating a call that keeps failing the same way
+    /// is fixation; repeating a call that keeps succeeding is a job that takes
+    /// more than one swing, and the two must not share a budget. Breaking a
+    /// block by hand returns an identical, honest `broke:[] got:0` on every
+    /// swing until the last one — under a single fuse, the harness ended his
+    /// turn four swings into a fifteen-second rock and he could never finish
+    /// anything he had no tool for (live 2026-07-27).
     turn_fuse: Option<u32>,
+    /// The same fuse for results that SUCCEEDED, deliberately far looser (see
+    /// `turn_fuse`). Not unlimited: an action that keeps reporting success
+    /// while changing nothing is still a loop, just a much rarer one than a
+    /// failing model re-issuing a refused call, and `turn_round_cap` bounds the
+    /// turn regardless.
+    turn_fuse_ok: Option<u32>,
     /// Stop executing a round's remaining tool calls once one of them fails.
     ///
     /// A batch of calls in one response is a *plan*: every call after the first
@@ -156,6 +180,7 @@ impl Agent {
             midturn_injector: None,
             terminal_tool: None,
             turn_fuse: None,
+            turn_fuse_ok: None,
             abort_round_on_error: false,
         }
     }
@@ -165,6 +190,10 @@ impl Agent {
 
     /// Arm the turn fuse (see the field doc). `None` disables.
     pub fn set_turn_fuse(&mut self, n: Option<u32>) { self.turn_fuse = n; }
+
+    /// Arm the success-repeat fuse (see the field doc). `None` disables it
+    /// entirely, leaving repeated successes bounded only by `max_rounds`.
+    pub fn set_turn_fuse_ok(&mut self, n: Option<u32>) { self.turn_fuse_ok = n; }
 
     /// Cancel the rest of a round's calls after one fails (see the field doc).
     pub fn set_abort_round_on_error(&mut self, on: bool) { self.abort_round_on_error = on; }
@@ -206,8 +235,11 @@ impl Agent {
         // Turn-fuse bookkeeping: digit-stripped tool-result text → repeats this
         // turn. Digits stripped so per-attempt numbers ("failed 4 times",
         // "failed 5 times") count as one signature.
-        let mut fuse_counts: std::collections::HashMap<String, u32> = Default::default();
+        // Keyed by (was-an-error, digit-stripped result text): a failing result
+        // and a succeeding one never share a repeat budget.
+        let mut fuse_counts: std::collections::HashMap<(bool, String), u32> = Default::default();
         let mut fuse_blown = false;
+        let mut fuse_was_error = true;
         // Consecutive permission-denied tool calls. Reset on any allowed call; when
         // it reaches the configured cap, stop the turn so a denied action can't loop
         // up to max_rounds and silently burn budget.
@@ -617,13 +649,18 @@ impl Agent {
             // the terminal check below must not honor a call that never ran.
             let mut ran_ok = vec![false; calls.len()];
             for (idx, (call, slot)) in calls.iter().zip(results.iter_mut()).enumerate() {
-                if let Some(fuse) = self.turn_fuse {
-                    if let Some(Dispatch::Ran(r) | Dispatch::Denied(r)) = slot.as_ref() {
-                        let key = failure_signature_key(&r.content);
+                // Failures and successes burn DIFFERENT budgets (see the
+                // `turn_fuse` field doc): the same error coming back is
+                // fixation, the same success coming back is a job mid-swing.
+                if let Some(Dispatch::Ran(r) | Dispatch::Denied(r)) = slot.as_ref() {
+                    let fuse = if r.is_error { self.turn_fuse } else { self.turn_fuse_ok };
+                    if let Some(fuse) = fuse {
+                        let key = (r.is_error, failure_signature_key(&r.content));
                         let n = fuse_counts.entry(key).or_insert(0);
                         *n += 1;
                         if *n >= fuse {
                             fuse_blown = true;
+                            fuse_was_error = r.is_error;
                         }
                     }
                 }
@@ -668,10 +705,11 @@ impl Agent {
             // will loop harder. End the turn; the embedder's failure counters
             // (fed via the sink) escalate the NEXT turn into a re-plan.
             if fuse_blown {
+                let n = if fuse_was_error { self.turn_fuse } else { self.turn_fuse_ok };
                 sink.notice(&format!(
                     "turn fused: the same tool result repeated {}× this turn — ending the turn \
                      so the next one can rethink instead of looping",
-                    self.turn_fuse.unwrap_or(0)
+                    n.unwrap_or(0)
                 ));
                 final_text = text;
                 completed = true;
@@ -825,6 +863,12 @@ impl Agent {
         if over_chars(chars) {
             for (i, m) in self.history.iter_mut().enumerate() {
                 if m.role != Role::Tool || m.content.starts_with(EVICTED_PREFIX) {
+                    continue;
+                }
+                // Only outputs big enough for the stub to be a real saving (see
+                // MIN_EVICTABLE_CHARS) — otherwise this shreds the history a
+                // few tokens at a time and still ends up over the limit.
+                if m.content.len() < MIN_EVICTABLE_CHARS {
                     continue;
                 }
                 let before = m.content.chars().count();
@@ -2210,6 +2254,70 @@ mod tests {
         }
     }
 
+    /// Repeating a call that keeps FAILING is fixation. Repeating a call that
+    /// keeps SUCCEEDING is a job that takes more than one swing. Sharing one
+    /// budget between them ended the turn four swings into a block that needed
+    /// fifteen seconds of bare-handed mining, so nothing he lacked the right
+    /// tool for could ever be finished (live 2026-07-27).
+    #[tokio::test]
+    async fn repeated_successes_and_repeated_failures_burn_different_fuses() {
+        let swings = |fail: bool| {
+            let round = |id: &str| {
+                vec![
+                    Event::ToolCall(Call {
+                        id: id.into(),
+                        name: "act".into(),
+                        arguments: json!({"step": "swing", "fail": fail}),
+                    }),
+                    Event::Done { usage: Usage::default() },
+                ]
+            };
+            ScriptModel {
+                scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                    round("r1"),
+                    round("r2"),
+                    round("r3"),
+                    vec![
+                        Event::TextDelta("broke through".into()),
+                        Event::Done { usage: Usage::default() },
+                    ],
+                ])),
+            }
+        };
+
+        // Identical failures: the turn ends on the second one.
+        let mut a = agent_with_step_tool(swings(true), StepTool::default());
+        a.set_turn_fuse(Some(2));
+        a.set_turn_fuse_ok(Some(10));
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert!(
+            sink.notices.iter().any(|n| n.contains("turn fused")),
+            "identical failures must still fuse: {:?}",
+            sink.notices
+        );
+        assert!(
+            !a.debug_history().iter().any(|m| m.content.contains("broke through")),
+            "the failing turn should have ended before the last round"
+        );
+
+        // Identical successes, same count, same fuse setting: he keeps swinging.
+        let mut b = agent_with_step_tool(swings(false), StepTool::default());
+        b.set_turn_fuse(Some(2));
+        b.set_turn_fuse_ok(Some(10));
+        let mut sink = CollectSink::default();
+        b.turn("go", &mut sink).await.unwrap();
+        assert!(
+            !sink.notices.iter().any(|n| n.contains("turn fused")),
+            "repeated successes are work, not a loop: {:?}",
+            sink.notices
+        );
+        assert!(
+            b.debug_history().iter().any(|m| m.content.contains("broke through")),
+            "the turn must survive long enough to finish the job"
+        );
+    }
+
     fn agent_with_step_tool(model: ScriptModel, tool: StepTool) -> Agent {
         Agent::new(
             Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
@@ -2996,6 +3104,46 @@ mod tests {
         assert!(
             !sink.notices.iter().any(|n| n.contains("tool rounds")),
             "must not claim a max-rounds stop: {:?}", sink.notices
+        );
+    }
+
+    /// The stub is ~48 chars, so stubbing a one-line tool result frees a
+    /// rounding error — and stubbing one shorter than the stub makes the
+    /// context BIGGER. Live 2026-07-28: a forever-session pinned at the guard
+    /// limit ran eviction every round against `0 KB` outputs (one-line breaker
+    /// refusals), 80 window ops in a single episode, shredding real tool
+    /// history a few tokens at a time and never getting under the limit.
+    /// Below the floor, eviction must decline and let the ladder fall through
+    /// to the stages that actually converge.
+    #[tokio::test]
+    async fn eviction_declines_outputs_too_small_to_be_worth_stubbing() {
+        let model = ScriptModel { scripts: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![Event::TextDelta("ok".into()), Event::Done { usage: Usage::default() }],
+        ])) };
+        let mut a = Agent::new(Box::new(model), Box::new(NoopCompressor), Box::new(NoopMemory),
+            vec![], Box::new(AllowAll), "sys".into(), None);
+        a.set_context_window(Some(700));
+        a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
+        // Well over the guard in aggregate, but every single output is the size
+        // of a refusal line — nothing here is worth a stub.
+        let short = format!("{{\"ok\":false,\"cause\":\"repeated_call\"}}{}", "x".repeat(80));
+        assert!(short.len() < MIN_EVICTABLE_CHARS, "fixture must sit under the floor");
+        let mut seed = vec![];
+        for i in 0..40 {
+            seed.push(Message::tool_result(&format!("c{i}"), &short));
+        }
+        seed.push(Message::user("now answer"));
+        a.seed_history_for_test(seed);
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        assert!(
+            !a.debug_history().iter().any(|m| m.content.starts_with(EVICTED_PREFIX)),
+            "short outputs must not be stubbed"
+        );
+        assert!(
+            !sink.notices.iter().any(|n| n.contains("evicted")),
+            "no eviction pass should have been announced: {:?}",
+            sink.notices
         );
     }
 

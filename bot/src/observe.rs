@@ -197,7 +197,16 @@ fn progression_stage(inventory: &[(String, i32)]) -> String {
         ("bed", &["Bed"]),
         ("stone tools", &["StonePickaxe"]),
         ("wooden tools", &["Pickaxe"]),
-        ("wood", &["Planks", "CraftingTable", "Log"]),
+        // Logs and planks only. A CraftingTable used to witness this stage,
+        // and it is the one wood-derived item that buys nothing: it is a
+        // placed station, not stock, and no recipe consumes it. Live
+        // 2026-07-27, after a death cost him his tools, six `craft
+        // CraftingTable` calls turned his last four logs into five tables —
+        // and the observation reported `wood (CraftingTable x5)` for the two
+        // hours that followed, with zero planks and zero logs to his name.
+        // The stage pointer's whole contract is that the counts in the
+        // parentheses WITNESS the claim in front of them.
+        ("wood", &["Planks", "Log"]),
     ];
     for (name, witnesses) in STAGES {
         let held: Vec<String> = inventory
@@ -1489,6 +1498,23 @@ mod tests {
         );
         // A depleted stack (x0) witnesses nothing.
         assert_eq!(progression_stage(&inv(&[("OakPlanks", 0)])), "start");
+        // A crafting table is a station, not wood. The live 2026-07-27
+        // inventory — every log spent on tables, nothing left to craft with —
+        // must not report the wood stage back at him.
+        assert_eq!(
+            progression_stage(&inv(&[
+                ("CraftingTable", 5),
+                ("Dirt", 2),
+                ("Flint", 2),
+                ("Gravel", 2)
+            ])),
+            "start"
+        );
+        // ...but real stock still witnesses it, tables alongside or not.
+        assert_eq!(
+            progression_stage(&inv(&[("CraftingTable", 5), ("BirchLog", 1)])),
+            "wood (BirchLog x1)"
+        );
         // The retired ladder's prose never rides along, whatever the stage.
         for items in [
             vec![],
