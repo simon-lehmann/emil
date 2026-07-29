@@ -3779,6 +3779,27 @@ fn place_arrived(pos: Option<Vec3>, target: BlockPos, sees: impl FnOnce() -> boo
     pos.is_some_and(|p| p.distance_to(target.center()) <= PLACE_REACH) && sees()
 }
 
+/// Aim the walk at the FACE, not the cell.
+///
+/// `ReachBlockPosGoal` succeeds when a raycast from the candidate standing spot
+/// *hits* the goal block, and a placement target is air by definition — the ray
+/// passes straight through it, so the goal is satisfied only by its
+/// head-adjacency shortcut, i.e. by walking his head into the cell he meant to
+/// fill. The solid neighbour whose face we are going to click is a real block,
+/// so the same goal aims the walk correctly. `Look` accepts ANY face bordering
+/// the target, so arriving at this one does not commit the click to it.
+///
+/// Shared by the two callers that can start this walk — `Plan`'s out-of-reach
+/// route and `Look`'s one reposition — because BOTH must set `started_nav`. A
+/// caller that starts the walk without setting it live-locks the activity (see
+/// `PlacePhase::Reach`).
+fn start_reach_walk(bot: &Client, anchor: BlockPos) {
+    if let Ok(world) = bot.world() {
+        let chunks = world.read().chunks.clone();
+        bot.start_goto(ReachBlockPosGoal::new(anchor, chunks));
+    }
+}
+
 /// One tick of targeted block placement: hold the item, confirm the target cell
 /// is empty and has a face to place against, walk until that face is in reach,
 /// look at it, place with a plain `use` (crosshair confirmed → no fabricated
@@ -3842,14 +3863,27 @@ fn place_targeted_step(
                 *acted = false;
                 return None;
             };
-            // ARRIVED = IN REACH *AND* THE EYE CAN FIND IT. Distance alone is
-            // not the arrival test: Look bounces back here when the crosshair
-            // will not settle, and from a spot that is already close enough a
-            // distance-only test would hand him straight back to the phase that
-            // just failed — walk, aim, fail, walk, forever, without a step
-            // taken. Requiring sight means the "reposition" case actually
-            // repositions, and the goal below is the one that judges it.
-            if place_arrived(snap.pos, target, || sees_from_here(bot, snap, target)) {
+            // A WALK IN FLIGHT MEANS WE HAVE NOT ARRIVED, whatever the current
+            // distance and sight say. This gate is what keeps the phase pair
+            // from live-locking: `Look` bounces back here when the crosshair
+            // will not settle, and it bounces back from a spot that is usually
+            // already in reach and usually passes `sees_from_here` (which is
+            // true for anything merely TOUCHING his body). Re-declaring arrival
+            // on that tick hands control straight back to the phase that just
+            // failed, and `started_nav` — set only on the walk-start path below
+            // — never becomes true, so the refusal that ends the activity is
+            // never reached. That is an infinite loop inside a `run_activity`
+            // await: the turn never completes and the bot freezes with its PID
+            // still alive, which is the one failure the supervisor cannot see.
+            //
+            // The 300 ms allowance is the same one the give-up check uses:
+            // azalea takes a moment to raise `is_calculating_path` after
+            // `start_goto`, and without it the gate would open again inside
+            // that window.
+            let settled = !bot.is_calculating_path()
+                && !bot.is_executing_path()
+                && (!*started_nav || phase_start.elapsed() > Duration::from_millis(300));
+            if settled && place_arrived(snap.pos, target, || sees_from_here(bot, snap, target)) {
                 bot.stop_pathfinding();
                 // Arriving can invalidate both of Plan's world reads: walking
                 // toward a cell is one way to end up standing in it, and the
@@ -3870,19 +3904,7 @@ fn place_targeted_step(
                 return None;
             }
             if !*started_nav {
-                // WALK TO THE FACE, NOT THE CELL. `ReachBlockPosGoal` succeeds
-                // when a raycast from the candidate standing spot HITS the goal
-                // block — and a placement target is air by definition, so the
-                // ray passes straight through it and the goal is satisfied only
-                // by the head-adjacency shortcut, i.e. by walking his head into
-                // the cell he meant to fill. The solid neighbour whose face we
-                // are going to click is a real block, so the same goal aims the
-                // walk correctly. Look accepts ANY face bordering the target,
-                // so arriving at this one does not commit the click to it.
-                if let Ok(world) = bot.world() {
-                    let chunks = world.read().chunks.clone();
-                    bot.start_goto(ReachBlockPosGoal::new(anchor, chunks));
-                }
+                start_reach_walk(bot, anchor);
                 *started_nav = true;
                 *phase_start = Instant::now();
                 return None;
@@ -3894,11 +3916,7 @@ fn place_targeted_step(
             // fact (`no_target`), being nowhere near it is a route fact
             // (`unreachable`, "no route reached it") — and neither is
             // `out_of_reach`, which claimed only that his arm was too short.
-            if phase_start.elapsed() > MINE_REACH_TIMEOUT
-                || (phase_start.elapsed() > Duration::from_millis(300)
-                    && !bot.is_calculating_path()
-                    && !bot.is_executing_path())
-            {
+            if settled || phase_start.elapsed() > MINE_REACH_TIMEOUT {
                 bot.stop_pathfinding();
                 let dist = snap.pos.map(|p| p.distance_to(target.center()));
                 if dist.is_some_and(|d| d <= PLACE_REACH) {
@@ -3953,7 +3971,17 @@ fn place_targeted_step(
                 // Strictly one attempt — `started_nav` is never cleared, so a
                 // target that survives the walk gets the refusal rather than a
                 // walk/aim cycle.
-                if !*started_nav {
+                //
+                // The walk STARTS HERE rather than in `Reach`. From this spot
+                // the arrival test very often already passes — he is usually in
+                // reach, and `sees_from_here` is true for anything touching his
+                // body — so handing `Reach` an un-started walk would have it
+                // declare arrival and bounce straight back, forever, with
+                // `started_nav` never set. Setting it here is what makes the
+                // attempt exactly one.
+                if let (false, Some(anchor)) = (*started_nav, *against) {
+                    start_reach_walk(bot, anchor);
+                    *started_nav = true;
                     *phase = PlacePhase::Reach;
                     *phase_start = Instant::now();
                     *acted = false;
@@ -5458,6 +5486,59 @@ mod tests {
             true
         });
         assert!(!probed, "distance short-circuits before the raycast");
+    }
+
+    /// THE LIVE-LOCK, pinned as a state machine rather than as two predicates.
+    ///
+    /// `Look` bounces to `Reach` when the crosshair will not settle, and it
+    /// bounces from a spot that usually IS in reach and usually DOES pass
+    /// `sees_from_here` (true for anything merely touching his body). The first
+    /// cut of this feature let `Reach` re-declare arrival on that tick and hand
+    /// control back, while `started_nav` — set only on the walk-start path —
+    /// stayed false. Look→Reach→Look→Reach forever, inside a `run_activity`
+    /// await: the turn never completes and the bot freezes with its PID still
+    /// alive, the one failure the supervisor cannot see.
+    ///
+    /// The model here is deliberately hostile: arrival ALWAYS passes and the
+    /// crosshair NEVER settles. A correct machine still has to terminate.
+    #[test]
+    fn look_and_reach_cannot_ping_pong_forever() {
+        // The two flags the real phases share, and the transitions they gate.
+        let mut phase = PlacePhase::Look;
+        let mut started_nav = false;
+        let mut walking = false;
+        let mut steps = 0;
+
+        let outcome = loop {
+            steps += 1;
+            assert!(steps < 50, "no terminal state reached — this is the live-lock");
+            match phase {
+                // Look: the crosshair never settles, so it always times out.
+                PlacePhase::Look => {
+                    if !started_nav {
+                        // Starts the walk ITSELF, which is the fix.
+                        started_nav = true;
+                        walking = true;
+                        phase = PlacePhase::Reach;
+                    } else {
+                        break "no_target";
+                    }
+                }
+                PlacePhase::Reach => {
+                    let settled = !walking;
+                    // Arrival always passes — the hostile half of the model.
+                    if settled {
+                        phase = PlacePhase::Look;
+                    } else {
+                        // The walk finishes on the next tick.
+                        walking = false;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(outcome, "no_target", "one reposition, then the refusal");
+        assert!(started_nav, "the reposition must record itself or it repeats");
     }
 
     /// Walking is not aiming. The defensive-swing reflex holds its crosshair
