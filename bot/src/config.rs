@@ -163,6 +163,11 @@ pub struct Config {
     /// book's auto-fill as a body skill — "craft WoodenPickaxe" with only
     /// logs held runs logs→planks→sticks first and says so.
     pub craft_chain: bool,
+    /// The drowning escape reflex (`EMIL_SWIM_REFLEX=0` disables): with the
+    /// breath half gone the tick thread takes the body, searches for the
+    /// nearest cell where his head would be in air, and swims there
+    /// (`swim.rs`). Off restores "the model has ten seconds to notice".
+    pub swim_reflex: bool,
 }
 
 /// The one process-wide Config (A12 residue): `main()` and `start_brain()`
@@ -248,6 +253,7 @@ impl Config {
             // success-loop. `turn_round_cap` bounds the turn regardless.
             turn_fuse_ok: parse_env("EMIL_TURN_FUSE_OK", 20),
             craft_chain: env_or("EMIL_CRAFT_CHAIN", "1") != "0",
+            swim_reflex: env_or("EMIL_SWIM_REFLEX", "1") != "0",
         }
     }
 
@@ -313,7 +319,7 @@ mod tests {
             "memory_index_max", "memory_index_chars", "live", "stream_dispatch", "speculate",
             "abort_on_error", "transport_fail_threshold", "two_speed", "act_max_tokens",
             "plan_every", "tool_choice", "obs_v2", "progression_imperatives",
-            "turn_fuse", "turn_fuse_ok", "craft_chain",
+            "turn_fuse", "turn_fuse_ok", "craft_chain", "swim_reflex",
             // era stamps riding beside the config fields
             "tool_surface", "result_shape", "bot_built",
         ] {

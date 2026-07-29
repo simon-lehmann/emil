@@ -14,6 +14,7 @@ mod recipes;
 mod reflexes;
 mod skills;
 mod speculate;
+mod swim;
 mod types;
 mod visibility;
 
@@ -135,8 +136,20 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
                 }
                 (None, content) => {
                     // System line — e.g. death messages ("Prey was slain by Emil").
-                    state.shared.push_chat(content.clone());
-                    if let Some(victim) = parse_death(&content) {
+                    // Pushed raw, it was the one line in `recent_chat` that did
+                    // not say whose it was, and a vanilla death message reads
+                    // the same either way: "Emil was slain by ExamplePlayer" and
+                    // "ExamplePlayer was slain by Emil" differ only by word order.
+                    // Live 2026-07-29: with "ExamplePlayer was slain by Emil" the
+                    // only death-shaped line in context and no death of his own
+                    // that leg, he announced "ok I just died and lost
+                    // everything again". So the channel is marked and the
+                    // subject named; the server's own sentence follows verbatim.
+                    let victim = parse_death(&content);
+                    state
+                        .shared
+                        .push_chat(label_system_line(&content, victim.as_deref(), &bot.username()));
+                    if let Some(victim) = victim {
                         if victim == bot.username() {
                             // Our own death: stash the message as the cause for
                             // the tick thread's death event. Don't record it as
@@ -197,6 +210,29 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
                         .collect();
                     *state.shared.trade_offers.lock() = Some(offers);
                 }
+                // Furnace gauges: azalea's `container_set_data` handler is the
+                // same kind of no-op stub as `merchant_offers`, so the flame
+                // and progress-arrow values a player sees on the furnace
+                // screen only exist here. Property ids are menu-type-specific
+                // (a brewing stand also sends id 0/1); readers gate on the
+                // open menu being a furnace, this hook just records.
+                ClientboundGamePacket::ContainerSetData(p) => {
+                    let mut slot = state.shared.furnace_gauge.lock();
+                    let gauge = match slot.as_mut() {
+                        Some(g) if g.container_id == p.container_id => g,
+                        _ => slot.insert(crate::types::FurnaceGauge {
+                            container_id: p.container_id,
+                            ..Default::default()
+                        }),
+                    };
+                    match p.id {
+                        0 => gauge.lit_remaining = p.value,
+                        1 => gauge.lit_total = p.value,
+                        2 => gauge.progress = p.value,
+                        3 => gauge.total = p.value,
+                        _ => {}
+                    }
+                }
                 // Time of day (H-6): azalea's `set_time` handler is the same
                 // kind of no-op stub as `merchant_offers`, so the day-time
                 // tick is read here. 26.2 sends named world clocks; the
@@ -232,6 +268,24 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
         _ => {}
     }
     Ok(())
+}
+
+/// Label a server broadcast for `recent_chat`, so the one channel that carried
+/// no attribution gets some. `<name>` lines already say who spoke and
+/// `<you (Emil)>` lines say they are his; a system line said neither, which
+/// made a third player's death indistinguishable from his own (A-chat).
+///
+/// The server's sentence is never rewritten — only prefixed. The prefix states
+/// two facts the harness already knows: that the line came from the server
+/// rather than a player, and, for a death, who it happened to. "you died:"
+/// matches the wording of the death event in `brain::describe`, so his own
+/// death reads the same however it reaches him.
+fn label_system_line(content: &str, victim: Option<&str>, me: &str) -> String {
+    match victim {
+        Some(v) if v == me => format!("[server] you died: {content}"),
+        Some(v) => format!("[server] {v} died: {content}"),
+        None => format!("[server] {content}"),
+    }
 }
 
 /// Extract the victim name from a vanilla death message. Every `death.*`
@@ -286,6 +340,7 @@ fn start_brain(bot: Client, shared: Shared) {
     shared.set_move_config(cfg.goto_timeout_cap_s);
     shared.set_observation_config(cfg.obs_v2, cfg.progression_imperatives);
     shared.set_craft_chain(cfg.craft_chain);
+    shared.set_swim_reflex(cfg.swim_reflex);
     // Standing plan: reload across restarts (same live/sandbox split as the
     // diary it lives beside) so a supervisor bounce doesn't wipe the day-plan.
     {
@@ -305,6 +360,11 @@ fn start_brain(bot: Client, shared: Shared) {
         // Spatial memory persists like the plan does — a restart must not
         // reset "explored" to "nowhere yet" while stale plans survive.
         shared.load_spatial(&spatial);
+        // The death ledger, same rule: what killed him is worth more than the
+        // exploration map, and it used to survive exactly one turn.
+        shared.open_death_log(
+            PathBuf::from(&cfg.diary_dir).join(format!("{}.deaths.jsonl", cfg.mc_username)),
+        );
         if let Ok(note) = std::fs::read_to_string(&handoff) {
             let _ = std::fs::remove_file(&handoff);
             let note = note.trim().to_string();
@@ -615,6 +675,36 @@ mod tests {
             "Emil moved too quickly!",
         ] {
             assert_eq!(parse_death(msg), None, "false positive: {msg:?}");
+        }
+    }
+
+    /// A-chat: every line in `recent_chat` says whose it is. Player lines are
+    /// labelled where they are pushed (`<name>` / `<you (Emil)>`); this pins
+    /// the third shape, the server broadcast, which used to arrive bare — and
+    /// pins that the server's own sentence survives verbatim inside the label,
+    /// because the harness reports what was said, it does not restate it.
+    #[test]
+    fn server_lines_name_who_they_happened_to() {
+        use super::{label_system_line, parse_death};
+        let label = |line: &str| label_system_line(line, parse_death(line).as_deref(), "Emil");
+
+        // His own death and another player's are one word order apart. They
+        // must not read alike (live 2026-07-29: he announced his own death on
+        // reading ExamplePlayer's).
+        assert_eq!(
+            label("Emil was slain by ExamplePlayer"),
+            "[server] you died: Emil was slain by ExamplePlayer"
+        );
+        assert_eq!(
+            label("ExamplePlayer was slain by Emil"),
+            "[server] ExamplePlayer died: ExamplePlayer was slain by Emil"
+        );
+        // Not a death: marked as the server's, subject left to the sentence.
+        assert_eq!(label("ExamplePlayer joined the game"), "[server] ExamplePlayer joined the game");
+        assert_eq!(label("Respawn point set"), "[server] Respawn point set");
+        // The sentence itself is never edited.
+        for line in ["Emil was slain by ExamplePlayer", "ExamplePlayer was slain by Emil", "1/2 players sleeping"] {
+            assert!(label(line).ends_with(line), "server wording altered: {line:?}");
         }
     }
 

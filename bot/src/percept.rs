@@ -277,6 +277,9 @@ pub(crate) fn heard_where(dir: &str) -> String {
     match dir {
         "up" => "above you".to_string(),
         "down" => "below you".to_string(),
+        // `compass` returns this for the cell he is standing in (2026-07-29);
+        // "to the here" is not a sentence.
+        "here" => "right where you are".to_string(),
         d => format!("to the {d}"),
     }
 }

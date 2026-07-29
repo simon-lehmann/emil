@@ -66,6 +66,10 @@ sys.path.insert(0, os.path.join(_REPO_ROOT, "train"))
 # nowhere else, so the thinks sidecars (distill/synthesize) key the exact
 # turns build_from_episodes attaches them to (T8).
 import episode_turns  # noqa: E402
+# THE definition of which episodes may train — shared with tools/dash so the
+# dashboard shows the corpus this builder would actually pick up (T9).
+import episode_gate  # noqa: E402
+from episode_gate import GateConfig  # noqa: E402
 
 # --------------------------------------------------------------------------------------
 # Tool vocabulary — GENERATED from the live tool-surface dump (T5).
@@ -358,23 +362,19 @@ def _tool_msg(content: str, call_id: str) -> dict:
 # --------------------------------------------------------------------------------------
 def _session_matches_build(rec: dict) -> bool:
     """Whether an episode `session` record belongs to THIS build's era — the same
-    three gates build_from_episodes applies to whole episodes (sandbox guard,
-    obs_v2 guard, tool-surface guard), on one record. T5 residue (re-review
-    2026-07-27): get_system_prompt took the newest episode's prompt with NO era
-    filter, so a TOOL_SURFACE=legacy archaeology build stamped every synthetic
-    example with the newest controls-1-era prompt, and a sandboxed or obs_v2
-    newest episode would hand its prompt to a live-era build."""
-    if rec.get("sandboxed"):
-        return False
-    if os.environ.get("OBS_V2_EPISODES", "0") == "0" and \
-            (rec.get("config") or {}).get("obs_v2"):
-        return False
-    if os.environ.get("CONTROLS_MIXED", "0") == "0":
-        surface = (rec.get("tool_surface")
-                   or (rec.get("config") or {}).get("tool_surface", "legacy"))
-        if surface != ACTIVE_TOOL_SURFACE:
-            return False
-    return True
+    session-level gates build_from_episodes applies to whole episodes, on one
+    record. T5 residue (re-review 2026-07-27): get_system_prompt took the newest
+    episode's prompt with NO era filter, so a TOOL_SURFACE=legacy archaeology
+    build stamped every synthetic example with the newest controls-1-era prompt,
+    and a sandboxed or obs_v2 newest episode would hand its prompt to a live-era
+    build.
+
+    Delegated to episode_gate (T9) rather than restated: this predicate and the
+    loop in build_from_episodes were two copies of one rule and had already
+    drifted once. The harness floor is part of it now, so the system prompt comes
+    off a CURRENT-harness episode — the prompt describes the tools, and a stale
+    harness described a stale surface."""
+    return episode_gate.session_drop(rec, GateConfig.from_env(ACTIVE_TOOL_SURFACE)) is None
 
 
 def get_system_prompt(episodes_dir: str) -> str:
@@ -439,31 +439,16 @@ def _action_score(name: str, is_error: bool) -> float:
 
 
 # --------------------------------------------------------------------------------------
-# Episode-era cutoff (npc-v1 regression fix)
+# Episode-era cutoff (npc-v1 regression fix) — defined in episode_gate
 # --------------------------------------------------------------------------------------
 # npc-v1 REGRESSED because 51/136 training examples were episode replays from the
 # GOTO-ONLY era — a pre-skill-body bot that could only walk. The adapter learned to walk
-# and UNLEARNED crafting (eval: goto 83%, ZERO craft/mine/equip/eat). The first episode
-# recorded by the full 12-tool skill-body bot is ep-1784292620; everything below that
-# epoch is the goto-only era and must be excluded by default. The epoch is the unix-second
-# stamp in the `ep-<epoch>-<name>.jsonl` filename.
-# Era cutoff: first honest-harness episode (2026-07-22 ~14:07, TOOLS.md
-# amendment 2026-07-22). Everything before was recorded against a lying world
-# (frozen clock, phantom "got 0" yields, stale-inventory desync) and/or the
-# pre-amendment obs contract (no plan markers/provenance, no horizon, no
-# result deltas, no plan_step_done) — all quarantined 2026-07-22 anyway
-# (belt); this floor is the braces. Previous boundaries: 1784568188 (first
-# Phase-6 async-movement episode), 1784292620 (the goto-only era).
-DEFAULT_EPISODE_MIN_EPOCH = 1784722062
-
-
-def _episode_epoch(ep_id_or_path: str) -> int | None:
-    """Parse the unix-second epoch out of an `ep-<epoch>-<name>` filename/id.
-    Returns None if the name doesn't carry a parseable epoch (such an episode is treated
-    as un-datable and, to be safe, excluded when a cutoff is in force)."""
-    base = os.path.basename(str(ep_id_or_path))
-    m = re.match(r"ep-(\d+)-", base)
-    return int(m.group(1)) if m else None
+# and UNLEARNED crafting (eval: goto 83%, ZERO craft/mine/equip/eat). That is the reason
+# the era cutoff exists at all; the floor itself, the harness-build floor beside it, and
+# the reasoning for both now live in train/episode_gate.py, which tools/dash reads too.
+DEFAULT_EPISODE_MIN_EPOCH = episode_gate.DEFAULT_EPISODE_MIN_EPOCH
+DEFAULT_HARNESS_MIN_BUILT = episode_gate.DEFAULT_HARNESS_MIN_BUILT
+_episode_epoch = episode_gate.episode_epoch
 
 
 # --------------------------------------------------------------------------------------
@@ -627,7 +612,8 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                         min_score: float,
                         min_epoch: int = DEFAULT_EPISODE_MIN_EPOCH,
                         keep_error_context: bool = True,
-                        thinks: dict | None = None
+                        thinks: dict | None = None,
+                        harness_min_built: int = DEFAULT_HARNESS_MIN_BUILT,
                         ) -> tuple[list[Example], dict[str, int]]:
     """Reconstruct served chat turns from scored episode logs, keeping only turns whose
     actions succeeded and cleared the progress threshold.
@@ -641,8 +627,11 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
       * keep_error_context=False: legacy behavior — emit only the successful pairs, so the
         assistant/tool alternation contains imitable successes alone.
 
-    Three npc-v1-regression filters run here (all logged into the returned drop stats):
-      * ERA CUTOFF     — whole episodes below `min_epoch` (the goto-only era) are skipped.
+    WHOLE-EPISODE gates come from episode_gate (era cutoff, sandbox, obs_v2, tool
+    surface, harness build) — one definition, shared with tools/dash so the dashboard
+    can show exactly this corpus. Their drop keys land in the returned stats unchanged.
+
+    Per-TURN filters run here (also logged into the drop stats):
       * META GUARD     — chat actions whose message reads as an internal notice are dropped.
       * DIVERSITY      — turns with no real skill-body action (and no player-responsive
                          chat) are dropped, so goto/wait spam can't re-teach "just walk".
@@ -660,70 +649,36 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
              "diversity_turns": 0, "low_score_turns": 0,
              "error_context_invalid_turns": 0, "recall_blocks_attached": 0,
              "sandboxed_episodes": 0, "obs_v2_episodes": 0, "tool_surface_mismatch": 0,
+             "stale_harness_episodes": 0,
              "repair_rewrites": 0, "repair_unmatched": 0,
              "multicall_rounds": 0, "multicall_round_calls": 0,
              "short_thinks_attached": 0, "unanchored_injections": 0}
     # Speculation telemetry (reasoning-mention rows) — summarized, never rendered.
     spec = {"mentions": 0, "resolve_ok": 0, "matched": 0, "headstarts_ms": []}
+    # One resolved gate for the whole build. Explicit arguments (the CLI flags)
+    # win over the environment opt-ins; see train/episode_gate.py for what each
+    # gate rejects and why.
+    gate = GateConfig.from_env(ACTIVE_TOOL_SURFACE, min_epoch=min_epoch,
+                               harness_min_built=harness_min_built)
     for path in sorted(_episode_glob(episodes_dir)):
         ep_id = _episode_id(path)  # e.g. ep-1784283316-Emil
 
-        # ERA CUTOFF: exclude the goto-only era (< min_epoch). Un-datable names are also
-        # excluded while a cutoff is in force — we can't prove they're skill-body episodes.
-        epoch = _episode_epoch(ep_id)
-        if min_epoch > 0 and (epoch is None or epoch < min_epoch):
-            drops["pre_cutoff_episodes"] += 1
+        # Filename-only gate first: a pre-cutoff episode is never read off disk.
+        reason = episode_gate.epoch_drop(ep_id, gate)
+        if reason:
+            drops[reason] += 1
             continue
 
         records = _read_jsonl(path)
 
-        # SANDBOX GUARD: eval/smoke/training-run episodes (session header stamped
-        # sandboxed by the bot for any non-25565 port) never train — their world
-        # facts are only true in throwaway worlds. Older episodes lack the field;
-        # those are covered by the era cutoff + quarantine dir (issue #1).
-        if any(r.get("kind") == "session" and r.get("sandboxed") for r in records):
-            drops["sandboxed_episodes"] += 1
+        # The session-header gates: sandbox, observation shape, tool surface, and
+        # the harness build that recorded it. A stale-harness episode is a
+        # recording of tool results the current harness no longer produces —
+        # keeping it trains a model to work around bugs that are already fixed.
+        reason = episode_gate.session_drop(episode_gate.session_of(records), gate)
+        if reason:
+            drops[reason] += 1
             continue
-
-        # OBSERVATION-SHAPE GUARD: episodes recorded with EMIL_OBS_V2=1 saw a
-        # DIFFERENT observation (4 egocentric layers + `#N` object references
-        # instead of the flat `nearby_blocks` noun list). Training on a mixed
-        # corpus teaches the model to expect fields half its prompts don't have,
-        # and OBSERVATION_OVERHAUL.md §7 is explicit that nothing from that work
-        # may enter a training set before the representation is judged good.
-        # Opt in with OBS_V2_EPISODES=1 once it is — and then only for a run
-        # whose served prompt matches.
-        if os.environ.get("OBS_V2_EPISODES", "0") == "0" and any(
-            r.get("kind") == "session" and (r.get("config") or {}).get("obs_v2")
-            for r in records
-        ):
-            drops["obs_v2_episodes"] += 1
-            continue
-
-        # TOOL-SURFACE GUARD: 2026-07-26's controls overhaul was a hard cut, not a
-        # rename. Episodes stamped `tool_surface: controls-1` call `hit`/`use`
-        # with an `intent`; everything older calls mine_block/place_block/
-        # pillar_up/use_block/use_chest/use_item*/interact_entity/eat and gets
-        # prose results. Under EMIL_TOOL_CHOICE=required the grammar makes the
-        # old shapes unsamplable, so training on a mixed corpus teaches calls the
-        # harness will refuse. Keep ONE era per dataset: the build's surface is
-        # ACTIVE_TOOL_SURFACE (default controls-1; TOOL_SURFACE=legacy is the
-        # explicit archaeology opt-in; CONTROLS_MIXED=1 only for a deliberate
-        # experiment). The stamp lives top-level in post-era-cut session headers
-        # (docs/INTERFACES.md §3) and inside `config` before the cut; an episode
-        # with neither predates the stamp entirely — a real legacy recording,
-        # unlike synthetic sources, which are never defaulted.
-        want_surface = ACTIVE_TOOL_SURFACE
-        if os.environ.get("CONTROLS_MIXED", "0") == "0":
-            ep_surface = next(
-                (r.get("tool_surface")
-                 or (r.get("config") or {}).get("tool_surface", "legacy")
-                 for r in records if r.get("kind") == "session"),
-                "legacy",
-            )
-            if ep_surface != want_surface:
-                drops["tool_surface_mismatch"] += 1
-                continue
 
         # PERSONA FIX: use THIS episode's own session system_prompt. The passed-in
         # global prompt comes from the alphabetically-first episode file — which was
@@ -1960,6 +1915,7 @@ def build_manifest(args, train_path: str, val_path: str,
         "args": {
             "sources": args.sources, "min_score": args.min_score,
             "episode_min_epoch": args.episode_min_epoch,
+            "harness_min_built": args.harness_min_built,
             "keep_error_context": args.keep_error_context,
             "val_frac": args.val_frac,
             "include_knowledge_qa": bool(args.include_knowledge_qa),
@@ -2050,6 +2006,18 @@ def main() -> int:
                     help="drop episodes whose ep-<epoch>- filename stamp is below this "
                          "unix-second cutoff (default: first skill-body episode "
                          f"{DEFAULT_EPISODE_MIN_EPOCH}; 0 disables the cutoff)")
+    # HARNESS FLOOR: an episode records a model AND a harness. Below this floor the
+    # tool results in the recording are things the current harness no longer says —
+    # notably the turn-outliving `repeated_call` breaker and the wood-not-station
+    # crafting table, both fixed 2026-07-28. Env override: HARNESS_MIN_BUILT; 0
+    # disables. See train/episode_gate.py for when to raise it.
+    ap.add_argument("--harness-min-built", type=int,
+                    default=int(os.environ.get("HARNESS_MIN_BUILT",
+                                               DEFAULT_HARNESS_MIN_BUILT)),
+                    help="drop episodes whose session config.bot_built (the unix second "
+                         "the recording binary was compiled) is below this, or missing "
+                         f"entirely (default: {DEFAULT_HARNESS_MIN_BUILT}, the first run "
+                         "after the death-spiral fixes; 0 disables the floor)")
     # round-3 (bootstrap-from-base): retain errored (action,result) pairs inside a
     # QUALIFYING turn so the example teaches error -> corrected call -> success. On by
     # default; env KEEP_ERROR_CONTEXT=0 (or --no-keep-error-context) reverts to the legacy
@@ -2154,7 +2122,8 @@ def main() -> int:
     try:
         episodes, ep_drops = build_from_episodes(
             args.episodes_dir, system_prompt, args.min_score, args.episode_min_epoch,
-            keep_error_context=args.keep_error_context, thinks=thinks)
+            keep_error_context=args.keep_error_context, thinks=thinks,
+            harness_min_built=args.harness_min_built)
         scenarios, scn_drops = build_from_scenarios(args.scenarios_dir, system_prompt,
                                                     scenario_thinks=scenario_thinks)
         replays = build_from_replays(args.replays_dir, system_prompt)
@@ -2303,6 +2272,7 @@ def main() -> int:
           f"replays={len(replays)} knowledge_qa={len(knowledge)} "
           f"converted={len(converted)} total={len(all_examples)}")
     print(f"episode era cutoff: EPISODE_MIN_EPOCH={args.episode_min_epoch}")
+    print(f"harness floor: HARNESS_MIN_BUILT={args.harness_min_built}")
     print(f"keep_error_context: {args.keep_error_context}")
     # every counter, dynamically — a counter that exists but never prints can't
     # be verified (diary_recall_turns was invisible here from 07-19 to 07-20)

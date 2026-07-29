@@ -57,23 +57,38 @@ import os
 # without disabling it.
 FIXTURE_EPOCH = 1784800000
 
+# The harness build a fixture episode claims to have been recorded by. Tracks the
+# floor rather than hardcoding a number, so raising DEFAULT_HARNESS_MIN_BUILT for a
+# real harness change does not turn every builder fixture into a stale-harness drop.
+FIXTURE_BOT_BUILT = build_dataset.DEFAULT_HARNESS_MIN_BUILT
+
 FIXTURE_OBS = ('{"events":[],"hostile_mobs":[],"players_nearby":[],'
                '"recent_chat":[],"you":{"health":20.0,"holding":null,"hunger":20,'
                '"inventory":["OakLog x3"],"pos":[10.0,64.0,-4.0]}}')
 
 
-def session_row(tool_surface="controls-1", top_level=False, **extra) -> dict:
+def session_row(tool_surface="controls-1", top_level=False,
+                bot_built=FIXTURE_BOT_BUILT, **extra) -> dict:
     """Episode `session` header. tool_surface rides inside `config` (pre-era-cut
     live shape) or top-level (post-cut, docs/INTERFACES.md §3); None omits it
-    entirely (a genuine pre-stamp legacy recording)."""
+    entirely (a genuine pre-stamp legacy recording). bot_built=None likewise omits
+    the harness stamp — an episode from before the field existed, which the harness
+    floor treats as ancient.
+
+    `config` merges rather than replaces, so a caller passing config=... in extra
+    keeps it alongside the stamps this helper sets."""
     row = {"kind": "session", "ts": FIXTURE_EPOCH, "npc": "Emil",
            "model": "test", "system_prompt": "You are Emil. TESTPROMPT",
            "sandboxed": False, "mc_port": 25565, "config": {}, **extra}
+    config = dict(row.get("config") or {})
     if tool_surface is not None:
         if top_level:
             row["tool_surface"] = tool_surface
         else:
-            row["config"] = {"tool_surface": tool_surface}
+            config["tool_surface"] = tool_surface
+    if bot_built is not None:
+        config["bot_built"] = bot_built
+    row["config"] = config
     return row
 
 

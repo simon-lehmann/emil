@@ -8,10 +8,13 @@ use azalea::entity::metadata::{
     AbstractAnimal, AbstractBoat, AbstractMinecart, AbstractMonster, AbstractVillager, AirSupply,
     IronGolem, Item, ItemItem, OnFire, Player,
 };
+use azalea::block::fluid_state::FluidKind;
 use azalea::entity::{
-    ActiveEffects, Dead, EntityKindComponent, LocalEntity, LookDirection, Physics, Position,
+    ActiveEffects, Dead, EntityKindComponent, FluidOnEyes, LocalEntity, LookDirection, Physics,
+    Position,
 };
 use azalea::entity::inventory::Inventory;
+use azalea::entity::metadata::SleepingPos;
 use azalea::inventory::components::{
     AttributeModifiers, Damage, Enchantments, EquipmentSlot, Equippable, Food, MaxDamage,
 };
@@ -52,11 +55,23 @@ const MINE_REACH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Per-block dig timeout inside a mine sweep — the floor, for blocks whose own
 /// destroy time says they should be quick. See `dig_budget`.
 const MINE_DIG_TIMEOUT: Duration = Duration::from_secs(20);
-/// Hard ceiling on a single block's dig, however slow the block says it is.
-/// Obsidian bare-handed is ~250s; nothing in a sweep may hold the body that
-/// long. Past this the block IS effectively out of reach of the current tool,
-/// and `wrong_tool_tier` is the honest classification.
+/// How long a `start_mining` counts as still in flight before the dig may be
+/// re-issued. azalea takes a game tick or more to raise the `Mining` component
+/// that `is_mining()` reads, and re-issuing inside that window restarts the
+/// block's destroy progress from zero — a tap instead of a held click. Eight
+/// ticks: comfortably past the insert, far short of any block's dig budget.
+const DIG_START_GRACE: Duration = Duration::from_millis(400);
+/// Hard ceiling on a single block's dig in ORDINARY conditions — standing on
+/// the ground, head in air. Obsidian bare-handed is ~250s and nothing in a
+/// sweep may hold the body that long.
+///
+/// This is a dry-land number on purpose: the environment scales it (see
+/// `dig_slowdown`), because "I am swimming" is not "my tool is wrong".
 const MINE_DIG_CEILING: Duration = Duration::from_secs(75);
+/// Absolute bound on one block's dig whatever the conditions. Even a legal
+/// underwater escape dig has to end eventually; past this the body is handed
+/// back and the result says nothing broke.
+const MINE_DIG_HARD_CAP: Duration = Duration::from_secs(240);
 
 /// How long this block should actually take to break with what is held, from
 /// the block's own `destroy_time` and vanilla's harvest divisor (30 with a
@@ -70,19 +85,62 @@ const MINE_DIG_CEILING: Duration = Duration::from_secs(75);
 /// him dig out of, and spent two days in it (live 2026-07-27/28). The tier
 /// rule governs DROPS, not whether the block breaks; only the ceiling above
 /// decides what is impractical.
-fn dig_budget(state: BlockState, held: Option<ItemKind>) -> Duration {
+fn dig_budget(state: BlockState, held: Option<ItemKind>, slowdown: u32) -> Duration {
     let destroy_time = state.behavior().destroy_time;
     // Negative destroy_time is vanilla's "indestructible" (bedrock, barriers).
     if destroy_time < 0.0 {
         return Duration::ZERO;
     }
     let divisor = if controls::yields_drops(state, held) { 30.0 } else { 100.0 };
-    let secs = f64::from(destroy_time) * divisor / 20.0;
+    let secs = f64::from(destroy_time) * divisor / 20.0 * f64::from(slowdown);
     // Generous slack over the theoretical time: server latency, the look-at
     // settle, and a tick or two of restart are all real and none of them mean
     // the block is unbreakable.
     let budget = Duration::from_secs_f64(secs * 1.5 + 3.0);
-    budget.clamp(MINE_DIG_TIMEOUT, MINE_DIG_CEILING)
+    // The ceiling scales with the same factor the block itself did, so a dig
+    // that is merely slow because of where he is standing is not clipped by a
+    // bound that was written for dry land.
+    let ceiling = MINE_DIG_CEILING.saturating_mul(slowdown).min(MINE_DIG_HARD_CAP);
+    budget.clamp(MINE_DIG_TIMEOUT, ceiling.max(MINE_DIG_TIMEOUT))
+}
+
+/// Vanilla's environmental divisors on mining speed, as a single factor.
+///
+/// `Player.getDestroySpeed` divides by 5 when the eyes are in water without
+/// Aqua Affinity, and by 5 again when the player is not on the ground. azalea
+/// applies both inside `get_mine_progress`, so the BODY really does dig 5-25×
+/// slower in those states — the budget has to agree with it or it cuts a legal
+/// dig short and then has to invent a reason why.
+///
+/// This is the same class of bug as the flat 20s timeout (see `dig_budget`),
+/// one layer down. Live 2026-07-29: submerged in a flooded stone hole with an
+/// empty inventory, bare-handed Andesite is 7.5s × 5 = 37.5s of real vanilla
+/// mining. Every escape swing expired against a 20s budget and came back
+/// `wrong_tool_tier` — 202 times — while he asked in chat for someone to dig
+/// him out. He could not break out of a hole the game would have let him break
+/// out of, for four hours.
+fn dig_slowdown(eye_in_water: bool, on_ground: bool) -> u32 {
+    let mut factor = 1;
+    if eye_in_water {
+        factor *= 5;
+    }
+    if !on_ground {
+        factor *= 5;
+    }
+    factor
+}
+
+/// Read the two environmental terms off the live body. `FluidOnEyes` is
+/// azalea's own eye-fluid tracker — the same component `get_mine_progress`
+/// consults — so this cannot drift from what the body actually does.
+fn dig_conditions(bot: &Client) -> u32 {
+    let ecs = bot.ecs.read();
+    let eye_in_water =
+        ecs.get::<FluidOnEyes>(bot.entity).is_some_and(|f| **f == FluidKind::Water);
+    // An unknown physics state is treated as on-ground: the penalty is the
+    // exception, and guessing it on would inflate every budget in the game.
+    let on_ground = ecs.get::<Physics>(bot.entity).is_none_or(|p| p.on_ground());
+    dig_slowdown(eye_in_water, on_ground)
 }
 /// Hard bound on the one bounded step onto a mined block's cell to grab a drop
 /// that landed outside vanilla's auto-pickup radius. One attempt, never a loop.
@@ -300,6 +358,15 @@ pub fn tick(bot: &Client, shared: &Shared) {
         let _ = tx.send(ping_report(bot, &snap, radius));
     }
 
+    // The drowning reflex has the body (reflexes.rs): no activity steps, no
+    // queue pops until he can breathe. It already aborted whatever was in
+    // flight; anything the model enqueues meanwhile waits its turn rather than
+    // fighting the escape for the walk/jump keys. The snapshot above is
+    // deliberately still built and published — perception never stops.
+    if shared.swimming.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+
     // Step the current activity, if any. Take it out of the slot while
     // stepping so a finishing activity can't be observed half-done.
     // No current activity: pop the next queued body action (Phase 6) so a
@@ -314,6 +381,7 @@ pub fn tick(bot: &Client, shared: &Shared) {
                 is_movement: true,
                 from_queue: Some((next.tool, next.turn_seq)),
                 queue_label: Some(next.label),
+                queue_args: Some(next.args),
             });
         }
     }
@@ -373,6 +441,21 @@ pub fn tick(bot: &Client, shared: &Shared) {
                             &format!("— plan abandoned, {dropped} queued action(s) dropped"),
                         );
                     }
+                }
+                // ATTRIBUTE THE FAILURE TO THE CALL THAT ASKED FOR IT. The ack
+                // this action returned was `ok:true` — a statement that the
+                // plan was accepted, not that anything worked — and the
+                // breaker, which only ever saw tool results, read it as a
+                // success and CLEARED the streak. So re-issuing a queued action
+                // that keeps failing was free forever: 39 identical
+                // `hit{"target":"#16"}` calls at a tree overhead, each acked
+                // `queued`, each failing `unreachable` a second later, and the
+                // breaker at zero the whole time (live 2026-07-29).
+                // Both outcomes, not just the failure: the body's report IS
+                // this call's outcome, so a success clears the streak exactly
+                // as a successful tool result does.
+                if let Some(args) = &run.queue_args {
+                    shared.note_call_outcome(tool, args, &msg, is_error);
                 }
                 shared.send(GameEvent::BodyDone { tool, msg, is_error });
             } else if let Some(done) = run.done.take() {
@@ -544,7 +627,41 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 }
             }
         }
-        Activity::Goto { pos, radius, started_nav, timeout_s, allow_break, saw_partial, progress } => {
+        Activity::Goto {
+            pos,
+            radius,
+            started_nav,
+            timeout_s,
+            allow_break,
+            saw_partial,
+            progress,
+            track_player,
+        } => {
+            // Tracking walk (`follow`): re-aim at the player's current position
+            // whenever they move. The stale goal was the whole failure mode —
+            // walking to where the player STOOD, then reporting timeout or
+            // arrival next to nobody. Out-of-snapshot (LOS lost) keeps the last
+            // seen position as the goal; the walk still ends there.
+            if let Some(name) = track_player.as_deref() {
+                if let Some(p) = snap.players.iter().find(|p| p.name == name) {
+                    if p.pos.distance_to(*pos) > 1.5 {
+                        *pos = p.pos;
+                        if *started_nav {
+                            bot.start_goto_with_opts(
+                                RadiusGoal::new(*pos, *radius as f32),
+                                PathfinderOpts::new().allow_mining(*allow_break),
+                            );
+                        }
+                        // The original timeout was scaled to the ORIGINAL
+                        // distance; a player walking away outlives it by
+                        // construction. Stretch to cover the fresh leg.
+                        if let Some(me) = snap.pos {
+                            let leg = ((me.distance_to(*pos) * 1.5 + 15.0).ceil()) as u64;
+                            *timeout_s = (*timeout_s).max(run.started.elapsed().as_secs() + leg);
+                        }
+                    }
+                }
+            }
             if run.started.elapsed() > Duration::from_secs(*timeout_s) {
                 bot.stop_pathfinding();
                 // A walk that ran out its wall-clock budget is a TIMEOUT (C6),
@@ -658,6 +775,8 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             phase,
             started_nav,
             phase_start,
+            dig_started,
+            dig_starts,
             cap_ms,
             require_los,
         } => {
@@ -754,6 +873,10 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                     {
                         *phase = MinePhase::Dig;
                         *phase_start = Instant::now();
+                        // A new target is a new click: nothing is in flight for
+                        // it yet, whatever the last one did.
+                        *dig_started = None;
+                        *dig_starts = 0;
                         *dig_base = Some(inv_total(snap));
                         return None;
                     }
@@ -778,6 +901,8 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         if close {
                             *phase = MinePhase::Dig;
                             *phase_start = Instant::now();
+                            *dig_started = None;
+                            *dig_starts = 0;
                             // Baseline this target's inventory so a broken block
                             // whose drop doesn't auto-collect can be detected.
                             *dig_base = Some(inv_total(snap));
@@ -844,37 +969,67 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                         *phase = MinePhase::Reach;
                         return None;
                     }
-                    if !bot.is_mining() {
+                    // HOLD the left click; do not tap it. `is_mining()` reads a
+                    // component azalea inserts at least a tick after the start
+                    // is written (the message is handled in `Update`, the
+                    // component inserted by `handle_mining_queued` on the next
+                    // `GameTick`), and this tick body runs off-schedule in the
+                    // Tick handler. A bare `!is_mining()` gate therefore fires
+                    // again inside that gap, and a second StartDestroyBlock for
+                    // the same block resets the destroy progress the first one
+                    // had built — the visible "tapping the block very fast"
+                    // instead of holding through the swing (2026-07-29).
+                    //
+                    // So: a start counts as in flight for DIG_START_GRACE.
+                    // After that, with still no `Mining` component, the start
+                    // really was dropped (the queued insert was preempted, the
+                    // dig was aborted from elsewhere) and re-issuing is the
+                    // recovery, not a tap.
+                    if should_start_dig(bot.is_mining(), *dig_started) {
                         bot.look_at(target.center());
                         bot.start_mining(target);
+                        *dig_started = Some(Instant::now());
+                        *dig_starts += 1;
+                        if *dig_starts > 1 {
+                            // Not an error — the recovery above is legitimate.
+                            // But a dig that needs repeated starts is the shape
+                            // of the tapping bug, so it is on the record.
+                            tracing::info!(
+                                "dig restart #{} on {:?} ({kind_display})",
+                                *dig_starts,
+                                target
+                            );
+                        }
                     }
                     // The budget is the BLOCK's, not a flat number (see
-                    // `dig_budget`): a slow block is slow, not impossible.
-                    if phase_start.elapsed() > dig_budget(block_at(bot, target), *tool) {
+                    // `dig_budget`), and it is scaled by where he is standing
+                    // (see `dig_slowdown`): a slow block is slow, not
+                    // impossible, and a swimming player is slower still.
+                    if phase_start.elapsed()
+                        > dig_budget(block_at(bot, target), *tool, dig_conditions(bot))
+                    {
                         // Cancel the in-flight dig first: Mining is a persistent
                         // force=true action that would otherwise keep progressing
                         // on this abandoned block and stall every remaining target.
                         stop_mining(bot);
-                        // Having spent the block's OWN estimated time and still
-                        // not broken it, the held tool really is the wrong class
-                        // for it — every remaining target of this sweep (one
-                        // kind of thing in practice) would grind the same way.
-                        // Stop with the classified cause rather than holding the
+                        // Out of budget on this block, and every remaining
+                        // target of this sweep (one kind of thing in practice)
+                        // would grind the same way — stop rather than hold the
                         // body for minutes a block at a time.
-                        let state = block_at(bot, target);
-                        let withheld = state.behavior().requires_correct_tool_for_drops
-                            && !controls::yields_drops(state, *tool);
-                        if withheld {
-                            return Some(hit_report(
-                                bot, kind_display, broke, targets, *wanted, *mined, *tool, got,
-                                Some(controls::Cause::WrongToolTier),
-                            ));
-                        }
-                        // Otherwise skip to keep the sweep moving.
-                        targets.remove(0);
-                        *started_nav = false;
-                        *phase = MinePhase::Reach;
-                        *phase_start = Instant::now();
+                        //
+                        // The cause is `no_effect`, NOT `wrong_tool_tier`. The
+                        // tier rule governs DROPS, not whether a block breaks
+                        // (the same distinction `dig_budget` above is written
+                        // around), so "nothing you carry unlocks this block's
+                        // drop" is a false explanation for a dig that simply
+                        // ran out of time — and it reads as "you cannot break
+                        // this", which is what stranded him. What did happen is
+                        // in the facts: `broke` is empty, `got` is 0, and
+                        // `still_there` names the block that is still there.
+                        return Some(hit_report(
+                            bot, kind_display, broke, targets, *wanted, *mined, *tool, got,
+                            Some(controls::Cause::NoEffect),
+                        ));
                     }
                     None
                 }
@@ -1030,10 +1185,13 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             wanted,
             placed,
             base_foot,
+            start_foot,
+            start_left,
             sneak,
             phase,
             phase_start,
             acted,
+            started_nav,
         } => {
             // Suppress the focused block's own interaction for the duration of
             // the place, so a face belonging to a chest takes the block instead
@@ -1042,10 +1200,14 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             // halve walking speed.
             set_sneak(bot, *sneak);
             if *pillar {
-                pillar_step(bot, snap, *item, display, *wanted, placed, base_foot, phase_start, acted)
+                pillar_step(
+                    bot, snap, *item, display, *wanted, placed, base_foot, start_foot, start_left,
+                    phase_start, acted,
+                )
             } else {
                 place_targeted_step(
                     bot, snap, *item, display, *target, against, phase, phase_start, acted,
+                    started_nav,
                 )
             }
         }
@@ -1211,6 +1373,23 @@ fn use_block_step(
                     format!("{display} opened a container screen"),
                     false,
                 ));
+            }
+            // A BED HAS A POSTCONDITION THE CLIENT CAN READ, so it does not get
+            // to report an unverified click. Vanilla refuses the sleep outright
+            // for reasons the harness has no business enumerating (daytime,
+            // monsters nearby, out of range, bed obstructed) — but whether he
+            // ENDED UP IN IT is a fact, and it is on his own entity.
+            //
+            // Live 2026-07-29: 14 `use{intent:"focus"}` calls on two beds in
+            // daylight, 11 of them rendering `{"ok":true,"used":"WhiteBed",
+            // "verified":false}` while ExamplePlayer typed "nonono stop" and "we
+            // already slept its day". The `verified:false` is honest about the
+            // uncertainty; the `ok:true` in front of it is what the repeated-
+            // call breaker reads, so the loop was invisible to it — the same
+            // success-shaped lie as the pillar climb (TOOLS.md §Amendment
+            // 2026-07-29), in a different verb.
+            if crate::block_tags::has("beds", block_at(bot, pos).as_block_kind()) {
+                return Some(bed_report(display, pos, asleep(bot)));
             }
             // No screen: the re-read decides. A door/lever/gate changes state
             // — a verified effect; a bell or note block does not, and the
@@ -2486,6 +2665,38 @@ fn interact_click_report(display: &str, mounted: bool) -> (String, bool) {
     }
 }
 
+/// Is he in a bed right now? `SleepingPos` is vanilla's own metadata field for
+/// it (`AbstractLivingMetadataBundle`), set to the bed's cell while asleep and
+/// cleared on waking — the ground truth the bed report verifies against, read
+/// off his own entity rather than inferred from the click.
+fn asleep(bot: &Client) -> bool {
+    let ecs = bot.ecs.read();
+    ecs.get::<SleepingPos>(bot.entity).is_some_and(|p| p.is_some())
+}
+
+/// What a click on a bed verifiably did. Pure, so the two outcomes are pinned
+/// without a server.
+///
+/// The failure states the fact and stops. WHY the sleep was refused — daytime,
+/// a monster within 8 blocks, the bed out of range or obstructed — is a vanilla
+/// rule, and the harness naming it would be teaching him the game
+/// (.claude/skills/harness-not-oracle). The time of day is already in every
+/// observation he reads.
+fn bed_report(display: &str, pos: BlockPos, asleep: bool) -> (String, bool) {
+    if asleep {
+        controls::Outcome::ok()
+            .fact("slept_in", display)
+            .fact("at", controls::pos_json(pos))
+            .render()
+    } else {
+        controls::Outcome::fail_phrased(controls::Cause::NoEffect)
+            .fact("bed", display)
+            .fact("at", controls::pos_json(pos))
+            .fact("asleep", false)
+            .render()
+    }
+}
+
 /// The `use` click report where no screen opened: EITHER a verified world read
 /// (the clicked block's state changed) or the click as a click —
 /// `verified:false`, no speculation about what the click might have done (C7).
@@ -2910,9 +3121,36 @@ fn hit_report(
     got: i32,
     cause: Option<controls::Cause>,
 ) -> (String, bool) {
+    // The whole report is a function of what was observed; `bot` is kept in the
+    // signature only so call sites read the same as the rest of the sweep.
+    let _ = bot;
+    hit_report_parts(kind_display, broke, left, wanted, mined, tool, got, cause)
+}
+
+/// Pure core of [`hit_report`], so the verdict is testable without a world.
+#[allow(clippy::too_many_arguments)]
+fn hit_report_parts(
+    kind_display: &str,
+    broke: &[BlockPos],
+    left: &[BlockPos],
+    wanted: usize,
+    mined: usize,
+    tool: Option<ItemKind>,
+    got: i32,
+    cause: Option<controls::Cause>,
+) -> (String, bool) {
     let mut out = match cause {
         // Nothing broke and there is a named reason: that is the failure.
         Some(c) if mined == 0 => controls::Outcome::fail(c),
+        // Nothing broke and NO reason was named. This is still a failure — the
+        // world read says the swing changed nothing — and reporting it as
+        // `ok:true` with an empty `broke` list is the harness claiming an
+        // effect it just failed to observe. It also hides the call from the
+        // repeated-call breaker, which only counts failures: live 2026-07-29,
+        // the same `hit` on the same block returned `{"ok":true,"broke":[],
+        // "got":0}` 55 times in a row while he was trying to dig out of a hole,
+        // and nothing ever stopped him.
+        None if mined == 0 => controls::Outcome::fail(controls::Cause::NoEffect),
         // Partial work with a reason (timed out mid-list) still succeeded at
         // what it did; the reason rides along as a fact.
         _ => controls::Outcome::ok(),
@@ -2945,7 +3183,6 @@ fn hit_report(
     // game mechanic, and Emil knows it — it is in every wiki page ever written
     // about Minecraft. The FACT is `got: 0`; what that implies is his to work
     // out. See .claude/skills/harness-not-oracle.
-    let _ = bot;
     out.render()
 }
 
@@ -3115,8 +3352,57 @@ fn smelt_step(
         (Some(c), Some(l)) => format!("{c}; {l}"),
         (Some(c), None) => c,
         (None, Some(l)) => l,
-        (None, None) => "nothing ready to collect yet, still cooking".to_string(),
+        // Nothing to collect and nothing loadable. This arm used to claim
+        // "still cooking" unconditionally — a falsehood whenever the furnace
+        // was simply idle, and Emil believed it and waited at a cold furnace
+        // for half an hour (live, 2026-07-28). Report what the screen shows.
+        (None, None) => furnace_state_report(bot, shared, &menu),
     })
+}
+
+/// What the open furnace screen shows, as facts: the flame gauge, the progress
+/// arrow, and the three slots. The gauge values come from the `main.rs`
+/// `ContainerSetData` hook and are only trusted when they belong to the
+/// currently open container. Time figures are the gauges a player watches —
+/// how long the current item and the loaded batch take, and how much burn is
+/// left on the lit fuel. Whether the fuel-slot stock covers the batch is fuel
+/// knowledge, and fuel knowledge is his (C-O3): the slots are stated, never
+/// the arithmetic across them.
+fn furnace_state_report(bot: &Client, shared: &Shared, menu: &Menu) -> String {
+    let fmt_slot = |slot: usize| match present_at(menu, slot) {
+        Some((k, n)) => format!("{n}x {k:?}"),
+        None => "empty".to_string(),
+    };
+    let inv_id = bot.component::<Inventory>().map(|i| i.id).unwrap_or(0);
+    let gauge =
+        (*shared.furnace_gauge.lock()).filter(|g| inv_id != 0 && g.container_id == inv_id);
+    let mut parts: Vec<String> = Vec::new();
+    match gauge {
+        Some(g) if g.lit_remaining > 0 => {
+            if let Some((kind, n)) = present_at(menu, 0) {
+                let per_item_ticks =
+                    if g.total > 0 { u32::from(g.total) } else { SMELT_SECS_PER_ITEM * 20 };
+                let current_secs =
+                    per_item_ticks.saturating_sub(u32::from(g.progress)).div_ceil(20);
+                let batch_secs =
+                    current_secs + (n.max(1) as u32 - 1) * per_item_ticks / 20;
+                parts.push(format!(
+                    "cooking {n}x {kind:?}: current item ~{current_secs}s, all ~{batch_secs}s"
+                ));
+            } else {
+                parts.push("ingredient slot empty".to_string());
+            }
+            parts.push(format!(
+                "flame: ~{}s of fuel left",
+                u32::from(g.lit_remaining).div_ceil(20)
+            ));
+        }
+        Some(_) => parts.push(format!("not lit; ingredient slot {}", fmt_slot(0))),
+        None => parts.push(format!("ingredient slot {}", fmt_slot(0))),
+    }
+    parts.push(format!("fuel slot {}", fmt_slot(1)));
+    parts.push(format!("output {}", fmt_slot(2)));
+    parts.join("; ")
 }
 
 /// Base (unenchanted) armor score of an item: `(armor, toughness)`, summed from
@@ -3441,9 +3727,62 @@ fn solid_neighbor(bot: &Client, target: BlockPos) -> Option<BlockPos> {
     None
 }
 
+/// HIS OWN BODY is in the way. Two cells are never placeable while he is
+/// standing here — the one his feet are in and the one his head is in — and the
+/// reason is not that he cannot see them.
+///
+/// The eye cannot settle on a face of a cell it is inside, so this used to run
+/// the full Look phase and time out as `no_target: "not in sight"` (live
+/// 2026-07-29: seven calls, all aimed one cell above his feet while trying to
+/// climb out of a flooded shaft). That refusal is false — he can see it fine —
+/// and it is the wrong fact to reason from. The feet cell is the pillar move and
+/// never reaches here; the head cell is what he reaches for when he aims at
+/// where he wants to END UP rather than where he is.
+///
+/// Checked at Plan and again on arrival: walking toward a cell is one of the
+/// ways to end up standing in it.
+fn body_blocks_target(snap: &Snapshot, target: BlockPos) -> Option<(String, bool)> {
+    let p = snap.pos?;
+    let feet = BlockPos::from(p);
+    (target == feet || target == BlockPos::new(feet.x, feet.y + 1, feet.z)).then(|| {
+        controls::Outcome::fail_phrased(controls::Cause::NoEffect)
+            .fact("at", controls::pos_json(target))
+            .fact("occupied_by", "you")
+            .fact("you", controls::pos_json(feet))
+            .render()
+    })
+}
+
+/// Where a validated placement starts: aim from here, or walk first.
+///
+/// Kept apart from the tick so the "already in arm's reach ⇒ do NOT walk" rule
+/// is pinned by a test rather than by reading the state machine. Routing every
+/// target through the pathfinder is what made the mine sweep break nothing for
+/// eight consecutive rounds (see `MinePhase::Reach`); placement gets the rule
+/// for free by never entering `Reach` when the arm already covers the distance.
+fn place_entry_phase(pos: Option<Vec3>, target: BlockPos) -> PlacePhase {
+    match pos {
+        Some(p) if p.distance_to(target.center()) > PLACE_REACH => PlacePhase::Reach,
+        _ => PlacePhase::Look,
+    }
+}
+
+/// Has the walk arrived? In reach AND the eye can find the cell.
+///
+/// Distance alone is not the test. `Look` hands control back here when the
+/// crosshair will not settle, and from a spot that is already close enough a
+/// distance-only test would hand him straight back to the phase that just
+/// failed — walk, aim, fail, walk, with no step ever taken. `sees` is a
+/// parameter (and lazy) so the rule is testable without a world, and so the
+/// raycast is skipped on every tick spent too far away to matter.
+fn place_arrived(pos: Option<Vec3>, target: BlockPos, sees: impl FnOnce() -> bool) -> bool {
+    pos.is_some_and(|p| p.distance_to(target.center()) <= PLACE_REACH) && sees()
+}
+
 /// One tick of targeted block placement: hold the item, confirm the target cell
-/// is empty and has a face to place against and is in reach, look at it, place
-/// with a plain `use` (crosshair confirmed → no fabricated direction), verify.
+/// is empty and has a face to place against, walk until that face is in reach,
+/// look at it, place with a plain `use` (crosshair confirmed → no fabricated
+/// direction), verify.
 #[allow(clippy::too_many_arguments)]
 fn place_targeted_step(
     bot: &Client,
@@ -3455,6 +3794,7 @@ fn place_targeted_step(
     phase: &mut PlacePhase,
     phase_start: &mut Instant,
     acted: &mut bool,
+    started_nav: &mut bool,
 ) -> Option<(String, bool)> {
     match *phase {
         PlacePhase::Plan => {
@@ -3472,6 +3812,9 @@ fn place_targeted_step(
                     true,
                 ));
             }
+            if let Some(msg) = body_blocks_target(snap, target) {
+                return Some(msg);
+            }
             let Some(nb) = solid_neighbor(bot, target) else {
                 return Some((
                     "nothing solid next to the target to place against".to_string(),
@@ -3479,15 +3822,98 @@ fn place_targeted_step(
                 ));
             };
             *against = Some(nb);
-            if let Some(p) = snap.pos {
-                let d = p.distance_to(target.center());
-                if d > PLACE_REACH + 0.5 {
-                    return Some(out_of_reach(d, PLACE_REACH).render());
-                }
-            }
-            *phase = PlacePhase::Look;
+            // OUT OF REACH IS A DISTANCE, NOT A VERDICT. This used to return
+            // `out_of_reach` and stop, leaving the body standing where it was —
+            // the only block-addressing activity in the harness that refused
+            // instead of walking (`hit` has MinePhase::Reach; `use`-on-a-block
+            // and the chest share `reach_block_step`). A player who wants a
+            // block one step further away takes the step.
+            *phase = place_entry_phase(snap.pos, target);
             *phase_start = Instant::now();
             *acted = false;
+            None
+        }
+        PlacePhase::Reach => {
+            // Plan always sets it; a missing face means there is nothing to walk
+            // to, so let Look report what the eye finds.
+            let Some(anchor) = *against else {
+                *phase = PlacePhase::Look;
+                *phase_start = Instant::now();
+                *acted = false;
+                return None;
+            };
+            // ARRIVED = IN REACH *AND* THE EYE CAN FIND IT. Distance alone is
+            // not the arrival test: Look bounces back here when the crosshair
+            // will not settle, and from a spot that is already close enough a
+            // distance-only test would hand him straight back to the phase that
+            // just failed — walk, aim, fail, walk, forever, without a step
+            // taken. Requiring sight means the "reposition" case actually
+            // repositions, and the goal below is the one that judges it.
+            if place_arrived(snap.pos, target, || sees_from_here(bot, snap, target)) {
+                bot.stop_pathfinding();
+                // Arriving can invalidate both of Plan's world reads: walking
+                // toward a cell is one way to end up standing in it, and the
+                // world may have filled it while he walked.
+                if let Some(msg) = body_blocks_target(snap, target) {
+                    return Some(msg);
+                }
+                let ts = block_at(bot, target);
+                if !ts.is_air() {
+                    return Some((
+                        format!("target already occupied by {:?}", ts.as_block_kind()),
+                        true,
+                    ));
+                }
+                *phase = PlacePhase::Look;
+                *phase_start = Instant::now();
+                *acted = false;
+                return None;
+            }
+            if !*started_nav {
+                // WALK TO THE FACE, NOT THE CELL. `ReachBlockPosGoal` succeeds
+                // when a raycast from the candidate standing spot HITS the goal
+                // block — and a placement target is air by definition, so the
+                // ray passes straight through it and the goal is satisfied only
+                // by the head-adjacency shortcut, i.e. by walking his head into
+                // the cell he meant to fill. The solid neighbour whose face we
+                // are going to click is a real block, so the same goal aims the
+                // walk correctly. Look accepts ANY face bordering the target,
+                // so arriving at this one does not commit the click to it.
+                if let Ok(world) = bot.world() {
+                    let chunks = world.read().chunks.clone();
+                    bot.start_goto(ReachBlockPosGoal::new(anchor, chunks));
+                }
+                *started_nav = true;
+                *phase_start = Instant::now();
+                return None;
+            }
+            // The pathfinder settled (or ran out the clock) without getting him
+            // to a spot that is both close enough and able to see it. Which of
+            // the two it failed on is the whole content of the report: standing
+            // right next to a cell whose faces the eye cannot find is a sight
+            // fact (`no_target`), being nowhere near it is a route fact
+            // (`unreachable`, "no route reached it") — and neither is
+            // `out_of_reach`, which claimed only that his arm was too short.
+            if phase_start.elapsed() > MINE_REACH_TIMEOUT
+                || (phase_start.elapsed() > Duration::from_millis(300)
+                    && !bot.is_calculating_path()
+                    && !bot.is_executing_path())
+            {
+                bot.stop_pathfinding();
+                let dist = snap.pos.map(|p| p.distance_to(target.center()));
+                if dist.is_some_and(|d| d <= PLACE_REACH) {
+                    return Some(controls::los_refusal(target).render());
+                }
+                let out = controls::Outcome::fail_phrased(controls::Cause::Unreachable)
+                    .fact("at", controls::pos_json(target));
+                return Some(
+                    match dist {
+                        Some(d) => out.fact("dist_m", d.round() as i64),
+                        None => out,
+                    }
+                    .render(),
+                );
+            }
             None
         }
         PlacePhase::Look => {
@@ -3517,11 +3943,25 @@ fn place_targeted_step(
                 return None;
             }
             if phase_start.elapsed() > PLACE_LOOK_TIMEOUT {
-                // The crosshair never settled on a face bordering the target:
-                // the eye cannot see it from here. The one LOS refusal (C6/C9)
-                // — the old prose appended "approach from another side", the
-                // exact imperative C-O2 retired everywhere else (residue,
-                // re-review 2026-07-27).
+                // The crosshair never settled on a face bordering the target.
+                // "From HERE" is the operative word: an angle that buries every
+                // face of the cell in its neighbours is a fact about where he is
+                // standing, not about the target, and 78 of these refusals went
+                // out to a body that never took a step (episodes to 2026-07-29).
+                // Go stand somewhere else and aim once more.
+                //
+                // Strictly one attempt — `started_nav` is never cleared, so a
+                // target that survives the walk gets the refusal rather than a
+                // walk/aim cycle.
+                if !*started_nav {
+                    *phase = PlacePhase::Reach;
+                    *phase_start = Instant::now();
+                    *acted = false;
+                    return None;
+                }
+                // The one LOS refusal (C6/C9) — the old prose appended "approach
+                // from another side", the exact imperative C-O2 retired
+                // everywhere else (residue, re-review 2026-07-27).
                 return Some(controls::los_refusal(target).render());
             }
             None
@@ -3570,43 +4010,59 @@ fn place_targeted_step(
     }
 }
 
-/// How many of the pillar's placed layers are verifiably THERE: `next_foot` is
-/// the cell the NEXT layer would go under, so the last `clicked` cells below it
-/// (inclusive) are the ones the clicks claimed to fill — count the non-air
-/// re-reads. The clicks themselves prove nothing (C7).
-fn pillar_verified(bot: &Client, next_foot: Option<BlockPos>, clicked: u32) -> u32 {
-    let Some(top) = next_foot else { return 0 };
-    (0..clicked)
-        .filter(|i| !block_at(bot, BlockPos::new(top.x, top.y - *i as i32, top.z)).is_air())
-        .count() as u32
+/// How far he actually climbed: the feet cell he is in now, against the one the
+/// climb started from.
+///
+/// This replaces a count of non-air cells above the start. That count could not
+/// tell a block he had just placed from the rock that was always there, so a
+/// pillar attempt inside a capped shaft "verified" the ceiling as six placed
+/// layers and reported `{"ok":true,"pillared":6}` — unchanged, byte for byte,
+/// for three hours, while `now` never moved and `left` never dropped (live
+/// 2026-07-29, 1166 calls). A climb is only a climb if he is higher.
+fn pillar_rise(start_foot: Option<BlockPos>, now: Option<BlockPos>) -> u32 {
+    match (start_foot, now) {
+        (Some(start), Some(now)) => (now.y - start.y).max(0) as u32,
+        _ => 0,
+    }
 }
 
-/// The pillar report, from the verified column: `pillared` is the world read;
-/// the click count rides along only when it disagrees. Zero verified layers
-/// after real clicks is `no_effect`, not a success with a hopeful count.
+/// The pillar report, from the two ground truths the body already had in hand:
+/// how far he rose, and how many blocks left the inventory. `pillared` is the
+/// rise. Clicks that moved him nowhere are `no_effect` — the failure the old
+/// report could not express, and therefore the failure the repeated-call
+/// breaker never saw.
 fn pillar_report(
     display: &str,
     wanted: u32,
     clicked: u32,
-    verified: u32,
+    rise: u32,
     now: BlockPos,
     left: i64,
+    used: Option<i64>,
 ) -> (String, bool) {
-    if verified == 0 && clicked > 0 {
-        return controls::Outcome::fail_phrased(controls::Cause::NoEffect)
+    if rise == 0 && clicked > 0 {
+        let mut out = controls::Outcome::fail_phrased(controls::Cause::NoEffect)
             .fact("item", display)
             .fact("place_clicks", clicked)
-            .render();
+            .fact("now", controls::pos_json(now))
+            .fact("left", left);
+        // Blocks left the inventory but he is no higher: they went somewhere
+        // other than under his feet. That is a different thing to know than
+        // "nothing happened at all", and both are facts about his own call.
+        if let Some(n) = used.filter(|n| *n > 0) {
+            out = out.fact("placed_elsewhere", n);
+        }
+        return out.render();
     }
     let mut out = controls::Outcome::ok()
-        .fact("pillared", verified)
+        .fact("pillared", rise)
         .fact("item", display)
         .fact("now", controls::pos_json(now))
         .fact("left", left);
-    if verified < wanted {
+    if rise < wanted {
         out = out.fact("wanted", wanted);
     }
-    if verified != clicked {
+    if rise != clicked {
         out = out.fact("place_clicks", clicked);
     }
     out.render()
@@ -3625,19 +4081,25 @@ fn pillar_step(
     wanted: u32,
     placed: &mut u32,
     base_foot: &mut Option<BlockPos>,
+    start_foot: &mut Option<BlockPos>,
+    start_left: &mut Option<i64>,
     phase_start: &mut Instant,
     acted: &mut bool,
 ) -> Option<(String, bool)> {
+    // The two ground truths, read fresh: where he is, and what he still holds.
+    let feet = snap.pos.map(BlockPos::from);
+    let report = |placed: u32, left: i64| {
+        let now = feet.unwrap_or_default();
+        let used = start_left.map(|s| s - left);
+        pillar_report(display, wanted, placed, pillar_rise(*start_foot, feet), now, left, used)
+    };
     if *placed >= wanted {
-        // Let the final placement land before the re-read, then report what
-        // the COLUMN says, not what the clicks claimed (C7): each layer is
-        // verified by reading the cell it should occupy.
+        // Let the final placement land before the re-read, then report the
+        // rise the body actually made (C7).
         if phase_start.elapsed() < PLACE_SETTLE {
             return None;
         }
-        let verified = pillar_verified(bot, *base_foot, *placed);
-        let now = snap.pos.map(BlockPos::from).unwrap_or_default();
-        return Some(pillar_report(display, wanted, *placed, verified, now, left_count(snap, display)));
+        return Some(report(*placed, left_count(snap, display)));
     }
     // Out of the block? Zero placed ⇒ hard error; some placed ⇒ partial success.
     let Some(slot) = hotbar_slot_of(bot, item) else {
@@ -3647,20 +4109,27 @@ fn pillar_step(
         if phase_start.elapsed() < PLACE_SETTLE {
             return None;
         }
-        let verified = pillar_verified(bot, *base_foot, *placed);
-        let now = snap.pos.map(BlockPos::from).unwrap_or_default();
-        return Some(pillar_report(display, wanted, *placed, verified, now, 0));
+        return Some(report(*placed, 0));
     };
     if !*acted {
         bot.set_selected_hotbar_slot(slot);
-        if base_foot.is_none() {
-            if let Some(p) = snap.pos {
-                let f = BlockPos::from(p);
-                // The floor block we stand on: force_block-Up lands the new block
-                // one above it, at foot level.
-                *base_foot = Some(BlockPos::new(f.x, f.y - 1, f.z));
-            }
+        if start_foot.is_none() {
+            *start_foot = feet;
+            *start_left = Some(left_count(snap, display));
         }
+        // Capture the floor he is standing on NOW, before the jump — this is
+        // the cell the click has to land against, and once he is airborne the
+        // position no longer names it.
+        //
+        // Re-read every layer, and never marched forward on the click count:
+        // the old code advanced this by one per click whether or not the body
+        // had risen, so after a jump that failed to clear (a low ceiling, a
+        // capped shaft) every later click aimed at a cell above his own head
+        // and the climb tool bricked him in with his own blocks. Re-deriving it
+        // from the grounded body cannot do that — if he did not rise, the click
+        // lands against the same solid floor and the server refuses it, which
+        // is a no-op instead of a lid.
+        *base_foot = feet.map(|f| BlockPos::new(f.x, f.y - 1, f.z));
         let _ = bot.set_jumping(true);
         *acted = true;
         *phase_start = Instant::now();
@@ -3674,7 +4143,6 @@ fn pillar_step(
         bot.look_at(foot.center());
         bot.block_interact(foot);
         *placed += 1;
-        *base_foot = Some(BlockPos::new(foot.x, foot.y + 1, foot.z));
     }
     *acted = false;
     *phase_start = Instant::now();
@@ -3705,6 +4173,8 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
     // Self-hazard / homeostatic tags, filled from the bot's own entity below
     // (self-state, permitted on the fast path — no entity scan).
     let mut hazards: Vec<String> = vec![];
+    // Breath left (`Snapshot::air`) — the drowning reflex's trigger.
+    let mut air: Option<i32> = None;
     // Slow-cadence entity sweep result (animals, dropped items, player intent);
     // populated inside the ecs block by the throttled gate, then folded into the
     // Snapshot on this tick thread. Empty on ticks with no bot position.
@@ -3733,9 +4203,11 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         if ecs.get::<OnFire>(bot.entity).map_or(false, |f| f.0) {
             hazards.push("on_fire".into());
         }
-        // AirSupply maxes at 300; absent metadata is treated as full (safe).
-        let air = ecs.get::<AirSupply>(bot.entity).map_or(300, |a| a.0);
-        if air < 150 {
+        // AirSupply maxes at 300 and drops one per tick with his head under
+        // water. Absent metadata stays `None` (see `Snapshot::air`) and reads
+        // as "unknown", never as "empty".
+        air = ecs.get::<AirSupply>(bot.entity).map(|a| a.0);
+        if air.is_some_and(|a| a < 150) {
             hazards.push("low_air".into());
         }
         if let Some(h) = ecs.get::<azalea::local_player::Hunger>(bot.entity) {
@@ -4077,6 +4549,7 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
         dimension,
         biome,
         day_time: shared.day_time_now(),
+        air,
         hazards,
         focus,
         yaw: self_yaw,
@@ -4327,7 +4800,18 @@ pub(crate) fn compass(dx: i32, dy: i32, dz: i32) -> String {
         s.push('W');
     }
     if s.is_empty() {
-        s.push_str(if dy >= 0 { "up" } else { "down" });
+        // Directly above, directly below — or NEITHER. dy == 0 with no
+        // horizontal offset is the cell he is standing in, and calling that
+        // "up" is a claim about where a thing is that contradicts the
+        // coordinate printed beside it. Live 2026-07-29, sealed in a flooded
+        // shaft: `#1 Water (17,8,-1) 1m up` while `pos` was `[17,8,-1]`. He
+        // spent a whole reasoning turn trying to reconcile the two, wrote
+        // "let me not overthink this", and gave up on the turn.
+        s.push_str(match dy.cmp(&0) {
+            std::cmp::Ordering::Greater => "up",
+            std::cmp::Ordering::Less => "down",
+            std::cmp::Ordering::Equal => "here",
+        });
     }
     s
 }
@@ -4481,6 +4965,9 @@ fn install_with(
                 tool,
                 label,
                 turn_seq: seq,
+                // A paused run keeps its originating call, so a failure after
+                // it resumes still lands on the call that asked for it.
+                args: old.queue_args.take().unwrap_or(serde_json::Value::Null),
             });
         } else if let Some(done) = old.done.take() {
             let _ = done.send(("replaced by a new action".to_string(), true));
@@ -4493,6 +4980,9 @@ fn install_with(
         is_movement,
         from_queue: None,
         queue_label: None,
+        // Awaited: the outcome IS this call's tool result, so the breaker sees
+        // it through the normal path.
+        queue_args: None,
     });
     rx
 }
@@ -4525,6 +5015,7 @@ pub fn enqueue(
     kind: Activity,
     tool: &'static str,
     label: String,
+    args: serde_json::Value,
 ) -> Result<Ack, &'static str> {
     let seq = shared.current_turn_seq();
     let mut slot = shared.activity.lock();
@@ -4570,8 +5061,15 @@ pub fn enqueue(
     if q.len() >= QUEUE_CAP {
         return Err("the plan is full — 8 actions are already queued");
     }
-    q.push_back(crate::types::QueuedBody { kind, tool, label, turn_seq: seq });
+    q.push_back(crate::types::QueuedBody { kind, tool, label, turn_seq: seq, args });
     Ok(Ack::Queued(q.len() - 1))
+}
+
+/// Whether the dig on the current target should be issued this tick: only when
+/// nothing is mining AND no start is still in flight. The second half is what
+/// makes it a held click — see `DIG_START_GRACE` and the Dig phase.
+fn should_start_dig(is_mining: bool, started: Option<Instant>) -> bool {
+    !is_mining && !started.is_some_and(|t| t.elapsed() < DIG_START_GRACE)
 }
 
 /// Cancel any in-flight block-mining action. Mirrors how `Client::start_mining`
@@ -4644,13 +5142,40 @@ mod tests {
     use super::{inv_gain, is_adjacent, notable_tier, rescan_due, roman_numeral};
     use super::{drop_tally, got_delta, hunt_kill_report, hunt_lost_report, snap_entity_pos};
     use super::{Duration, Instant, Snapshot, Vec3, ENGAGE_DIST, NEARBY_THROTTLE, REACH_DIST};
-    use super::{dig_budget, MINE_DIG_CEILING, MINE_DIG_TIMEOUT};
-    use crate::types::{AnimalSnap, MonsterSnap};
+    use super::{dig_budget, dig_slowdown, MINE_DIG_CEILING, MINE_DIG_HARD_CAP, MINE_DIG_TIMEOUT};
+    use super::{bed_report, hit_report_parts, pillar_report, pillar_rise};
+    use super::{aiming, place_arrived, place_entry_phase, Activity, PLACE_REACH};
+    use crate::types::{AnimalSnap, MonsterSnap, PlacePhase};
     use azalea::registry::builtin::{BlockKind, EntityKind, ItemKind};
     use azalea::BlockPos;
 
     fn s(pairs: &[(&str, i32)]) -> Vec<(String, i32)> {
         pairs.iter().map(|(k, n)| (k.to_string(), *n)).collect()
+    }
+
+    /// A dig is a HELD left-click. `is_mining()` only goes true a tick or more
+    /// after `start_mining` (azalea raises the component in the next
+    /// `GameTick`), so the old bare `!is_mining()` gate re-issued the dig into
+    /// that gap and every re-issue restarted the block's destroy progress —
+    /// visible as fast tapping instead of one held swing (2026-07-29).
+    #[test]
+    fn a_dig_is_held_not_tapped() {
+        use super::{should_start_dig, DIG_START_GRACE};
+        // Nothing in flight and nothing mining: this is the click.
+        assert!(should_start_dig(false, None));
+        // The click is already down — a start still in flight must NOT be
+        // re-issued just because the component has not appeared yet.
+        assert!(!should_start_dig(false, Some(Instant::now())));
+        // Mining confirmed: nothing to send, the click is being held.
+        assert!(!should_start_dig(true, Some(Instant::now())));
+        assert!(!should_start_dig(true, None));
+        // Past the grace with still no dig: that start was genuinely dropped,
+        // and re-issuing is the recovery, not a tap.
+        assert!(should_start_dig(false, Instant::now().checked_sub(DIG_START_GRACE * 2)));
+        // The window has to outlast the component insert (1+ game ticks at
+        // 50ms) by a real margin, and stay far under a block's dig budget.
+        assert!(DIG_START_GRACE >= Duration::from_millis(200));
+        assert!(DIG_START_GRACE < MINE_DIG_TIMEOUT);
     }
 
     #[test]
@@ -4792,7 +5317,7 @@ mod tests {
         let deepslate = crate::controls::a_state_of(BlockKind::Deepslate);
         // Bare-handed: 3.0 destroy_time × 100 / 20 = 15s of actual mining, so
         // the budget must comfortably exceed it.
-        let barehand = dig_budget(deepslate, None);
+        let barehand = dig_budget(deepslate, None, 1);
         assert!(
             barehand > Duration::from_secs(15),
             "bare-handed deepslate needs more than its own 15s break time, got {barehand:?}"
@@ -4801,17 +5326,253 @@ mod tests {
 
         // A harvesting tool is ~3.3× faster, and the floor still applies so
         // quick blocks keep the old generous timeout rather than a tight one.
-        let with_pick = dig_budget(deepslate, Some(ItemKind::IronPickaxe));
+        let with_pick = dig_budget(deepslate, Some(ItemKind::IronPickaxe), 1);
         assert!(with_pick < barehand, "the right tool must not cost more time");
         assert!(with_pick >= MINE_DIG_TIMEOUT, "the floor holds for fast blocks");
 
         // Obsidian bare-handed is ~250s — that one really is out of reach, and
         // the ceiling is what says so rather than an accident of timing.
-        let obsidian = dig_budget(crate::controls::a_state_of(BlockKind::Obsidian), None);
+        let obsidian = dig_budget(crate::controls::a_state_of(BlockKind::Obsidian), None, 1);
         assert_eq!(obsidian, MINE_DIG_CEILING, "impractical blocks clamp to the ceiling");
 
         // Indestructible blocks get no budget at all.
-        assert_eq!(dig_budget(crate::controls::a_state_of(BlockKind::Bedrock), None), Duration::ZERO);
+        assert_eq!(
+            dig_budget(crate::controls::a_state_of(BlockKind::Bedrock), None, 1),
+            Duration::ZERO
+        );
+    }
+
+    /// The 2026-07-29 strand: submerged, bare-handed, in a flooded stone hole.
+    /// Vanilla halves nothing and divides by 5 — the block really does take 5×
+    /// longer — so a budget that ignores where he is standing expires early and
+    /// the sweep then has to invent a reason. It must not.
+    #[test]
+    fn the_dig_budget_follows_the_body_underwater() {
+        assert_eq!(dig_slowdown(false, true), 1, "dry and grounded is the base case");
+        assert_eq!(dig_slowdown(true, true), 5, "eyes in water is vanilla's ÷5");
+        assert_eq!(dig_slowdown(false, false), 5, "off the ground is another ÷5");
+        assert_eq!(dig_slowdown(true, false), 25, "swimming is both");
+
+        // Andesite is 1.5 destroy_time: 7.5s bare-handed dry, 37.5s submerged.
+        // The old flat-ish budget capped out around 20s and cut it short.
+        let andesite = crate::controls::a_state_of(BlockKind::Andesite);
+        let dry = dig_budget(andesite, None, 1);
+        let submerged = dig_budget(andesite, None, dig_slowdown(true, true));
+        assert!(
+            submerged > Duration::from_secs_f64(37.5),
+            "a submerged bare-handed dig needs its real 37.5s, got {submerged:?}"
+        );
+        assert!(submerged > dry, "the same block underwater cannot get less time");
+        assert!(submerged <= MINE_DIG_HARD_CAP, "and is still bounded, got {submerged:?}");
+
+        // Whatever the conditions, one block never holds the body forever.
+        let worst = dig_budget(crate::controls::a_state_of(BlockKind::Obsidian), None, 25);
+        assert_eq!(worst, MINE_DIG_HARD_CAP, "the hard cap is absolute");
+    }
+
+    /// C7, restated after the live strand: `pillared` is the RISE, not a count
+    /// of non-air cells. A capped shaft reported `{"ok":true,"pillared":6}`
+    /// 1166 times while `now` and `left` never moved.
+    #[test]
+    fn the_pillar_reports_the_rise_not_the_clicks() {
+        let start = BlockPos::new(3, 64, 3);
+        assert_eq!(pillar_rise(Some(start), Some(BlockPos::new(3, 67, 3))), 3);
+        assert_eq!(pillar_rise(Some(start), Some(start)), 0, "standing still is not climbing");
+        // Digging down mid-climb must never read as a climb.
+        assert_eq!(pillar_rise(Some(start), Some(BlockPos::new(3, 60, 3))), 0);
+        assert_eq!(pillar_rise(None, Some(start)), 0, "no start, no claim");
+
+        // Eight clicks, three blocks of rise: the report says three.
+        let (json, err) =
+            pillar_report("Cobblestone", 8, 8, 3, BlockPos::new(3, 67, 3), 49, Some(3));
+        assert!(!err, "{json}");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["pillared"], 3);
+        assert_eq!(v["place_clicks"], 8);
+
+        // THE STRAND: clicks, no rise. `ok:false` — so the repeated-call
+        // breaker can finally see it — and the position/inventory that prove it.
+        let (json, err) =
+            pillar_report("CobbledDeepslate", 8, 8, 0, BlockPos::new(-24, -60, 2), 91, Some(0));
+        assert!(err, "{json}");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["cause"], "no_effect");
+        assert_eq!(v["now"], serde_json::json!([-24, -60, 2]));
+        assert_eq!(v["left"], 91);
+        assert!(v.get("pillared").is_none(), "a failed climb claims no layers: {json}");
+
+        // Blocks left the inventory and he is no higher: they went somewhere
+        // else, which is a different fact than nothing having happened.
+        let (json, _) = pillar_report("Cobblestone", 4, 4, 0, BlockPos::new(3, 64, 3), 45, Some(4));
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["placed_elsewhere"], 4);
+    }
+
+    /// A placement out of arm's reach WALKS. Targeted placement was the only
+    /// block-addressing activity that refused from where it stood — `hit` has
+    /// `MinePhase::Reach`, `use`-on-a-block and the chest share
+    /// `reach_block_step` — so a cell one step too far came back `out_of_reach`
+    /// with the body motionless (2026-07-29).
+    #[test]
+    fn a_placement_out_of_reach_walks_instead_of_refusing() {
+        let target = BlockPos::new(10, 64, 0);
+        let far = Vec3::new(0.5, 64.0, 0.5);
+        assert!(matches!(place_entry_phase(Some(far), target), PlacePhase::Reach));
+
+        // …and the inverse rule, which is the one that costs blocks when it
+        // breaks: a target already inside arm's reach must NOT route through
+        // the pathfinder. Walking to what he can already touch is what made the
+        // mine sweep break nothing eight rounds running.
+        let touching = Vec3::new(9.5, 64.0, 0.5);
+        assert!(touching.distance_to(target.center()) <= PLACE_REACH);
+        assert!(matches!(place_entry_phase(Some(touching), target), PlacePhase::Look));
+
+        // No position, no walk: an unknown body cannot be said to be too far.
+        assert!(matches!(place_entry_phase(None, target), PlacePhase::Look));
+    }
+
+    /// The arrival test is reach AND sight, and the second half is what stops a
+    /// live-lock: `Look` bounces back into `Reach` when the crosshair will not
+    /// settle, so a distance-only arrival test would return him instantly to
+    /// the phase that just failed — walk, aim, fail, walk, forever, without a
+    /// step being taken.
+    #[test]
+    fn arrival_needs_sight_not_just_distance() {
+        let target = BlockPos::new(10, 64, 0);
+        let near = Vec3::new(9.5, 64.0, 0.5);
+        let far = Vec3::new(0.5, 64.0, 0.5);
+
+        assert!(place_arrived(Some(near), target, || true), "in reach and visible");
+        assert!(
+            !place_arrived(Some(near), target, || false),
+            "close enough but the eye cannot find it — keep walking, do not bounce to Look"
+        );
+        assert!(!place_arrived(Some(far), target, || true), "visible from across the room is not arrival");
+        assert!(!place_arrived(None, target, || true), "no position, no arrival");
+
+        // The raycast is never paid for while out of range.
+        let mut probed = false;
+        let _ = place_arrived(Some(far), target, || {
+            probed = true;
+            true
+        });
+        assert!(!probed, "distance short-circuits before the raycast");
+    }
+
+    /// Walking is not aiming. The defensive-swing reflex holds its crosshair
+    /// off an activity that is mid-aim (C19); a body walking into reach has
+    /// pointed at nothing yet, and must stay interruptible — otherwise the walk
+    /// to a placement is a window in which he cannot defend himself.
+    #[test]
+    fn the_walk_into_reach_is_not_an_aim() {
+        let shared = crate::types::Shared::default();
+        for (phase, aims) in [
+            (PlacePhase::Plan, false),
+            (PlacePhase::Reach, false),
+            (PlacePhase::Look, true),
+            (PlacePhase::Place, true),
+        ] {
+            *shared.activity.lock() = Some(crate::types::ActivityRun {
+                kind: Activity::PlaceBlock {
+                    item: ItemKind::Dirt,
+                    display: "Dirt".into(),
+                    pillar: false,
+                    target: BlockPos::new(0, 64, 0),
+                    against: None,
+                    wanted: 1,
+                    placed: 0,
+                    base_foot: None,
+                    start_foot: None,
+                    start_left: None,
+                    sneak: false,
+                    phase,
+                    phase_start: Instant::now(),
+                    acted: false,
+                    started_nav: false,
+                },
+                started: Instant::now(),
+                is_movement: false,
+                done: None,
+                from_queue: None,
+                queue_label: None,
+                queue_args: None,
+            });
+            assert_eq!(aiming(&shared), aims);
+        }
+    }
+
+    /// A swing that broke nothing is a failure, whether or not the sweep had a
+    /// name for why. `{"ok":true,"broke":[],"got":0}` is the harness claiming an
+    /// effect it did not observe — and it is invisible to the repeat breaker.
+    #[test]
+    fn a_hit_that_broke_nothing_is_not_ok() {
+        let (json, err) = hit_report_parts("Andesite", &[], &[BlockPos::new(-16, 51, 24)], 1, 0, None, 0, None);
+        assert!(err, "{json}");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["cause"], "no_effect");
+        assert_eq!(v["got"], 0);
+        assert_eq!(v["still_there"], serde_json::json!([[-16, 51, 24]]));
+
+        // One block down out of three still succeeded at what it did.
+        let (json, err) =
+            hit_report_parts("Stone", &[BlockPos::new(0, 62, 0)], &[BlockPos::new(0, 61, 0)], 3, 1, None, 1, None);
+        assert!(!err, "{json}");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["broke"], serde_json::json!([[0, 62, 0]]));
+    }
+
+    /// A CLICK ON A BED IS NOT SLEEPING IN IT. Same shape as the hit above and
+    /// the pillar before it: the postcondition is readable (`SleepingPos` on
+    /// his own entity), so the report is a read rather than a restatement of
+    /// the click.
+    ///
+    /// Live 2026-07-29: 14 `use{intent:"focus"}` calls on two beds in daylight,
+    /// 11 rendering `{"ok":true,"used":"WhiteBed","verified":false}`. The
+    /// breaker counts failures, so an `ok:true` loop is invisible to it and he
+    /// clicked until a player told him to stop. The refusal names no reason —
+    /// daytime, nearby monsters, range and obstruction are vanilla's rules and
+    /// his to know, and the clock is already in every observation.
+    #[test]
+    fn a_bed_click_that_did_not_put_him_to_sleep_is_not_ok() {
+        let at = BlockPos::new(-1, 71, -34);
+
+        let (json, err) = bed_report("WhiteBed", at, false);
+        assert!(err, "{json}");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["cause"], "no_effect");
+        assert_eq!(v["asleep"], false);
+        assert_eq!(v["at"], serde_json::json!([-1, 71, -34]));
+        // The harness does not explain vanilla to him.
+        for taught in ["night", "day", "monster", "too far", "can only"] {
+            assert!(!json.to_lowercase().contains(taught), "explains the rule: {json}");
+        }
+
+        // Actually in the bed: a success, and it says what it verified.
+        let (json, err) = bed_report("WhiteBed", at, true);
+        assert!(!err, "{json}");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["slept_in"], "WhiteBed");
+        assert!(v.get("verified").is_none(), "nothing is unverified here: {json}");
+    }
+
+    /// The tag the bed branch keys on is real, dumped from the server jar, and
+    /// covers every dyed bed — not a hand-written list that rots (the dump is
+    /// the same source `recipes`/`drops` load from).
+    #[test]
+    fn the_beds_tag_covers_every_bed_in_the_dump() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../data/mc/block_tags.json");
+        let _ = crate::block_tags::init(path); // OnceLock: ok if another test won
+        let beds = crate::block_tags::members("beds").expect("the server dump ships a beds tag");
+        assert_eq!(beds.len(), 16, "one per dye colour: {beds:?}");
+        for k in [BlockKind::WhiteBed, BlockKind::RedBed, BlockKind::LightGrayBed] {
+            assert!(crate::block_tags::has("beds", k), "{k:?} is a bed");
+        }
+        assert!(!crate::block_tags::has("beds", BlockKind::Chest));
     }
 
     #[test]
@@ -4975,25 +5736,26 @@ mod tests {
         }
     }
 
-    /// C7: the pillar reports the VERIFIED column — each layer re-read where
-    /// it should stand — never the click count.
+    /// C7: the pillar reports the MEASURED rise, never the click count. (It
+    /// used to report a re-read of the column instead, which could not tell a
+    /// block he placed from rock that was already there — see
+    /// `the_pillar_reports_the_rise_not_the_clicks`.)
     #[test]
     fn pillar_reports_the_verified_column_not_the_clicks() {
-        use super::pillar_report;
         let now = BlockPos::new(3, 68, 3);
-        // Reads and clicks agree.
-        let (json, err) = pillar_report("Dirt", 3, 3, 3, now, 1);
+        // Rise and clicks agree.
+        let (json, err) = pillar_report("Dirt", 3, 3, 3, now, 1, Some(3));
         assert!(!err);
         assert_eq!(json, r#"{"ok":true,"pillared":3,"item":"Dirt","now":[3,68,3],"left":1}"#);
-        // Two clicked, one verifiably there: `pillared` is the world read.
-        let (json, err) = pillar_report("Dirt", 3, 2, 1, now, 0);
+        // Two clicked, one block of rise: `pillared` is what the body did.
+        let (json, err) = pillar_report("Dirt", 3, 2, 1, now, 0, Some(1));
         assert!(!err);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["pillared"], 1);
         assert_eq!(v["place_clicks"], 2);
         assert_eq!(v["wanted"], 3);
-        // Clicks that placed nothing: no_effect, not "pillared up 2".
-        let (json, err) = pillar_report("Dirt", 2, 2, 0, now, 5);
+        // Clicks that moved him nowhere: no_effect, not "pillared up 2".
+        let (json, err) = pillar_report("Dirt", 2, 2, 0, now, 5, Some(0));
         assert!(err);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["cause"], "no_effect");

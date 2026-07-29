@@ -410,11 +410,18 @@ async fn probe_llm_alive(base_url: &str) -> bool {
 fn log_life_events(log: &EpisodeLog, shared: &Shared, raw: &[GameEvent]) {
     for ev in raw {
         match ev {
-            GameEvent::Died { pos, .. } => {
+            GameEvent::Died { cause, pos, doing } => {
                 log.event("died", &describe(ev));
                 if let Some(p) = pos {
-                    shared.set_death_site(*p);
+                    shared.set_death_site(*p, cause.clone());
                 }
+                // The durable record, kept BY the harness and attributed to it
+                // (A17 forbids this file from writing in his voice — memory is
+                // his, and its only author is the `remember` tool). See
+                // `Shared::note_death_record`: the death site above expires in
+                // five minutes, and until this landed that was the entire
+                // lifetime of the fact that he had died at all.
+                shared.note_death_record(*pos, cause.clone(), doing.clone());
             }
             GameEvent::Respawned { .. } => log.event("respawned", &describe(ev)),
             // Queued-body failures land here, not in tool_finished — without
@@ -444,10 +451,16 @@ fn describe(ev: &GameEvent) -> String {
         GameEvent::Chat { sender, content } => format!("<{sender}> {content}"),
         GameEvent::Reflex { name, detail } => format!("reflex fired: {name} ({detail})"),
         GameEvent::Damaged { health } => format!("you took damage, health now {health:.1}"),
-        GameEvent::Died { cause, pos } => match cause {
-            Some(c) => format!("you died: {c}{}", fmt_pos(pos)),
-            None => format!("you died{}", fmt_pos(pos)),
-        },
+        GameEvent::Died { cause, pos, doing } => {
+            let mut s = match cause {
+                Some(c) => format!("you died: {c}{}", fmt_pos(pos)),
+                None => format!("you died{}", fmt_pos(pos)),
+            };
+            if let Some(d) = doing {
+                s.push_str(&format!(" — you were {d} at the time"));
+            }
+            s
+        }
         GameEvent::Respawned { pos } => format!("you respawned{}", fmt_pos(pos)),
         GameEvent::LostSight { what, dir, dist } => {
             format!("lost sight of {what} — slipped behind cover {dir}{dist}")
@@ -1023,7 +1036,7 @@ mod tests {
     fn death_tops_the_burst() {
         let raw = vec![
             GameEvent::Chat { sender: "bob".into(), content: "hi".into() },
-            GameEvent::Died { cause: Some("fell from a high place".into()), pos: None },
+            GameEvent::Died { cause: Some("fell from a high place".into()), pos: None, doing: None },
         ];
         let out = summarize_events(&raw, "Emil");
         assert!(out[0].contains("died"), "death sorts first, got {:?}", out[0]);

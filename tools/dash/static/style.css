@@ -246,6 +246,12 @@ td a.on { color: var(--ok); font-weight: 600; }
 .dsrow { border-bottom: 1px solid var(--line); padding: 5px 0; }
 .dsrow:hover { background: rgba(255, 255, 255, 0.02); }
 .dsrow.flagged { border-left: 2px solid var(--bad); padding-left: 8px; }
+/* A row the current gate would drop. Only visible with "training-eligible only"
+   off, and dimmed there so it never reads as part of the corpus. */
+.dsrow.stale { opacity: 0.55; }
+.dsrow.stale:hover { opacity: 1; }
+.chip.bad { color: var(--bad); border-color: rgba(248, 113, 113, 0.35); }
+.chip.dim { color: var(--dimmer); }
 .dsrow-line {
   display: flex; align-items: center; gap: 8px; font: 12.5px var(--mono);
   /* Stop the line stretching on a wide monitor: without a cap, a short label

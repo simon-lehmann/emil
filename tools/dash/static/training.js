@@ -21,9 +21,18 @@ let file = null;
 let offset = 0;
 let query = "";
 let flaggedOnly = false;
+// On by default: this page exists to show the corpus that TRAINS, and a dataset
+// file outlives the harness that produced it. The builder's gate (episode era,
+// sandbox, observation shape, tool surface, harness build) is applied server-side
+// from train/episode_gate.py, so what you page through here is what a rebuild
+// would pick up. Uncheck to see everything the file still contains.
+let eligibleOnly = true;
+let gate = null;
+let fileList = [];
 let flags = {}; // "file:i" -> flag record
 let reasons = ["other"];
 let rowCache = {}; // i -> row, so the detail view needs no refetch
+let verdicts = {}; // i -> {eligible, reason, why, unjudged} for the rows on screen
 
 async function getJSON(url) {
   const r = await fetch(url, { cache: "no-store" });
@@ -78,20 +87,87 @@ function renderManifest(m) {
     </dl>`;
 }
 
+/* ---------------------------------------------------------- gate */
+
+// The gate is a claim about the data, so it states its rule and its casualties
+// rather than just quietly filtering. Every episode on disk is listed with the
+// verdict; the ineligible ones are the point.
+function renderGate(g) {
+  if (!g || !g.available) {
+    $("gate").innerHTML = `<span class="warn">gate unavailable${
+      g && g.error ? ` — ${esc(g.error)}` : ""
+    }</span> <span class="dim">— showing every row; nothing is being filtered</span>`;
+    return;
+  }
+  $("gate-floor").textContent = `harness build ≥ ${g.harness_min_built}`;
+  const bad = g.episodes.filter((e) => !e.eligible);
+  const byReason = {};
+  bad.forEach((e) => (byReason[e.reason] = (byReason[e.reason] || 0) + 1));
+  $("gate").innerHTML = `
+    <dl class="kv">
+      <dt>episodes</dt><dd><b>${g.eligible}</b> of ${g.total} on disk would train${
+        g.eligible === 0
+          ? ' <span class="warn">— a rebuild would contain no episode turns at all</span>'
+          : ""
+      }</dd>
+      <dt>gates</dt><dd>
+        harness build ≥ <b>${g.harness_min_built}</b> ·
+        episode epoch ≥ ${g.episode_min_epoch} ·
+        surface <b>${esc(g.tool_surface)}</b>
+        ${g.allow_obs_v2 ? ' · <span class="warn">obs_v2 allowed</span>' : " · obs_v2 excluded"}
+        ${g.mixed_surface ? ' · <span class="warn">mixed surfaces allowed</span>' : ""}
+      </dd>
+      <dt>excluded</dt><dd>${
+        Object.entries(byReason)
+          .sort((a, b) => b[1] - a[1])
+          .map(([r, n]) => `<span class="chip">${esc(r)} ${n}</span>`)
+          .join(" ") || "<span class='dim'>nothing</span>"
+      }</dd>
+      <dt>per episode</dt><dd><details><summary class="dim">${g.total} episode(s)</summary>
+        <table><thead><tr><th>episode</th><th>bot_built</th><th>verdict</th></tr></thead>
+        <tbody>${g.episodes
+          .map(
+            (e) => `<tr>
+              <td>${esc(e.id)}</td>
+              <td class="dim">${e.bot_built ?? "<span class='bad'>none</span>"}</td>
+              <td>${
+                e.eligible
+                  ? "<span class='ok'>trains</span>"
+                  : `<span class="bad">${esc(e.reason)}</span> <span class="dim">${esc(
+                      e.why || "",
+                    )}</span>`
+              }</td>
+            </tr>`,
+          )
+          .join("")}</tbody></table></details></dd>
+    </dl>`;
+}
+
 /* ---------------------------------------------------------- files */
 
 function renderFiles(files) {
+  // With the filter on, only the splits the MANIFEST claims are shown: the rest
+  // of train/data is intermediates and stale spike subsets, which never train.
+  const shown = eligibleOnly ? files.filter((f) => f.dataset) : files;
+  const hidden = files.length - shown.length;
   $("files").innerHTML = `
     <table>
-      <thead><tr><th>file</th><th>rows</th><th>flags</th><th>size</th><th>modified</th><th>sources</th></tr></thead>
-      <tbody>${files
+      <thead><tr><th>file</th><th>rows</th><th>eligible</th><th>flags</th><th>size</th><th>modified</th><th>sources</th></tr></thead>
+      <tbody>${shown
         .map((f) => {
           const n = (window._flagCounts || {})[f.name] || 0;
+          const el =
+            f.eligible_rows == null
+              ? "<span class='dim'>—</span>"
+              : f.eligible_rows === f.rows
+                ? `<span class="ok">all</span>`
+                : `<span class="bad">${num(f.eligible_rows)}</span>`;
           return `<tr>
             <td><a href="#" data-file="${esc(f.name)}" class="${f.name === file ? "on" : ""}">${esc(
               f.name,
-            )}</a></td>
+            )}</a>${f.dataset ? "" : ' <span class="dim">· not a split</span>'}</td>
             <td>${num(f.rows)}</td>
+            <td>${el}</td>
             <td>${n ? `<span class="bad">${n}</span>` : "<span class='dim'>—</span>"}</td>
             <td>${mb(f.bytes)}</td>
             <td class="dim">${when(f.mtime)}</td>
@@ -99,7 +175,13 @@ function renderFiles(files) {
           </tr>`;
         })
         .join("")}</tbody>
-    </table>`;
+    </table>
+    ${
+      hidden
+        ? `<p class="dim">${hidden} file(s) hidden — intermediates and spike subsets that
+           are not dataset splits. Untick “training-eligible only” to see them.</p>`
+        : ""
+    }`;
   $("files")
     .querySelectorAll("a[data-file]")
     .forEach((a) =>
@@ -108,6 +190,7 @@ function renderFiles(files) {
         selectFile(a.dataset.file);
       }),
     );
+  shown.forEach((f) => renderMix(f.name));
 }
 
 async function renderMix(name) {
@@ -251,13 +334,24 @@ function renderRow(entry) {
   const t = teaches(r);
   const flag = flags[flagKey(i)];
   const src = meta.source || "—";
-  return `<div class="dsrow ${flag ? "flagged" : ""}" data-i="${i}">
+  const v = verdicts[i];
+  // Only reachable with the filter off — the row is in the file but a rebuild
+  // would leave it out, and saying which gate caught it is the useful part.
+  const stale =
+    v && !v.eligible
+      ? `<span class="chip bad" title="${esc(v.why || "")}">would not train · ${esc(
+          v.reason,
+        )}</span>`
+      : "";
+  return `<div class="dsrow ${flag ? "flagged" : ""} ${v && !v.eligible ? "stale" : ""}" data-i="${i}">
       <div class="dsrow-line">
         <button class="flagbtn ${flag ? "on" : ""}" data-flag="${i}" title="${
           flag ? "flagged — click to edit" : "flag this row for analysis"
         }">${flag ? "⚑" : "⚐"}</button>
         <span class="dsrow-i">#${i}</span>
         <span class="chip src-${esc(src)}">${esc(src)}</span>
+        ${meta.id ? `<span class="chip dim">${esc(meta.id)}</span>` : ""}
+        ${stale}
         ${meta.score != null ? `<span class="chip">score ${esc(meta.score)}</span>` : ""}
         <span class="dsrow-teach ${t.kind === "tools" ? "act" : ""}">${esc(t.text) || "<span class='dim'>—</span>"}</span>
         <span class="dsrow-size dim">${(r.messages || []).length} msg · ${num(rowChars(r))} ch</span>
@@ -338,6 +432,8 @@ function applyFlags(res) {
 async function loadRows() {
   if (!file) return;
   if (flaggedOnly) {
+    // Flags are a review artifact and are never hidden by the training filter: a
+    // row you flagged and a rebuild would drop is worth seeing, badge and all.
     const mine = Object.values(flags).filter((f) => f.file === file);
     $("rows").innerHTML =
       mine.length
@@ -349,6 +445,7 @@ async function loadRows() {
                 );
                 const entry = d.rows[0];
                 if (entry) rowCache[entry.i] = entry.row;
+                Object.assign(verdicts, numericKeys(d.verdicts));
                 return entry ? renderRow(entry) : "";
               }),
             )
@@ -359,19 +456,36 @@ async function loadRows() {
     bindRowButtons();
     return;
   }
+  const scope = `file=${encodeURIComponent(file)}&eligible=${eligibleOnly ? 1 : 0}`;
   const params = query
-    ? `file=${encodeURIComponent(file)}&q=${encodeURIComponent(query)}&limit=${PAGE}`
-    : `file=${encodeURIComponent(file)}&offset=${offset}&limit=${PAGE}`;
+    ? `${scope}&q=${encodeURIComponent(query)}&limit=${PAGE}`
+    : `${scope}&offset=${offset}&limit=${PAGE}`;
   const d = await getJSON(`/api/train/rows?${params}`);
   d.rows.forEach((e) => (rowCache[e.i] = e.row));
+  verdicts = numericKeys(d.verdicts);
   $("rows").innerHTML = d.rows.map(renderRow).join("") || "<span class='dim'>no rows</span>";
   $("row-info").textContent = file;
+  const hidden = (d.rows_all ?? d.total) - d.total;
   $("page").textContent = query
     ? `${d.rows.length} match(es)${d.capped ? " — capped, refine the search" : ""} of ${num(d.total)} rows`
-    : `${offset + 1}–${Math.min(offset + PAGE, d.total)} of ${num(d.total)}`;
+    : `${d.total ? offset + 1 : 0}–${Math.min(offset + PAGE, d.total)} of ${num(d.total)}`;
+  $("row-scope").innerHTML = eligibleOnly
+    ? hidden > 0
+      ? `<b>${num(hidden)}</b> of ${num(d.rows_all)} row(s) hidden — a rebuild would not pick them up.
+         Untick “training-eligible only” to see them and why.`
+      : `<span class="dim">every row in this file would still be picked up.</span>`
+    : `<span class="dim">showing all ${num(d.rows_all)} row(s), including ones a rebuild would drop.</span>`;
   $("prev").disabled = !!query || offset === 0;
   $("next").disabled = !!query || offset + PAGE >= d.total;
   bindRowButtons();
+}
+
+// Verdicts arrive keyed by row index as a JSON object, so the keys are strings;
+// renderRow looks them up by the numeric index it already has.
+function numericKeys(obj) {
+  const out = {};
+  Object.entries(obj || {}).forEach(([k, v]) => (out[Number(k)] = v));
+  return out;
 }
 
 function bindRowButtons() {
@@ -401,9 +515,20 @@ function selectFile(name) {
   offset = 0;
   query = "";
   rowCache = {};
+  verdicts = {};
   $("search").value = "";
   document.querySelectorAll("#files a").forEach((a) => a.classList.toggle("on", a.dataset.file === name));
   loadRows();
+}
+
+// Turning the filter on can hide the file you were reading (an intermediate is
+// not a split); land on a split rather than on an empty pane.
+function reconcileSelection() {
+  const visible = eligibleOnly ? fileList.filter((f) => f.dataset) : fileList;
+  if (visible.some((f) => f.name === file)) return false;
+  const next = visible.find((f) => f.name === "train.jsonl") || visible[0];
+  if (next) selectFile(next.name);
+  return true;
 }
 
 (async function main() {
@@ -419,6 +544,12 @@ function selectFile(name) {
     flaggedOnly = e.target.checked;
     loadRows();
   });
+  $("eligible-only").addEventListener("change", (e) => {
+    eligibleOnly = e.target.checked;
+    offset = 0;
+    renderFiles(fileList);
+    if (!reconcileSelection()) loadRows();
+  });
   let timer = null;
   $("search").addEventListener("input", (e) => {
     clearTimeout(timer);
@@ -432,11 +563,15 @@ function selectFile(name) {
   try {
     applyFlags(await getJSON("/api/train/flags"));
     const d = await getJSON("/api/train");
+    gate = d.gate;
+    fileList = d.files;
     renderManifest(d.manifest);
-    renderFiles(d.files);
-    d.files.forEach((f) => renderMix(f.name));
-    const first = d.files.find((f) => f.name === "train.jsonl") || d.files[0];
-    if (first) selectFile(first.name);
+    renderGate(gate);
+    renderFiles(fileList);
+    if (!reconcileSelection()) {
+      const first = fileList.find((f) => f.name === "train.jsonl") || fileList[0];
+      if (first) selectFile(first.name);
+    }
   } catch (e) {
     $("manifest").textContent = `could not load: ${e.message}`;
   }

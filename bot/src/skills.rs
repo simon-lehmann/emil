@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use crate::activity;
 use crate::controls;
 use crate::types::{
-    Activity, ChestPhase, CraftPhase, EatPhase, EquipPhase, InteractPhase, MinePhase, PlacePhase,
-    Shared, Station, UseItemPhase, UsePhase,
+    Activity, ChestPhase, CraftPhase, DoneWhen, EatPhase, EquipPhase, InteractPhase, MinePhase,
+    PlacePhase, Shared, Station, UseItemPhase, UsePhase,
 };
 
 /// Everything a skill needs to act on the world. Instant skills (chat, wait)
@@ -907,8 +907,18 @@ impl SkillCx {
     /// Enqueue an async body action and return the immediate ack (Phase 6).
     /// The real outcome arrives later as a `BodyDone` wake event; the ack tells
     /// the model the plan is accepted, not that anything happened yet.
-    fn enqueue_body(&self, kind: Activity, tool: &'static str, label: String) -> ToolResult {
-        let ack = activity::enqueue(&self.shared, kind, tool, label.clone());
+    /// `args` is the call's own input, carried into the queue so that when the
+    /// body reports a FAILURE the breaker can attribute it to this exact call
+    /// (activity.rs). An ack is not an outcome, so the ack itself deliberately
+    /// tells the breaker nothing.
+    fn enqueue_body(
+        &self,
+        kind: Activity,
+        tool: &'static str,
+        label: String,
+        args: &Value,
+    ) -> ToolResult {
+        let ack = activity::enqueue(&self.shared, kind, tool, label.clone(), args.clone());
         let (json, is_error) = ack_outcome(ack, label).render();
         if is_error { ToolResult::err(json) } else { ToolResult::ok(json) }
     }
@@ -1158,7 +1168,15 @@ impl Tool for Guarded {
             return ToolResult::err(json);
         }
         let res = self.inner.run(input.clone(), cx).await;
-        self.shared.note_call_outcome(&name, &input, &res.content, res.is_error);
+        // An ack is not an outcome, so it may neither arm the breaker nor
+        // disarm it — it says the body accepted a plan, and the plan can still
+        // fail. Counting it as a success is what made re-issuing a failing
+        // queued call free: the ack cleared the streak every time, and the
+        // failure that arrived a second later had nothing to attribute itself
+        // to (activity.rs feeds it in when the body reports).
+        if !controls::is_queue_ack(&res.content) {
+            self.shared.note_call_outcome(&name, &input, &res.content, res.is_error);
+        }
         res
     }
 }
@@ -1170,25 +1188,73 @@ impl Tool for SetPlan {
     fn spec(&self) -> ToolSpec {
         spec(
             "set_plan",
-            "Replace your standing plan: a short numbered todo list (≤10 lines) of concrete next \
-             steps toward your current goal. It appears in every observation — keep it current: \
-             rewrite when a step completes, priorities shift, or the plan runs dry.",
+            "Replace your standing plan: up to 10 concrete steps toward your current goal. Each \
+             step names its completion evidence (done_when); the step is marked [done] the moment \
+             that evidence holds in the world. The plan appears in every observation — rewrite \
+             when priorities shift or the plan runs dry.",
             json!({"type":"object","properties":{
-                "plan":{"type":"string","description":"the full new plan, numbered lines"}
-            },"required":["plan"]}),
+                "steps":{"type":"array","minItems":1,"maxItems":10,
+                    "description":"the full new plan, in order",
+                    "items":{"type":"object","properties":{
+                        "text":{"type":"string","description":"one concrete step"},
+                        "done_when":{"type":"object",
+                            "description":"the world evidence that completes this step",
+                            "properties":{
+                                "kind":{"type":"string","enum":["reach_y","see_block","have_item","near"]},
+                                "y":{"type":"integer","description":"reach_y: target foot level; near: target y"},
+                                "block":{"type":"string","description":"see_block: block name"},
+                                "item":{"type":"string","description":"have_item: item name"},
+                                "count":{"type":"integer","description":"have_item: how many (default 1)"},
+                                "x":{"type":"integer","description":"near: target x"},
+                                "z":{"type":"integer","description":"near: target z"},
+                                "within":{"type":"number","description":"near: blocks (default 3)"}
+                            },"required":["kind"]}
+                    },"required":["text","done_when"]}}
+            },"required":["steps"]}),
         )
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let plan = input["plan"].as_str().unwrap_or_default().trim();
-        if plan.is_empty() {
-            return ToolResult::err("give the new plan text");
+        let Some(raw_steps) = input["steps"].as_array() else {
+            return ToolResult::err("give steps: a list of {text, done_when}");
+        };
+        if raw_steps.is_empty() {
+            return ToolResult::err("give steps: a list of {text, done_when}");
         }
-        let plan = strip_plan_render(&unescape_plan(plan));
-        let plan = plan.trim().to_string();
-        if plan.is_empty() {
-            return ToolResult::err("give the new plan text");
+        if raw_steps.len() > 10 {
+            return ToolResult::err(format!(
+                "not stored: {} steps — the cap is 10",
+                raw_steps.len()
+            ));
         }
+        let mut lines: Vec<String> = Vec::new();
+        let mut done_when: std::collections::BTreeMap<u32, DoneWhen> = Default::default();
+        for (i, s) in raw_steps.iter().enumerate() {
+            let n = (i + 1) as u32;
+            let text = s["text"].as_str().unwrap_or_default();
+            let text = strip_plan_render(&unescape_plan(text));
+            // The model's most natural text is the rendered line it just read —
+            // strip a leading number (renumbered here) and an echoed
+            // "(done when …)" fact suffix (re-derived fresh every render).
+            let text = text.trim();
+            let text = match text.find(" (done ") {
+                Some(p) if text.ends_with(')') => &text[..p],
+                _ => text,
+            };
+            let text = text
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start_matches(['.', ')', ':'])
+                .trim();
+            if text.is_empty() {
+                return ToolResult::err(format!("step {n}: empty text"));
+            }
+            match parse_done_when(&s["done_when"]) {
+                Ok(p) => done_when.insert(n, p),
+                Err(e) => return ToolResult::err(format!("step {n} done_when: {e}")),
+            };
+            lines.push(format!("{n}. {text}"));
+        }
+        let plan = lines.join("\n");
         // Executable-first-step lint: with a completely empty inventory, a
         // plan whose step 1 is a possession verb (craft/smelt/place/equip)
         // is guaranteed dead on arrival — and it then drives act turns into
@@ -1222,9 +1288,17 @@ impl Tool for SetPlan {
             }
         }
         // A plan longer than ~1200 chars stops being a todo list and starts
-        // being a context tax on every future turn.
-        let plan: String = plan.chars().take(1200).collect();
-        if plan == self.0.shared.plan() {
+        // being a context tax on every future turn. Refuse rather than
+        // truncate — a silent cut would desync steps from their predicates.
+        if plan.chars().count() > 1200 {
+            return ToolResult::err(format!(
+                "not stored: {} chars of step text — the cap is 1200",
+                plan.chars().count()
+            ));
+        }
+        if plan == self.0.shared.plan()
+            && done_when == self.0.shared.plan_meta.lock().done_when
+        {
             return ToolResult::ok(
                 "plan unchanged — it was already set",
             );
@@ -1236,8 +1310,46 @@ impl Tool for SetPlan {
                 (b.x, b.y, b.z)
             })
         };
-        self.0.shared.set_plan(&plan, pos);
+        self.0.shared.set_plan(&plan, pos, done_when);
         ToolResult::ok("plan updated")
+    }
+}
+
+/// Parse one step's `done_when` object into a predicate, or the factual
+/// refusal naming what is missing. The refusal is the feedback — no filled-in
+/// defaults for the evidence itself (a harness-invented y would be the oracle).
+fn parse_done_when(v: &Value) -> Result<DoneWhen, String> {
+    let kind = v["kind"].as_str().unwrap_or_default();
+    match kind {
+        "reach_y" => match v["y"].as_i64() {
+            Some(y) => Ok(DoneWhen::ReachY { y: y as i32 }),
+            None => Err("kind reach_y needs y".to_string()),
+        },
+        "see_block" => match v["block"].as_str().map(str::trim) {
+            Some(b) if !b.is_empty() => Ok(DoneWhen::SeeBlock { block: b.to_string() }),
+            _ => Err("kind see_block needs block".to_string()),
+        },
+        "have_item" => {
+            let Some(item) = v["item"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err("kind have_item needs item".to_string());
+            };
+            let count = v["count"].as_i64().unwrap_or(1);
+            if count < 1 {
+                return Err(format!("count {count} — needs ≥1"));
+            }
+            Ok(DoneWhen::HaveItem { item: item.to_string(), count: count as i32 })
+        }
+        "near" => {
+            let (x, y, z) = match (v["x"].as_i64(), v["y"].as_i64(), v["z"].as_i64()) {
+                (Some(x), Some(y), Some(z)) => (x as i32, y as i32, z as i32),
+                _ => return Err("kind near needs x, y, z".to_string()),
+            };
+            let within = v["within"].as_f64().unwrap_or(3.0);
+            Ok(DoneWhen::Near { x, y, z, within })
+        }
+        other => Err(format!(
+            "kind \"{other}\" — kinds are reach_y, see_block, have_item, near"
+        )),
     }
 }
 
@@ -1468,6 +1580,7 @@ impl Tool for Hunt {
                 },
                 "hunt",
                 label,
+                &input,
             );
         }
         match resolve_hit_target(&self.0, &raw, Some(1)) {
@@ -1489,6 +1602,7 @@ impl Tool for Hunt {
                     },
                     "hunt",
                     label,
+                    &input,
                 )
             }
             Ok(Target::Blocks { label, .. }) => ToolResult::err(format!(
@@ -1617,12 +1731,13 @@ impl Tool for Goto {
             allow_break,
             saw_partial: false,
             progress: None,
+            track_player: None,
         };
         // The one movement policy (C10): a sidestep inside arm's reach settles
         // within the turn; a real walk queues and wakes you on arrival.
         match dispatch_for(dist, activity::REACH_DIST) {
             Dispatch::Awaited => self.0.run_activity(act).await,
-            Dispatch::Queued => self.0.enqueue_body(act, "goto", label),
+            Dispatch::Queued => self.0.enqueue_body(act, "goto", label, &input),
         }
     }
 }
@@ -1634,8 +1749,8 @@ impl Tool for Follow {
     fn spec(&self) -> ToolSpec {
         spec(
             "follow",
-            "Walk to a player you can see and stand near them (one-shot approach; call again \
-             to keep following).",
+            "Walk to a player you can see and stand near them (the walk keeps aiming at them \
+             while they move; ends on arrival — call again to keep following).",
             json!({"type":"object","properties":{
                 "target":{"type":"string","description":"a player name you can see"}
             },"required":["target"]}),
@@ -1675,10 +1790,15 @@ impl Tool for Follow {
             allow_break: true,
             saw_partial: false,
             progress: None,
+            // Track the player while walking — the goal re-aims as they move
+            // (a one-shot walk to where they stood arrives next to nobody).
+            track_player: Some(name.to_string()),
         };
         match dispatch_for(dist, activity::REACH_DIST) {
             Dispatch::Awaited => self.0.run_activity(act).await,
-            Dispatch::Queued => self.0.enqueue_body(act, "follow", format!("walking to {name}")),
+            Dispatch::Queued => {
+                self.0.enqueue_body(act, "follow", format!("walking to {name}"), &input)
+            }
         }
     }
 }
@@ -1732,12 +1852,20 @@ pub(crate) enum Target {
 
 /// Resolve a `target` string. The forms, in resolution order:
 ///
-///   `"underfoot"` / `"down"` / `"below"` — the column under Emil's feet, the
-///        one percept a reference by kind can never reach and the whole
-///        mechanism for descending.
 ///   `"#3"`        — a numbered object from the observation's `objects` layer.
-///   `"12,68,-4"`  — bare coordinates, for a remembered spot.
+///   `"12,68,-4"`  — bare coordinates: ONE cell, named by where it is.
 ///   `"Zombie"` / `"Simon"` — a mob kind or player name the observation listed.
+///
+/// There is no word for "down" here, and that is deliberate (2026-07-29). The
+/// old `"underfoot"` form was the only target that named a DIRECTION rather
+/// than a place, and it was also the only one that fanned a single call out
+/// into a column of up to sixteen cells. Both properties pushed the same way:
+/// it was the cheapest thing to write, it never had to resolve against
+/// anything (plain Stone is not a notable object, so `#N` cannot name the wall
+/// of a stone shaft), and one call committed to sixteen breaks with no
+/// observation between them — so the body could open into a cave on block
+/// seven and keep going. A coordinate is one cell and one decision; the
+/// direction is his to hold, not a token the surface hands him.
 ///
 /// `Err` carries what IS in view, which is information rather than a failed
 /// search: 359 of npc-v10's 657 suite-v2 errors were `duplicate call`, because a
@@ -1756,7 +1884,6 @@ pub(crate) fn resolve_hit_target(
             "no target given"
                 .into(),
         ),
-        TargetSyntax::Underfoot => resolve_underfoot(cx, count),
         TargetSyntax::Object => resolve_object(cx, raw.trim(), count),
         TargetSyntax::Coords(at) => Ok(Target::Blocks {
             positions: vec![at],
@@ -1774,7 +1901,6 @@ pub(crate) fn resolve_hit_target(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TargetSyntax {
     Empty,
-    Underfoot,
     /// `"#3"` or a bare `"3"` — the model drops the hash sooner or later.
     Object,
     Coords(BlockPos),
@@ -1788,9 +1914,6 @@ pub(crate) fn target_syntax(raw: &str) -> TargetSyntax {
         return TargetSyntax::Empty;
     }
     let lower = raw.to_ascii_lowercase();
-    if matches!(lower.as_str(), "underfoot" | "down" | "below" | "under" | "feet") {
-        return TargetSyntax::Underfoot;
-    }
     // Coordinates FIRST: "12,68,-4" or "12 68 -4". All three must parse as
     // integers, so a player called "Ada" or a kind like "Zombie" can never be
     // read as one. Order matters — the object form below also accepts digits
@@ -1817,28 +1940,13 @@ pub(crate) fn target_syntax(raw: &str) -> TargetSyntax {
     TargetSyntax::Name
 }
 
-/// The column under Emil's feet — the one percept a by-kind reference could
-/// never reach, and the whole mechanism for descending.
-fn resolve_underfoot(cx: &SkillCx, count: Option<usize>) -> Result<Target, String> {
-    let Some(feet) = cx.shared.snapshot.lock().pos else {
-        return Err("your position is not known yet".into());
-    };
-    let base = BlockPos::from(feet);
-    let n = count.unwrap_or(1).clamp(1, 16) as i32;
-    // Straight down from the feet. Each block breaks, the body drops into the
-    // gap, and the NEXT one is again underfoot — so the column is enumerated
-    // from where we stand now.
-    let positions: Vec<BlockPos> =
-        (1..=n).map(|dy| BlockPos::new(base.x, base.y - dy, base.z)).collect();
-    Ok(Target::Blocks {
-        positions,
-        display: String::new(),
-        label: if n == 1 {
-            "the block underfoot".to_string()
-        } else {
-            format!("{n} blocks straight down")
-        },
-    })
+/// The cell Emil's own feet occupy, if his position is known. A placement
+/// aimed HERE is a pillar move — there is no way to put a block where you are
+/// standing without leaving the cell first — so the body owes it a jump. This
+/// is read off the coordinate, not off a keyword: the surface names places,
+/// and the technique follows from the geometry (2026-07-29).
+pub(crate) fn feet_cell(cx: &SkillCx) -> Option<BlockPos> {
+    cx.shared.snapshot.lock().pos.map(BlockPos::from)
 }
 
 /// A numbered object from the observation's `objects` layer, resolved against
@@ -1911,16 +2019,17 @@ impl Tool for Hit {
             "hit",
             "Left-click: break a block, or strike a mob/player. Say WHAT to hit — \
              target=\"#3\" for a numbered object in your observation (best: it's the exact \
-             thing you're looking at), target=\"underfoot\" with a count to dig straight down \
-             through the column of blocks under your feet, target=\"12,68,-4\" for a \
-             remembered spot you can still see, or a name you can see like target=\"Zombie\". \
-             The body equips the best tool you are CARRYING (backpack included) before swinging \
-             and picks up what drops. On a mob or player it lands `count` swings (default 1) \
-             and only steps in from within ~6 m — farther is out_of_reach; chasing is hunt. \
+             thing you're looking at), target=\"12,68,-4\" for one specific block by its \
+             coordinates, or a name you can see like target=\"Zombie\". A coordinate breaks \
+             THAT ONE block and reports back, so you see what is behind it before you swing \
+             again. The body equips the best tool you are CARRYING (backpack included) before \
+             swinging and picks up what drops. On a mob or player it lands `count` swings \
+             (default 1) and only steps in from within ~6 m — farther is out_of_reach; \
+             chasing is hunt. \
              One call is enough — it continues after your turn ends; wait for the result.",
             json!({"type":"object","properties":{
-                "target":{"type":"string","description":"\"#3\" | \"underfoot\" | \"x,y,z\" | a mob kind or player name you can see"},
-                "count":{"type":"integer","minimum":1,"maximum":16,"description":"blocks to break, or swings to land on a mob/player (cap 16); default: the whole object, or 1 swing"}
+                "target":{"type":"string","description":"\"#3\" | \"x,y,z\" | a mob kind or player name you can see"},
+                "count":{"type":"integer","minimum":1,"maximum":16,"description":"how much of a \"#3\" object to take, or swings to land on a mob/player (cap 16); default: the whole object, or 1 swing. A coordinate is always one block."}
             },"required":["target"]}),
         )
     }
@@ -1966,6 +2075,8 @@ impl Tool for Hit {
                     phase: MinePhase::Reach,
                     started_nav: false,
                     phase_start: Instant::now(),
+                    dig_started: None,
+                    dig_starts: 0,
                     cap_ms,
                     // Bare coordinates are the one form that did NOT come
                     // out of the visibility pass — they must pass the same
@@ -1975,7 +2086,7 @@ impl Tool for Hit {
                 match dispatch_for(farthest, activity::REACH_DIST) {
                     Dispatch::Awaited => self.0.run_activity(act).await,
                     Dispatch::Queued => {
-                        self.0.enqueue_body(act, "hit", format!("breaking {label}"))
+                        self.0.enqueue_body(act, "hit", format!("breaking {label}"), &input)
                     }
                 }
             }
@@ -2139,12 +2250,15 @@ async fn place_station_nearby(cx: &SkillCx, station: ItemKind) -> Option<String>
                 wanted: 1,
                 placed: 0,
                 base_foot: None,
+                start_foot: None,
+                start_left: None,
                 // Auto-placing a station beside us; nothing is aimed at an
                 // interactable block, so there is nothing to suppress.
                 sneak: false,
                 phase: PlacePhase::Plan,
                 phase_start: Instant::now(),
                 acted: false,
+                started_nav: false,
             })
             .await;
         if !res.is_error {
@@ -2389,15 +2503,15 @@ impl Tool for Use {
              fill/empty a bucket, till dirt with a hoe, bone-meal a crop, light a fire, draw a \
              bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — \
              open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, \
-             see a villager's trades. Both take an optional target (\"#3\", \"x,y,z\", \
-             \"underfoot\" to build under your feet, or a mob/player name); with no target, \
-             \"hand\" uses the item on yourself and \"focus\" operates the thing your \
-             crosshair is on.",
+             see a villager's trades. Both take an optional target (\"#3\", \"x,y,z\", or a \
+             mob/player name); with no target, \"hand\" uses the item on yourself and \
+             \"focus\" operates the thing your crosshair is on. Placing a block at the \
+             coordinates you are standing in makes the body jump and place under itself — \
+             one block, one block of height.",
             json!({"type":"object","properties":{
                 "intent":{"type":"string","enum":["hand","focus"],"description":"\"hand\" = use the held item; \"focus\" = operate the thing you're aimed at"},
                 "item":{"type":"string","description":"hand intent only; defaults to what you're already holding"},
-                "target":{"type":"string","description":"\"#3\" | \"x,y,z\" | \"underfoot\" | a mob/player name; default: whatever is in focus"},
-                "count":{"type":"integer","minimum":1,"maximum":8,"description":"\"underfoot\" placement only: blocks to place, default 1, cap 8 (each climbs you one up); a targeted placement places one block"}
+                "target":{"type":"string","description":"\"#3\" | \"x,y,z\" | a mob/player name; default: whatever is in focus"}
             },"required":["intent"]}),
         )
     }
@@ -2414,9 +2528,10 @@ impl Tool for Use {
         };
         // A target may be named, or left to the ambient focus.
         let raw_target = input["target"].as_str().filter(|s| !s.trim().is_empty());
-        let count = input["count"].as_i64().map(|n| n.clamp(1, 8) as usize);
+        // A right-click lands on ONE cell, always — `count` left with the
+        // pillar it used to serve (2026-07-29).
         let resolved = match raw_target {
-            Some(raw) => match resolve_hit_target(&self.0, raw, count) {
+            Some(raw) => match resolve_hit_target(&self.0, raw, Some(1)) {
                 Ok(t) => Some(t),
                 Err(e) => {
                     let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
@@ -2429,8 +2544,8 @@ impl Tool for Use {
             None => None,
         };
         match intent {
-            controls::UseIntent::Focus => self.operate_focus(resolved).await,
-            controls::UseIntent::Hand => self.use_held(input, resolved, count).await,
+            controls::UseIntent::Focus => self.operate_focus(resolved, &input).await,
+            controls::UseIntent::Hand => self.use_held(input, resolved).await,
         }
     }
 }
@@ -2439,7 +2554,7 @@ impl Use {
     /// `intent:"focus"` — operate the thing being looked at, by its own function.
     /// The crosshair must be on it; the body aims for us, which is the nudge in
     /// this direction.
-    async fn operate_focus(&self, resolved: Option<Target>) -> ToolResult {
+    async fn operate_focus(&self, resolved: Option<Target>, input: &Value) -> ToolResult {
         // No explicit target: use the ambient focus, which is the whole point of
         // having it in the observation.
         let target = match resolved {
@@ -2501,7 +2616,7 @@ impl Use {
                 // now if it is at arm's length, queue the walk if not.
                 match dispatch_for(dist, activity::REACH_DIST) {
                     Dispatch::Awaited => self.0.run_activity(act).await,
-                    Dispatch::Queued => self.0.enqueue_body(act, "use", label),
+                    Dispatch::Queued => self.0.enqueue_body(act, "use", label, &input),
                 }
             }
             Target::Entity { display, .. } => {
@@ -2528,12 +2643,7 @@ impl Use {
 
     /// `intent:"hand"` — use what is held. The item decides what happens; the
     /// harness only makes sure the focus does not swallow the click.
-    async fn use_held(
-        &self,
-        input: Value,
-        resolved: Option<Target>,
-        count: Option<usize>,
-    ) -> ToolResult {
+    async fn use_held(&self, input: Value, resolved: Option<Target>) -> ToolResult {
         let (item, note) = match resolve_use_item(&self.0, &input) {
             Ok(v) => v,
             Err(e) => return e,
@@ -2589,14 +2699,16 @@ impl Use {
         // the body would then refuse.
         let placeable = BlockKind::from_str(&fold_name(&display)).is_ok();
         if placeable {
-            let pillar = matches!(
-                input["target"].as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-                Some("underfoot" | "down" | "below" | "under" | "feet")
-            );
+            // A placement aimed at the cell he is STANDING IN is a pillar move,
+            // and the geometry says so on its own: you cannot put a block where
+            // your own body is without leaving first, so the body jumps. Read
+            // off the coordinate rather than a keyword — the surface names
+            // places, and the technique follows (2026-07-29). One block per
+            // call: the old `count` climbed up to eight cells on one decision.
+            let pillar = at.is_some() && at == feet_cell(&self.0);
             if pillar {
                 // The old `pillar_up`, with the jump timing still owned by the
                 // body: climbing is a technique, not a tool.
-                let wanted = count.unwrap_or(1).clamp(1, 8) as u32;
                 let res = self
                     .0
                     .run_activity(Activity::PlaceBlock {
@@ -2605,13 +2717,16 @@ impl Use {
                         pillar: true,
                         target: BlockPos::default(),
                         against: None,
-                        wanted,
+                        wanted: 1,
                         placed: 0,
                         base_foot: None,
+                        start_foot: None,
+                        start_left: None,
                         sneak,
                         phase: PlacePhase::Pillar,
                         phase_start: Instant::now(),
                         acted: false,
+                        started_nav: false,
                     })
                     .await;
                 return with_note(res, note);
@@ -2648,10 +2763,13 @@ impl Use {
                     wanted: 1,
                     placed: 0,
                     base_foot: None,
+                    start_foot: None,
+                    start_left: None,
                     sneak,
                     phase: PlacePhase::Plan,
                     phase_start: Instant::now(),
                     acted: false,
+                    started_nav: false,
                 })
                 .await;
             return with_note(res, note);
@@ -2804,6 +2922,7 @@ impl Tool for Transfer {
                 act,
                 "transfer",
                 format!("moving stacks at ({},{},{})", pos.x, pos.y, pos.z),
+                &input,
             ),
         };
         with_note(res, note)
@@ -3008,7 +3127,16 @@ mod tests {
 
         let ecs = Arc::new(parking_lot::RwLock::new(azalea::ecs::world::World::new()));
         let entity = ecs.write().spawn_empty().id();
-        let dir = std::env::temp_dir().join(format!("emil-tools-dump-{}", std::process::id()));
+        // Unique per CALL, not per process: two tests render the surface (the
+        // dump lockstep and the corpus gate) and cargo runs them in parallel,
+        // so a pid-keyed directory had one of them delete the other's log
+        // out from under it mid-construction.
+        static NTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "emil-tools-dump-{}-{}",
+            std::process::id(),
+            NTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let log = crate::episode::EpisodeLog::create(
             dir.to_str().unwrap(),
             "Emil",
@@ -3073,6 +3201,84 @@ mod tests {
         );
     }
 
+    /// THE KNOWLEDGE CORPUS MAY NOT NAME TOOLS. It is game knowledge — what is
+    /// true about Minecraft — and the tool surface is a fact about this harness,
+    /// which changes underneath it. Nothing tests prose, so a tool call written
+    /// by hand into a corpus sheet survives every refactor as a lie that is
+    /// retrieved and believed.
+    ///
+    /// This is not hypothetical. `vertical-movement-escape.md` told him
+    /// `place_block{item: Dirt, under_self: true, count: N}` was "the tool call"
+    /// for climbing out of a hole. `place_block` was deleted in the 2026-07-26
+    /// controls overhaul; the sheet was recalled into 3318 of 6287 turns of the
+    /// 2026-07-28 live run — including the hours he spent sealed in a shaft
+    /// trying to climb out (see bot/TOOLS.md §Amendment 2026-07-29).
+    ///
+    /// So the rule is total rather than a denylist of names already dead: a
+    /// sheet may describe the TECHNIQUE ("jump and place a block in the cell
+    /// your feet just left") and never the call. The call is in the tool spec,
+    /// which is generated from this file and pinned by the dump test above.
+    #[test]
+    fn the_knowledge_corpus_names_no_tools() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../data/datasets/knowledge");
+        // `data/datasets/` is gitignored — the corpus is a working-tree asset,
+        // not a checked-in one. Nothing to gate on a fresh clone; on a box that
+        // has it, gate hard.
+        if !dir.is_dir() {
+            return;
+        }
+        let live: Vec<String> = serde_json::from_str::<serde_json::Value>(
+            &render_live_tool_surface(),
+        )
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+        .collect();
+
+        let mut sins: Vec<String> = vec![];
+        let mut sheets = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("knowledge corpus dir").flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "md") {
+                continue;
+            }
+            sheets += 1;
+            let text = std::fs::read_to_string(&path).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            for (n, line) in text.lines().enumerate() {
+                // A live tool name inside a code span is the corpus reaching
+                // for the surface.
+                for t in &live {
+                    if line.contains(&format!("`{t}`")) || line.contains(&format!("`{t}{{")) {
+                        sins.push(format!("{name}:{}: names the `{t}` tool", n + 1));
+                    }
+                }
+                // `word{` is the shape of a call whatever the word is — this is
+                // what catches a tool that no longer exists at all.
+                for (i, _) in line.match_indices('{') {
+                    let word: String = line[..i]
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+                        .collect();
+                    if word.len() >= 3 {
+                        let word: String = word.chars().rev().collect();
+                        sins.push(format!("{name}:{}: `{word}{{...}}` is a tool call", n + 1));
+                    }
+                }
+            }
+        }
+        assert!(sheets > 10, "corpus not found — only {sheets} sheets read from {dir:?}");
+        assert!(
+            sins.is_empty(),
+            "the knowledge corpus is naming tool calls; describe the technique instead:\n  {}",
+            sins.join("\n  ")
+        );
+    }
+
     /// `hit`/`use`/`hunt`/`transfer` all take ONE `target` string, so the whole
     /// surface depends on these four syntaxes never overlapping. A silent
     /// reclassification — a coordinate read as a mob name, a player called
@@ -3086,9 +3292,14 @@ mod tests {
         assert_eq!(target_syntax(""), T::Empty);
         assert_eq!(target_syntax("   "), T::Empty);
 
-        // Downward, in the words the model actually reaches for.
+        // The direction words are NOT a target form any more (2026-07-29).
+        // They fall through to `Name`, which refuses honestly ("no 'down' in
+        // sight") and — unlike an `ok:true` — is visible to the repeat breaker.
+        // A word for "down" is a word for a direction, and every other target
+        // form names a place; keeping it made the one call that fanned out into
+        // sixteen unobserved breaks also the cheapest one to write.
         for s in ["underfoot", "UNDERFOOT", " down ", "below", "under", "feet"] {
-            assert_eq!(target_syntax(s), T::Underfoot, "{s:?}");
+            assert_eq!(target_syntax(s), T::Name, "{s:?}");
         }
 
         // Object references, with and without the hash.
@@ -3129,6 +3340,42 @@ mod tests {
         // words win, but anything longer stays a name.
         assert_eq!(target_syntax("Downhill"), T::Name);
         assert_eq!(target_syntax("Feetsie"), T::Name);
+    }
+
+    /// ONE COORDINATE, ONE BLOCK, ONE DECISION — the property that replaced
+    /// `underfoot` (2026-07-29).
+    ///
+    /// The deleted form fanned one call out into a column of up to sixteen
+    /// cells, and nothing was observed between them: he could break through
+    /// into a cave on the seventh and the body would keep swinging at eight
+    /// through sixteen, because the whole column was already committed. A
+    /// coordinate cannot do that no matter what `count` says, so the loop is
+    /// call → result → look → call, which is where the decision to stop lives.
+    #[tokio::test]
+    async fn a_coordinate_is_one_block_whatever_the_count_says() {
+        use super::{resolve_hit_target, Target};
+        let cx = headless_cx("coord-granularity");
+        for count in [None, Some(1), Some(8), Some(16)] {
+            let t = resolve_hit_target(&cx, "-24,-59,12", count).expect("coords always resolve");
+            let Target::Blocks { positions, .. } = t else { panic!("coords are blocks") };
+            assert_eq!(
+                positions,
+                vec![azalea::BlockPos::new(-24, -59, 12)],
+                "count={count:?} must not widen a coordinate"
+            );
+        }
+    }
+
+    /// And the direction words no longer resolve to ANYTHING. They fail as
+    /// names, which is honest (there is no entity called "down") and — unlike
+    /// the `ok:true` climb that started this — visible to the repeat breaker.
+    #[tokio::test]
+    async fn the_direction_words_no_longer_address_the_world() {
+        use super::resolve_hit_target;
+        let cx = headless_cx("no-underfoot");
+        for s in ["underfoot", "down", "below", "under", "feet"] {
+            assert!(resolve_hit_target(&cx, s, None).is_err(), "{s:?} must not resolve");
+        }
     }
 
     /// The invariant `Shaped` exists to hold: every result the model reads is
@@ -3380,10 +3627,12 @@ mod tests {
                 allow_break: true,
                 saw_partial: false,
                 progress: None,
+                track_player: None,
             },
             tool: "follow",
             label: "walking to Simon".into(),
             turn_seq: 1,
+            args: serde_json::Value::Null,
         });
         assert!(walk_already_going(&shared, dest));
         assert!(
@@ -3965,12 +4214,14 @@ mod tests {
                 allow_break: true,
                 saw_partial: false,
                 progress: None,
+                track_player: None,
             },
             started: std::time::Instant::now(),
             done: None,
             is_movement: true,
             from_queue: Some(("goto", 1)),
             queue_label: Some("walking to (10, 64, -4)".into()),
+            queue_args: None,
         });
 
         let ping = super::Ping(cx);

@@ -31,7 +31,10 @@ Endpoints:
                                  POST /api/cam/view {action} orbits/zooms it
     GET /api/chat                what we've said to him;  POST /api/chat/send {text}
     GET /api/episodes            every episode, newest first
-    GET /api/train               dataset files + MANIFEST;  /api/train/rows, /stats
+    GET /api/train               dataset files + MANIFEST + the training gate
+                                 (train/episode_gate.py: which episodes would
+                                 train); /api/train/rows?eligible=1 pages only
+                                 the rows a rebuild would pick up;  /stats
     GET /api/train/flags         current review flags;  POST /api/train/flag|unflag
     GET /api/memory/knowledge    the RAG corpus;  /api/memory/doc, /api/memory/diary
     GET /api/tail?pos=<byte>     new records from the live episode since <byte>
@@ -50,6 +53,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -140,6 +144,22 @@ def safe_json(line: str):
         return json.loads(line)
     except Exception:
         return None
+
+
+def episode_session(path: Path) -> dict:
+    """An episode's `session` header — the first record, and the only one any gate
+    needs. Read as a handful of lines rather than a whole file: the live episode
+    runs to tens of MB and this is called for every episode on every page load."""
+    try:
+        opener = gzip.open if path.suffix == ".gz" else open
+        with opener(path, "rt", errors="replace") as fh:
+            for _, line in zip(range(20), fh):
+                rec = safe_json(line)
+                if isinstance(rec, dict) and rec.get("kind") == "session":
+                    return rec
+    except (OSError, EOFError):
+        pass
+    return {}
 
 
 def tail_records(path: Path, n: int) -> list[dict]:
@@ -312,11 +332,14 @@ def line_offsets(path: Path) -> list[int]:
     return offsets
 
 
-def read_rows(path: Path, offset: int, limit: int) -> list:
+def rows_at(path: Path, indices) -> list:
+    """The given row indices, in the order asked for."""
     offsets = line_offsets(path)
     out = []
     with path.open("rb") as fh:
-        for i in range(offset, min(offset + limit, len(offsets))):
+        for i in indices:
+            if not 0 <= i < len(offsets):
+                continue
             fh.seek(offsets[i])
             raw = fh.readline().decode("utf-8", "replace")
             rec = safe_json(raw)
@@ -324,12 +347,20 @@ def read_rows(path: Path, offset: int, limit: int) -> list:
     return out
 
 
-def search_rows(path: Path, needle: str, limit: int) -> list:
-    """Substring scan. Cheap enough on these files, and honest about the cap."""
+def read_rows(path: Path, offset: int, limit: int) -> list:
+    return rows_at(path, range(offset, offset + limit))
+
+
+def search_rows(path: Path, needle: str, limit: int, keep=None) -> list:
+    """Substring scan. Cheap enough on these files, and honest about the cap.
+    `keep` (a set of row indices) applies the eligibility filter mid-scan, so the
+    cap counts matches the caller will actually see."""
     needle_l = needle.lower()
     out = []
     with path.open("r", errors="replace") as fh:
         for i, line in enumerate(fh):
+            if keep is not None and i not in keep:
+                continue
             if needle_l in line.lower():
                 rec = safe_json(line)
                 out.append({"i": i, "row": rec if rec is not None else {"_unparsed": line[:500]}})
@@ -338,13 +369,136 @@ def search_rows(path: Path, needle: str, limit: int) -> list:
     return out
 
 
+# --- the training gate ------------------------------------------------------
+#
+# What this page is FOR is seeing the corpus that trains. That makes showing rows
+# a rebuild would drop actively misleading, so the same gate the builder applies
+# is applied here — imported, never restated, from train/episode_gate.py. If the
+# import fails (a checkout without train/), the page degrades to showing
+# everything and says so rather than inventing a rule of its own.
+sys.path.append(str(ROOT / "train"))  # appended, never prepended: train/ must not shadow stdlib
+try:
+    import episode_gate  # type: ignore
+except Exception as _gate_err:  # pragma: no cover — only on a partial checkout
+    episode_gate = None
+    GATE_IMPORT_ERROR = f"{type(_gate_err).__name__}: {_gate_err}"
+else:
+    GATE_IMPORT_ERROR = None
+
+# The builder resolves this from the live tool dump; the dash has no reason to
+# differ, and a mismatch would show the wrong corpus.
+GATE_TOOL_SURFACE = os.environ.get("TOOL_SURFACE", "controls-1")
+
+
+def gate_state() -> dict:
+    """Every episode on disk with the builder's verdict on it. Cached briefly: a
+    live run appends to its episode constantly, but its session header — the only
+    thing read here — never changes."""
+    def compute() -> dict:
+        if episode_gate is None:
+            return {"available": False, "error": GATE_IMPORT_ERROR, "episodes": [],
+                    "eligible": 0, "total": 0}
+        cfg = episode_gate.GateConfig.from_env(GATE_TOOL_SURFACE)
+        eps = []
+        for p in episode_files():
+            ep_id = p.name.split(".jsonl")[0]
+            session = episode_session(p)
+            reason = episode_gate.episode_drop(ep_id, session, cfg)
+            eps.append({
+                "id": ep_id,
+                "eligible": reason is None,
+                "reason": reason,
+                "why": episode_gate.DROP_REASONS.get(reason) if reason else None,
+                "bot_built": episode_gate.harness_build(session),
+                "mtime": p.stat().st_mtime,
+            })
+        return {
+            "available": True,
+            "error": None,
+            "tool_surface": cfg.tool_surface,
+            "harness_min_built": cfg.harness_min_built,
+            "episode_min_epoch": cfg.min_epoch,
+            "allow_obs_v2": cfg.allow_obs_v2,
+            "mixed_surface": cfg.mixed_surface,
+            "episodes": eps,
+            "eligible": sum(1 for e in eps if e["eligible"]),
+            "total": len(eps),
+        }
+
+    return cached("gate_state", 30, compute)
+
+
+def row_provenance(path: Path) -> list[tuple[str, str]]:
+    """(source, episode id) per row. Parsing a whole dataset file is the expensive
+    part of deciding eligibility, so it is cached on mtime and the verdict itself
+    is recomputed per request against the current gate."""
+    def compute() -> list[tuple[str, str]]:
+        out = []
+        with path.open(errors="replace") as fh:
+            for line in fh:
+                rec = safe_json(line)
+                meta = (rec or {}).get("meta")
+                if isinstance(meta, str):
+                    meta = safe_json(meta) or {}
+                meta = meta or {}
+                out.append((str(meta.get("source") or ""), str(meta.get("id") or "")))
+        return out
+
+    return cached(f"row_prov:{path}:{path.stat().st_mtime}", 3600, compute)
+
+
+def row_verdicts(path: Path) -> list[dict]:
+    """Per-row: would a rebuild today still pick this row up?
+
+    Only episode-sourced rows are re-judged — they are the ones the harness floor
+    moves under. Synthetic sources (scenarios, QA, converted corpora) carry their
+    own surface stamps, checked when they were built, and nothing here can
+    re-derive that from the emitted row; they are reported as `unjudged` rather
+    than quietly counted as fine. An episode-sourced row whose episode is no
+    longer on disk is NOT eligible: a rebuild cannot include a file that is gone.
+    """
+    state = gate_state()
+    if not state.get("available"):
+        return [{"eligible": True, "reason": None, "unjudged": True}
+                for _ in row_provenance(path)]
+    verdict = {e["id"]: e for e in state["episodes"]}
+    out = []
+    for source, ep_id in row_provenance(path):
+        if source != "episodes":
+            out.append({"eligible": True, "reason": None, "unjudged": True})
+            continue
+        ep = verdict.get(ep_id)
+        if ep is None:
+            out.append({"eligible": False, "reason": "episode_gone",
+                        "why": "source episode is no longer in data/episodes",
+                        "unjudged": False})
+        else:
+            out.append({"eligible": ep["eligible"], "reason": ep["reason"],
+                        "why": ep["why"], "unjudged": False})
+    return out
+
+
+def eligible_indices(path: Path) -> list[int]:
+    return [i for i, v in enumerate(row_verdicts(path)) if v["eligible"]]
+
+
 def train_files() -> dict:
+    manifest = safe_json((TRAIN_DIR / "MANIFEST.json").read_text()) if (TRAIN_DIR / "MANIFEST.json").is_file() else None
+    # A dataset file is one the MANIFEST claims as a split. Everything else in the
+    # directory is an intermediate or a stale experiment (thinks sidecars, spike
+    # subsets, the curation log) — real files, but not what trains.
+    splits = {f"{name}.jsonl" for name in ((manifest or {}).get("files") or {})}
     files = []
     for p in sorted(TRAIN_DIR.glob("*.jsonl")):
         st = p.stat()
-        files.append({"name": p.name, "bytes": st.st_size, "rows": len(line_offsets(p)), "mtime": st.st_mtime})
-    manifest = safe_json((TRAIN_DIR / "MANIFEST.json").read_text()) if (TRAIN_DIR / "MANIFEST.json").is_file() else None
-    return {"files": files, "manifest": manifest}
+        rows = len(line_offsets(p))
+        entry = {"name": p.name, "bytes": st.st_size, "rows": rows, "mtime": st.st_mtime,
+                 "dataset": p.name in splits}
+        # Counting eligibility means parsing the file; do it for the splits only,
+        # which is what the page defaults to showing.
+        entry["eligible_rows"] = len(eligible_indices(p)) if entry["dataset"] else None
+        files.append(entry)
+    return {"files": files, "manifest": manifest, "gate": gate_state()}
 
 
 def resolve_train(name: str) -> Path | None:
@@ -1127,13 +1281,30 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": "unknown file"}, 404)
                 needle = q.get("q", [""])[0]
                 limit = min(200, int(q.get("limit", ["25"])[0] or 25))
+                # eligible=1 pages over the rows a rebuild would still pick up,
+                # so offsets and totals describe THAT set — a client-side filter
+                # would leave the page counts describing a corpus you can't see.
+                rows_all = len(line_offsets(path))
+                keep = eligible_indices(path) if q.get("eligible", ["0"])[0] == "1" else None
+                all_verdicts = row_verdicts(path)
+                total = rows_all if keep is None else len(keep)
+                # Only the returned rows' verdicts ride along; the whole list is
+                # a quarter-megabyte on a real dataset file.
+                def with_verdicts(rows: list) -> dict:
+                    return {"verdicts": {str(r["i"]): all_verdicts[r["i"]]
+                                         for r in rows if r["i"] < len(all_verdicts)}}
                 if needle:
-                    rows = search_rows(path, needle, limit)
+                    rows = search_rows(path, needle, limit,
+                                       keep=None if keep is None else set(keep))
                     return self.send_json({"rows": rows, "capped": len(rows) >= limit,
-                                           "total": len(line_offsets(path)), "query": needle})
+                                           "total": total, "rows_all": rows_all,
+                                           "query": needle, **with_verdicts(rows)})
                 off = int(q.get("offset", ["0"])[0] or 0)
-                return self.send_json({"rows": read_rows(path, off, limit),
-                                       "total": len(line_offsets(path)), "offset": off})
+                page = (read_rows(path, off, limit) if keep is None
+                        else rows_at(path, keep[off:off + limit]))
+                return self.send_json({"rows": page, "total": total,
+                                       "rows_all": rows_all, "offset": off,
+                                       **with_verdicts(page)})
             if u.path == "/api/train/flags":
                 return self.send_json(api_flags())
             if u.path == "/api/train/stats":

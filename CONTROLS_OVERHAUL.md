@@ -198,10 +198,14 @@ lesson of the empty-think regression, so it is worth this much churn.
 
 Seventeen, verifiable from `skills::all` and pinned by
 `data/mc/tools_controls1.json`. `pillar_up` disappeared without its
-technique being lost: the model asks for
-`use {intent:"hand", item:"Dirt", target:"underfoot"}` and the **body** owns the
-jump timing, exactly as it owns pathfinding. Descending is the mirror image,
-`hit {target:"underfoot", count:N}`.
+technique being lost: the model asks for a placement in the cell it is standing
+in — `use {intent:"hand", item:"Dirt", target:"<its own x,y,z>"}` — and the
+**body** owns the jump timing, exactly as it owns pathfinding. Descending is
+`hit` on the coordinate below, one block at a time.
+
+> **Corrected 2026-07-29.** This originally read `target:"underfoot"`, both
+> here and for the descent. That form is deleted — see the `underfoot` note
+> below and `bot/TOOLS.md` §Amendment 2026-07-29b.
 
 ### One target field, several syntaxes
 
@@ -211,15 +215,21 @@ shape while still letting the model name what it is looking at:
 
 ```
 "#3"        a numbered object from the observation's `objects` layer
-"underfoot" the column under Emil's feet — the one percept a by-kind
-            reference could never reach, and the whole mechanism for descending
-"12,68,-4"  bare coordinates, for a remembered spot
+"12,68,-4"  bare coordinates — ONE cell, named by where it is
 "Zombie"    a mob kind or player name the observation listed
 ```
 
 Every form REFERS to something already perceived. None searches — which is why
 "no X in sight within 32 blocks" is now structurally unreachable rather than
 merely fixed.
+
+> **`"underfoot"` deleted 2026-07-29** (with its synonyms `down | below |
+> under | feet`). It was the only form that named a DIRECTION rather than a
+> place, and the only one that expanded a single call into a column of up to
+> sixteen cells with no observation between them — so a break into a cave on
+> block seven could not stop the remaining nine. A coordinate is one block
+> whatever `count` says. Full reasoning in `bot/TOOLS.md` §Amendment
+> 2026-07-29b; era-cut rules apply (the dump changed).
 
 ---
 
@@ -256,12 +266,17 @@ declare which they meant.
 > entirely (decision D-hint, task C-O4): there is no `hint` key on ANY outcome,
 > and the field is gone at the type level —
 > `controls::tests::wrong_tool_tier_reports_facts_and_no_hint_key_exists`
-> greps this module's non-test source to pin that it stays gone. A break the
-> held tool class can never pay off is additionally *classified* now: when
-> nothing broke and the tool is the wrong class, the result is
-> `ok:false, cause:"wrong_tool_tier"` (and a dig that times out against the
-> wrong class stops the sweep with that cause instead of grinding the
-> timeout per block).
+> greps this module's non-test source to pin that it stays gone.
+>
+> **Corrected 2026-07-29:** `wrong_tool_tier` is *deleted*. It survived only as
+> a dig-TIMEOUT cause, and the tier rule governs DROPS, not whether a block
+> breaks — so it was a false explanation for a dig that merely ran out of time,
+> and it read to Emil as "you cannot break this". Bare-handed and submerged in
+> a flooded hole, that refusal came back 202 times against blocks vanilla would
+> have let him break, and he spent four hours asking in chat to be dug out. A
+> dig that runs out of budget now reports `no_effect` with the facts (`broke`
+> empty, `got: 0`, `still_there`); the budget itself now scales with vanilla's
+> in-water and off-ground divisors (`activity::dig_slowdown`).
 
 ### `use {intent: "hand" | "focus"}`
 
@@ -373,7 +388,7 @@ in `got`, as a fact. That is what replaces the mine/dig declaration the first
 draft wanted — the harness reports both halves and lets the model decide which
 one it cared about.
 
-`cause` is a closed enum — `controls::Cause`, 14 variants: `wrong_tool_tier`,
+`cause` is a closed enum — `controls::Cause`, 13 variants:
 `unreachable`, `out_of_reach`, `missing_item`, `missing_station`, `no_fuel`,
 `focus_mismatch`, `screen_closed`, `no_target`, `no_effect`, `interrupted`,
 `timeout`, `bad_call`, `repeated_call`. The bench scores against `cause`, not
@@ -420,8 +435,9 @@ gone from the tree, not deprecated:
 - `zero_drop_note`'s hand-maintained ore list → deleted. *(Corrected
   2026-07-27: the first replacement was `controls::tier_hint`, "derived from
   the item rules" — the fixplan's C-O4 deleted that too, because derived
-  advice is still advice. What survives is the fact channel: `got: 0`, the
-  `tool` held, and `cause:"wrong_tool_tier"` when nothing broke.)*
+  advice is still advice. What survives is the fact channel: `got: 0` and the
+  `tool` held. Corrected again 2026-07-29: `wrong_tool_tier` itself is gone —
+  see the §note above.)*
 - The hand-written "cobblestone is mined, not crafted" paragraph →
   `drops::block_dropping`, the loot tables read backwards.
 - The `exact`-flag inference about whether drops mattered, along with `expect`,

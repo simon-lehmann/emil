@@ -339,7 +339,10 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
     });
     // The standing plan (set_plan tool): the through-line that lets cheap
     // no-think act turns execute the next step instead of re-deriving goals.
+    // Verify first: steps whose done_when evidence now holds get stamped
+    // [done] before the render, so a completed goal never shows as [next].
     {
+        shared.verify_plan();
         let plan = shared.plan_rendered();
         if !plan.is_empty() {
             obs["plan"] = json!(plan);
@@ -423,13 +426,21 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                 // Never name an item the bot isn't carrying — the hardcoded
                 // `pillar_up{item: Dirt}` produced a run of "you don't have any
                 // Dirt" errors on the bench (2026-07-25).
-                let climb = match crate::skills::placeable_in_inventory(&snap.inventory) {
-                    Some(item) => format!(
-                        "use{{\"intent\":\"hand\",\"item\":\"{item}\",\"target\":\"underfoot\"}} \
-                         climbs you straight up (the body jumps and places), or dig a diagonal \
-                         staircase"
+                //
+                // The call is named with the coordinates he is standing in,
+                // because that is what the surface takes now — there is no
+                // word for "under me" any more (2026-07-29). Naming the cell
+                // is also the honest form: it is one block of height, and the
+                // next one needs a fresh position.
+                let feet = snap.pos.map(azalea::BlockPos::from);
+                let climb = match (crate::skills::placeable_in_inventory(&snap.inventory), feet) {
+                    (Some(item), Some(f)) => format!(
+                        "use{{\"intent\":\"hand\",\"item\":\"{item}\",\"target\":\"{},{},{}\"}} \
+                         places a block in the cell you're standing in — the body jumps and you \
+                         end up one higher — or dig a diagonal staircase",
+                        f.x, f.y, f.z
                     ),
-                    None => "dig a diagonal staircase up (you have no block to build with)"
+                    _ => "dig a diagonal staircase up (you have no block to build with)"
                         .to_string(),
                 };
                 prog.push_str(&format!(
@@ -487,12 +498,31 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
         // there is for his eyes when he arrives — anything the eye does see
         // renders in `items` — and despawn mechanics are his knowledge, not
         // the harness's. Cleared on arrival or after 15 min (types.rs).
-        if let Some((dpos, age_s)) = shared.active_death_site(snap.pos) {
+        if let Some((dpos, age_s, cause)) = shared.active_death_site(snap.pos) {
             let (x, y, z) = (dpos.x.round() as i64, dpos.y.round() as i64, dpos.z.round() as i64);
-            obs["death"] = json!(format!(
-                "you died at ({x},{y},{z}) {}",
-                sighting_age(std::time::Duration::from_secs(age_s))
-            ));
+            // WHAT killed him, not only where. The cause is a fact the server
+            // stated, and it used to be dropped here — the pointer that stays
+            // up for the next five minutes said "you died at (x,y,z) 2m ago"
+            // and nothing else, so the one durable trace of a death carried no
+            // reason (2026-07-29).
+            obs["death"] = json!(match cause {
+                Some(c) => format!(
+                    "you died at ({x},{y},{z}) {} — {c}",
+                    sighting_age(std::time::Duration::from_secs(age_s))
+                ),
+                None => format!(
+                    "you died at ({x},{y},{z}) {}",
+                    sighting_age(std::time::Duration::from_secs(age_s))
+                ),
+            });
+        }
+        // THE LEDGER. The pointer above is about the drops and expires with
+        // them; this is about the deaths and does not. Facts only — where,
+        // what the server said, what the body was doing — most recent first,
+        // and absent entirely until he has died once (2026-07-29).
+        let deaths = shared.recent_deaths(3);
+        if !deaths.is_empty() {
+            obs["deaths"] = json!(deaths);
         }
         obs["progression"] = json!(prog);
     }
@@ -1572,24 +1602,58 @@ mod tests {
         }
     }
 
-    /// P-O3: an unrecovered death renders as facts — where, how long ago —
-    /// with no marching orders and no despawn clock, and the progression
-    /// pointer is not hijacked into a recovery order.
+    /// P-O3: an unrecovered death renders as facts — where, how long ago, and
+    /// (2026-07-29) WHAT KILLED HIM — with no marching orders and no despawn
+    /// clock, and the progression pointer is not hijacked into a recovery
+    /// order. The cause used to be parsed, carried into the event, and then
+    /// dropped here, so the pointer that stayed up for the next five minutes
+    /// was a location and nothing else.
     #[test]
     fn a_death_site_is_stated_not_ordered_recovered() {
         let (world, feet) = scene();
         let shared = Shared::default();
         shared.set_observation_config(true, false);
-        shared.set_death_site(v(200.0, 64.0, -30.0));
+        shared.set_death_site(v(200.0, 64.0, -30.0), Some("Emil drowned".into()));
         *shared.snapshot.lock() = snapshot_for(&shared, &world, feet);
         let obs = observation(&shared, &[], &scratch_log());
         let death = obs["death"].as_str().unwrap();
         assert!(death.contains("(200,64,-30)"), "where he died: {death}");
         assert!(death.contains("just now"), "how long ago is a fact of the memory: {death}");
+        assert!(death.contains("Emil drowned"), "what killed him: {death}");
         for order in ["FIRST", "goto", "despawn", "recover", "pick them up"] {
             assert!(!death.contains(order), "marching order {order:?}: {death}");
         }
         assert_eq!(obs["progression"], "start", "the pointer is not hijacked: {obs}");
+    }
+
+    /// The ledger is absent until it has something to report, and when it does
+    /// it states the death and stops — no lesson, no technique, no order.
+    /// Drawing the conclusion is his (.claude/skills/harness-not-oracle); the
+    /// harness's job is to stop the fact evaporating after one turn.
+    #[test]
+    fn the_death_ledger_states_deaths_and_draws_no_lesson() {
+        let (world, feet) = scene();
+        let shared = Shared::default();
+        shared.set_observation_config(true, false);
+        *shared.snapshot.lock() = snapshot_for(&shared, &world, feet);
+        assert!(
+            observation(&shared, &[], &scratch_log()).get("deaths").is_none(),
+            "no deaths yet, no field"
+        );
+
+        shared.note_death_record(
+            Some(v(-24.0, -59.0, 12.0)),
+            Some("Emil fell from a high place".into()),
+            Some("breaking the block at (-24,-60,12)".into()),
+        );
+        let obs = observation(&shared, &[], &scratch_log());
+        let line = obs["deaths"][0].as_str().unwrap().to_string();
+        assert!(line.contains("(-24,-59,12)"), "{line}");
+        assert!(line.contains("fell from a high place"), "{line}");
+        assert!(line.contains("breaking the block at (-24,-60,12)"), "{line}");
+        for advice in ["staircase", "don't", "avoid", "instead", "should", "never"] {
+            assert!(!line.to_lowercase().contains(advice), "advice {advice:?} in: {line}");
+        }
     }
 
     /// P-O5: the words the model reads describe what a player sees, never

@@ -20,8 +20,16 @@ pub enum GameEvent {
     /// We took damage (new health value).
     Damaged { health: f32 },
     /// We died — the most important event in the NPC's life. `cause` is the
-    /// vanilla death message if we parsed one; `pos` is where we fell.
-    Died { cause: Option<String>, pos: Option<Vec3> },
+    /// vanilla death message if we parsed one; `pos` is where we fell; `doing`
+    /// is the body action that was in flight at the time.
+    ///
+    /// `doing` exists because a death with no cause attached to it teaches
+    /// nothing. After the 2026-07-28 fall at (-24,-59,12) the only record he
+    /// kept was where he landed and what he had lost — so the next thing he did
+    /// was dig down again. Where he was and what killed him are both facts the
+    /// harness witnessed; what the body was mid-way through is the third, and
+    /// it is the one that connects the death to the decision.
+    Died { cause: Option<String>, pos: Option<Vec3>, doing: Option<String> },
     /// We respawned (auto-respawn is handled by azalea's AutoRespawnPlugin);
     /// `pos` is the new spawn position.
     Respawned { pos: Option<Vec3> },
@@ -74,6 +82,22 @@ pub struct Shared {
     pub failure_counts: Arc<Mutex<std::collections::HashMap<u64, (u32, String)>>>,
     /// Set by reflexes to preempt the currently running skill.
     pub interrupt: Arc<AtomicBool>,
+    /// The drowning escape, while one is running (see `reflexes::drowning`).
+    /// TICK-THREAD-ONLY: written and read on the 20 Hz tick and nowhere else.
+    pub swim: Arc<Mutex<Option<crate::swim::SwimRun>>>,
+    /// "The drowning reflex owns the body" — read by `activity::tick`, which
+    /// steps nothing and pops nothing while it is set. A separate atomic from
+    /// `interrupt` because `interrupt` is cleared by the brain at every turn
+    /// start, and an escape outlives a turn.
+    pub swimming: Arc<AtomicBool>,
+    /// `EMIL_SWIM_REFLEX=0` kill switch, stored INVERTED so the all-false
+    /// `Default` (tests) keeps the reflex on, matching the config default.
+    pub swim_off: Arc<AtomicBool>,
+    /// When the escape last gave up (its runaway cap). Without this the cap
+    /// releases the body for exactly one tick and re-engages on the next —
+    /// a "cap" that caps nothing while still aborting the model's plan every
+    /// minute. During the cooldown the emergency is the model's to handle.
+    pub swim_gave_up: Arc<Mutex<Option<Instant>>>,
     /// Health at the previous tick, for damage detection.
     pub last_health: Arc<Mutex<f32>>,
     /// Ensures the brain task is only spawned once across respawns.
@@ -205,6 +229,14 @@ pub struct Shared {
     /// contents until the container is opened, so this only refreshes when the
     /// bot actually opens a furnace during a craft (documented limitation).
     pub furnace_ready: Arc<Mutex<Option<String>>>,
+    /// Furnace GUI gauges (flame + progress arrow) from
+    /// `ClientboundContainerSetData`, written by the `main.rs` packet hook —
+    /// azalea's own `container_set_data` handler is a no-op stub at this rev.
+    /// The server only streams these while the container screen is open, and
+    /// property ids are menu-type-specific, so readers must check that
+    /// `container_id` matches the currently open `Inventory::id` AND that the
+    /// open menu is a furnace before trusting the values.
+    pub furnace_gauge: Arc<Mutex<Option<FurnaceGauge>>>,
     /// Latest `ClientboundMerchantOffers` seen, flattened to plain owned data
     /// by the `main.rs` packet hook (the raw packet carries an unsafe
     /// data-component union not worth storing across threads). Cleared before
@@ -227,6 +259,14 @@ pub struct Shared {
     /// treats "cut another tree" as progress while its whole inventory rots at
     /// the death site (live, 2026-07-22: died to a Phantom, never went back).
     pub death_site: Arc<Mutex<Option<DeathSite>>>,
+    /// Every death this NPC has had, oldest first — the durable half of the
+    /// pair above. Loaded at startup and appended on each death
+    /// (`note_death_record`). Not to be confused with `deaths`, which is the
+    /// hunt-kill signal for OTHER players.
+    pub death_log: Arc<Mutex<Vec<DeathRecord>>>,
+    /// Where `deaths` is persisted (`<diary_dir>/<name>.deaths.jsonl`). None
+    /// in tests, which keeps the ledger in memory.
+    pub deaths_path: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// Throttle + cache for the craftable-now sweep (tick thread; the menu and
     /// station lookup live there). Restrictions-as-visible-state: the model
     /// sees what is currently craftable instead of probing `craft` for errors.
@@ -291,11 +331,50 @@ pub const ERROR_BREAKER_THRESHOLD: u32 = 8;
 /// death, and it is why the death site is surfaced in the observation at all.
 pub const ITEM_DESPAWN_S: u64 = 5 * 60;
 
+/// One death, kept for good (see `Shared::note_death_record`). Distinct from
+/// `DeathSite`, which is the five-minute "your stuff is over there" pointer:
+/// this outlives the drops, the session, and the process.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DeathRecord {
+    /// Where he died — rounded, because a block is the resolution that matters.
+    pub pos: Option<(i32, i32, i32)>,
+    /// The vanilla death message, verbatim.
+    pub cause: Option<String>,
+    /// What the body was in the middle of (`Activity::doing_phrase`).
+    pub doing: Option<String>,
+    /// Wall-clock, so the ledger survives a restart with its order intact.
+    pub unix_s: u64,
+}
+
+impl DeathRecord {
+    /// One line of fact, for the observation. Reports only what was recorded —
+    /// a missing cause says so rather than being smoothed over.
+    pub fn line(&self) -> String {
+        let mut s = match self.pos {
+            Some((x, y, z)) => format!("({x},{y},{z})"),
+            None => "position not recorded".to_string(),
+        };
+        match &self.cause {
+            Some(c) => s.push_str(&format!(": {c}")),
+            None => s.push_str(": no death message"),
+        }
+        if let Some(d) = &self.doing {
+            s.push_str(&format!(" — you were {d}"));
+        }
+        s
+    }
+}
+
 /// A death we haven't dealt with yet (see `Shared::death_site`).
 #[derive(Debug, Clone)]
 pub struct DeathSite {
     pub pos: Vec3,
     pub at: Instant,
+    /// The vanilla death message, carried so the pointer that is rendered for
+    /// the next five minutes says what happened and not only where. The
+    /// `Died` event states the cause once and is gone by the next turn; this
+    /// is the copy he can still read while walking back.
+    pub cause: Option<String>,
 }
 
 /// Provenance and per-step status for the standing plan. A bare free-text plan
@@ -316,6 +395,118 @@ pub struct PlanMeta {
     /// startup — the bot has disconnected since it was written).
     #[serde(default)]
     pub from_previous_session: bool,
+    /// Per-step completion evidence (step number → predicate), written by
+    /// `set_plan`. Steps without one (legacy plan files) are only ever
+    /// checked off manually via `plan_step_done`.
+    #[serde(default)]
+    pub done_when: std::collections::BTreeMap<u32, DoneWhen>,
+}
+
+/// World-checkable completion evidence for one plan step. The model names the
+/// evidence when it writes the plan; the harness only ever *evaluates* it
+/// against the snapshot (position, inventory, the visible pass) and stamps the
+/// step `[done]` when it holds. A goal ends on evidence or explicit
+/// replacement — never implicitly (live 2026-07-28: "pillar up" with no
+/// endpoint ran 20 calls without progress and nothing surfaced that).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DoneWhen {
+    /// Feet cross the target level. Direction comes from where the plan was
+    /// written: below the target = climbing to it, above = descending to it.
+    ReachY { y: i32 },
+    /// A block whose kind name contains `block` (case-insensitive) is in the
+    /// visible pass.
+    SeeBlock { block: String },
+    /// Inventory totals ≥ `count` items whose name contains `item`.
+    HaveItem { item: String, count: i32 },
+    /// Within `within` blocks of (x,y,z).
+    Near { x: i32, y: i32, z: i32, within: f64 },
+}
+
+impl DoneWhen {
+    /// Does the predicate hold, given current feet position, inventory, the
+    /// visible pass, and the y the plan was written at (for ReachY direction)?
+    fn holds(
+        &self,
+        pos: Option<Vec3>,
+        inventory: &[(String, i32)],
+        visible: &crate::percept::VisibleSet,
+        set_y: Option<i32>,
+    ) -> bool {
+        match self {
+            DoneWhen::ReachY { y } => {
+                let Some(p) = pos else { return false };
+                let now = p.y.floor() as i32;
+                match set_y {
+                    Some(start) if start < *y => now >= *y,
+                    Some(start) if start > *y => now <= *y,
+                    _ => now == *y,
+                }
+            }
+            DoneWhen::SeeBlock { block } => {
+                let want = block.to_ascii_lowercase();
+                visible.blocks.iter().any(|b| {
+                    format!("{:?}", b.kind).to_ascii_lowercase().contains(&want)
+                })
+            }
+            DoneWhen::HaveItem { item, count } => {
+                let want = item.to_ascii_lowercase();
+                let have: i32 = inventory
+                    .iter()
+                    .filter(|(k, _)| k.to_ascii_lowercase().contains(&want))
+                    .map(|(_, n)| *n)
+                    .sum();
+                have >= *count
+            }
+            DoneWhen::Near { x, y, z, within } => {
+                let Some(p) = pos else { return false };
+                let c = Vec3::new(*x as f64 + 0.5, *y as f64, *z as f64 + 0.5);
+                p.distance_to(c) <= within.max(0.5)
+            }
+        }
+    }
+
+    /// The predicate plus where the world currently stands on it, as facts —
+    /// `done when y≥68; you: y=12`. Rendered onto open steps only.
+    fn rendered(
+        &self,
+        pos: Option<Vec3>,
+        inventory: &[(String, i32)],
+        set_y: Option<i32>,
+    ) -> String {
+        match self {
+            DoneWhen::ReachY { y } => {
+                let cmp = match set_y {
+                    Some(start) if start > *y => '≤',
+                    _ => '≥',
+                };
+                match pos {
+                    Some(p) => format!("done when y{cmp}{y}; you: y={}", p.y.floor() as i32),
+                    None => format!("done when y{cmp}{y}"),
+                }
+            }
+            DoneWhen::SeeBlock { block } => format!("done when {block} is in view"),
+            DoneWhen::HaveItem { item, count } => {
+                let want = item.to_ascii_lowercase();
+                let have: i32 = inventory
+                    .iter()
+                    .filter(|(k, _)| k.to_ascii_lowercase().contains(&want))
+                    .map(|(_, n)| *n)
+                    .sum();
+                format!("done at {count}x {item}; have {have}")
+            }
+            DoneWhen::Near { x, y, z, within } => match pos {
+                Some(p) => {
+                    let c = Vec3::new(*x as f64 + 0.5, *y as f64, *z as f64 + 0.5);
+                    format!(
+                        "done within {within:.0}m of ({x},{y},{z}); you: {:.0}m away",
+                        p.distance_to(c)
+                    )
+                }
+                None => format!("done within {within:.0}m of ({x},{y},{z})"),
+            },
+        }
+    }
 }
 
 /// On-disk shape of persisted spatial memory (`<name>.spatial.json`):
@@ -384,6 +575,24 @@ pub struct DayClock {
     pub rate: f32,
     /// Wall-clock arrival of the anchor.
     pub at: Instant,
+}
+
+/// The four furnace-screen gauge values a player sees: the flame (fuel burn
+/// left on the item currently lit) and the progress arrow (current item), in
+/// game ticks. Vanilla furnace property ids: 0 lit-time-remaining, 1 lit-total,
+/// 2 cooking-progress, 3 cooking-total (200 for a plain furnace).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FurnaceGauge {
+    /// `Inventory::id` of the screen these values belong to.
+    pub container_id: i32,
+    /// Ticks of burn left on the current fuel (the flame gauge); 0 = not lit.
+    pub lit_remaining: u16,
+    /// Total burn ticks of the fuel that lit the flame.
+    pub lit_total: u16,
+    /// Cooking ticks accumulated on the current item (the arrow).
+    pub progress: u16,
+    /// Cooking ticks per item on this station.
+    pub total: u16,
 }
 
 /// Failure record for one exact (tool, args) call signature.
@@ -512,6 +721,12 @@ pub struct Snapshot {
     /// Day-time tick within the 24000-tick Minecraft day (see
     /// `Shared::day_time`); `None` until the first `SetTime` packet.
     pub day_time: Option<u64>,
+    /// Breath left, 0..=300 (vanilla `AirSupply`: one point per tick with his
+    /// head under water, +4 per tick out of it). `None` until the first entity
+    /// -data packet lands — deliberately NOT a number, because the drowning
+    /// reflex reads this and a `Default` of 0 would read as "out of air" and
+    /// have him swimming for the surface on every fresh `Snapshot`.
+    pub air: Option<i32>,
     /// Self-hazard / homeostatic tags (e.g. `"poison"`, `"on_fire"`, `"low_air"`,
     /// `"inventory_full"`). Empty = none. Read from the bot's own entity on the
     /// fast path (self-state, no entity scan).
@@ -700,6 +915,14 @@ pub struct ActivityRun {
     /// Human label carried from the queue ("walking to (120, 64, -30)") for the
     /// observation's `body.doing` line. None for awaited actions.
     pub queue_label: Option<String>,
+    /// The arguments of the call that queued this run, carried so the eventual
+    /// FAILURE can be attributed to that call in the circuit breaker. Without
+    /// it a queued action's outcome is unattributable: the ack said `ok:true`,
+    /// so the breaker saw a success, and the failure arriving a second later
+    /// had no call to hang on (live 2026-07-29: `hit{"target":"#16"}` 39 times
+    /// at a tree 6 m overhead, every one answered `queued` and every one
+    /// failing `unreachable` about a second later).
+    pub queue_args: Option<serde_json::Value>,
 }
 
 /// A body action waiting its turn on the tick thread (Phase 6 queue).
@@ -711,6 +934,8 @@ pub struct QueuedBody {
     pub label: String,
     /// Brain-turn sequence this was enqueued under (re-plan rule).
     pub turn_seq: u64,
+    /// The queueing call's arguments — see `ActivityRun::queue_args`.
+    pub args: serde_json::Value,
 }
 
 /// Sub-state for the `Mine` activity's per-block walk→dig loop.
@@ -774,12 +999,18 @@ pub enum CraftPhase {
 }
 
 /// Sub-state for the `PlaceBlock` activity. Targeted placement flows
-/// Plan→Look→Place→Verify; pillar-up runs entirely in the `Pillar` phase,
+/// Plan→Reach→Look→Place→Verify; pillar-up runs entirely in the `Pillar` phase,
 /// one jump-and-place per layer.
 #[derive(Clone, Copy, PartialEq)]
 pub enum PlacePhase {
-    /// Validate (item held, target empty, a face to place against, in reach).
+    /// Validate (item held, target empty, a face to place against).
     Plan,
+    /// Walk until the face we mean to click is within arm's reach. Every other
+    /// block-addressing activity already walks — `hit` has `MinePhase::Reach`,
+    /// `use`-on-a-block and the chest share `reach_block_step` — and targeted
+    /// placement was the one that refused from where it stood instead
+    /// (2026-07-29). Standing still is not a fact about the world.
+    Reach,
     /// Look at the target and wait for the crosshair hit-result to settle on
     /// the face we're clicking (raycast miss ⇒ no line of sight).
     Look,
@@ -921,6 +1152,14 @@ pub enum Activity {
         /// no net movement for STUCK_WINDOW ends the walk with a classified
         /// failure instead (live 2026-07-22: 4× "goto timed out", zero travel).
         progress: Option<(Vec3, Instant)>,
+        /// `follow` sets this to the player's name: while the walk runs, the
+        /// goal re-aims at that player's current snapshot position whenever
+        /// they move, and the timeout stretches with the new distance. A
+        /// one-shot walk to where a player STOOD is stale the moment they
+        /// move (live 2026-07-28: every follow ended timeout / arrived-at-
+        /// nobody / unreachable-on-a-stale-voxel). Player gone from the
+        /// snapshot ⇒ keep walking to their last seen position.
+        track_player: Option<String>,
     },
     /// Break the listed blocks: walk into reach, equip the best tool Emil is
     /// carrying, swing, and report which positions are verifiably gone plus what
@@ -960,6 +1199,18 @@ pub enum Activity {
         started_nav: bool,
         /// When the current phase began (per-target reach/dig timeout).
         phase_start: Instant,
+        /// When `start_mining` was last issued for the CURRENT target, and how
+        /// many times it has been issued. A dig is a held left-click, not a
+        /// click: azalea only reports `is_mining()` once its `Mining` component
+        /// exists, which is at least one game tick after the start is written
+        /// (the event is read in `Update`, the component inserted in the next
+        /// `GameTick`). A `!is_mining() → start_mining` gate therefore re-fires
+        /// into that gap, and every re-fire is a fresh StartDestroyBlock that
+        /// zeroes the progress the last one had built — the block breaks in the
+        /// end (the budget is generous) but he stands there tapping it.
+        /// Cleared whenever the target changes.
+        dig_started: Option<Instant>,
+        dig_starts: u32,
         /// Sweep wall-clock cap (ms), derived from goto_cap_s at install — the
         /// body's own bound now that the per-turn movement budget is gone; a
         /// capped sweep stops with a partial-ok and the model re-plans.
@@ -1048,8 +1299,19 @@ pub enum Activity {
         /// How many layers have actually been placed (pillar) / 1 on a targeted
         /// success — drives the partial "out of {item}" report.
         placed: u32,
-        /// Pillar: the foot block we place under next; rises one block per layer.
+        /// Pillar: the foot block we place under next. Re-derived from the
+        /// body's ACTUAL position every layer — never marched optimistically on
+        /// the click count, or a jump that never cleared aims the next click at
+        /// solid rock above his head.
         base_foot: Option<BlockPos>,
+        /// Pillar: the feet cell the climb started from, captured once. The
+        /// report measures the rise against this rather than counting clicks —
+        /// climbing is only climbing if he is higher than when he began.
+        start_foot: Option<BlockPos>,
+        /// Pillar: how many of `item` he carried when the climb started, so the
+        /// report can separate "nothing happened" from "blocks left the
+        /// inventory and I am still no higher".
+        start_left: Option<i64>,
         /// Sneak while placing, so a face belonging to an interactable block
         /// (chest, furnace, door) takes the block instead of opening its screen.
         /// The same suppressor `UseItem::sneak` documents; set by the harness.
@@ -1059,6 +1321,11 @@ pub enum Activity {
         /// Whether the look/use/interact packet for the current sub-step has been
         /// fired yet (each sub-step is fire-once then wait-and-check).
         acted: bool,
+        /// Targeted: whether the walk into reach has been started. Also the
+        /// one-shot guard on the Look-phase retry — a crosshair that will not
+        /// settle earns exactly one attempt to go stand somewhere else, never
+        /// a walk/aim cycle.
+        started_nav: bool,
     },
     /// Right-click a block in sight (doors, gates, levers, buttons, beds, ...).
     /// Walks into reach first; the target must pass the LOS gate at install.
@@ -1167,6 +1434,44 @@ pub enum Activity {
     },
 }
 
+impl Activity {
+    /// What the body is in the middle of, in the words the model reads. Only
+    /// QUEUED runs carry a human label (`ActivityRun::queue_label`), and the
+    /// activity that is most likely to be in flight when he dies is an awaited
+    /// one — breaking a block already at arm's length dispatches in-turn — so
+    /// without this a death during the swing that opened the floor reports
+    /// nothing at all. Phrased to slot after "you were …".
+    pub fn doing_phrase(&self) -> String {
+        let at = |p: &BlockPos| format!("({},{},{})", p.x, p.y, p.z);
+        match self {
+            Activity::Hunt { target, .. } => format!("hunting {target}"),
+            Activity::HuntMob { kind_display, .. } => format!("fighting a {kind_display}"),
+            Activity::Goto { pos, .. } => {
+                format!("walking to ({:.0},{:.0},{:.0})", pos.x, pos.y, pos.z)
+            }
+            Activity::Mine { kind_display, targets, .. } => match targets.first() {
+                Some(p) if kind_display.is_empty() => format!("breaking the block at {}", at(p)),
+                Some(p) => format!("breaking {kind_display} at {}", at(p)),
+                None => "breaking blocks".to_string(),
+            },
+            Activity::Eat { display, .. } => format!("eating {display}"),
+            Activity::Craft { .. } => "crafting".to_string(),
+            Activity::Equip { .. } => "equipping something".to_string(),
+            Activity::PlaceBlock { display, pillar: true, .. } => {
+                format!("climbing on placed {display}")
+            }
+            Activity::PlaceBlock { display, target, .. } => {
+                format!("placing {display} at {}", at(target))
+            }
+            Activity::UseBlock { display, pos, .. } => format!("using the {display} at {}", at(pos)),
+            Activity::Chest { .. } => "at a container".to_string(),
+            Activity::DropItem { .. } => "dropping something".to_string(),
+            Activity::UseItem { display, .. } => format!("using {display}"),
+            Activity::InteractEntity { query, .. } => format!("interacting with {query}"),
+        }
+    }
+}
+
 /// THE failure-signature normalizer (HARNESS_FIXPLAN A8): digit-stripped
 /// result text, capped at 120 chars post-strip. Every layer that keys on a
 /// repeated failure — the turn fuse, the error breaker, the escalation
@@ -1224,6 +1529,16 @@ impl Shared {
     /// episode header's provenance stamp).
     pub fn set_craft_chain(&self, on: bool) {
         self.craft_chain_off.store(!on, Ordering::Relaxed);
+    }
+
+    /// Install the drowning-escape flag from `Config` (stored inverted, see
+    /// `swim_off`).
+    pub fn set_swim_reflex(&self, on: bool) {
+        self.swim_off.store(!on, Ordering::Relaxed);
+    }
+
+    pub fn swim_reflex(&self) -> bool {
+        !self.swim_off.load(Ordering::Relaxed)
     }
 
     pub fn craft_chain(&self) -> bool {
@@ -1567,6 +1882,79 @@ impl Shared {
         self.visited_cols.lock().insert(((pos.x.floor() as i32) >> 4, (pos.z.floor() as i32) >> 4));
     }
 
+    /// Point the death ledger at its file and load what is already there.
+    /// Called once at startup, beside the plan and the spatial memory.
+    pub fn open_death_log(&self, path: std::path::PathBuf) {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let mut log = self.death_log.lock();
+            for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+                match serde_json::from_str::<DeathRecord>(line) {
+                    Ok(r) => log.push(r),
+                    Err(e) => tracing::warn!("death log line unreadable: {e}"),
+                }
+            }
+            tracing::info!("death log: {} previous death(s)", log.len());
+        }
+        *self.deaths_path.lock() = Some(path);
+    }
+
+    /// Record a death, durably.
+    ///
+    /// THE POINT: until this landed, a death's cause had a lifetime of one
+    /// turn. `GameEvent::Died` states it once and is gone; the death-site
+    /// pointer expires with the item-despawn clock five minutes later; and the
+    /// only durable channel — his own memory — is written by the `remember`
+    /// tool, which he mostly does not call. Live 2026-07-28 he fell at
+    /// (-24,-59,12) and lost everything, and the single `remember` in 4549
+    /// actions recorded where he landed and what he had lost, no cause. The
+    /// next thing he did was dig down again.
+    ///
+    /// Three witnessed facts and nothing else: where, what the server said
+    /// killed him, and what his body was mid-way through. No lesson is drawn
+    /// and no technique named — that would be the harness teaching the game
+    /// (.claude/skills/harness-not-oracle), and the conclusion is his to reach.
+    /// It is also NOT written into his memory: A17 reserves that store for his
+    /// own voice, and a harness-authored "I died…" would come back to him as
+    /// something he thinks he remembered.
+    pub fn note_death_record(
+        &self,
+        pos: Option<Vec3>,
+        cause: Option<String>,
+        doing: Option<String>,
+    ) {
+        let rec = DeathRecord {
+            pos: pos.map(|p| (p.x.round() as i32, p.y.round() as i32, p.z.round() as i32)),
+            cause,
+            doing,
+            unix_s: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        };
+        // Append before anything else can fail: a crash right after a death is
+        // exactly the case this record exists for.
+        if let Some(path) = self.deaths_path.lock().as_ref() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            match (serde_json::to_string(&rec), std::fs::OpenOptions::new().create(true).append(true).open(path)) {
+                (Ok(json), Ok(mut f)) => {
+                    use std::io::Write as _;
+                    if let Err(e) = writeln!(f, "{json}") {
+                        tracing::warn!("death log append failed: {e}");
+                    }
+                }
+                (Err(e), _) => tracing::warn!("death record serialize failed: {e}"),
+                (_, Err(e)) => tracing::warn!("death log unopenable: {e}"),
+            }
+        }
+        self.death_log.lock().push(rec);
+    }
+
+    /// The last `n` deaths, most recent first, each as one line of fact.
+    pub fn recent_deaths(&self, n: usize) -> Vec<String> {
+        self.death_log.lock().iter().rev().take(n).map(DeathRecord::line).collect()
+    }
+
     /// Save spatial memory (explored chunk columns + block sightings) to
     /// `path`. Called from the SIGTERM handoff: restarts used to wipe the
     /// exploration ledger while the plan persisted — the inverted half of
@@ -1684,8 +2072,18 @@ impl Shared {
 
     /// Stamp where we just died (drops a fresh site over any older one — the
     /// newest death is the one with recoverable items).
-    pub fn set_death_site(&self, pos: Vec3) {
-        *self.death_site.lock() = Some(DeathSite { pos, at: Instant::now() });
+    pub fn set_death_site(&self, pos: Vec3, cause: Option<String>) {
+        *self.death_site.lock() = Some(DeathSite { pos, at: Instant::now(), cause });
+    }
+
+    /// What the body is in the middle of, as the observation would name it —
+    /// the queue label for a queued run, else the activity's own variant. Read
+    /// at the death tick, where it is the only remaining trace of the decision
+    /// that got him killed (`GameEvent::Died::doing`).
+    pub fn doing_label(&self) -> Option<String> {
+        let slot = self.activity.lock();
+        let run = slot.as_ref()?;
+        run.queue_label.clone().or_else(|| Some(run.kind.doing_phrase()))
     }
 
     /// The unresolved death site, if it is still worth acting on. Clears
@@ -1698,7 +2096,7 @@ impl Shared {
     /// pointer up for ten minutes after there was anything left to walk back
     /// to. The window is genuinely short: it is the whole reason the pointer
     /// exists rather than being left to memory.
-    pub fn active_death_site(&self, bot_pos: Option<Vec3>) -> Option<(Vec3, u64)> {
+    pub fn active_death_site(&self, bot_pos: Option<Vec3>) -> Option<(Vec3, u64, Option<String>)> {
         let mut slot = self.death_site.lock();
         let site = slot.as_ref()?;
         let age_s = site.at.elapsed().as_secs();
@@ -1707,13 +2105,18 @@ impl Shared {
             *slot = None;
             return None;
         }
-        Some((site.pos, age_s))
+        Some((site.pos, age_s, site.cause.clone()))
     }
 
     /// Replace the standing plan (clearing per-step status, stamping fresh
     /// provenance) and write it through to disk (best-effort — a failed write
     /// keeps the in-memory plan authoritative for this run).
-    pub fn set_plan(&self, plan: &str, pos: Option<(i32, i32, i32)>) {
+    pub fn set_plan(
+        &self,
+        plan: &str,
+        pos: Option<(i32, i32, i32)>,
+        done_when: std::collections::BTreeMap<u32, DoneWhen>,
+    ) {
         *self.current_plan.lock() = plan.to_string();
         *self.plan_meta.lock() = PlanMeta {
             set_at_epoch: std::time::SystemTime::now()
@@ -1723,8 +2126,40 @@ impl Shared {
             set_pos: pos,
             done: Default::default(),
             from_previous_session: false,
+            done_when,
         };
         self.persist_plan();
+    }
+
+    /// Evaluate every open step's `done_when` against the current snapshot and
+    /// stamp the ones whose evidence holds. Called once per observation build —
+    /// this is the harness's verify half of the contract (his call named the
+    /// evidence; the world confirms it).
+    pub fn verify_plan(&self) {
+        let (pos, inventory, visible) = {
+            let snap = self.snapshot.lock();
+            (snap.pos, snap.inventory.clone(), snap.visible.clone())
+        };
+        let mut newly_done = false;
+        {
+            let mut meta = self.plan_meta.lock();
+            let set_y = meta.set_pos.map(|(_, y, _)| y);
+            let open: Vec<(u32, DoneWhen)> = meta
+                .done_when
+                .iter()
+                .filter(|(n, _)| !meta.done.contains(n))
+                .map(|(n, p)| (*n, p.clone()))
+                .collect();
+            for (n, pred) in open {
+                if pred.holds(pos, &inventory, &visible, set_y) {
+                    meta.done.insert(n);
+                    newly_done = true;
+                }
+            }
+        }
+        if newly_done {
+            self.persist_plan();
+        }
     }
 
     pub fn plan(&self) -> String {
@@ -1761,15 +2196,31 @@ impl Shared {
         if plan.is_empty() {
             return plan;
         }
+        // Snapshot values for the done_when fact suffixes; taken before the
+        // meta lock (verify_plan uses the same order).
+        let (pos, inventory) = {
+            let snap = self.snapshot.lock();
+            (snap.pos, snap.inventory.clone())
+        };
         let meta = self.plan_meta.lock().clone();
+        let set_y = meta.set_pos.map(|(_, y, _)| y);
         let steps = plan_steps(&plan);
         let next = steps.iter().map(|(n, _)| *n).find(|n| !meta.done.contains(n));
         let mut out: Vec<String> = Vec::new();
         for line in plan.lines() {
-            match parse_step_no(line) {
+            let n = parse_step_no(line);
+            // Open steps carry their completion evidence + where the world
+            // currently stands on it (facts only — the predicate is his own).
+            let suffix = n
+                .filter(|n| !meta.done.contains(n))
+                .and_then(|n| meta.done_when.get(&n))
+                .map(|p| format!(" ({})", p.rendered(pos, &inventory, set_y)))
+                .unwrap_or_default();
+            match n {
                 Some(n) if meta.done.contains(&n) => out.push(format!("[done] {line}")),
-                Some(n) if Some(n) == next => out.push(format!("[next] {line}")),
-                _ => out.push(line.to_string()),
+                Some(n) if Some(n) == next => out.push(format!("[next] {line}{suffix}")),
+                Some(_) => out.push(format!("{line}{suffix}")),
+                None => out.push(line.to_string()),
             }
         }
         let mut stamp: Vec<String> = Vec::new();
@@ -1878,6 +2329,41 @@ fn chat_tokens(s: &str) -> std::collections::HashSet<String> {
 mod tests {
     use super::*;
 
+    /// A QUEUED call's failure must reach the breaker, and its ack must not
+    /// clear it. Live 2026-07-29: `hit{"target":"#16"}` at a birch trunk 6 m
+    /// overhead, 39 times — every call answered `ok:true, queued`, every one
+    /// failing `unreachable` about a second later, and the breaker never once
+    /// armed, because the only thing it ever saw was the ack. He stood under
+    /// the tree tapping at it.
+    ///
+    /// The two halves are tested together because either alone still loops:
+    /// counting the failures but clearing on each ack nets to zero.
+    #[test]
+    fn a_queued_calls_failure_arms_the_breaker_and_its_ack_does_not_clear_it() {
+        let s = Shared::default();
+        let args = serde_json::json!({"target": "#16"});
+        let ack = r#"{"ok":true,"queued":"breaking #16 (BirchTree)","position":0}"#;
+        let err = r#"{"ok":false,"block":"BirchLog","broke":[],"got":0,"cause":"unreachable"}"#;
+        // The ack is not an outcome — Guarded skips the breaker for it.
+        assert!(crate::controls::is_queue_ack(ack), "the ack shape must be recognised");
+        assert!(!crate::controls::is_queue_ack(err), "a real outcome is not an ack");
+        for _ in 0..3 {
+            // What the pump does when the body reports the failure.
+            s.note_call_outcome("hit", &args, err, true);
+        }
+        let msg = s
+            .check_call_blocked("hit", &args)
+            .expect("three async failures of the same call must block the fourth");
+        assert!(msg.contains("3 times") && msg.contains("unreachable"), "{msg}");
+        // And the streak survives further acks: the old path called
+        // note_call_outcome(.., is_error=false) on every one of them, which
+        // removed the signature and reset the count to zero.
+        assert!(
+            s.check_call_blocked("hit", &args).is_some(),
+            "an ack must not disarm a streak the body's failures built"
+        );
+    }
+
     #[test]
     fn call_breaker_blocks_third_identical_failure_until_premises_change() {
         let s = Shared::default();
@@ -1979,7 +2465,7 @@ mod tests {
     fn a_breaker_streak_does_not_survive_the_turn_that_built_it() {
         let s = Shared::default();
         s.snapshot.lock().pos = Some(Vec3 { x: 0.0, y: 64.0, z: 0.0 });
-        let args = serde_json::json!({"intent": "hand", "item": "CraftingTable", "target": "underfoot"});
+        let args = serde_json::json!({"intent": "hand", "item": "CraftingTable", "target": "0,63,0"});
         let err = r#"{"ok":false,"note":"CraftingTable is in your backpack, not your hotbar"}"#;
         for _ in 0..ERROR_BREAKER_THRESHOLD {
             s.note_call_outcome("use", &args, err, true);
@@ -2164,13 +2650,61 @@ mod tests {
         assert_eq!(Shared::err_sig("you can't see (-11,62,23) from here"), normalize_failure_key("you can't see (-11,62,23) from here"));
     }
 
+    /// A death has to outlive the drops. The site pointer is a five-minute
+    /// "your stuff is over there" note; the ledger is the answer to "has this
+    /// killed me before", and before it existed the answer was always no —
+    /// `GameEvent::Died` states the cause for one turn and `remember` is a
+    /// tool he mostly does not call (one write in 4549 actions, 2026-07-28).
+    #[test]
+    fn a_death_is_recorded_with_its_cause_and_what_he_was_doing() {
+        let dir = std::env::temp_dir().join(format!("emil-deaths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Emil.deaths.jsonl");
+
+        let s = Shared::default();
+        s.open_death_log(path.clone());
+        s.note_death_record(
+            Some(Vec3 { x: -24.0, y: -59.0, z: 12.0 }),
+            Some("Emil fell from a high place".into()),
+            Some("breaking the block at (-24,-60,12)".into()),
+        );
+
+        let line = s.recent_deaths(3).first().cloned().expect("one death recorded");
+        assert!(line.contains("(-24,-59,12)"), "where: {line}");
+        assert!(line.contains("fell from a high place"), "what killed him: {line}");
+        assert!(line.contains("breaking the block at (-24,-60,12)"), "what he was doing: {line}");
+
+        // And it survives the process — which is the entire point: the death
+        // that teaches is the one still on file next session.
+        let fresh = Shared::default();
+        fresh.open_death_log(path);
+        assert_eq!(fresh.recent_deaths(3), s.recent_deaths(3), "the ledger reloads from disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Most recent first, and capped — the observation carries a short tail,
+    /// not a biography.
+    #[test]
+    fn the_death_ledger_reports_newest_first() {
+        let s = Shared::default();
+        for y in [70.0, 60.0, 50.0, 40.0] {
+            s.note_death_record(Some(Vec3 { x: 0.0, y, z: 0.0 }), None, None);
+        }
+        let recent = s.recent_deaths(3);
+        assert_eq!(recent.len(), 3, "capped at the asked-for tail");
+        assert!(recent[0].contains("(0,40,0)"), "newest first: {recent:?}");
+        assert!(recent[2].contains("(0,60,0)"), "oldest of the tail last: {recent:?}");
+        // A death with nothing recorded says so rather than inventing a cause.
+        assert!(recent[0].contains("no death message"), "{recent:?}");
+    }
+
     #[test]
     fn death_site_surfaces_then_clears_on_arrival() {
         let s = Shared::default();
         let site = Vec3 { x: -15.0, y: 66.0, z: 9.0 };
-        s.set_death_site(site);
+        s.set_death_site(site, Some("Emil fell from a high place".into()));
         let far = Some(Vec3 { x: 30.0, y: 64.0, z: 0.0 });
-        let (pos, _age) = s.active_death_site(far).expect("fresh death site is active");
+        let (pos, _age, cause) = s.active_death_site(far).expect("fresh death site is active");
         assert_eq!(pos.x, -15.0);
         // Reaching the site (within 3 blocks) resolves it — and it stays gone.
         let near = Some(Vec3 { x: -14.0, y: 66.0, z: 8.0 });
@@ -2190,7 +2724,7 @@ mod tests {
         let where_he_died = Vec3 { x: 18.0, y: 12.0, z: 1.0 };
 
         // What the bug did: stamp where he is NOW (already respawned).
-        s.set_death_site(spawn);
+        s.set_death_site(spawn, None);
         assert!(
             s.active_death_site(Some(spawn)).is_none(),
             "a site stamped at the respawn point is dead on arrival — this is the bug"
@@ -2198,8 +2732,8 @@ mod tests {
 
         // What the fix does: stamp the last position seen alive.
         s.note_alive_pos(Some(where_he_died));
-        s.set_death_site(s.last_alive_pos().expect("a live tick recorded a position"));
-        let (pos, _) = s
+        s.set_death_site(s.last_alive_pos().expect("a live tick recorded a position"), None);
+        let (pos, _, _) = s
             .active_death_site(Some(spawn))
             .expect("the site survives the respawn and points back at the drops");
         assert_eq!((pos.x, pos.y, pos.z), (18.0, 12.0, 1.0));
@@ -2307,7 +2841,7 @@ mod tests {
     #[test]
     fn plan_render_marks_done_and_next_and_stamps_provenance() {
         let s = Shared::default();
-        s.set_plan("1. Get logs\n2. Craft planks\n3. Craft table", Some((-15, 56, 23)));
+        s.set_plan("1. Get logs\n2. Craft planks\n3. Craft table", Some((-15, 56, 23)), Default::default());
         s.mark_plan_step_done(1).unwrap();
         let r = s.plan_rendered();
         assert!(r.contains("[done] 1. Get logs"), "{r}");
@@ -2324,16 +2858,64 @@ mod tests {
         assert!(!r.contains("check"), "advice clause survived: {r}");
     }
 
+    /// done_when: he names the evidence, the world confirms it. Open steps
+    /// render the predicate + current standing as facts; verify_plan stamps a
+    /// step the moment its evidence holds.
+    #[test]
+    fn done_when_evidence_stamps_steps_and_renders_facts() {
+        let s = Shared::default();
+        let mut dw = std::collections::BTreeMap::new();
+        dw.insert(1, DoneWhen::HaveItem { item: "Cobblestone".into(), count: 3 });
+        dw.insert(2, DoneWhen::ReachY { y: 68 });
+        s.set_plan("1. Mine cobblestone\n2. Pillar to the surface", Some((0, 12, 0)), dw);
+        {
+            let mut snap = s.snapshot.lock();
+            snap.inventory = vec![("Cobblestone".into(), 2)];
+            snap.pos = Some(Vec3::new(0.5, 12.0, 0.5));
+        }
+        s.verify_plan();
+        let r = s.plan_rendered();
+        assert!(r.contains("[next] 1. Mine cobblestone (done at 3x Cobblestone; have 2)"), "{r}");
+        assert!(r.contains("2. Pillar to the surface (done when y≥68; you: y=12)"), "{r}");
+        // The evidence arrives: the count is met, then the climb completes.
+        s.snapshot.lock().inventory = vec![("Cobblestone".into(), 3)];
+        s.verify_plan();
+        let r = s.plan_rendered();
+        assert!(r.contains("[done] 1. Mine cobblestone"), "{r}");
+        assert!(r.contains("[next] 2."), "{r}");
+        s.snapshot.lock().pos = Some(Vec3::new(0.5, 68.0, 0.5));
+        s.verify_plan();
+        assert!(s.plan_rendered().contains("[done] 2. Pillar to the surface"));
+    }
+
+    /// Descending goals invert the comparison: written above the target,
+    /// reach_y means climb DOWN to it, and passing through doesn't false-fire
+    /// on the way up later.
+    #[test]
+    fn done_when_reach_y_direction_comes_from_set_pos() {
+        let s = Shared::default();
+        let mut dw = std::collections::BTreeMap::new();
+        dw.insert(1, DoneWhen::ReachY { y: -20 });
+        s.set_plan("1. Dig down to the ore band", Some((0, 64, 0)), dw);
+        s.snapshot.lock().pos = Some(Vec3::new(0.5, 30.0, 0.5));
+        s.verify_plan();
+        let r = s.plan_rendered();
+        assert!(r.contains("done when y≤-20; you: y=30"), "{r}");
+        s.snapshot.lock().pos = Some(Vec3::new(0.5, -21.0, 0.5));
+        s.verify_plan();
+        assert!(s.plan_rendered().contains("[done] 1."));
+    }
+
     #[test]
     fn plan_step_done_validates_and_reports_next() {
         let s = Shared::default();
         assert!(s.mark_plan_step_done(1).is_err()); // no plan yet
-        s.set_plan("1. A\n2. B", None);
+        s.set_plan("1. A\n2. B", None, Default::default());
         assert!(s.mark_plan_step_done(9).unwrap_err().contains("steps are 1, 2"));
         assert_eq!(s.mark_plan_step_done(1).unwrap().as_deref(), Some("2. B"));
         assert_eq!(s.mark_plan_step_done(2).unwrap(), None);
         // set_plan clears the done set.
-        s.set_plan("1. C", None);
+        s.set_plan("1. C", None, Default::default());
         assert!(s.plan_rendered().contains("[next] 1. C"));
     }
 
@@ -2343,7 +2925,7 @@ mod tests {
     #[test]
     fn plan_steps_parse_keycap_emoji_numbering() {
         let s = Shared::default();
-        s.set_plan("1\u{fe0f}\u{20e3} Mine BirchLogs\n2\u{fe0f}\u{20e3} Craft Planks", None);
+        s.set_plan("1\u{fe0f}\u{20e3} Mine BirchLogs\n2\u{fe0f}\u{20e3} Craft Planks", None, Default::default());
         assert_eq!(s.mark_plan_step_done(1).unwrap().as_deref(), Some("2\u{fe0f}\u{20e3} Craft Planks"));
         let r = s.plan_rendered();
         assert!(r.contains("[done] 1\u{fe0f}\u{20e3} Mine BirchLogs"), "{r}");
@@ -2386,7 +2968,7 @@ mod tests {
         let path = dir.join("Emil.plan.txt");
         let s = Shared::default();
         *s.plan_file.lock() = Some(path.clone());
-        s.set_plan("1. A\n2. B", Some((1, 2, 3)));
+        s.set_plan("1. A\n2. B", Some((1, 2, 3)), Default::default());
         s.mark_plan_step_done(1).unwrap();
 
         let fresh = Shared::default();

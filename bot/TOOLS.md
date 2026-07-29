@@ -211,7 +211,12 @@ observation and all block targeting.
   - smelt load: `loaded 12x RawIron + Coal into furnace, ~120s to finish`
   - smelt collect: `collected 8x IronIngot from furnace`
   - smelt both: `collected 8x IronIngot; loaded 12x RawIron + Coal, ~120s to finish`
-  - `nothing ready to collect yet, still cooking`
+  - nothing collected or loaded → the furnace screen's facts (flame gauge, progress arrow,
+    slot contents), e.g. `cooking 3x BirchLog: current item ~7s, all ~27s; flame: ~12s of
+    fuel left; fuel slot 2x BirchPlanks; output empty` — or, idle: `not lit; ingredient
+    slot empty; fuel slot 1x BirchPlanks; output empty`. (Replaced the unconditional
+    `still cooking` line, which was a falsehood at an idle furnace — live livelock
+    2026-07-28. Whether the fuel-slot stock covers the batch stays his arithmetic.)
 - **Errors**:
   - `"unknown item '{item}' — check spelling/case (e.g. OakPlanks)"`
   - `"no recipe known for {Item}"` (not craftable on grid/furnace: stonecutter/smithing/special)
@@ -941,3 +946,433 @@ runtime arg guards were kept for that mode. Verified against vLLM
 21-tool surface. Era-2 episodes before this amendment contain the old
 `use_item`/`place_block` shapes — the ingest filter should drop or rewrite
 those calls rather than train on them.
+
+## Amendment 2026-07-28 — the drowning reflex (`swim_to_air`), IMPLEMENTED
+
+**Why**: drowning is one of the two recurring live deaths, and none of the three
+layers that should have caught it could. The model is too slow (a breath is 15 s,
+a turn is seconds, and it cannot hold a heading between turns while a current
+pushes him). "Swim up" is wrong roughly as often as it is right — straight up is
+an overhang, an ice sheet, a flooded cave roof, or the lip of the hole he dug.
+And **`goto` cannot do it at all**: azalea's pathfinder only stands on solid
+ground (`is_standable` requires a solid block under the feet) and has no vertical
+swim move, so it can wade a seabed but never ascend through open water. There is
+no flag to turn on — surveyed at rev `c35b57eb`.
+
+- **`swim.rs` (new)** — a uniform-cost search over *feet cells* through water for
+  the nearest cell where his head would be in **air**. Up costs less than
+  sideways, sideways less than down, so open water resolves in a handful of nodes
+  and the fan-out sideways only happens when the ceiling is closed. Two-block
+  body: a cell counts only if it and the cell above are both passable. Kelp,
+  seagrass and bubble columns are water (a kelp forest is not a wall); an
+  **unloaded chunk is not a route** (the sight gate's rule). Bounds: 20 blocks
+  sideways, 24 up, 6 down, 4000 nodes. Generic over `percept::WorldView`, so it
+  is tested against hand-built worlds — open surface, roofed pool with one hole,
+  a one-cell air pocket, a kelp column, sealed in, entombed.
+- **`reflexes::drowning`** — engages at `AirSupply ≤ 200` of 300 (~10 s left),
+  releases at ≥ 290 (out of water the bar refills +4/tick). While engaged it
+  **owns the body**: `activity::abort` clears the in-flight action and the queue,
+  and `activity::tick` steps nothing and pops nothing until it lets go
+  (`Shared::swimming`; a separate flag from `interrupt`, which the brain clears
+  at every turn start — an escape outlives a turn). Perception keeps running.
+- **Re-aimed at 2.5 Hz, not once.** Flowing water pushes (azalea implements the
+  vanilla fluid push), so the route is re-searched every 400 ms from where he
+  actually is. Waypoints he has drifted past are dropped, never swum back to.
+- **Vertical is the JUMP KEY.** azalea's water travel takes its heading from the
+  yaw alone (`azalea_entity::input_vector` ignores pitch) — looking up and
+  walking forward does not rise one block. `set_jumping` is +0.04 y/tick
+  (`jump_in_liquid`), crouch the same downward; that is the whole vertical
+  control. Forward walk is suppressed when the target is straight up, so he
+  doesn't grind into a wall. Every held key is released on the way out.
+- **`Snapshot.air: Option<i32>`** (new) — breath left. `Option` deliberately: a
+  numeric default is 0, and "0" reads as *drowning* on every fresh snapshot. The
+  existing `low_air` hazard tag is unchanged.
+- **Events** (`reflex fired: swim_to_air`): `air 200/300, swimming to (x, y, z)`
+  on engage; `air N/300, no air within 20 blocks — heading for (x, y, z)` when
+  the search finds none (said once, not at 2.5 Hz); `head above water at (x, y,
+  z) after N.Ns` on the way out. A death mid-escape reports nothing — the death
+  event is the honest line. Sixty-second runaway cap, then a 30 s cooldown
+  before it may take the body again — without the cooldown the cap released for
+  one tick and re-engaged on the next, capping nothing while still aborting the
+  model's plan every minute.
+- **Knob**: `EMIL_SWIM_REFLEX=0` restores "the model has ten seconds to notice".
+- **Known consequence**: an underwater *crossing* (azalea's pathfinder does wade
+  through water, `WALK_ONE_IN_WATER_COST`) is now preempted after ~5 s submerged
+  — the escape surfaces him and the goto aborts like any other reflex
+  preemption. He makes forward progress each cycle rather than livelocking, and
+  the alternative is the drowning this reflex exists to stop.
+- **Validated trigger**: `low_air` appears in 12 live observations across 5
+  episodes, so the local player's `AirSupply` metadata really is delivered —
+  the reflex is not reading a field the server never sends.
+
+## Amendment 2026-07-28 #2 — `set_plan` carries evidence: per-step `done_when`, IMPLEMENTED
+
+- **Problem**: goals ended implicitly or never. "Pillar up" with no endpoint ran
+  `use{hand}` 20× with nothing surfacing the non-progress (live 2026-07-28);
+  finished steps sat un-checked because checking off cost a call the act lane
+  rationally skipped. The research consensus (Voyager's self-verification,
+  PIANO, plan-and-execute) is that a goal must end on *evidence* — verified
+  completion or explicit replacement — never implicitly.
+- **Shape change (hard cut)**: `set_plan{plan: string}` →
+  `set_plan{steps: [{text, done_when}]}` (≤10 steps, ≤1200 chars total —
+  over-length now refuses instead of truncating, a silent cut would desync
+  steps from predicates). `done_when` is one of a closed set the harness can
+  check against the snapshot: `reach_y{y}` (direction fixed by where the plan
+  was written), `see_block{block}` (visible pass, substring match),
+  `have_item{item, count}` (inventory total), `near{x,y,z, within}`. The
+  grammar (`EMIL_TOOL_CHOICE=required`) enforces the shape; a step without
+  parseable evidence is refused with the missing field named.
+- **Verification**: `Shared::verify_plan` runs once per observation build,
+  before the render — steps whose evidence holds get stamped `[done]`
+  (persisted). Open steps render predicate + current standing as facts:
+  `2. Pillar to the surface (done when y≥68; you: y=12)`. `plan_step_done`
+  survives as the manual check-off (legacy steps and wrong predicates).
+- **Harness-not-oracle line**: the model names the evidence (it knows the
+  surface y — it was there); the harness only evaluates it and reports
+  standing. The harness never fills in a predicate, never infers "you forgot a
+  y" from step text, and never picks the next step. The refusal is the
+  feedback.
+- **Era note**: model-visible tool-surface change — `tools_controls1.json`
+  regenerated in lockstep (dump test enforces it). Episodes before this
+  amendment carry the old `set_plan{plan}` shape.
+
+## Amendment 2026-07-29 — the climb told him it worked (three lies that seal a hole), IMPLEMENTED
+
+Not a tool-surface change. No call shape moves, no verb is added, and nothing
+new is said to the model — three *results* stop claiming things the world did
+not do. Live `ep-1785267612` is the whole case file.
+
+**What it looked like.** Emil dug down, could not get back up, and spent a day
+in two different holes. He was not confused about Minecraft: he named his own
+problem in chat ("I'm in a 1x1 hole so I keep breaking the block I just
+placed"), named the nerd-pole technique, set a correct plan with a `reach_y`
+predicate, and located the accessible dirt to the east. He tried to climb out
+**1311 times**. The harness told him he was succeeding.
+
+**Lie 1 — the pillar (`use{intent:"hand", target:"underfoot"}`).** `pillared`
+was a count of non-air cells above the start, which cannot tell a block he just
+placed from rock that was always there. Inside a capped shaft it counted the
+ceiling. ~1166 calls returned, byte for byte:
+
+```json
+{"ok":true,"pillared":6,"item":"CobbledDeepslate","now":[-24,-60,2],"left":91,"wanted":8,"place_clicks":8}
+```
+
+`now` never moved; `left` never dropped. The report had both facts in hand and
+checked neither. `pillared` is now the measured **rise** (`activity::pillar_rise`)
+against the feet cell the climb started from, and a climb that moved him nowhere
+is `ok:false, cause:"no_effect"` carrying `now` and `left`. When blocks left the
+inventory without a rise, `placed_elsewhere` says so — that is a different fact
+than nothing having happened.
+
+**The lid.** `base_foot` advanced one cell per *click*, whether or not the body
+had risen. After one jump that failed to clear, every later click aimed above
+his own head — the climb tool built the ceiling that made the climb impossible.
+It is now re-derived from the grounded body each layer (captured before the
+jump, when the position still names the floor). A failed jump now clicks the
+same solid floor and the server refuses it: a no-op instead of a lid.
+
+**Lie 2 — `hit` with an empty `broke` list.** `hit_report` only failed when a
+cause was named, so "nothing broke, no reason" rendered `{"ok":true,"broke":[],
+"got":0}` — 55 consecutive times on one block. Nothing broke; that is a failure.
+
+**Lie 3 — `wrong_tool_tier` on a legal dig.** `dig_budget` already modelled the
+tier divisor (the 2026-07-27/28 fix), but not vanilla's *environmental*
+divisors: eyes-in-water ÷5 and off-ground ÷5, both of which azalea applies
+inside `get_mine_progress`, so the body really does dig 5–25× slower. Submerged
+and bare-handed, Andesite is 7.5 s × 5 = 37.5 s of real mining against a 20 s
+budget — every escape swing expired and was classified `wrong_tool_tier`, 202
+times, which reads as *you cannot break this*. Four hours of chat-begging
+followed. `activity::dig_slowdown` now scales the budget (and its ceiling, under
+an absolute `MINE_DIG_HARD_CAP`) by the same factor the body uses.
+
+**`Cause::WrongToolTier` is deleted.** It survived only as a dig-timeout cause,
+and the tier rule governs DROPS, not whether a block breaks — the distinction
+`dig_budget` was already written around. A dig that runs out of budget reports
+`no_effect` with the facts (`broke` empty, `got:0`, `still_there`). The drop
+fact was always `got:0` and still is. `controls::Cause::ALL` is 13 variants;
+the wiring gate (`every_cause_is_constructed_outside_this_module_and_tests`) is
+what caught it.
+
+**Why the loop never broke.** The repeated-call breaker counts *failures*. All
+three lies rendered `ok:true` or a wrong-but-plausible refusal, so the breaker
+never armed — a success-shaped result is invisible to it. Making the three
+results honest is what re-arms it; no change to the breaker was needed, and a
+general "no observable change" breaker was deliberately **not** added, since it
+would also block legitimately-repeating calls (`wait`, `end_turn`, `ping`).
+
+**Harness-not-oracle line.** Nothing here tells him how to get out of a hole.
+He knows. The fix is that the harness stops reporting success for a climb that
+did not happen and stops refusing a dig the game permits.
+
+---
+
+## Amendment 2026-07-29b — no word for "down", a corpus that names no tools, a death that stays on file. IMPLEMENTED
+
+The amendment above made the harness stop lying about the climb. It did not
+touch the three things that made digging straight down the cheapest move he
+had. Those are, in the order they were fixed:
+
+### 1. `underfoot` is deleted from the target surface (MODEL-VISIBLE, era cut)
+
+`target` used to accept `underfoot | down | below | under | feet`. All five are
+gone; the forms are now `#3`, `x,y,z`, and a mob/player name.
+
+Two properties made it the path of least resistance, and only the first is
+obvious:
+
+- **It named a direction, and every other target names a place.** It also never
+  had to resolve against anything: plain Stone and Deepslate are not notable
+  kinds, so they never enter the `objects` layer, so `#N` cannot name the wall
+  of a stone shaft. In `ep-1785267612` `underfoot` had the LOWEST failure rate
+  of any addressing form (15%, vs 59% for coords and 68% for names), and in the
+  two shorter episodes it was 93–94% of every `hit` call.
+- **It was the only target that fanned one call out into sixteen.** Coordinates
+  ignore `count` — `TargetSyntax::Coords(at) => positions: vec![at]` — so a
+  coordinate has always been one block. `underfoot` enumerated a column, which
+  means `hit{target:"underfoot",count:16}` was sixteen breaks committed with no
+  observation between them. Break into a cave on the seventh and the body keeps
+  swinging at eight through sixteen, because the decision was already made. A
+  player holding left-click gets sixteen chances to stop; he got one.
+
+The second property is the real one, and it is why the replacement is a
+coordinate rather than a renamed keyword. Pinned by
+`a_coordinate_is_one_block_whatever_the_count_says`.
+
+**Climbing still works, and is now read off the geometry.** A `use{intent:hand}`
+placement whose target coordinate is the cell his feet occupy is a pillar move —
+you cannot put a block where you are standing without leaving first — so the
+body jumps and places. Nothing in the call names the technique; the coordinate
+implies it. `use`'s `count` went with `underfoot` (it existed only to serve it),
+so a placement is one block and one block of height.
+
+Rejected: adding an `above`/`overhead` form for symmetry. It answers a question
+he was not stuck on, and it reintroduces exactly the abstraction being removed.
+
+### 2. The knowledge corpus may not name tools (`the_knowledge_corpus_names_no_tools`)
+
+`data/datasets/knowledge/vertical-movement-escape.md` told him, verbatim:
+
+> As Emil, this is the tool call: `place_block{item: Dirt, under_self: true, count: N}`
+
+`place_block` was deleted in the 2026-07-26 controls overhaul. The sheet was
+retrieved into **3318 of 6287 recalls (53%)** of the 2026-07-28 live run —
+including the hours he spent sealed in a shaft trying to climb out. It also
+contradicted itself: "*Descending a pillar: mine the block you stand on
+repeatedly — safe because you fall exactly 1 block per mined block*" three
+sections above "*Digging straight DOWN … the classic avoidable death*". The
+first claim is false (you fall one block only if there is a block under the
+one you broke; that is the whole failure mode) and it is the one that reads as
+permission.
+
+This is the same rot the `hint` channel was retired for, one layer out: prose
+naming the surface by hand, with nothing that tests prose. The rule is now
+total rather than a denylist of names already dead — **a sheet describes the
+technique, never the call.** The gate scans every `.md` in the corpus for a
+live tool name in a code span and for the `word{...}` call shape, and it found
+four more offenders (`` `remember` `` in the four build sheets) on its first
+run. The tool spec remains the only place a tool is named, and it is generated
+from `skills.rs` and pinned by `tools_controls1_dump_matches_live_surface`.
+
+The sheet itself was rewritten: never-dig-straight-down first and without a
+"safe version", stair-mining as the default both ways, using existing caves,
+and the straddled two-block descent stated with the budget it actually costs
+(ladders crafted first and descend only as far as you have ladders; a spare
+pickaxe or the materials for one) — "do not begin a descent you have no return
+trip for". That budget is game knowledge and lives in the corpus. It is **not**
+enforced by the harness: refusing `hit` for want of ladders would be the
+retired tier-hint in enforcement form, inventing a rule the game does not have.
+
+### 3. A death now stays on file (`Shared::note_death_record`)
+
+The cause of a death had a lifetime of one turn. `GameEvent::Died` states it
+once; `DeathSite` expires with the five-minute item-despawn clock and dropped
+the cause on the floor anyway (`obs["death"]` rendered where and how long ago,
+never what); and the only durable channel — his own memory — is written by the
+`remember` tool, which he called **once in 4549 actions**. That one call read:
+
+> "I just died at (-24,-59,12) and respawned at (3,68,6) with NO inventory. I
+> lost all my gear. I need wood to craft a pickaxe to recover my stuff."
+
+Where he landed and what he lost. No cause. Nothing in it would fire again the
+next time he considered digging down — and the next thing he did was dig down
+again.
+
+Three changes:
+
+- `GameEvent::Died` carries `doing`, read at the death tick **before**
+  `activity::abort` clears the slot. `Activity::doing_phrase` names an awaited
+  activity too — the block that opens the floor is at arm's length, so it
+  dispatches in-turn and has no queue label.
+- `obs["death"]` states the cause for as long as the pointer lives.
+- `obs["deaths"]` — a durable ledger at `<diary_dir>/<name>.deaths.jsonl`,
+  loaded at startup, last three rendered newest-first, absent until he has died
+  once. Where, what the server said, what the body was mid-way through.
+
+**Not written into his memory, deliberately.** A17
+(`harness_authors_no_first_person_memory_entries`) reserves that store for his
+own voice; a harness-authored "I died…" comes back to him as something he
+thinks he remembered. The ledger is the harness's record, in the harness's
+voice, in the observation where the harness's facts belong.
+
+And it draws no lesson — pinned by
+`the_death_ledger_states_deaths_and_draws_no_lesson`. "We die once like this
+and not do it again" needs the death to be attributable, not annotated. The
+harness's job is to stop the fact evaporating; the conclusion is his.
+
+---
+
+## Amendment 2026-07-29c — three more lies of the same family, found by watching him. IMPLEMENTED
+
+The first restart on the 2026-07-29b binary surfaced four defects in ~20
+minutes of live play. Three were harness lies; the fourth was the same
+success-shaped `ok:true` as the pillar climb, in a verb nobody had looked at.
+
+### `compass` called the cell he was standing in "up"
+
+`compass(dx,dy,dz)` falls through to `if dy >= 0 { "up" }` only when
+`dx == dz == 0` — directly above, directly below, or **the same cell**. So an
+object in his own feet cell rendered as `#1 Water (17,8,-1) 1m up` beside
+`pos: [17,8,-1]`. He noticed, spent a whole reasoning turn trying to reconcile
+the label with the coordinate, wrote "let me not overthink this", and ended the
+turn. `dy == 0` is now `"here"`, and `heard_where` gained the matching arm
+("right where you are") so the audio channel does not say "to the here".
+
+### A placement into his own body was refused as "not in sight"
+
+Aiming a placement at the cell his head occupies ran the full `PlacePhase::Look`
+and timed out into `los_refusal` — `no_target: "not in sight"`. That is false;
+he can see it perfectly well. The eye simply cannot settle on a face of a cell
+it is inside. Seven calls in the flooded shaft, all while trying to climb, all
+told the wrong reason.
+
+`PlacePhase::Plan` now checks his own feet and head cells up front and reports
+the actual obstruction:
+
+```json
+{"ok":false,"at":[17,10,-1],"occupied_by":"you","you":[17,9,-1],"cause":"no_effect"}
+```
+
+Note what this is NOT: it is not advice to aim one lower. The feet cell is the
+pillar move and the head cell is his own body — both facts, and which one he
+wants is his call.
+
+### The drowning reflex preempted the only escape from drowning
+
+`breath()` decides from the air gauge alone, and that was treated as the whole
+decision. Sealed in a flooded shaft the sequence was: engage → abort the dig
+("preempted: out of air") → search → **nothing reachable** → hold the body for
+the full 60 s `MAX_ESCAPE` → give up → 30 s `GIVEUP_COOLDOWN` → engage again.
+
+The arithmetic makes it a live-lock, not just waste. A legal underwater
+bare-handed Stone dig is ~37.5 s (vanilla's ÷5 for eyes-in-water — the
+`dig_slowdown` fix from §Amendment 2026-07-29). The longest uninterrupted window
+the reflex ever left him was 30 s. **The dig could not fit between two escapes**:
+7 of his 26 `hit` calls returned `interrupted`, and none of the rest could ever
+have completed either.
+
+The reflex now runs `swim::escape` BEFORE taking the body and declines when the
+result is not `to_air` — swimming to the shallowest cell of a sealed shaft
+changes nothing about his breathing, so the abort buys nothing and costs him the
+dig that would open it. The gate is the search's own conclusion rather than a
+timer, so it re-arms by itself the instant he breaks through to air; the
+cooldown now only throttles the re-search, which no longer steals the body.
+Pinned by `a_sealed_in_escape_is_not_worth_taking_the_body_for`.
+
+### A click on a bed is not sleeping in it
+
+`use{intent:"focus"}` on a bed rendered `{"ok":true,"used":"WhiteBed",
+"verified":false}` — **11 times out of 14 calls**, in daylight, while ExamplePlayer
+typed "nonono stop" and "we already slept its day".
+
+This is the pillar lie exactly, one verb over. `verified:false` is honest about
+the uncertainty, but the `ok:true` in front of it is what the repeated-call
+breaker reads, so a bed loop is invisible to it in precisely the way a pillar
+loop was.
+
+A bed does not need to be unverifiable: vanilla puts the answer on his own
+entity as `SleepingPos` (`AbstractLivingMetadataBundle`), set to the bed's cell
+while asleep. `use_block_step` now branches on the server-dumped `beds` tag and
+reports the read:
+
+```json
+{"ok":false,"bed":"WhiteBed","at":[-1,71,-34],"asleep":false,"cause":"no_effect"}
+```
+
+The refusal names no reason. Daytime, a monster within 8 blocks, range and
+obstruction are vanilla's rules and his to know — and the clock is already in
+every observation he reads. Pinned by
+`a_bed_click_that_did_not_put_him_to_sleep_is_not_ok` and, for the tag it keys
+on, `the_beds_tag_covers_every_bed_in_the_dump`.
+
+**The generic case is deliberately left alone.** Other blocks still report
+`verified:false` when the click opened no screen and changed no state, because
+for a bell or a note block the client genuinely cannot read the outcome. The
+rule this amendment applies is narrower and worth stating: *where a
+postcondition IS readable, the report reads it.* Beds have one. That is why
+they get a verdict and a note block does not.
+
+## Amendment 2026-07-29d — the one verb that refused to walk, IMPLEMENTED
+
+Every other block-addressing activity in the harness walks to what it was aimed
+at. `hit` has `MinePhase::Reach`; `use{intent:"focus"}` on a block and the chest
+share `reach_block_step`. Targeted placement did not: `place_targeted_step`
+measured the distance in its `Plan` phase and returned
+
+```json
+{"ok":false,"cause":"out_of_reach","dist_m":7,"reach_m":4.5}
+```
+
+with the body standing exactly where it had been. The fact was true and the
+behaviour was wrong — a player who wants a block one step further away takes the
+step. Emil's only recourse was to spend a second call on `goto`, and the live
+episodes say he mostly did not: he re-issued the same placement instead.
+
+The louder symptom was not `out_of_reach` at all (0 occurrences — the pre-check
+fires only past 5 m and he rarely aims that far). It was **`no_target` "not in
+sight", 78×**, from the `Look` phase timing out: an angle that buries every face
+of the target cell in its neighbours is a fact about *where he is standing*, and
+the eye alone cannot fix it.
+
+`PlacePhase` gains `Reach`, between `Plan` and `Look`:
+
+- **Plan** keeps its position-independent checks (item held, cell empty, a face
+  to place against) and then routes on distance — `place_entry_phase`. A target
+  already inside arm's reach still goes straight to `Look`. That inverse rule is
+  the expensive one: routing everything through the pathfinder is what made the
+  mine sweep break nothing eight rounds running (bench-20260726-121722), and it
+  is pinned by its own assertion.
+- **Reach** walks to `ReachBlockPosGoal(against)` — **the face, not the cell**.
+  The goal succeeds when a raycast from the candidate standing spot *hits* the
+  goal block, and a placement target is air by definition, so aiming the walk at
+  the target satisfies the goal only via its head-adjacency shortcut: it would
+  walk his head into the cell he meant to fill. The solid neighbour is a real
+  block. `Look` accepts any face bordering the target, so arriving at this one
+  does not commit the click to it.
+- **Look**, on timeout, hands control back to `Reach` **once** (`started_nav`,
+  never cleared) instead of refusing from where it stands.
+
+Arrival is `place_arrived`: in reach **and** `sees_from_here`. Distance alone
+live-locks — `Look` bounces back into `Reach`, and from a spot already close
+enough a distance-only test returns him instantly to the phase that just failed:
+walk, aim, fail, walk, with no step ever taken.
+
+Two of `Plan`'s world reads are re-run on arrival, because walking toward a cell
+is one of the ways to end up standing in it, and because the world may have
+filled it while he walked.
+
+The give-up report says which half failed. Next to the cell with its faces
+hidden is a sight fact (`no_target`); nowhere near it is a route fact
+(`unreachable`, "no route reached it"). Neither is `out_of_reach`, which claimed
+only that his arm was too short — that cause no longer reaches this path.
+
+Pinned by `a_placement_out_of_reach_walks_instead_of_refusing`,
+`arrival_needs_sight_not_just_distance`, and `the_walk_into_reach_is_not_an_aim`
+— the last because a body walking into reach has aimed at nothing yet and must
+stay interruptible by the defensive-swing reflex (C19), or the walk to a
+placement is a window in which he cannot defend himself.
+
+**The tool surface is unchanged.** `use`'s description never claimed a reach
+limit, so nothing it says became false; documenting the new walk would change
+the model-visible bytes, which is an era concern and is deliberately not done
+here.

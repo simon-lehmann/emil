@@ -68,7 +68,7 @@ def test_help_text_states_the_actual_cap_not_the_old_10x():
 
 def test_manifest_records_the_repetition_stats():
     ns = argparse.Namespace(
-        sources="all", min_score=1.0, episode_min_epoch=0,
+        sources="all", min_score=1.0, episode_min_epoch=0, harness_min_built=0,
         keep_error_context=True, val_frac=0.1, include_knowledge_qa=False,
         max_knowledge_qa=2000, max_converted=4000, real_floor=0.5,
         split_seed="s")

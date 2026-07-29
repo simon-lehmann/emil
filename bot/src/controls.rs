@@ -361,8 +361,6 @@ pub fn a_state_of(kind: BlockKind) -> BlockState {
 /// (CONTROLS_OVERHAUL.md §7).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cause {
-    /// Nothing held or carried makes this block yield its drop.
-    WrongToolTier,
     /// Seen, but the body could not path into reach.
     Unreachable,
     /// In principle reachable, but not within arm's length right now.
@@ -397,8 +395,7 @@ pub enum Cause {
 impl Cause {
     /// Every variant, for the table tests that pin the taxonomy — a variant
     /// added without a row here fails `one_phrasing_per_cause_is_pinned`.
-    pub const ALL: [Cause; 14] = [
-        Cause::WrongToolTier,
+    pub const ALL: [Cause; 13] = [
         Cause::Unreachable,
         Cause::OutOfReach,
         Cause::MissingItem,
@@ -416,7 +413,6 @@ impl Cause {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Cause::WrongToolTier => "wrong_tool_tier",
             Cause::Unreachable => "unreachable",
             Cause::OutOfReach => "out_of_reach",
             Cause::MissingItem => "missing_item",
@@ -441,7 +437,6 @@ impl Cause {
     /// step (harness-not-oracle) — the table test scans for exactly that.
     pub fn phrase(self) -> &'static str {
         match self {
-            Cause::WrongToolTier => "nothing you carry unlocks this block's drop",
             Cause::Unreachable => "no route reached it",
             Cause::OutOfReach => "beyond arm's reach",
             Cause::MissingItem => "not in your inventory",
@@ -488,6 +483,21 @@ pub struct Outcome {
     /// `at`/`broke` ahead of `ok`. A result the model reads dozens of times a
     /// turn should always start with the verdict.
     facts: Vec<(String, serde_json::Value)>,
+}
+
+/// Whether a rendered outcome is a QUEUE ACK rather than an outcome: the body
+/// accepted a plan and nothing has happened yet (C11 — `queued` /
+/// `already_running` / `already_queued`).
+///
+/// It matters to the circuit breaker, which used to read every `ok:true` as
+/// proof the call worked and clear the failure streak. An ack is `ok:true` and
+/// proves nothing, so a call that queues and then fails a second later could be
+/// re-issued forever at no cost. The real outcome reaches the breaker from the
+/// activity pump when the body reports it.
+pub fn is_queue_ack(rendered: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(rendered).is_ok_and(|v| {
+        ["queued", "already_running", "already_queued"].iter().any(|k| v.get(k).is_some())
+    })
 }
 
 impl Outcome {
@@ -821,7 +831,6 @@ mod tests {
         assert_eq!(
             table,
             vec![
-                ("wrong_tool_tier", "nothing you carry unlocks this block's drop"),
                 ("unreachable", "no route reached it"),
                 ("out_of_reach", "beyond arm's reach"),
                 ("missing_item", "not in your inventory"),
@@ -871,7 +880,11 @@ mod tests {
     /// C6's wiring gate: every `Cause` variant is constructed somewhere in the
     /// bot OUTSIDE this module and outside test code. A variant only ever named
     /// in `as_str`/tests is an unwired taxonomy row — exactly what the review
-    /// found for wrong_tool_tier/out_of_reach/screen_closed/interrupted.
+    /// found for out_of_reach/screen_closed/interrupted. `wrong_tool_tier` was
+    /// deleted outright by this gate on 2026-07-29: it survived only as a dig
+    /// TIMEOUT cause, and "nothing you carry unlocks this block's drop" is a
+    /// false explanation for a dig that ran out of time — it reads as "you
+    /// cannot break this", and it is what kept him in a hole for four hours.
     #[test]
     fn every_cause_is_constructed_outside_this_module_and_tests() {
         let src_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
@@ -908,14 +921,14 @@ mod tests {
         assert!(!err);
         assert_eq!(json, r#"{"ok":true,"intent":"place","at":[15,68,18],"left":3}"#);
 
-        let (json, err) = Outcome::fail(Cause::WrongToolTier)
+        let (json, err) = Outcome::fail(Cause::Unreachable)
             .intent("mine")
             .fact("broke", serde_json::json!([]))
             .note("a factual sentence")
             .render();
         assert!(err, "a failed outcome must set is_error");
         assert!(json.contains(r#""ok":false"#));
-        assert!(json.contains(r#""cause":"wrong_tool_tier""#));
+        assert!(json.contains(r#""cause":"unreachable""#));
         // `cause` before `note`, facts before both.
         let ci = json.find("cause").unwrap();
         assert!(json.find("broke").unwrap() < ci && ci < json.find("note").unwrap());
@@ -925,12 +938,12 @@ mod tests {
     /// `hint:"Stone needs a wooden pickaxe or better; you are holding
     /// nothing"` — the harness-not-oracle skill's own ✗ example, and deriving
     /// the tier from the item rules did not change what it was (derived advice
-    /// is still advice). A `wrong_tool_tier` result now carries the facts —
+    /// is still advice). A dropless break now carries the facts —
     /// `got: 0`, the tool held — and there is no `hint` key for ANY outcome to
     /// smuggle a lesson back in through: the field itself is gone (D-hint).
     #[test]
     fn wrong_tool_tier_reports_facts_and_no_hint_key_exists() {
-        let (json, err) = Outcome::fail(Cause::WrongToolTier)
+        let (json, err) = Outcome::fail(Cause::NoEffect)
             .fact("block", "Stone")
             .fact("broke", serde_json::json!([[3, 62, 8]]))
             .fact("got", 0)
@@ -938,7 +951,7 @@ mod tests {
         assert!(err);
         assert_eq!(
             json,
-            r#"{"ok":false,"block":"Stone","broke":[[3,62,8]],"got":0,"cause":"wrong_tool_tier"}"#
+            r#"{"ok":false,"block":"Stone","broke":[[3,62,8]],"got":0,"cause":"no_effect"}"#
         );
         assert!(!json.contains("hint"), "no hint key: {json}");
         assert!(!json.contains("pickaxe"), "no tier lesson: {json}");

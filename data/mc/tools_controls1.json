@@ -94,7 +94,7 @@
   },
   {
     "function": {
-      "description": "Walk to a player you can see and stand near them (one-shot approach; call again to keep following).",
+      "description": "Walk to a player you can see and stand near them (the walk keeps aiming at them while they move; ends on arrival — call again to keep following).",
       "name": "follow",
       "parameters": {
         "properties": {
@@ -143,18 +143,18 @@
   },
   {
     "function": {
-      "description": "Left-click: break a block, or strike a mob/player. Say WHAT to hit — target=\"#3\" for a numbered object in your observation (best: it's the exact thing you're looking at), target=\"underfoot\" with a count to dig straight down through the column of blocks under your feet, target=\"12,68,-4\" for a remembered spot you can still see, or a name you can see like target=\"Zombie\". The body equips the best tool you are CARRYING (backpack included) before swinging and picks up what drops. On a mob or player it lands `count` swings (default 1) and only steps in from within ~6 m — farther is out_of_reach; chasing is hunt. One call is enough — it continues after your turn ends; wait for the result.",
+      "description": "Left-click: break a block, or strike a mob/player. Say WHAT to hit — target=\"#3\" for a numbered object in your observation (best: it's the exact thing you're looking at), target=\"12,68,-4\" for one specific block by its coordinates, or a name you can see like target=\"Zombie\". A coordinate breaks THAT ONE block and reports back, so you see what is behind it before you swing again. The body equips the best tool you are CARRYING (backpack included) before swinging and picks up what drops. On a mob or player it lands `count` swings (default 1) and only steps in from within ~6 m — farther is out_of_reach; chasing is hunt. One call is enough — it continues after your turn ends; wait for the result.",
       "name": "hit",
       "parameters": {
         "properties": {
           "count": {
-            "description": "blocks to break, or swings to land on a mob/player (cap 16); default: the whole object, or 1 swing",
+            "description": "how much of a \"#3\" object to take, or swings to land on a mob/player (cap 16); default: the whole object, or 1 swing. A coordinate is always one block.",
             "maximum": 16,
             "minimum": 1,
             "type": "integer"
           },
           "target": {
-            "description": "\"#3\" | \"underfoot\" | \"x,y,z\" | a mob kind or player name you can see",
+            "description": "\"#3\" | \"x,y,z\" | a mob kind or player name you can see",
             "type": "string"
           }
         },
@@ -256,17 +256,78 @@
   },
   {
     "function": {
-      "description": "Replace your standing plan: a short numbered todo list (≤10 lines) of concrete next steps toward your current goal. It appears in every observation — keep it current: rewrite when a step completes, priorities shift, or the plan runs dry.",
+      "description": "Replace your standing plan: up to 10 concrete steps toward your current goal. Each step names its completion evidence (done_when); the step is marked [done] the moment that evidence holds in the world. The plan appears in every observation — rewrite when priorities shift or the plan runs dry.",
       "name": "set_plan",
       "parameters": {
         "properties": {
-          "plan": {
-            "description": "the full new plan, numbered lines",
-            "type": "string"
+          "steps": {
+            "description": "the full new plan, in order",
+            "items": {
+              "properties": {
+                "done_when": {
+                  "description": "the world evidence that completes this step",
+                  "properties": {
+                    "block": {
+                      "description": "see_block: block name",
+                      "type": "string"
+                    },
+                    "count": {
+                      "description": "have_item: how many (default 1)",
+                      "type": "integer"
+                    },
+                    "item": {
+                      "description": "have_item: item name",
+                      "type": "string"
+                    },
+                    "kind": {
+                      "enum": [
+                        "reach_y",
+                        "see_block",
+                        "have_item",
+                        "near"
+                      ],
+                      "type": "string"
+                    },
+                    "within": {
+                      "description": "near: blocks (default 3)",
+                      "type": "number"
+                    },
+                    "x": {
+                      "description": "near: target x",
+                      "type": "integer"
+                    },
+                    "y": {
+                      "description": "reach_y: target foot level; near: target y",
+                      "type": "integer"
+                    },
+                    "z": {
+                      "description": "near: target z",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                "text": {
+                  "description": "one concrete step",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text",
+                "done_when"
+              ],
+              "type": "object"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "type": "array"
           }
         },
         "required": [
-          "plan"
+          "steps"
         ],
         "type": "object"
       }
@@ -356,16 +417,10 @@
   },
   {
     "function": {
-      "description": "Right-click. intent=\"hand\" uses what you are HOLDING — eat food, place a block, fill/empty a bucket, till dirt with a hoe, bone-meal a crop, light a fire, draw a bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, see a villager's trades. Both take an optional target (\"#3\", \"x,y,z\", \"underfoot\" to build under your feet, or a mob/player name); with no target, \"hand\" uses the item on yourself and \"focus\" operates the thing your crosshair is on.",
+      "description": "Right-click. intent=\"hand\" uses what you are HOLDING — eat food, place a block, fill/empty a bucket, till dirt with a hoe, bone-meal a crop, light a fire, draw a bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, see a villager's trades. Both take an optional target (\"#3\", \"x,y,z\", or a mob/player name); with no target, \"hand\" uses the item on yourself and \"focus\" operates the thing your crosshair is on. Placing a block at the coordinates you are standing in makes the body jump and place under itself — one block, one block of height.",
       "name": "use",
       "parameters": {
         "properties": {
-          "count": {
-            "description": "\"underfoot\" placement only: blocks to place, default 1, cap 8 (each climbs you one up); a targeted placement places one block",
-            "maximum": 8,
-            "minimum": 1,
-            "type": "integer"
-          },
           "intent": {
             "description": "\"hand\" = use the held item; \"focus\" = operate the thing you're aimed at",
             "enum": [
@@ -379,7 +434,7 @@
             "type": "string"
           },
           "target": {
-            "description": "\"#3\" | \"x,y,z\" | \"underfoot\" | a mob/player name; default: whatever is in focus",
+            "description": "\"#3\" | \"x,y,z\" | a mob/player name; default: whatever is in focus",
             "type": "string"
           }
         },

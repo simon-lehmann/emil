@@ -58,7 +58,13 @@ def test_live_surface_constraints_pinned_by_hand():
     assert bd.TOOL_SCHEMAS["hit"]["ranges"]["count"] == (1, 16)
     assert bd.TOOL_SCHEMAS["use"]["required"] == ["intent"]
     assert bd.TOOL_SCHEMAS["use"]["enums"]["intent"] == ["hand", "focus"]
-    assert bd.TOOL_SCHEMAS["use"]["ranges"]["count"] == (1, 8)
+    # `use` carries NO count. It used to take 1..8 for the pillar climb; the
+    # 2026-07-29 era cut made one call place one block, so that a climb is eight
+    # decisions with eight observations rather than one call fanning out into
+    # eight unobserved placements. This pin is the hand-written half of the
+    # lockstep — it is here so the argument cannot quietly come back.
+    assert "count" not in bd.TOOL_SCHEMAS["use"].get("ranges", {})
+    assert "count" not in bd.TOOL_SCHEMAS["use"]["types"]
     assert bd.TOOL_SCHEMAS["wait"]["ranges"]["seconds"] == (1, 60)
     assert bd.TOOL_SCHEMAS["ping"]["ranges"]["radius"] == (1, 100)
     assert bd.TOOL_SCHEMAS["remember"]["enums"]["op"] == ["save", "replace", "forget"]

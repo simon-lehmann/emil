@@ -19,6 +19,11 @@
       </section>
 
       <section class="card wide">
+        <h2>What would train <span class="dim" id="gate-floor"></span></h2>
+        <div id="gate" class="body">…</div>
+      </section>
+
+      <section class="card wide">
         <h2>Files</h2>
         <div id="files" class="body">…</div>
       </section>
@@ -30,11 +35,15 @@
         </h2>
         <div class="toolbar">
           <input id="search" type="search" placeholder="search rows (substring, whole file)…" />
+          <label class="chk"
+            ><input type="checkbox" id="eligible-only" checked /> training-eligible only</label
+          >
           <label class="chk"><input type="checkbox" id="flagged-only" /> flagged only</label>
           <button id="prev" class="btn">← prev</button>
           <button id="next" class="btn">next →</button>
           <span class="dim" id="page"></span>
         </div>
+        <p class="flag-summary" id="row-scope"></p>
         <p class="flag-summary" id="flag-summary"></p>
         <div id="rows" class="body"></div>
       </section>

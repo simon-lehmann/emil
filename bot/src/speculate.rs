@@ -275,7 +275,7 @@ mod tests {
     }
 
     /// `hit` is deliberately absent from NAME_TOOLS: it takes a reference
-    /// (`#3`, `underfoot`, coordinates), never an item name, so there is no
+    /// (`#3` or coordinates), never an item name, so there is no
     /// name near it to resolve. A recognizer that guessed one would be
     /// inventing the kind argument the controls surface removed.
     #[test]

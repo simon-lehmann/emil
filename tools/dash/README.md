@@ -152,6 +152,19 @@ the server's `PAGES` allowlist.
   put a 3 KB system prompt and a 4 KB observation blob on screen 25 times over,
   which is why it was unreadable.
 
+  **Training-eligible only** (on by default). A dataset file outlives the harness
+  that produced it, so what is in `train/data` is not the same thing as what a
+  rebuild would pick up. The page applies the builder's own gate — imported from
+  `train/episode_gate.py`, never restated here — and defaults to showing only the
+  rows that survive it: the MANIFEST's splits (not the thinks sidecars, spike
+  subsets, or curation log that share the directory), minus episode-sourced rows
+  whose episode is now below the era floor, the harness floor, or is simply gone
+  from `data/episodes`. The "what would train" card states the rule, the count,
+  and the per-episode verdict; untick the box to see the excluded rows, each
+  badged with the gate that caught it. Filtering happens server-side so the page
+  counts describe the set you are paging through. Flagged-only is exempt: a row
+  you flagged is worth seeing whether or not it would train.
+
   **Flagging.** ⚐ on any row opens a dialog: a reason from a fixed set plus a
   free-text note — the note is the point, it is what the analysis pass reads.
   Flags append to `data/review/dataset_flags.jsonl`, and "flagged only" filters
