@@ -1,63 +1,23 @@
 {
-  "comment": "ORACLE for s1_wood \u2014 competent play-through, no kit. REFERENCE-FIRST since the observation overhaul (OBSERVATION_OVERHAUL.md P3): with EMIL_OBS_V2=1 the observation numbers what it can see, so the opening steps say 'chop that tree' by object reference instead of asking the world to search for a species. `$object:<Label>` is bound by eval/mock_llm.py against the CURRENT observation; when nothing in view matches \u2014 including any run on the v1 observation, which has no `objects` layer \u2014 the step is skipped and the by-kind fallbacks below run instead, so this script still measures a v1 baseline unchanged. SPECIES ORDER IS SEED-SPECIFIC and deliberately so: on emil-bench-1 the bot spawns 2m from spruce with no oak within 32 blocks, and calibration showed that chasing a species that isn't there walks the body 11 blocks away and downhill, after which even the spruce is out of range ('mined 1 SpruceLog \u2014 none left within 32 blocks' \u2014 which was itself a harness lie, fixed in P0: the sweep never re-checked the world before claiming it). The oracle is an upper bound, not a discovery test, so it mines what the world actually has first and keeps the other species only as fallbacks. Re-check this order if the bench seed ever changes. Holds are long because they are only a deadlock guard \u2014 failures advance the script instantly, and interrupting work that is going fine restarts it from scratch.",
+  "comment": "ORACLE for s1_wood — competent play-through, no kit. PORTED 2026-07-30 to the controls-1 surface (v3's script called `mine_block`, deleted in the 2026-07-26 overhaul — its v3 zeros validated nothing). REFERENCE-ONLY now: `hit` targets `#N` objects, coordinates, or visible mobs — block-by-kind targeting no longer exists, so the v2-era species-fallback ladder is inexpressible and also unnecessary: the `objects` layer is nearest-first and species-blind, and `$object:Tree` substring-matches any `<Species>Tree` label (eval/mock_llm.py binds it against the CURRENT observation). Requires EMIL_OBS_V2=1 — on the v1 observation nothing binds, every step skips, and the run scores an honest floor, which is the correct reading of a scriptless surface. `count` on an object is how much of it to take; 4 covers the 3-log completion with one spare for a broken swing. Repeats are spaced retries: if the first tree bind fails or the fell comes up short, the next attempt re-binds against whatever is nearest THEN. Holds are long because they are only a deadlock guard — body outcomes advance the script instantly (settled-event rule, mock_llm.py).",
   "default_hold_s": 180,
   "steps": [
     {
-      "tool": "mine_block",
+      "tool": "hit",
       "args": {
         "target": "$object:Tree",
         "count": 4
       },
-      "repeat": 2
+      "repeat": 4
     },
     {
-      "tool": "mine_block",
+      "tool": "hit",
       "args": {
-        "kind": "SpruceLog",
-        "count": 3,
-        "radius": 32
+        "target": "$object:Log",
+        "count": 3
       },
-      "repeat": 2
-    },
-    {
-      "tool": "mine_block",
-      "args": {
-        "kind": "OakLog",
-        "count": 3,
-        "radius": 32
-      }
-    },
-    {
-      "tool": "mine_block",
-      "args": {
-        "kind": "BirchLog",
-        "count": 3,
-        "radius": 32
-      }
-    },
-    {
-      "tool": "mine_block",
-      "args": {
-        "kind": "DarkOakLog",
-        "count": 3,
-        "radius": 32
-      }
-    },
-    {
-      "tool": "mine_block",
-      "args": {
-        "kind": "JungleLog",
-        "count": 3,
-        "radius": 32
-      }
-    },
-    {
-      "tool": "mine_block",
-      "args": {
-        "kind": "AcaciaLog",
-        "count": 3,
-        "radius": 32
-      }
+      "repeat": 2,
+      "hold_s": 60
     }
   ]
 }

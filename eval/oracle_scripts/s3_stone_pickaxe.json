@@ -1,33 +1,28 @@
 {
-  "comment": "ORACLE for s3_stone_pickaxe — kit is a crafting table, a wooden pickaxe and 4 sticks. THE STAGE IS A DIG, NOT A SEARCH. `underfoot` says what the column is made of (e.g. 'Podzol x1, Dirt x2, Stone x7'), and mine_block{target:\"underfoot\", count:N} is the verb that acts on it — mining N blocks straight down from the feet. Before that verb existed the stage was inexpressible for a scripted agent: mine_block{kind} resolves the NEAREST VISIBLE block of a kind, which is horizontal wandering, so the oracle reached solid ground at 115 s with stone four blocks below and then spent 480 s walking sideways without breaking one (bench-20260726-122907). FIRST, GET OUT OF THE TREE: the suite's fixed start position (-51,83,-24 on seed emil-bench-1) is INSIDE A SPRUCE CANOPY — `underfoot` reads 'you are standing on SpruceLeaves, then unknown'. Three leaf sweeps drop the bot to the ground (measured: it lands by ~115 s); that is a workaround, not a fix — the teleport target is the defect and belongs to eval/BENCH_PLAN.md §4f-bis, since changing it needs a suite_version bump. Deepslate stays a fallback for a deep spawn. Steps are TIME-PACED via hold_s (see eval/mock_llm.py), and the real cadence floor is the bot's ~45 s idle wake, so keep the step count low: eight leaf repeats alone ate 410 s of a 600 s budget.",
-  "default_hold_s": 60,
+  "comment": "ORACLE for s3_stone_pickaxe — kit is a crafting table, a wooden pickaxe and 4 sticks. PORTED 2026-07-30: the v3 script leaned on `mine_block{target:'underfoot'}`, and BOTH halves of that call are gone — the verb (2026-07-26) and the column-fanning target form (2026-07-29b, era cut: a coordinate is ONE block, always). THE STAGE IS STILL A DIG, done the way the model now does it: read your own position, hit `x,y-1,z`, observe, repeat — `$rel:0,-1,0` is that arithmetic (mock_llm.py binds it against the newest observation's `you.pos`). THREE SMOKE LESSONS (smoke-v4-s3-oracle, -b): (1) A DOWN-DIG MUST END ITS TURN. The observation — and therefore `you.pos` — updates once per turn; rounds within a turn re-send the same obs. Chaining down-digs with hold 0 bound every one to the TURN-START position: after the first break + fall, each 'next' dig re-addressed the already-broken cell — 8× no_effect, then the exact-call breaker (5× repeated_call), 0/4. hold_s 3 is what makes each dig its own turn (the next round lands in <3s, reads as held, yields) — measured ~23s/dig wake-to-wake in smoke A, which fits the budget. This is not mock pacing trivia: one observed block per turn IS the era's one-block-one-decision surface; the oracle lives at the same cadence the model does. (2) A pure 1x1 shaft has no cell for the kit table — `craft` bounced missing_station at the bottom (the v3 oracle only worked because kind-based mining wandered sideways and carved room by accident). Carve a two-cell alcove east before crafting. (3) Side digs at $rel:1,0,0 / $rel:1,1,0 don't move the bot, so the foot-level one may chain (hold 0); the head-height one holds 3 to close the turn before crafting. The v3 leaf-sweep prelude died with the canopy start_pos defect (suite v4).",
+  "default_hold_s": 30,
   "steps": [
     {
-      "tool": "mine_block",
+      "tool": "hit",
       "args": {
-        "kind": "SpruceLeaves",
-        "count": 4,
-        "radius": 3
+        "target": "$rel:0,-1,0"
       },
-      "repeat": 3,
-      "hold_s": 15
+      "repeat": 10,
+      "hold_s": 3
     },
     {
-      "tool": "mine_block",
+      "tool": "hit",
       "args": {
-        "target": "underfoot",
-        "count": 6
+        "target": "$rel:1,0,0"
       },
-      "hold_s": 40
+      "hold_s": 0
     },
     {
-      "tool": "mine_block",
+      "tool": "hit",
       "args": {
-        "kind": "Stone",
-        "count": 8,
-        "radius": 16
+        "target": "$rel:1,1,0"
       },
-      "hold_s": 60
+      "hold_s": 3
     },
     {
       "tool": "craft",
@@ -35,33 +30,30 @@
         "item": "StonePickaxe",
         "count": 1
       },
-      "hold_s": 25
+      "repeat": 2,
+      "hold_s": 30
     },
     {
-      "tool": "mine_block",
+      "tool": "hit",
       "args": {
-        "target": "underfoot",
-        "count": 6
+        "target": "$rel:0,-1,0"
       },
-      "hold_s": 40
+      "repeat": 4,
+      "hold_s": 3
     },
     {
-      "tool": "mine_block",
+      "tool": "hit",
       "args": {
-        "kind": "Stone",
-        "count": 8,
-        "radius": 16
+        "target": "$rel:1,0,0"
       },
-      "hold_s": 60
+      "hold_s": 0
     },
     {
-      "tool": "mine_block",
+      "tool": "hit",
       "args": {
-        "kind": "Deepslate",
-        "count": 8,
-        "radius": 16
+        "target": "$rel:1,1,0"
       },
-      "hold_s": 60
+      "hold_s": 3
     },
     {
       "tool": "craft",
@@ -70,7 +62,7 @@
         "count": 1
       },
       "repeat": 3,
-      "hold_s": 25
+      "hold_s": 30
     }
   ]
 }

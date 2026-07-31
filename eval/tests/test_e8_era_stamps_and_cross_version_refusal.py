@@ -20,12 +20,23 @@ SYSTEM_PROMPT = "You are Emil, a Minecraft villager."
 PROMPT_REV = hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest()[:12]
 
 
-def test_scenario_file_is_suite_version_3():
+def test_scenario_file_is_suite_version_5():
     spec = json.loads((EVAL / "bench_scenarios.json").read_text())
-    assert spec["suite_version"] == 3
-    # v2-era pars were cleared at the bump; a v3 par can only come from a v3
-    # oracle run (calibrate refuses cross-version --write-par).
-    assert all(s.get("par_s") is None for s in spec["scenarios"])
+    # v5 = fresh world per STAGE (v4's per-run world let s3's shaft leak into
+    # s4 — oracle 0/3) + s5_torches parked on the furnace-fuel harness bug.
+    # Bump this pin WITH the file — its job is to catch a content edit that
+    # forgot the version bump.
+    assert spec["suite_version"] == 5
+    # s5 sits in `parked`, not `scenarios`, until the smelt fuel path is
+    # fixed: an uncompletable stage scores identical noise for every subject.
+    assert [s["id"] for s in spec["scenarios"]] == [
+        "s1_wood", "s2_wooden_pickaxe", "s3_stone_pickaxe", "s4_furnace"]
+    assert spec["parked"][0]["scenario"]["id"] == "s5_torches"
+    # v5 pars were written 2026-07-31 by calibrate.py --write-par from the
+    # perfect 3-trial oracle sweep (sweep-20260731-083459: suite CI
+    # [1.0, 1.0], floor CI [0.0, 0.0]). A missing par would mean someone
+    # edited the file without re-calibrating.
+    assert all(isinstance(s.get("par_s"), int) for s in spec["scenarios"])
 
 
 def test_trend_refuses_mixed_suite_versions():
@@ -153,7 +164,7 @@ def test_calibrate_refuses_cross_version_runs_and_write_par():
 
 
 if __name__ == "__main__":
-    test_scenario_file_is_suite_version_3()
+    test_scenario_file_is_suite_version_5()
     test_trend_refuses_mixed_suite_versions()
     test_bench_score_stamps_meta_and_history()
     test_prompt_rev_claim_is_verified_against_derivation()

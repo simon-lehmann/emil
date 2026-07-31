@@ -49,7 +49,7 @@ def load_script(path: str) -> list[dict]:
         {"comment": "...",
          "default_hold_s": 45,
          "steps": [
-           {"tool": "mine_block", "args": {"kind": "OakLog", "count": 3},
+           {"tool": "hit", "args": {"target": "$object:Tree", "count": 3},
             "repeat": 2, "hold_s": 60}
          ]}
 
@@ -104,9 +104,23 @@ def load_script(path: str) -> list[dict]:
 OBJECT_ROW_RX = re.compile(r"#(\d+)\s+(\S+)")
 OBJECT_PLACEHOLDER = "$object:"
 
+# `$rel:dx,dy,dz` — a coordinate target computed off the newest observation's
+# own position (`you.pos`), e.g. `"target": "$rel:0,-1,0"` for the block under
+# the feet. It exists because `underfoot` was deleted from the target surface
+# (TOOLS.md amendment 2026-07-29b): the model digs down by reading its own
+# coordinates and hitting `x,y-1,z`, and a scripted stand-in needs the same
+# eyes to express the same move. Like `$object:`, this is a reference, not a
+# policy — the script still decides what to do with the cell, and the binding
+# is the same arithmetic a human reading the observation would do. The base is
+# the ROUNDED pos the observation renders (observe.rs `you.pos`), not the true
+# float position, deliberately: the mock may only use what the model could
+# read.
+REL_PLACEHOLDER = "$rel:"
+REL_RX = re.compile(r"^(-?\d+),(-?\d+),(-?\d+)$")
 
-def observation_objects(body: dict) -> list[tuple[str, str]]:
-    """[(id, label)] from the newest observation in the request, newest first."""
+
+def newest_observation(body: dict) -> dict | None:
+    """The newest user message that parses as an observation dict."""
     msgs = body.get("messages") or []
     for m in reversed(msgs):
         if m.get("role") != "user":
@@ -115,32 +129,76 @@ def observation_objects(body: dict) -> list[tuple[str, str]]:
             obs = json.loads(str(m.get("content") or ""))
         except (json.JSONDecodeError, TypeError):
             continue
-        if not isinstance(obs, dict) or "objects" not in obs:
-            continue
-        out = []
-        for row in obs.get("objects") or []:
-            hit = OBJECT_ROW_RX.match(str(row))
-            if hit:
-                out.append((hit.group(1), hit.group(2)))
-        return out
-    return []
+        if isinstance(obs, dict):
+            return obs
+    return None
+
+
+def observation_objects(body: dict) -> list[tuple[str, str]]:
+    """[(id, label)] from the newest observation in the request, newest first."""
+    obs = newest_observation(body)
+    if obs is None or "objects" not in obs:
+        return []
+    out = []
+    for row in obs.get("objects") or []:
+        hit = OBJECT_ROW_RX.match(str(row))
+        if hit:
+            out.append((hit.group(1), hit.group(2)))
+    return out
+
+
+def observation_pos(body: dict) -> tuple[int, int, int] | None:
+    """`you.pos` from the newest observation, as the model reads it.
+
+    Newest only — never an older message's: acting on a stale position is
+    exactly the stale-obs desync class. No pos (spawning / dead) means the
+    reference is unresolvable this turn, same contract as an unmatched
+    `$object:`.
+    """
+    obs = newest_observation(body)
+    if obs is None:
+        return None
+    pos = (obs.get("you") or {}).get("pos")
+    if (isinstance(pos, list) and len(pos) == 3
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                    for v in pos)):
+        return tuple(int(round(v)) for v in pos)
+    return None
 
 
 def bind_object_refs(args: dict, body: dict):
-    """Resolve `$object:<Label>` placeholders. `None` = nothing in view matches."""
-    if not any(isinstance(v, str) and v.startswith(OBJECT_PLACEHOLDER)
+    """Resolve `$object:<Label>` and `$rel:dx,dy,dz` placeholders.
+
+    `None` = a reference is unresolvable against the current observation
+    (nothing in view matches / no position yet) — the caller skips the step
+    rather than send a call that is guaranteed to bounce. A *malformed*
+    `$rel:` payload raises instead: that is a script bug, not world state.
+    """
+    if not any(isinstance(v, str)
+               and v.startswith((OBJECT_PLACEHOLDER, REL_PLACEHOLDER))
                for v in args.values()):
         return args
     objects = observation_objects(body)
+    pos = observation_pos(body)
     bound = dict(args)
     for key, val in args.items():
-        if not (isinstance(val, str) and val.startswith(OBJECT_PLACEHOLDER)):
+        if not isinstance(val, str):
             continue
-        want = val[len(OBJECT_PLACEHOLDER):].lower()
-        hit = next((oid for oid, label in objects if want in label.lower()), None)
-        if hit is None:
-            return None
-        bound[key] = f"#{hit}"
+        if val.startswith(OBJECT_PLACEHOLDER):
+            want = val[len(OBJECT_PLACEHOLDER):].lower()
+            hit = next((oid for oid, label in objects if want in label.lower()),
+                       None)
+            if hit is None:
+                return None
+            bound[key] = f"#{hit}"
+        elif val.startswith(REL_PLACEHOLDER):
+            m = REL_RX.match(val[len(REL_PLACEHOLDER):])
+            if m is None:
+                raise ValueError(f"malformed $rel placeholder: {val!r}")
+            if pos is None:
+                return None
+            dx, dy, dz = (int(g) for g in m.groups())
+            bound[key] = f"{pos[0] + dx},{pos[1] + dy},{pos[2] + dz}"
     return bound
 
 

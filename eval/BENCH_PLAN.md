@@ -750,3 +750,138 @@ Until that sweep is recorded here, there are **no v3 numbers** — and quoting a
 v2 number as a baseline is exactly the mistake the version fence exists to
 prevent. Note the canopy `start_pos` (§4f-bis) rode into v3 unchanged;
 deciding it is still open and would force a v4.
+
+## 9. Suite v4 — the instrument fix (2026-07-30, LOOP_PLAN.md P0)
+
+The §8 gate was executed as designed, and the canopy decision landed with it.
+Three changes, one bump (each alone forces it):
+
+1. **start_pos is on the ground.** Probed on a FRESH emil-bench-1 world:
+   the v2/v3 teleport (-51,83,-24) reads SpruceLeaves at y=82 in its own
+   column — the bot stood ON the canopy (§4f-bis, now closed). v4 starts at
+   (-51,78,-26): podzol floor at y=77, three air above, five spruce trunk
+   columns within 7 blocks — the same tree cluster, minus the tree under his
+   feet. The s3 oracle's leaf-sweep workaround died with it.
+2. **The bench runs live's model-facing config.** `run/model_env.sh` is the
+   one owner of LLM_MAX_TOKENS / LLM_CONTEXT_WINDOW / EMIL_OBS_V2 /
+   EMIL_PROGRESSION_IMPERATIVES, sourced by run/live.sh AND eval/bench.sh,
+   and the effective values land in meta.json. v3 model runs executed the
+   config.rs defaults — 2048 output tokens, which live.sh's own history calls
+   turn-truncating — so the v3 baseline measured a model live never ships.
+3. **Oracle scripts speak the controls-1 surface.** s1/s3/s4 called
+   `mine_block` (deleted 2026-07-26; s3 also `underfoot`, deleted
+   2026-07-29b) — their v3 zeros validated a script calling verbs that don't
+   exist. Ported to `hit{}` with two mock bindings: `$object:` (existing) and
+   `$rel:dx,dy,dz` (new, mock_llm.py) — position-relative coordinates, the
+   same arithmetic the model does to dig down. Floor scripts were already
+   surface-proof (bare end_turn).
+
+Metadata honesty landed in the same wave: meta.json now stamps
+`mode: model|oracle|floor` (derived from BENCH_SCRIPT_DIR — the v3 floor run
+was indistinguishable from a broken oracle without opening mock.log),
+calibration runs get explicit null lineage instead of inheriting whatever
+container answers :8000, model runs record the serve image tag + image id,
+and calibrate.py refuses a run whose stamped mode contradicts the flag it
+was passed under.
+
+**Sweeps are the measurement unit from v4 on.** `eval/bench_sweep.sh` (N
+back-to-back trials, default 3) + `eval/bench_ci.py` (bootstrap CIs per
+stage + suite; sweep rows in results/sweeps.jsonl). The verdict rule lives
+in exactly one place — `bench_ci.py --compare A B`, SIGNIFICANT only when
+the delta CI excludes zero — because the measured no-model noise floor
+(§6C, ~10%) exceeds every point-estimate delta quoted so far.
+
+Calibration smokes so far (this section updates as the sweep lands):
+- s2 oracle: PASS 141s, 5/5 milestones on the new start (smoke-v4-s2-oracle).
+- s3 oracle smoke A (0.25) caught a real port bug: a pure 1x1 coordinate
+  shaft leaves no cell for the kit table — `craft` bounced missing_station
+  at the bottom; the v3 oracle only worked because kind-based mining
+  wandered sideways and carved room by accident. Fix: carve a two-cell
+  alcove before crafting; dig holds 0s so arm's-length digs chain to the
+  round cap instead of yielding the turn (23s/dig -> in-turn).
+
+## 10. Suite v5 — stage independence (2026-07-30, LOOP_PLAN.md P0.6)
+
+The first full v4 oracle sweep (sweep-20260730-205951, 3 trials) is what the
+sweep machinery exists for, and it caught the instrument's next defect on its
+first outing. Results: s1 3/3 (11s/210s/17s — the pacing noise floor,
+live), s2 2/3 (one 480s-timeout flake), s3 3/3 (~516s), **s4 0/3 at exactly
+0.25 each**, s5 0/3 at ~0.2. A deterministic failure is a bug, not variance:
+
+- **s4: terrain persisted across stages.** bench.sh cycled a fresh world per
+  RUN; between stages it reset inventory/time/weather only. So s3's oracle
+  dug a 14-deep shaft in the start column and s4's teleport to the same
+  start_pos dropped the bot straight down it — s4's mock log shows its digs
+  starting at y=68 and breaking s3's leftover crafting table on the way.
+  The coupling holds for model runs too: how a run plays s3 rewrites the
+  world s4 is scored in. **v5: `cycle_world()` regenerates the seed world
+  before every stage after the first** (~16 MB per archived used world,
+  never deleted). A stage score is a measurement of the stage only if every
+  stage starts from the seed world.
+- **s4's script also lost the timeout race on shape**: two dig-craft phases
+  = 26 steps ≈ 600s at the measured ~23s/turn. Rewritten single-phase (15
+  digs + alcove + craft ×3 ≈ 480s) now that a pristine surface start is
+  guaranteed.
+- **s5: parked.** All three trials: `smelt` answers ok:true "loaded 8x
+  BirchLog + BirchLog into furnace, ~80s to finish" while the furnace probe
+  reads "not lit; ingredient slot 8x BirchLog; fuel slot empty" forever.
+  That is the OPEN "furnace transfer misreport" from the 2026-07-28 live
+  session, caught red-handed: the fuel insert is success-shaped in the
+  report and absent in the world. (The stage's opening planks craft also
+  raced the phantom-empty kit window and the script only tried once — give
+  it a retry when the stage returns.) An uncompletable stage scores the
+  same ~0.2 noise for every subject, so it measures nothing; it sits in
+  `parked` in bench_scenarios.json until the bot's furnace fuel path is
+  fixed, then returns with a suite bump after a passing oracle smoke.
+
+No v4 pars were ever written, so the v4→v5 bump voids nothing. The v4
+oracle sweep's numbers stay in results/ as the evidence trail for both
+defects.
+
+### v5 calibration — CLOSED 2026-07-31
+
+Oracle sweep sweep-20260731-083459 (3 trials): **suite CI [1.00, 1.00]**,
+12/12 stage passes. Per-stage seconds show what per-stage world
+regeneration bought — near-determinism: s1 12/11/17, s2 140/140/140,
+s3 517/517/516, s4 659/659/659. (s4 smoke history: v4-shape 0/3 → 15-dig
+smoke FAIL at 600s with flawless acquisition → 13-dig + 720s = PASS 653s,
+then 659/659/659 in the sweep. The s3/s4 timeout raise to 720s is the era's
+turn economics: one observed block per turn × the ~45s idle wake ≈ 47s/turn
+cadence, measured in smoke-v5-s4-oracle's bot.log.)
+
+Floor sweep sweep-20260731-094755 (3 trials): **suite CI [0.00, 0.00]**,
+0/12 — no milestone is kit-satisfiable.
+
+calibrate.py --write-par (from oracle t1 / floor t1): s1=12s, s2=140s,
+s3=517s, s4=659s. All four stages task-valid and outcome-valid.
+
+Remaining for the P0 exit criterion: two identical untuned-base sweeps
+with overlapping CIs (instrument repeatability under a real, noisy
+subject) — running against the served Qwen3.6 -Fast candidate.
+
+### P0 exit criterion — MET 2026-07-31 (with one caveat)
+
+Repeatability sweeps: two identical 3-trial runs of the untuned Qwen3.6
+-Fast base (emil-base @ :8000) on the calibrated v5 suite.
+
+  sweep-20260731-115103: suite 0.562 [0.562, 0.562]
+  sweep-20260731-132302: suite 0.583 [0.531, 0.625]
+  bench_ci --compare:   delta +0.021 [-0.031, +0.063] — within noise ✓
+  (every per-stage delta also within noise)
+
+All three exit conditions hold: oracle [1.00,1.00] / floor [0.00,0.00]
+non-overlapping; pars written; identical base sweeps overlap. The bench
+can now support a decision.
+
+First real capability read (untuned Qwen3.6 -Fast, 6 trials): owns the
+wood era — s1 6/6 passes (17–304s), s2 6/6 (46–121s, repeatedly beating
+the oracle's 140s hold-paced par) — and fails the stone frontier 6/6:
+s3 is bimodal (1/4 milestones ×4, 3/4 ×2 — sometimes reaches
+table_placed, never lands the pickaxe craft), s4 ≤1/4. The dig-down
+loop is the capability edge, cleanly measured for the first time.
+
+CAVEAT: all six runs are stamped `dirty tree` — bench_ci prints
+"verdicts below are not capability results" until the branch is
+committed. The INSTRUMENT verdict (repeatability) stands on its own; the
+CAPABILITY numbers should be re-earned with a clean tree before being
+quoted in the P2 base decision.

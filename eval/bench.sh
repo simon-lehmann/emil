@@ -38,14 +38,6 @@ LLM_MODEL="${LLM_MODEL:-emil-base}"
 BENCH_SCRIPT_DIR="${BENCH_SCRIPT_DIR:-}"
 BENCH_MOCK_PORT="${BENCH_MOCK_PORT:-8011}"
 
-# Observation shape (OBSERVATION_OVERHAUL.md P2/P4). These change what the model
-# SEES, so a run with EMIL_OBS_V2=1 is NOT comparable to a v1 baseline — the
-# suite_version carried on every result row is what keeps them apart, and it
-# must be bumped alongside flipping this on for a real baseline. Recorded in the
-# run metadata below either way.
-EMIL_OBS_V2="${EMIL_OBS_V2:-0}"
-EMIL_PROGRESSION_IMPERATIVES="${EMIL_PROGRESSION_IMPERATIVES:-$([ "$EMIL_OBS_V2" = "0" ] && echo 1 || echo 0)}"
-
 MC_HOST="127.0.0.1"
 MC_PORT="25566"
 MC_AUTH="offline"
@@ -53,13 +45,26 @@ CONTAINER="mc-training"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# Model-facing configuration — token budgets + observation shape — comes from
+# the ONE owner shared with run/live.sh (LOOP_PLAN.md P0.3): a bench that runs
+# different budgets than live measures a model live never ships. The v3-era
+# drift this kills: bench bots ran the config.rs defaults (2048 output /
+# 20480 window) while live exported 6144/36000 — a think-truncated model on
+# the bench, untruncated live, and neither value in meta.json. Overrides
+# still work (every knob is ${VAR:-default}); they are recorded either way.
+# NOTE the obs default changed with this: v2 on, like live — the controls-1
+# surface requires the objects layer, and suite v4 fences the change.
+. "$REPO_DIR/run/model_env.sh"
 COMPOSE="$REPO_DIR/server/compose.yml"
 SERVER_DATA="$REPO_DIR/server/data"
 WORLD_DIR="$SERVER_DATA/world"
 BACKUP_ROOT="$SERVER_DATA/world-backups"
 SCENARIOS="$SCRIPT_DIR/bench_scenarios.json"
 
-RUN_ID="bench-$(date +%Y%m%d-%H%M%S)"
+# BENCH_RUN_ID override: bench_sweep.sh names its trials <sweep>-t<n> so the
+# sweep's members are addressable without racing "newest dir wins".
+RUN_ID="${BENCH_RUN_ID:-bench-$(date +%Y%m%d-%H%M%S)}"
 RESULTS_DIR="$SCRIPT_DIR/results/$RUN_ID"
 
 log() { echo "[bench $(date +%H:%M:%S)] $*"; }
@@ -95,9 +100,16 @@ command -v docker >/dev/null || die "docker not found on PATH."
 log "run-id: $RUN_ID"
 if [ -n "$BENCH_SCRIPT_DIR" ]; then
   [ -d "$BENCH_SCRIPT_DIR" ] || die "BENCH_SCRIPT_DIR '$BENCH_SCRIPT_DIR' is not a directory."
-  LLM_MODEL="mock-oracle"
-  log "preflight: CALIBRATION mode — scripted stand-in from $BENCH_SCRIPT_DIR (no GPU)"
+  # The mode is derived from the script dir, not hardcoded "mock-oracle" for
+  # everything scripted: the v3 floor run (bench-20260727-103117) recorded
+  # model:"mock-oracle", so an all-zero floor sweep and a broken oracle were
+  # indistinguishable without opening mock.log. oracle_scripts -> "oracle",
+  # floor_scripts -> "floor", anything else keeps its basename verbatim.
+  BENCH_MODE="$(basename "$BENCH_SCRIPT_DIR")"; BENCH_MODE="${BENCH_MODE%_scripts}"
+  LLM_MODEL="mock-$BENCH_MODE"
+  log "preflight: CALIBRATION mode ($BENCH_MODE) — scripted stand-in from $BENCH_SCRIPT_DIR (no GPU)"
 else
+  BENCH_MODE="model"
   curl -sf --max-time 10 "$LLM_BASE_URL/models" >/dev/null \
     || die "LLM endpoint $LLM_BASE_URL/models did not answer. Start the model server first."
   log "preflight: LLM endpoint OK"
@@ -111,26 +123,41 @@ export SPAWN_ANIMALS="${SPAWN_ANIMALS:-true}"
 export GENERATE_STRUCTURES="${GENERATE_STRUCTURES:-true}"
 
 # ---- fresh world -------------------------------------------------------------
-if [ "$BENCH_FRESH_WORLD" = "1" ]; then
+wait_server_ready() {
+  log "waiting for server readiness"
+  local ready=0
+  for _ in $(seq 1 120); do
+    rcon list | grep -q "players online" && { ready=1; break; }
+    sleep 2
+  done
+  [ "$ready" = "1" ] || die "server did not become ready."
+  rcon "difficulty $BENCH_DIFFICULTY" >/dev/null || true
+}
+
+# Stop the server, archive the current world under $BACKUP_ROOT/<name>, and
+# come back up on a regenerated world (same $SEED — the exports above are what
+# compose feeds the container). Never deletes: used worlds are moved aside,
+# ~16 MB each.
+cycle_world() {
+  local backup_name="$1"
   log "fresh world: stopping $CONTAINER"
   docker compose -f "$COMPOSE" stop "$CONTAINER" >/dev/null
   if [ -d "$WORLD_DIR" ]; then
     mkdir -p "$BACKUP_ROOT"
-    log "fresh world: moving current world aside -> $BACKUP_ROOT/$RUN_ID"
-    mv "$WORLD_DIR" "$BACKUP_ROOT/$RUN_ID"
+    log "fresh world: moving current world aside -> $BACKUP_ROOT/$backup_name"
+    mv "$WORLD_DIR" "$BACKUP_ROOT/$backup_name"
   fi
   log "fresh world: starting with seed='$BENCH_SEED' difficulty='$BENCH_DIFFICULTY'"
-fi
-docker compose -f "$COMPOSE" up -d "$CONTAINER" >/dev/null
+  docker compose -f "$COMPOSE" up -d "$CONTAINER" >/dev/null
+  wait_server_ready
+}
 
-log "waiting for server readiness"
-READY=0
-for _ in $(seq 1 120); do
-  rcon list | grep -q "players online" && { READY=1; break; }
-  sleep 2
-done
-[ "$READY" = "1" ] || die "server did not become ready."
-rcon "difficulty $BENCH_DIFFICULTY" >/dev/null || true
+if [ "$BENCH_FRESH_WORLD" = "1" ]; then
+  cycle_world "$RUN_ID"
+else
+  docker compose -f "$COMPOSE" up -d "$CONTAINER" >/dev/null
+  wait_server_ready
+fi
 
 # Validate every scoreboard criterion AND inventory item id against the live
 # registry before any stage runs. A rejected name never fails at bench time —
@@ -172,19 +199,33 @@ fi
 # name: the serving container is whichever serve/*.sh was started (nemotron-npc,
 # qwen-npc, ...), and hardcoding one of them silently records model_path:null —
 # a run that looks lineage-free instead of one pointed at the wrong container.
+# MODEL MODE ONLY: a calibration run queried no model, so it gets nulls
+# explicitly — the v3 floor/oracle runs inherited model_path/dataset_id from
+# whatever container happened to publish :8000, attributing scripted runs to
+# a training run. False lineage is worse than none.
 MODEL_PATH="${MODEL_PATH:-}"
-if [[ -z "$MODEL_PATH" ]]; then
+DATASET_ID=null; TRAIN_RUN=null; SERVE_IMAGE=""; SERVE_IMAGE_ID=""
+if [ "$BENCH_MODE" = "model" ]; then
   SERVE_NAME="${SERVE_NAME:-$(docker ps --filter publish=8000 --format '{{.Names}}' | head -1)}"
-  CONTAINER_MODEL="$(docker inspect "$SERVE_NAME" \
-      --format '{{json .Args}}' 2>/dev/null \
-    | jq -r 'index("--model") as $i | if $i then .[$i+1] else empty end' || true)"
-  [[ -n "$CONTAINER_MODEL" ]] && \
-    MODEL_PATH="${CONTAINER_MODEL/#\/root\/.cache\/huggingface/$HOME/.cache/huggingface}"
-fi
-DATASET_ID=null; TRAIN_RUN=null
-if [[ -n "$MODEL_PATH" && -f "$MODEL_PATH/lineage.json" ]]; then
-  DATASET_ID="$(jq '.dataset_id' "$MODEL_PATH/lineage.json")"
-  TRAIN_RUN="$(jq '.train_run' "$MODEL_PATH/lineage.json")"
+  if [[ -n "$SERVE_NAME" ]]; then
+    # The inference stack itself, pinned per run: both serve scripts run
+    # mutable nightly tags, so a background `docker pull` can change the
+    # stack under an A/B silently. The tag says what was asked for; the
+    # image id says what actually ran.
+    SERVE_IMAGE="$(docker inspect "$SERVE_NAME" --format '{{.Config.Image}}' 2>/dev/null || true)"
+    SERVE_IMAGE_ID="$(docker inspect "$SERVE_NAME" --format '{{.Image}}' 2>/dev/null || true)"
+  fi
+  if [[ -z "$MODEL_PATH" ]]; then
+    CONTAINER_MODEL="$(docker inspect "$SERVE_NAME" \
+        --format '{{json .Args}}' 2>/dev/null \
+      | jq -r 'index("--model") as $i | if $i then .[$i+1] else empty end' || true)"
+    [[ -n "$CONTAINER_MODEL" ]] && \
+      MODEL_PATH="${CONTAINER_MODEL/#\/root\/.cache\/huggingface/$HOME/.cache/huggingface}"
+  fi
+  if [[ -n "$MODEL_PATH" && -f "$MODEL_PATH/lineage.json" ]]; then
+    DATASET_ID="$(jq '.dataset_id' "$MODEL_PATH/lineage.json")"
+    TRAIN_RUN="$(jq '.train_run' "$MODEL_PATH/lineage.json")"
+  fi
 fi
 
 jq -n \
@@ -199,9 +240,17 @@ jq -n \
   --arg model_path "$MODEL_PATH" \
   --argjson dataset_id "$DATASET_ID" --argjson train_run "$TRAIN_RUN" \
   --argjson stages_expected "$STAGES_EXPECTED" \
+  --arg mode "$BENCH_MODE" --arg calib_scripts "$BENCH_SCRIPT_DIR" \
+  --argjson llm_max_tokens "$LLM_MAX_TOKENS" \
+  --argjson llm_context_window "$LLM_CONTEXT_WINDOW" \
+  --arg serve_image "$SERVE_IMAGE" --arg serve_image_id "$SERVE_IMAGE_ID" \
   '{run_id:$run_id, seed:$seed, difficulty:$difficulty, model:$model, base_url:$base_url,
+    mode:$mode, calib_scripts:(if $calib_scripts == "" then null else $calib_scripts end),
     model_path:(if $model_path == "" then null else $model_path end),
     train_run:$train_run, dataset_id:$dataset_id,
+    serve_image:(if $serve_image == "" then null else $serve_image end),
+    serve_image_id:(if $serve_image_id == "" then null else $serve_image_id end),
+    llm_max_tokens:$llm_max_tokens, llm_context_window:$llm_context_window,
     bot_rev:$bot_rev, bot_dirty:$bot_dirty, harness_rev:$harness_rev,
     suite_version:$suite_version, tool_choice:$tool_choice,
     obs_v2:$obs_v2, progression_imperatives:$imperatives,
@@ -289,10 +338,28 @@ START_POS="$(jq -r 'if .start_pos then "\(.start_pos.x) \(.start_pos.y) \(.start
   && log "WARNING: no start_pos — stages will begin wherever the server spawns the bot, which varies run to run even on a fixed seed" \
   || log "start position (fixed for every stage): $START_POS"
 
+STAGES_RUN=0
+PREV_ID=""
 for i in $(seq 0 $((N_SCEN - 1))); do
   SCEN="$(jq -c ".scenarios[$i]" "$SCENARIOS")"
   ID="$(jq -r .id <<<"$SCEN")"
   [ -n "$BENCH_ONLY" ] && [ "$ID" != "$BENCH_ONLY" ] && continue
+
+  # Fresh world for EVERY stage, not just the run (suite v5). Between stages
+  # the old flow reset inventory/time/weather but the TERRAIN persisted, so a
+  # stage inherited its predecessors' diggings: in the v4 oracle sweep
+  # (sweep-20260730-205951, 0/3 on s4) s4's teleport to start_pos dropped the
+  # bot straight down the 14-deep shaft s3 had dug in the same column — its
+  # first "digs" broke s3's leftover crafting table at y=68. That coupling
+  # holds for model runs too: how a model plays s3 rewrites the world s4 is
+  # scored in. A stage score is only a measurement of the stage if every
+  # stage starts from the seed world.
+  if [ "$STAGES_RUN" -gt 0 ] && [ "$BENCH_FRESH_WORLD" = "1" ]; then
+    cycle_world "$RUN_ID-used-by-$PREV_ID"
+  fi
+  STAGES_RUN=$((STAGES_RUN + 1))
+  PREV_ID="$ID"
+
   TITLE="$(jq -r .title <<<"$SCEN")"
   TIMEOUT_S="$(jq -r .timeout_s <<<"$SCEN")"
 
@@ -373,6 +440,7 @@ for i in $(seq 0 $((N_SCEN - 1))); do
   env \
     MC_HOST="$MC_HOST" MC_PORT="$MC_PORT" MC_AUTH="$MC_AUTH" MC_USERNAME="$MC_USERNAME" \
     LLM_BASE_URL="$STAGE_LLM_URL" LLM_MODEL="$LLM_MODEL" \
+    LLM_MAX_TOKENS="$LLM_MAX_TOKENS" LLM_CONTEXT_WINDOW="$LLM_CONTEXT_WINDOW" \
     EPISODE_DIR="$SCEN_DIR/episodes" SESSION_DIR="$SCEN_DIR/session" \
     EMIL_DIARY_DIR="$SCEN_DIR/diary" \
     EMIL_OBS_V2="$EMIL_OBS_V2" \
