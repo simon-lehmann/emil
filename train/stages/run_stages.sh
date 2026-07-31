@@ -443,17 +443,24 @@ build_site() {
 }
 
 # ---- scoring probes -----------------------------------------------------------
-day_now() {  # container -> current world day number
-  # This server answers "Timeline minecraft:day is at N tick(s)" (probed
-  # 2026-07-30): N is the CUMULATIVE day-time tick counter (`time set` writes
-  # it, sleeping jumps it), so whole days = N / 24000 — the same value the
-  # old "time query day" reply carried. Grab the number before " tick" so the
-  # naive first-number grep can never latch onto wording changes around it.
+day_tick() {  # container -> current tick of the minecraft:day timeline (RAW)
+  # This server answers "Timeline minecraft:day is at N tick(s)". The 07-30
+  # probe read N as a CUMULATIVE counter and derived days as N/24000 — but
+  # the probe ran on day 0, where cumulative and within-day are identical.
+  # MEASURED 2026-07-31 (stages-20260731-185702, r5, watched live at 30s
+  # cadence): the value WRAPS at 24000 (23695 -> 298 across sunrise), so it
+  # is the within-day clock and N/24000 is always 0 — every dawn-type
+  # completion was unreachable, and three honest survivals (r2 slept, r3
+  # recovered+outlasted, r5 outlasted with 10 logs) scored as failures.
+  # Days are therefore COUNTED, not read: the poll loop watches for the
+  # value DECREASING between polls (sunrise wrap, and sleep — which jumps
+  # the clock down to next-morning — both present as a decrease) and
+  # accumulates DAYS_ELAPSED. This function only reports the raw tick.
   local out n
   out="$(rcon "$1" "time query day")" || out=""
   n="$(grep -oE '[0-9]+ tick' <<<"$out" | grep -oE '[0-9]+' | head -1 || true)"
-  [ -n "$n" ] || die "could not read world day from '$out'"
-  echo $(( n / 24000 ))
+  [ -n "$n" ] || die "could not read world day tick from '$out'"
+  echo "$n"
 }
 
 # Current value of one milestone. stat sums its per-criterion objectives
@@ -473,7 +480,9 @@ ms_value() {
       done
       ;;
     dawn)
-      total=$(( $(day_now "$ctr") - DAY0 ))
+      # Maintained by the poll loop (wrap counting), not probed here: this
+      # function runs in a $(...) subshell, where mutated state would vanish.
+      total=$DAYS_ELAPSED
       ;;
   esac
   echo "$total"
@@ -619,7 +628,8 @@ run_rollout() {
         "Created new objective" "r$n: could not create guard objective for '${CRITS[$c]}'"
     done
   done
-  DAY0="$(day_now "$ctr")"
+  DAYS_ELAPSED=0
+  LAST_DAYTICK="$(day_tick "$ctr")"
 
   # The brain must wake to a settled world. Velocity is not recorded in
   # episode rows, so audit_drill.py cannot catch a mid-fall first observation
@@ -654,6 +664,14 @@ run_rollout() {
   while [ $(( $(date +%s) - start )) -lt "$TIMEOUT_S" ]; do
     sleep 5
     now=$(( $(date +%s) - start ))
+    # Day counting by wrap detection (see day_tick): a decrease between two
+    # polls is a day rolling over — by outlasting the night or by sleeping.
+    # Done here in the loop body so the state survives; ms_value only reads.
+    cur_daytick="$(day_tick "$ctr")"
+    if [ "$cur_daytick" -lt "$LAST_DAYTICK" ]; then
+      DAYS_ELAPSED=$(( DAYS_ELAPSED + 1 ))
+    fi
+    LAST_DAYTICK="$cur_daytick"
     tick=""
     for m in $(seq 0 $((N_MS - 1))); do
       # Latched, like bench: the first sighting is the measurement.
