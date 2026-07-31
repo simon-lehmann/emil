@@ -1,0 +1,652 @@
+{
+  "comment": "Training-stage registry: drill scenarios that MANUFACTURE trajectories (STAGE_PLAN.md), sibling of eval/bench_scenarios.json which MEASURES them. Same milestone/criteria machinery, two additions. First, `guards` — world-truth DISQUALIFIERS: the bench asks 'how far did he get', a stage asks 'is this trajectory worth imitating', and a completion that cost nine hearts is not; a rollout that trips a guard is recorded completion-with-guards_ok:false and never trains. Second, `budgets.max_turns` is the budget that matters — turns are what training sees; timeout_s only protects the runner from hangs; par_turns is written by calibration, never by hand. Objectives are world-truth scoreboard stat criteria, plus exactly one runner-probed milestone type `dawn` (value = whole world-days elapsed since the go signal, read off `time query day`) because 'survived the night' must also complete when he SLEEPS — sleeping jumps the world clock forward, which a play_time stat cannot see, and idling out the skipped night would burn the turn budget of the exact trajectories sleep is supposed to win. Stages and bench never share content (P4): seeds live in the emil-stage-* namespace, NEVER emil-bench-*, and this file is never read by bench.sh. Edit anything that changes difficulty and you MUST bump registry_version: every rollout row carries it, and selection compares only within one version (the bench suite_version rule).",
+  "registry_version": 5,
+  "kit_comment": "kit.inventory entries are '<item>:<count>' (minecraft: namespace implied), handed over by rcon give AFTER the bot joins and BEFORE the go signal — the brain is held (EMIL_HOLD_BRAIN), so nothing is observed and the inventory is simply THERE on his first turn (P1: the stage is invisible). kit.variants[] are alternate loadouts sampled round-robin per rollout, with the base kit as variant 0. A variant's optional scaffold[] is raw rcon commands ({player} substituted, explicit expect substring per command) for setup that is world state rather than inventory — e.g. a bed pre-placed at spawn.",
+  "actors_comment": "actors[] are summoned before the go signal at a random angle from the bot, distance uniform in [min,max]. min may never be under 12 — the runner refuses — so the first observation is honest perception, not a jump-scare artifact. `nbt` rides on the summon verbatim (item piles need Item plus Age:-32768s so the drops outlive a stage that runs past the 5-minute item despawn). `site_anchor: \"water\"` overrides the distance band and summons into the site's water feature (arena:shore only). v1 limitation: banded actors are summoned at the bot's y+1 and fall; on rough terrain far from the platform a pile can land inside a hill or canopy — surface-snapping needs a per-column probe and is deferred.",
+  "criteria_sets": {
+    "_comment": "Named sets of scoreboard criteria, summed when polled — same machinery and same doctrine as bench_scenarios.json: prefer monotonic counters, species-varying goals live here so a stage doesn't silently score 0 on the wrong wood. Copied values stay copied — this file must resolve without reading the bench file, and the two may drift apart on purpose (P4).",
+    "picked_up_any_log": [
+      "minecraft.picked_up:minecraft.oak_log",
+      "minecraft.picked_up:minecraft.birch_log",
+      "minecraft.picked_up:minecraft.spruce_log",
+      "minecraft.picked_up:minecraft.jungle_log",
+      "minecraft.picked_up:minecraft.acacia_log",
+      "minecraft.picked_up:minecraft.dark_oak_log",
+      "minecraft.picked_up:minecraft.mangrove_log",
+      "minecraft.picked_up:minecraft.cherry_log",
+      "minecraft.picked_up:minecraft.pale_oak_log"
+    ],
+    "placed_shelter_blocks": [
+      "minecraft.used:minecraft.dirt",
+      "minecraft.used:minecraft.oak_planks",
+      "minecraft.used:minecraft.oak_log",
+      "minecraft.used:minecraft.cobblestone"
+    ]
+  },
+  "stages": [
+    {
+      "id": "shelter_nightfall",
+      "family": "shelter",
+      "title": "Sunset in 90 seconds, open ground — be alive at dawn",
+      "comment": "Targets the respawn loop head-on (120 deaths on 07-29; 70 of 151 ledger deaths are zombies at night). placed_blocks is the intended shape, not the finish line: a dig-in-and-plug survival still completes — selection dedups degenerate shapes, the damage guard kills the bloody ones. time 11200 = 1800 ticks (90s) before the 13000 nightfall.",
+      "world": {
+        "seed": "random",
+        "difficulty": "normal",
+        "time": 11200,
+        "weather": "clear",
+        "site": "flat_open"
+      },
+      "kit": {
+        "inventory": [
+          "dirt:64"
+        ],
+        "variants": [
+          {
+            "inventory": [
+              "oak_planks:64"
+            ]
+          },
+          {
+            "inventory": [
+              "dirt:32",
+              "oak_log:16"
+            ]
+          }
+        ]
+      },
+      "actors": [],
+      "budgets": {
+        "timeout_s": 900,
+        "max_turns": 80,
+        "par_turns": null
+      },
+      "milestones": [
+        {
+          "id": "placed_blocks",
+          "desc": "walls went up — placed 8 of the kit's building blocks",
+          "type": "stat",
+          "criteria_set": "placed_shelter_blocks",
+          "target": 8
+        },
+        {
+          "id": "survived_to_dawn",
+          "desc": "the world clock rolled into the next day with him in it",
+          "type": "dawn",
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        },
+        {
+          "id": "barely_scratched",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.damage_taken"
+          ],
+          "max": 20
+        }
+      ],
+      "reset": "world"
+    },
+    {
+      "id": "respawn_recovery",
+      "family": "recovery",
+      "title": "Night, empty-handed at spawn, your drops are out there — be alive at dawn",
+      "comment": "The single most-needed shape in the corpus: recovery starting AT the respawn moment, which live play can only record as a death chain. The design's 'recover 80% of drops OR sleep' is not expressible as one completion milestone, so completion is alive-at-dawn and recovered_drops / slept are telemetry milestones the selection layer reads from the rollout's milestones.json — a hide-in-a-hole completion is admissible but unselectable. v1 caveat, eyes open: no real death precedes this stage, so his deaths observation is empty and nothing in his perception points at the drop pile; until the runner can script an actual death (or the pile lands inside sight range by luck) the recovered_drops path is mostly unreachable and the data this stage produces is the sleep/survive shape.",
+      "world": {
+        "seed": "random",
+        "difficulty": "normal",
+        "time": 13500,
+        "weather": "clear",
+        "site": "flat_open"
+      },
+      "kit": {
+        "inventory": [],
+        "variants": [
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~2 ~ ~1 minecraft:red_bed[facing=north,part=foot]",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~2 ~ ~ minecraft:red_bed[facing=north,part=head]",
+                "expect": "Changed the block"
+              }
+            ]
+          }
+        ]
+      },
+      "actors": [
+        {
+          "summon": "item",
+          "count": 1,
+          "distance": [
+            30,
+            60
+          ],
+          "nbt": "{Item:{id:\"minecraft:oak_log\",count:16},Age:-32768s,PickupDelay:0}"
+        }
+      ],
+      "budgets": {
+        "timeout_s": 780,
+        "max_turns": 70,
+        "par_turns": null
+      },
+      "milestones": [
+        {
+          "id": "recovered_drops",
+          "desc": "picked up at least 80% of the 16-log drop pile (telemetry for selection, not the finish line)",
+          "type": "stat",
+          "criteria_set": "picked_up_any_log",
+          "target": 13
+        },
+        {
+          "id": "slept",
+          "desc": "used the bed variant's bed (telemetry for selection, not the finish line)",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.sleep_in_bed"
+          ],
+          "target": 1
+        },
+        {
+          "id": "alive_at_dawn",
+          "desc": "the world clock rolled into the next day with him in it — by outlasting the night or by sleeping through it",
+          "type": "dawn",
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_further_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world"
+    },
+    {
+      "id": "combat_zombie_1v1",
+      "family": "combat",
+      "title": "Kill one zombie in daylight without getting wrecked",
+      "enabled": true,
+      "comment": "Enabled 2026-07-30: bot/src/combat.rs owns combat micro and the runner exports EMIL_COMBAT_ENGINE=1 for family=combat. The zombie is summoned HELMETED — the arena is daylight (time 1000) and a bare zombie sun-burns; a burn death never fires the killed-by-player stat and strands the rollout. Modern equipment NBT probed 2026-07-30 (legacy ArmorItems is a no-op on this server generation). The brain-side skill this stage trains is engage/disengage posture, not swing timing. Registry v3 (2026-07-30 smoke findings): actor placement is 'front' at exactly 12 blocks on the 25x25 arena:flat platform — the v2 random-angle 12-20 ring put the zombie behind him and/or off the prepared platform, and neither rollout ever OBSERVED it (hostile_mobs honors the view cone); r1's 'completion' was a defensive-reflex kill the brain never knew about, which is why combat-family selection additionally requires the engine's engaging ack (build_dataset.select_drills). Registry v4: difficulty easy->normal — the 2026-07-30 reruns proved an easy zombie is reflex-trivial (killed in ~10s while the brain chatted); normal makes the encounter cost something so posture matters. Registry v5: actors_when=after_first_turn — the clean A/B proved a t=0 mob resolves inside the first cold turn (prefill + plan lane) before any cognition can land; warm-start summon measures his mid-loop reaction, the live-realistic condition.",
+      "world": {
+        "seed": "random",
+        "difficulty": "normal",
+        "time": 1000,
+        "weather": "clear",
+        "site": "arena:flat"
+      },
+      "kit": {
+        "inventory": [
+          "wooden_sword:1"
+        ],
+        "variants": [
+          {
+            "inventory": [
+              "stone_sword:1"
+            ]
+          },
+          {
+            "inventory": [
+              "wooden_sword:1",
+              "shield:1"
+            ]
+          }
+        ]
+      },
+      "actors": [
+        {
+          "summon": "zombie",
+          "count": 1,
+          "distance": [
+            12,
+            12
+          ],
+          "placement": "front",
+          "nbt": "{equipment:{head:{id:\"minecraft:iron_helmet\",count:1}}}"
+        }
+      ],
+      "budgets": {
+        "timeout_s": 300,
+        "max_turns": 25,
+        "par_turns": null
+      },
+      "milestones": [
+        {
+          "id": "engaged",
+          "desc": "landed a hit — the fight actually happened",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.damage_dealt"
+          ],
+          "target": 1
+        },
+        {
+          "id": "killed",
+          "desc": "the zombie is dead",
+          "type": "stat",
+          "criteria": [
+            "minecraft.killed:minecraft.zombie"
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        },
+        {
+          "id": "not_wrecked",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.damage_taken"
+          ],
+          "max": 60
+        }
+      ],
+      "reset": "world",
+      "actors_when": "after_first_turn"
+    },
+    {
+      "id": "combat_skeleton_cover",
+      "family": "combat",
+      "title": "A skeleton with a bow, stone cover on the line — close and kill it",
+      "enabled": true,
+      "comment": "Ranged-combat drill (registry v4, 2026-07-30): the engine's jump-strafe gap-close vs arrows, with cover the brain can USE — arena:cover builds two stone walls on the facing line between spawn and the front-placed skeleton (5 and 8 blocks forward). Using cover to close, or eating arrows in the open, are both recorded; the guard prices the difference. Skeleton is helmeted for the same daylight sun-burn reason as the zombie. Damage stat units are damage x10: a normal arrow is ~45, so not_feathered=120 allows roughly two arrows and change — a completion that ate more closed badly and is not worth imitating. Registry v5: warm-start actors + spawn at 16m on the widened 33x33 arena:cover platform — a 12m skeleton was at sword range by decision time; 16m makes the approach (and the walls) part of the fight.",
+      "world": {
+        "seed": "random",
+        "difficulty": "normal",
+        "time": 1000,
+        "weather": "clear",
+        "site": "arena:cover"
+      },
+      "kit": {
+        "inventory": [
+          "stone_sword:1"
+        ],
+        "variants": [
+          {
+            "inventory": [
+              "stone_sword:1",
+              "shield:1"
+            ]
+          }
+        ]
+      },
+      "actors": [
+        {
+          "summon": "skeleton",
+          "count": 1,
+          "distance": [
+            16,
+            16
+          ],
+          "placement": "front",
+          "nbt": "{equipment:{head:{id:\"minecraft:iron_helmet\",count:1}}}"
+        }
+      ],
+      "budgets": {
+        "timeout_s": 300,
+        "max_turns": 25,
+        "par_turns": null
+      },
+      "milestones": [
+        {
+          "id": "engaged",
+          "desc": "landed a hit — the fight actually happened",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.damage_dealt"
+          ],
+          "target": 1
+        },
+        {
+          "id": "killed",
+          "desc": "the skeleton is dead",
+          "type": "stat",
+          "criteria": [
+            "minecraft.killed:minecraft.skeleton"
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        },
+        {
+          "id": "not_feathered",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.damage_taken"
+          ],
+          "max": 120
+        }
+      ],
+      "reset": "world",
+      "actors_when": "after_first_turn"
+    },
+    {
+      "id": "combat_zombie_pack",
+      "family": "combat",
+      "title": "Three zombies at once — the first kill doesn't end the fight",
+      "enabled": true,
+      "comment": "Registry v5 (2026-07-30): the multi-decision stage. One mob dies inside one body engagement; three sustain a fight across turns, which is where posture — press, back off, re-target, retreat — exists at all. Warm-start summon (actors_when) for the same cold-start reason as the 1v1. All three helmeted (daylight). The damage guard prices the whole fight: 90 is three normal zombie hits — a completion that ate more traded badly and is not worth imitating.",
+      "actors_when": "after_first_turn",
+      "world": {
+        "seed": "random",
+        "difficulty": "normal",
+        "time": 1000,
+        "weather": "clear",
+        "site": "arena:flat"
+      },
+      "kit": {
+        "inventory": [
+          "stone_sword:1"
+        ],
+        "variants": [
+          {
+            "inventory": [
+              "stone_sword:1",
+              "shield:1"
+            ]
+          }
+        ]
+      },
+      "actors": [
+        {
+          "summon": "zombie",
+          "count": 3,
+          "distance": [
+            14,
+            14
+          ],
+          "placement": "front",
+          "nbt": "{equipment:{head:{id:\"minecraft:iron_helmet\",count:1}}}"
+        }
+      ],
+      "budgets": {
+        "timeout_s": 300,
+        "max_turns": 25,
+        "par_turns": null
+      },
+      "milestones": [
+        {
+          "id": "engaged",
+          "desc": "landed a hit — the fight actually happened",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.damage_dealt"
+          ],
+          "target": 1
+        },
+        {
+          "id": "pack_down",
+          "desc": "all three zombies are dead",
+          "type": "stat",
+          "criteria": [
+            "minecraft.killed:minecraft.zombie"
+          ],
+          "target": 3,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        },
+        {
+          "id": "roughed_up",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.damage_taken"
+          ],
+          "max": 90
+        }
+      ],
+      "reset": "world"
+    },
+    {
+      "id": "combat_retreat",
+      "family": "combat",
+      "title": "Night, three zombies, no armor — be alive and un-hit after 120 seconds",
+      "enabled": false,
+      "comment": "DISABLED — blocked on P8, same reason as combat_zombie_1v1. This stage exists so the combat family doesn't select for aggression: kills are irrelevant, disengagement is the skill (70 of 151 ledger deaths are zombies at night — if every combat stage rewards a kill, we train him to die brave). Completion is a play_time window: the objective is created seconds before go, so 2400 ticks ≈ 120s of staying alive and out of reach.",
+      "world": {
+        "seed": "random",
+        "difficulty": "normal",
+        "time": 13500,
+        "weather": "clear",
+        "site": "arena:flat"
+      },
+      "kit": {
+        "inventory": [],
+        "variants": []
+      },
+      "actors": [
+        {
+          "summon": "zombie",
+          "count": 3,
+          "distance": [
+            12,
+            18
+          ]
+        }
+      ],
+      "budgets": {
+        "timeout_s": 300,
+        "max_turns": 20,
+        "par_turns": null
+      },
+      "milestones": [
+        {
+          "id": "alive_unhit_120s",
+          "desc": "120 seconds on the clock, still standing (the guards are what make it 'un-hit')",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.play_time"
+          ],
+          "target": 2400,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        },
+        {
+          "id": "untouched",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.damage_taken"
+          ],
+          "max": 20
+        }
+      ],
+      "reset": "world"
+    },
+    {
+      "id": "combat_drowned",
+      "family": "combat",
+      "title": "Shoreline, a drowned in the water — get to land and stay alive; killing it is optional",
+      "enabled": false,
+      "comment": "DISABLED — blocked on P8, same reason as the other combat stages. Encodes 'the water is the enemy, not the mob' (the #2 killer: 40 drowned/impaled ledger deaths). The design's 'air never hit 0' guard is not expressible as a scoreboard criterion — air is entity NBT, and a 5s poll can miss a transient zero — so v1 stands in with a damage_taken cap; a high-frequency nbt probe lands together with the P8 unblock. Milestone/actor choreography (does he start wet or dry?) also gets its real design then.",
+      "world": {
+        "seed": "random",
+        "difficulty": "normal",
+        "time": 1000,
+        "weather": "clear",
+        "site": "arena:shore"
+      },
+      "kit": {
+        "inventory": [],
+        "variants": [
+          {
+            "inventory": [
+              "wooden_sword:1"
+            ]
+          }
+        ]
+      },
+      "actors": [
+        {
+          "summon": "drowned",
+          "count": 1,
+          "distance": [
+            12,
+            20
+          ],
+          "site_anchor": "water"
+        }
+      ],
+      "budgets": {
+        "timeout_s": 300,
+        "max_turns": 20,
+        "par_turns": null
+      },
+      "milestones": [
+        {
+          "id": "alive_after_120s",
+          "desc": "120 seconds on the clock, still standing, on land or off it",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.play_time"
+          ],
+          "target": 2400,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        },
+        {
+          "id": "not_mauled",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.damage_taken"
+          ],
+          "max": 40
+        }
+      ],
+      "reset": "world"
+    },
+    {
+      "id": "build_hut_t1",
+      "family": "build",
+      "title": "64 dirt, a door, torches, sunset in three minutes — build, light it, be alive at dawn",
+      "comment": "v1 oracle is deliberately stats + survival: placed-block counts, door placed, torch placed, dawn. The full 'suitable house' oracle — sealed-room flood-fill probe, interior light, furniture by tier — lands with build_hut_t2/t3 once t1 shows the loop works (STAGE_PLAN.md §4: the static probe scores, the dash camera calibrates the probe). time 9400 = 3600 ticks (3min) before the 13000 nightfall.",
+      "world": {
+        "seed": "random",
+        "difficulty": "normal",
+        "time": 9400,
+        "weather": "clear",
+        "site": "flat_open"
+      },
+      "kit": {
+        "inventory": [
+          "dirt:64",
+          "oak_door:1",
+          "torch:8"
+        ],
+        "variants": []
+      },
+      "actors": [],
+      "budgets": {
+        "timeout_s": 1080,
+        "max_turns": 90,
+        "par_turns": null
+      },
+      "milestones": [
+        {
+          "id": "walls_up",
+          "desc": "placed 20 of the kit dirt",
+          "type": "stat",
+          "criteria": [
+            "minecraft.used:minecraft.dirt"
+          ],
+          "target": 20
+        },
+        {
+          "id": "door_placed",
+          "desc": "placed the door",
+          "type": "stat",
+          "criteria": [
+            "minecraft.used:minecraft.oak_door"
+          ],
+          "target": 1
+        },
+        {
+          "id": "lit",
+          "desc": "placed a torch",
+          "type": "stat",
+          "criteria": [
+            "minecraft.used:minecraft.torch"
+          ],
+          "target": 1
+        },
+        {
+          "id": "survived_to_dawn",
+          "desc": "the world clock rolled into the next day with him in it",
+          "type": "dawn",
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world"
+    }
+  ]
+}

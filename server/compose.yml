@@ -32,3 +32,66 @@ services:
     stdin_open: true
     tty: true
     restart: unless-stopped
+
+  # ---- training-stage sandboxes (train/stages/run_stages.sh) -----------------
+  # Two alternating drill servers so the stage runner can double-buffer world
+  # resets: while a rollout runs on one side, the next fresh world generates on
+  # the other (STAGE_PLAN.md §5). Modeled on mc-training above, with three
+  # deliberate differences: per-side env var names (STAGE_A_*/STAGE_B_*) so the
+  # runner can start one side with its own seed while the other side is
+  # mid-rollout; normal-world defaults (drills happen in real terrain, not the
+  # PvP arena); and restart "no" — a drill sandbox is runner-managed, and
+  # nothing should resurrect one at boot next to the live server. Each side has
+  # its OWN data dir: the sides never share world state with each other, with
+  # the bench (:25566), or with the live server (:25565).
+  mc-stage-a:
+    image: itzg/minecraft-server
+    container_name: mc-stage-a
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches live server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_A_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_A_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_A_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_A_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_A_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_A_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25567:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-a-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  mc-stage-b:
+    image: itzg/minecraft-server
+    container_name: mc-stage-b
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches live server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_B_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_B_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_B_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_B_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_B_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_B_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25568:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-b-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"

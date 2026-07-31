@@ -24,3 +24,5 @@ run/logpub-out/
 tools/speccam/rec*/
 tools/speccam/viaproxy*/
 tools/speccam/*.webm
+server/stage-a-data/
+server/stage-b-data/

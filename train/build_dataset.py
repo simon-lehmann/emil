@@ -35,12 +35,14 @@ round-trips the served logs; the trainer's `apply_chat_template` step is where t
 be reconciled. Search this file for FORMAT-VERIFY for every such spot.
 
 SFT is a FILTER, not a reformat: from episodes we keep only turns whose actions actually
-succeeded and made progress. Five sources, one function each:
+succeeded and made progress. Six sources, one function each:
   (a) build_from_episodes     — real episodes, filtered + scored
   (b) build_from_scenarios    — scenario bank -> system+obs user msg -> ideal tool calls
   (c) build_from_replays      — corrected replays (STUB, see TODO)
   (d) build_from_knowledge_qa — Q/A knowledge pairs -> tool-call-free in-persona chat
   (e) build_from_converted    — external corpora already converted to the served format
+  (f) build_from_drills       — stage-rollout drill episodes, SELECTED against the
+                                runner's world-truth result rows (STAGE_PLAN.md §8)
 
 Refuses to emit anything if any assembled tool call fails validation against the tool
 vocabulary GENERATED from the live surface dump (data/mc/tools_controls1.json —
@@ -55,6 +57,7 @@ import copy
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -614,6 +617,7 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                         keep_error_context: bool = True,
                         thinks: dict | None = None,
                         harness_min_built: int = DEFAULT_HARNESS_MIN_BUILT,
+                        skip_ids: frozenset = frozenset(),
                         ) -> tuple[list[Example], dict[str, int]]:
     """Reconstruct served chat turns from scored episode logs, keeping only turns whose
     actions succeeded and cleared the progress threshold.
@@ -636,6 +640,11 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
       * DIVERSITY      — turns with no real skill-body action (and no player-responsive
                          chat) are dropped, so goto/wait spam can't re-teach "just walk".
 
+    `skip_ids` (drill selection, STAGE_PLAN.md §8): episode ids the drill-selection
+    path already ingests via their result rows — rendering them here too would
+    double-ingest one trajectory. Only main() passes them, and only while
+    DRILL_RESULTS is active; the default leaves this function byte-identical.
+
     One more gate when keep_error_context is on:
       * ERROR-CONTEXT VALIDATION — a retained errored pair can carry a hallucinated tool
         (e.g. a 'pickup' call the game rejected) that the frozen vocabulary must never let
@@ -653,6 +662,10 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
              "repair_rewrites": 0, "repair_unmatched": 0,
              "multicall_rounds": 0, "multicall_round_calls": 0,
              "short_thinks_attached": 0, "unanchored_injections": 0}
+    if skip_ids:
+        # Key exists only when the drill-selection path is active, so a build
+        # without drills keeps its historical drop-stat set (MANIFEST parity).
+        drops["drill_selected_elsewhere"] = 0
     # Speculation telemetry (reasoning-mention rows) — summarized, never rendered.
     spec = {"mentions": 0, "resolve_ok": 0, "matched": 0, "headstarts_ms": []}
     # One resolved gate for the whole build. Explicit arguments (the CLI flags)
@@ -662,6 +675,11 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                                harness_min_built=harness_min_built)
     for path in sorted(_episode_glob(episodes_dir)):
         ep_id = _episode_id(path)  # e.g. ep-1784283316-Emil
+
+        if ep_id in skip_ids:
+            # A drill whose result row routes it through build_from_drills.
+            drops["drill_selected_elsewhere"] += 1
+            continue
 
         # Filename-only gate first: a pre-cutoff episode is never read off disk.
         reason = episode_gate.epoch_drop(ep_id, gate)
@@ -1415,6 +1433,453 @@ def build_from_converted(conv_dir: str,
 
 
 # --------------------------------------------------------------------------------------
+# Source (f): drill episodes — stage rollouts SELECTED against runner result rows
+# --------------------------------------------------------------------------------------
+# STAGE_PLAN.md §8. Admission (episode_gate's DRILL_EPISODES exception) says a drill
+# MAY train; selection says whether THIS rollout is worth imitating, and only the
+# runner's world-truth result rows can answer that — never the episode's own ok:true
+# chatter (success-shaped lies). The row shape is a FIXED contract with
+# train/stages/run_stages.sh, one row per rollout — DRILL_RESULT_FIELDS below
+# is the single statement of it, and test_runner_results_contract.py pins the
+# runner's jq template, this constant, and a golden captured row to each other.
+DRILL_RESULT_FIELDS = frozenset({
+    "stage_id", "family", "registry_version", "spec_hash", "rollout", "seed",
+    "variant", "completion", "guards_ok", "turns", "par_turns", "wall_s",
+    "episode",
+})
+# DRILL_RESULTS (colon-separated paths and/or globs of results.jsonl) names those
+# rows; it is honored only while DRILL_EPISODES=1 also opens the admission path, and
+# when unset this whole source is inert — a build that doesn't ask for drills is
+# byte-identical to one built before this source existed.
+DRILL_K_EFF_DEFAULT = 1.5          # completion must land inside ceil(par_turns * K_eff)
+DRILL_MAX_PER_STAGE_DEFAULT = 50   # selected trajectories per stage_id
+DRILL_MAX_FRAC_DEFAULT = 0.4       # drills may not outnumber organic play (§8)
+
+# Every reason a seen rollout does not train, counted per stage in the MANIFEST —
+# the no-silent-caps rule: a trajectory that vanishes must vanish into a number.
+DRILL_DROP_REASONS = ("no_completion", "guard_tripped", "over_par",
+                      "gate_excluded", "no_engagement", "dedup",
+                      "per_stage_cap", "frac_cap")
+
+# Same episode-filename shape audit_drill accepts; a result row pointing anywhere
+# else could never render (the tempdir glob is ep-*.jsonl) and must fail loudly.
+_DRILL_EPISODE_NAME_RE = re.compile(r"^ep-.*\.jsonl(\.gz)?$")
+
+
+class DrillSelectionError(Exception):
+    """Raised when drill selection cannot be done HONESTLY — a missing result row,
+    an unreadable results file, a scrub-audit hit, a garbage knob. Always fails
+    the build: each of these is a bug in the run or the wiring, not a data
+    condition to be skipped past."""
+
+
+def _drill_env(name: str, default, cast):
+    """Env-knob read, LOUD on garbage: a typo'd DRILL_K_EFF silently falling back
+    to the default would change what trains without saying so."""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return cast(raw)
+    except (TypeError, ValueError):
+        raise DrillSelectionError(f"{name}={raw!r} is not a valid {cast.__name__}")
+
+
+def drill_results_spec() -> str | None:
+    """The active DRILL_RESULTS value, or None when drill selection is off.
+    DRILL_EPISODES is the admission opt-in (episode_gate); without it no drill can
+    train, so DRILL_RESULTS alone is a no-op — warned, never silent, because the
+    operator plainly thought they were building with drills."""
+    spec = os.environ.get("DRILL_RESULTS", "").strip()
+    if not spec:
+        return None
+    # Same truthiness as GateConfig.from_env, so builder and gate can't disagree.
+    if os.environ.get("DRILL_EPISODES", "0") == "0":
+        print("WARN: DRILL_RESULTS is set but DRILL_EPISODES is not — the gate "
+              "admits no drills, so no drill episodes will be ingested",
+              file=sys.stderr)
+        return None
+    return spec
+
+
+def resolve_drill_results(spec: str) -> list[str]:
+    """Expand the colon-separated DRILL_RESULTS paths/globs into results.jsonl
+    files (deduplicated, spec order). Any part naming nothing is an error: a
+    typo'd path silently contributing zero rollouts is exactly the quiet
+    undercount §8 forbids."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in spec.split(":"):
+        part = part.strip()
+        if not part:
+            continue
+        matches = sorted(glob.glob(part)) if glob.has_magic(part) else \
+            ([part] if os.path.exists(part) else [])
+        if not matches:
+            raise DrillSelectionError(f"DRILL_RESULTS part {part!r} matches no file")
+        for m in matches:
+            key = os.path.abspath(m)
+            if key not in seen:
+                seen.add(key)
+                out.append(m)
+    return out
+
+
+def load_drill_results(paths: list[str]) -> list[dict]:
+    """The runner's result rows, in file/line order. A row without a stage_id is
+    not a result row and fails loudly rather than being skipped into an
+    undercount; so does a file with no rows at all."""
+    rows: list[dict] = []
+    for path in paths:
+        n = len(rows)
+        for li, rec in enumerate(_read_jsonl(path)):
+            if not isinstance(rec, dict) or not isinstance(rec.get("stage_id"), str):
+                raise DrillSelectionError(
+                    f"{path}:line{li}: not a runner result row (no stage_id)")
+            rows.append(rec)
+        if len(rows) == n:
+            raise DrillSelectionError(f"{path}: no result rows")
+    return rows
+
+
+def drill_skip_ids(episodes_dir: str, rows: list[dict],
+                   gate: GateConfig) -> frozenset:
+    """The normal-dir episodes the drill-selection path owns — and the §6 check
+    that every admissible drill HAS a result row.
+
+    An admissible (stage-stamped, gate-passing) drill episode sitting in the
+    normal episodes dir with NO result row is an ERROR: the runner writes one row
+    per rollout, so a rowless drill means the run is broken — a bug, not data.
+    One WITH a row is ingested by build_from_drills and skipped by
+    build_from_episodes (via the returned ids) so it can't ride in twice.
+    Only called while DRILL_RESULTS is active; costs one extra read of the
+    episodes the builder reads anyway."""
+    by_ep_id = {_episode_id(r["episode"]): r for r in rows
+                if isinstance(r.get("episode"), str) and r["episode"]}
+    skip: set[str] = set()
+    for path in sorted(_episode_glob(episodes_dir)):
+        ep_id = _episode_id(path)
+        if episode_gate.epoch_drop(ep_id, gate):
+            continue
+        session = episode_gate.session_of(_read_jsonl(path))
+        if not session.get("stage"):
+            continue
+        if episode_gate.session_drop(session, gate) is not None:
+            continue
+        if ep_id in by_ep_id:
+            skip.add(ep_id)
+        else:
+            raise DrillSelectionError(
+                f"{path}: admissible drill episode with NO result row in "
+                f"DRILL_RESULTS — the runner writes one row per rollout, so this "
+                f"is a bug, not data (STAGE_PLAN.md §6)")
+    return frozenset(skip)
+
+
+def _drill_call_names(records: list[dict]) -> tuple:
+    """The trajectory's ordered tool-call NAME sequence — the near-dup key (§8
+    first cut, P6). Same segmentation as the renderer (episode_turns.segment),
+    every recorded call in order, errored ones included (they are part of the
+    trajectory's shape), names only: two rollouts that made the same calls
+    against different coordinates/counts are one solution, and the dataset
+    should hold k DISTINCT solutions, not n copies of one."""
+    turns, _meta = episode_turns.segment(records)
+    return tuple(p["name"] for t in turns for p in t["pairs"] if p.get("name"))
+
+
+def _drill_engaged(records: list[dict]) -> bool:
+    """Combat stages train the engage/disengage DECISION, so a selectable
+    combat trajectory must contain one: the combat engine's `engaging` ack on
+    a hit result — harness-recorded body truth, not model self-report. The
+    scoreboard cannot see this (its damage/kill stats also count reflex
+    swings), and the first combat smoke (2026-07-30) proved the hole is real:
+    the defensive-swing reflex killed the stage zombie while the brain looked
+    for trees, and world-truth scored it a clean completion. That trajectory
+    teaches 'wander around, zombies die' — the opposite of the stage's
+    purpose."""
+    return any(ev.get("kind") == "result" and ev.get("name") in ("hit", "hunt")
+               and '"engaging"' in str(ev.get("content", ""))
+               for ev in records)
+
+
+def select_drills(rows: list[dict], gate: GateConfig,
+                  k_eff: float | None = None,
+                  max_per_stage: int | None = None
+                  ) -> tuple[list[dict], dict]:
+    """Apply the §8 selection rule per stage_id: admissible ≠ selected. Returns
+    (selected_rows, meta) — meta is the MANIFEST `drills` block minus the frac
+    cap, which is applied later on final example counts.
+
+    Selected means completion AND guards_ok AND turns <= ceil(K_eff * par_turns).
+    While par_turns is null (uncalibrated stage) completion+guards_ok is accepted
+    as-is — the runner already refuses completion past max_turns — and the
+    stage's stats carry "par": "uncalibrated" so the looseness is visible, never
+    silent. A passing row must name a readable episode: the row IS the promise
+    one exists. Selection compares only within one registry_version (the
+    stages.json registry rule), so mixed-version rows for a stage fail the build.
+
+    Then, within a stage: gate check (excluded episodes skip with a counted
+    reason — they could never render), near-dup dedup on the ordered tool-call
+    name sequence keeping the lowest-turns representative, and the
+    DRILL_MAX_PER_STAGE cap preferring lowest turns."""
+    if k_eff is None:
+        k_eff = _drill_env("DRILL_K_EFF", DRILL_K_EFF_DEFAULT, float)
+    if max_per_stage is None:
+        max_per_stage = _drill_env("DRILL_MAX_PER_STAGE",
+                                   DRILL_MAX_PER_STAGE_DEFAULT, int)
+
+    by_stage: dict[str, list[dict]] = {}
+    for row in rows:
+        by_stage.setdefault(row["stage_id"], []).append(row)
+
+    selected_all: list[dict] = []
+    stages_meta: list[dict] = []
+    for sid in sorted(by_stage):
+        srows = by_stage[sid]
+        versions = sorted({(r.get("registry_version"), r.get("spec_hash"))
+                           for r in srows}, key=str)
+        if len(versions) > 1:
+            raise DrillSelectionError(
+                f"stage {sid}: result rows span {len(versions)} registry_version/"
+                f"spec_hash values {versions} — selection compares only within "
+                f"one version (stages.json registry rule); split DRILL_RESULTS")
+        stats = {"stage_id": sid,
+                 "registry_version": versions[0][0], "spec_hash": versions[0][1],
+                 "rollouts_seen": len(srows), "selected": 0,
+                 "dropped_by_reason": {k: 0 for k in DRILL_DROP_REASONS}}
+        reasons = stats["dropped_by_reason"]
+
+        # -- the selection rule -------------------------------------------------
+        cands: list[dict] = []
+        for r in srows:
+            if not r.get("completion"):
+                reasons["no_completion"] += 1
+                continue
+            if not r.get("guards_ok"):
+                reasons["guard_tripped"] += 1
+                continue
+            turns = r.get("turns")
+            if not isinstance(turns, int) or isinstance(turns, bool):
+                raise DrillSelectionError(
+                    f"stage {sid} rollout {r.get('rollout')}: completing row has "
+                    f"no integer `turns` ({turns!r}) — a bug, not data")
+            par = r.get("par_turns")
+            if par is None:
+                stats["par"] = "uncalibrated"
+            elif turns > math.ceil(k_eff * par):
+                reasons["over_par"] += 1
+                continue
+            ep = r.get("episode")
+            if not isinstance(ep, str) or not ep or not os.path.exists(ep) \
+                    or not _DRILL_EPISODE_NAME_RE.match(os.path.basename(ep)):
+                raise DrillSelectionError(
+                    f"stage {sid} rollout {r.get('rollout')}: selected rollout's "
+                    f"episode is missing/unreadable ({ep!r}) — the result row "
+                    f"promises an episode; a bug, not data")
+            cands.append(r)
+
+        # -- gate + dedup, lowest turns first -----------------------------------
+        cands.sort(key=lambda r: (r["turns"], r.get("rollout") or 0, r["episode"]))
+        seen_seqs: set[tuple] = set()
+        kept: list[dict] = []
+        for r in cands:
+            records = _read_jsonl(r["episode"])
+            drop = (episode_gate.epoch_drop(_episode_id(r["episode"]), gate)
+                    or episode_gate.session_drop(
+                        episode_gate.session_of(records), gate))
+            if drop:
+                # Fine to skip: an EXCLUDED episode renders nothing and could
+                # never train; the count keeps the skip visible.
+                reasons["gate_excluded"] += 1
+                print(f"drills: {sid} r{r.get('rollout')}: episode excluded by "
+                      f"the gate ({drop}) — skipped", file=sys.stderr)
+                continue
+            # Rows without `family` predate the field (pre-v3 runner) and are
+            # treated as non-combat; combat selection needs the v3+ runner.
+            if r.get("family") == "combat" and not _drill_engaged(records):
+                reasons["no_engagement"] += 1
+                print(f"drills: {sid} r{r.get('rollout')}: completion without "
+                      f"an engine engagement (incidental/reflex kill) — "
+                      f"dropped", file=sys.stderr)
+                continue
+            seq = _drill_call_names(records)
+            if seq in seen_seqs:
+                reasons["dedup"] += 1
+                continue
+            seen_seqs.add(seq)
+            kept.append(r)
+
+        # -- per-stage cap ------------------------------------------------------
+        if len(kept) > max_per_stage:
+            over = kept[max_per_stage:]
+            reasons["per_stage_cap"] = len(over)
+            print(f"drills: {sid}: per-stage cap {max_per_stage} trims "
+                  f"{len(over)} trajectory(ies), turns "
+                  f"{[r['turns'] for r in over]}", file=sys.stderr)
+            kept = kept[:max_per_stage]
+
+        stats["selected"] = len(kept)
+        selected_all.extend(kept)
+        stages_meta.append(stats)
+
+    return selected_all, {"k_eff": k_eff, "max_per_stage": max_per_stage,
+                          "stages": stages_meta}
+
+
+def scrub_drills(selected: list[dict]) -> None:
+    """The §7 scrub preflight: every selected drill episode goes through
+    train/audit_drill.py's importable API (which renders with THIS builder's own
+    build_from_episodes — one renderer, never two) before anything trains. Any
+    DIRTY episode fails the build with the auditor's report: quarantine is a
+    human decision (train/audit_drill.py --quarantine), never a silent skip."""
+    if not selected:
+        return
+    import audit_drill  # deferred: audit_drill imports this module back (renderer reuse)
+    denylist = audit_drill.build_denylist(
+        audit_drill.load_stage_ids(audit_drill.DEFAULT_STAGES_FILE))
+    bad: list = []
+    for r in selected:
+        v = audit_drill.audit_episode(r["episode"], denylist)
+        if v.status in ("dirty", "error"):
+            bad.append(v)
+    if bad:
+        lines = []
+        for v in bad:
+            if v.status == "error":
+                lines.append(f"{os.path.basename(v.path)}: ERROR — {v.reason}")
+            for h in v.hits:
+                lines.append(f"{os.path.basename(v.path)} [{h.where}] "
+                             f"{h.pattern} | {h.context}")
+        raise DrillSelectionError(
+            "drill scrub audit failed (STAGE_PLAN.md §7) — a stage leaked into "
+            "prompt-visible text; fix the stage or quarantine by hand "
+            "(train/audit_drill.py --quarantine), never train it:\n    "
+            + "\n    ".join(lines))
+
+
+def build_from_drills(rows: list[dict], system_prompt: str, min_score: float,
+                      min_epoch: int = DEFAULT_EPISODE_MIN_EPOCH,
+                      keep_error_context: bool = True,
+                      thinks: dict | None = None,
+                      harness_min_built: int = DEFAULT_HARNESS_MIN_BUILT,
+                      k_eff: float | None = None,
+                      max_per_stage: int | None = None,
+                      ) -> tuple[list[Example], dict[str, int], dict]:
+    """Select (select_drills), scrub (scrub_drills), then render the surviving
+    drill episodes through build_from_episodes ITSELF on a tempdir of symlinks —
+    the same gates, turn filters, and message assembly as live episodes, because
+    a drill trajectory must be indistinguishable from organic play (P1).
+
+    Returns (examples, drops, meta): examples re-tagged source="drills" with
+    {stage, rollout, drill_turns} provenance in meta (drill_turns feeds the
+    frac-cap trim order); drops is the render's per-turn drop dict; meta is the
+    MANIFEST `drills` block (selection stats per stage)."""
+    gate = GateConfig.from_env(ACTIVE_TOOL_SURFACE, min_epoch=min_epoch,
+                               harness_min_built=harness_min_built)
+    selected, meta = select_drills(rows, gate, k_eff=k_eff,
+                                   max_per_stage=max_per_stage)
+    scrub_drills(selected)
+    if not selected:
+        return [], {}, meta
+
+    import shutil
+    import tempfile
+    by_ep_id: dict[str, dict] = {}
+    with tempfile.TemporaryDirectory(prefix="drill-episodes-") as tmp:
+        for r in selected:
+            src = os.path.abspath(r["episode"])
+            ep_id = _episode_id(src)
+            if ep_id in by_ep_id:
+                raise DrillSelectionError(
+                    f"two selected rollouts share episode id {ep_id} "
+                    f"({by_ep_id[ep_id]['episode']} vs {r['episode']}) — result "
+                    f"rows must join distinct episodes; a bug, not data")
+            by_ep_id[ep_id] = r
+            dest = os.path.join(tmp, os.path.basename(src))
+            try:
+                os.symlink(src, dest)
+            except OSError:
+                shutil.copy2(src, dest)
+        examples, drops = build_from_episodes(
+            tmp, system_prompt, min_score, min_epoch,
+            keep_error_context=keep_error_context, thinks=thinks,
+            harness_min_built=harness_min_built)
+
+    for ex in examples:
+        r = by_ep_id.get(ex.ex_id)
+        if r is None:  # cannot happen: the tempdir holds only selected episodes
+            raise DrillSelectionError(f"rendered example {ex.ex_id} matches no "
+                                      f"selected rollout")
+        ex.source = "drills"
+        ex.meta = {**ex.meta, "stage": r["stage_id"],
+                   "rollout": r.get("rollout"), "drill_turns": r["turns"]}
+    return examples, drops, meta
+
+
+def apply_drill_frac_cap(examples: list[Example], stages_meta: list[dict],
+                         max_frac: float | None = None
+                         ) -> tuple[list[Example], dict]:
+    """DRILL_MAX_FRAC: drills may be at most this fraction of the final example
+    count — the goal is a player who lives in a world, not a drill champion (§8).
+    Enforced by trimming whole drill trajectories, HIGHEST drill_turns first
+    (the least efficient go first), never by trimming live data. main() calls
+    this on the post-target-split, post-dedup example list — the closest thing
+    to "the final example count" before the train/val split. Trims are logged
+    and fed back into the per-stage frac_cap/selected counts (no silent caps)."""
+    if max_frac is None:
+        max_frac = _drill_env("DRILL_MAX_FRAC", DRILL_MAX_FRAC_DEFAULT, float)
+    drills = [ex for ex in examples if ex.source == "drills"]
+    others = len(examples) - len(drills)
+    stats = {"max_frac": max_frac, "drill_examples": len(drills),
+             "other_examples": others, "trimmed_examples": 0,
+             "trimmed_trajectories": 0, "trimmed_trajectory_ids": []}
+    if not drills:
+        return examples, stats
+    # D' <= max_frac * (others + D')  <=>  D' <= max_frac/(1-max_frac) * others
+    if max_frac >= 1.0:
+        allowed = len(drills)
+    elif max_frac <= 0.0:
+        allowed = 0
+    else:
+        allowed = int((max_frac * others) / (1.0 - max_frac))
+    if len(drills) <= allowed:
+        return examples, stats
+
+    by_traj: dict[str, list[Example]] = {}
+    for ex in drills:
+        by_traj.setdefault(ex.ex_id, []).append(ex)
+    order = sorted(by_traj, key=lambda eid: (
+        -(by_traj[eid][0].meta.get("drill_turns") or 0), eid))
+    doomed: set[str] = set()
+    remaining = len(drills)
+    for eid in order:
+        if remaining <= allowed:
+            break
+        doomed.add(eid)
+        remaining -= len(by_traj[eid])
+
+    stats["trimmed_trajectories"] = len(doomed)
+    stats["trimmed_examples"] = len(drills) - remaining
+    stats["trimmed_trajectory_ids"] = sorted(doomed)
+    per_stage: dict[str, int] = {}
+    for eid in doomed:
+        sid = by_traj[eid][0].meta.get("stage")
+        per_stage[sid] = per_stage.get(sid, 0) + 1
+    for st in stages_meta:
+        n = per_stage.get(st["stage_id"], 0)
+        if n:
+            st["dropped_by_reason"]["frac_cap"] += n
+            st["selected"] -= n
+    print(f"drill frac cap: DRILL_MAX_FRAC={max_frac} trims "
+          f"{stats['trimmed_trajectories']} trajectory(ies) / "
+          f"{stats['trimmed_examples']} example(s), highest-turns first "
+          f"({stats['trimmed_trajectory_ids']}); live data untouched "
+          f"({others} example(s))")
+    return [ex for ex in examples
+            if not (ex.source == "drills" and ex.ex_id in doomed)], stats
+
+
+# --------------------------------------------------------------------------------------
 # Per-target-turn splitting (completion-only masking, builder side)
 # --------------------------------------------------------------------------------------
 def split_into_target_turns(examples: list[Example]
@@ -2119,11 +2584,31 @@ def main() -> int:
                     continue
         print(f"scenario thinks sidecar: {len(scenario_thinks)} from {scn_thinks_path}")
 
+    # DRILL SELECTION (STAGE_PLAN.md §8): resolve the result rows FIRST, so the
+    # normal episodes dir can defer its result-carrying drills to the selection
+    # path — and so an admissible drill with NO row fails before anything renders.
+    drill_rows: list | None = None
+    drill_files: list[str] = []
+    drill_skip: frozenset = frozenset()
+    try:
+        spec = drill_results_spec()
+        if spec:
+            drill_files = resolve_drill_results(spec)
+            drill_rows = load_drill_results(drill_files)
+            drill_gate = GateConfig.from_env(
+                ACTIVE_TOOL_SURFACE, min_epoch=args.episode_min_epoch,
+                harness_min_built=args.harness_min_built)
+            drill_skip = drill_skip_ids(args.episodes_dir, drill_rows, drill_gate)
+    except DrillSelectionError as exc:
+        print("ERROR: drill selection failed; refusing to emit.", file=sys.stderr)
+        print("  - " + str(exc), file=sys.stderr)
+        return 1
+
     try:
         episodes, ep_drops = build_from_episodes(
             args.episodes_dir, system_prompt, args.min_score, args.episode_min_epoch,
             keep_error_context=args.keep_error_context, thinks=thinks,
-            harness_min_built=args.harness_min_built)
+            harness_min_built=args.harness_min_built, skip_ids=drill_skip)
         scenarios, scn_drops = build_from_scenarios(args.scenarios_dir, system_prompt,
                                                     scenario_thinks=scenario_thinks)
         replays = build_from_replays(args.replays_dir, system_prompt)
@@ -2142,6 +2627,30 @@ def main() -> int:
               "--include-knowledge-qa is the experiment opt-in)")
     converted, conv_drops = build_from_converted(args.conv_dir, args.max_converted)
 
+    # Source (f): drill episodes, selected against the runner's result rows.
+    drills: list[Example] = []
+    drill_drops: dict[str, int] = {}
+    drill_meta: dict | None = None
+    if drill_rows is not None:
+        try:
+            drills, drill_drops, drill_meta = build_from_drills(
+                drill_rows, system_prompt, args.min_score, args.episode_min_epoch,
+                keep_error_context=args.keep_error_context, thinks=thinks,
+                harness_min_built=args.harness_min_built)
+        except DrillSelectionError as exc:
+            print("ERROR: drill selection failed; refusing to emit.",
+                  file=sys.stderr)
+            print("  - " + str(exc), file=sys.stderr)
+            return 1
+        drill_meta["results_files"] = drill_files
+        for st in drill_meta["stages"]:
+            par = " par=UNCALIBRATED" if st.get("par") == "uncalibrated" else ""
+            print(f"drills: {st['stage_id']} v{st['registry_version']}: "
+                  f"{st['selected']}/{st['rollouts_seen']} rollout(s) "
+                  f"selected{par}; dropped "
+                  + " ".join(f"{k}={v}" for k, v
+                             in sorted(st["dropped_by_reason"].items())))
+
     # --sources ablation filter. A token keeps a whole bucket; for `converted` it may
     # also name an individual corpus (Example.source carries the corpus's own name).
     # Filtering happens BEFORE dedup/floor/split, but the split is id-keyed so the
@@ -2155,7 +2664,8 @@ def main() -> int:
                   file=sys.stderr)
             return 1
         buckets = {"episodes": episodes, "scenarios": scenarios, "replays": replays,
-                   "knowledge_qa": knowledge, "converted": converted}
+                   "knowledge_qa": knowledge, "converted": converted,
+                   "drills": drills}
         known = set(buckets) | {ex.source for ex in converted}
         unknown = sources_filter - known
         if unknown:
@@ -2170,8 +2680,9 @@ def main() -> int:
         episodes, scenarios, replays = (buckets["episodes"], buckets["scenarios"],
                                         buckets["replays"])
         knowledge, converted = buckets["knowledge_qa"], buckets["converted"]
+        drills = buckets["drills"]
 
-    all_examples = episodes + scenarios + replays + knowledge + converted
+    all_examples = episodes + scenarios + replays + knowledge + converted + drills
 
     # Curation verdicts (reviewed keep/drop + tags), applied before dedup/split.
     # Conflicting verdicts for one id are an ERROR (T15), never last-writer-wins.
@@ -2268,9 +2779,25 @@ def main() -> int:
           f"(by source: {dict(sorted(dup_drops.items()))}); "
           f"kept {len(all_examples)}", file=sys.stderr)
 
+    # DRILL_MAX_FRAC (§8): enforced on the post-split, post-dedup example count —
+    # the closest thing to "final" before the train/val split — by trimming whole
+    # drill trajectories (highest-turns first), never live data.
+    drill_frac_stats = None
+    if drill_meta is not None:
+        try:
+            all_examples, drill_frac_stats = apply_drill_frac_cap(
+                all_examples, drill_meta["stages"])
+        except DrillSelectionError as exc:
+            print("ERROR: drill selection failed; refusing to emit.",
+                  file=sys.stderr)
+            print("  - " + str(exc), file=sys.stderr)
+            return 1
+
     print(f"assembled: episodes={len(episodes)} scenarios={len(scenarios)} "
           f"replays={len(replays)} knowledge_qa={len(knowledge)} "
-          f"converted={len(converted)} total={len(all_examples)}")
+          f"converted={len(converted)}"
+          + (f" drills={len(drills)}" if drill_meta is not None else "")
+          + f" total={len(all_examples)}")
     print(f"episode era cutoff: EPISODE_MIN_EPOCH={args.episode_min_epoch}")
     print(f"harness floor: HARNESS_MIN_BUILT={args.harness_min_built}")
     print(f"keep_error_context: {args.keep_error_context}")
@@ -2284,6 +2811,9 @@ def main() -> int:
           + " ".join(f"{k}={v}" for k, v in sorted(qa_drops.items())))
     print("dropped (converted): "
           + " ".join(f"{k}={v}" for k, v in sorted(conv_drops.items())))
+    if drill_meta is not None:
+        print("dropped (drills): "
+              + " ".join(f"{k}={v}" for k, v in sorted(drill_drops.items())))
     if not all_examples:
         print("ERROR: no examples assembled — nothing to write.", file=sys.stderr)
         return 2
@@ -2325,14 +2855,21 @@ def main() -> int:
     # dataset_id (content hash of both splits) is the join key that travels
     # dataset -> checkpoint (sft_lora.sh) -> merged/quantized model (lineage.json)
     # -> bench meta.json, so a scoreboard row can name its training mix.
-    manifest = build_manifest(args, train_path, val_path, train, val,
-                              {"episodes": ep_drops, "scenarios": scn_drops,
-                               "knowledge_qa": dict(qa_drops),
-                               "converted": dict(conv_drops), "dedup": dup_drops,
-                               "target_split": target_split},
+    drops_all = {"episodes": ep_drops, "scenarios": scn_drops,
+                 "knowledge_qa": dict(qa_drops),
+                 "converted": dict(conv_drops), "dedup": dup_drops,
+                 "target_split": target_split}
+    if drill_meta is not None:
+        drops_all["drills"] = dict(drill_drops)
+    manifest = build_manifest(args, train_path, val_path, train, val, drops_all,
                               floor_stats=floor_stats, near_dup=near_stats)
     if curation_stats:
         manifest["curation"] = curation_stats
+    if drill_meta is not None:
+        # Drill provenance (§8): per stage_id, everything eval/attribution.py
+        # needs to answer "did the combat drills move s-combat" — plus the
+        # resolved knobs and the frac-cap trim, so no cap is silent.
+        manifest["drills"] = {**drill_meta, "frac_cap": drill_frac_stats}
     manifest_path = os.path.join(args.out_dir, "MANIFEST.json")
     with open(manifest_path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2, ensure_ascii=False, sort_keys=True)
