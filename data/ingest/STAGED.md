@@ -119,6 +119,16 @@ below without revisiting this.
   `!goToPlayer`/`!moveAway` -> `goto`, ...), drop conversations that lean on Mindcraft-only
   commands, and emit tool_calls-bearing chat examples for `train/build_dataset.py`. Spot-
   check quality first — it is agent-generated, not human-curated.
+- **STATUS 2026-07-31: DELETED — do not re-fetch.** This is Mindcraft **framework**
+  playthrough data, not human player data. The converted `batch-001.jsonl` (498 examples,
+  trained into `ds-18fbf5e6898f` → npc-v10) leaked Mindcraft harness text past the scrub:
+  `!commands` ×65 + "Code output" ×93 + self-prompting nags ×86 in user turns, Mindcraft
+  phrases in 29 tool results, and 8 "Andy*" mentions in assistant content (in-loss). The
+  batch was also entirely pre-controls-overhaul tool surface and unstamped (the T5 gate
+  would reject it on rebuild regardless). Simon's call 2026-07-31: the converted batch,
+  the staged parquet, and `convert_andy4.py` are all deleted (the converter survives in
+  git history if ever needed). License note: the Andy 1.0 credit clause binds checkpoints trained on
+  this data if redistributed — npc-v10 was; checkpoints from rebuilt datasets are clean.
 
 ## 6. craftassist_dialogue  — NL -> action-dictionary corpus (MIT)
 

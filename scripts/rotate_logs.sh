@@ -15,7 +15,7 @@
 #     completed prior session's episode is a rotation candidate.
 #
 # Every reader of ep-*.jsonl (train/build_dataset.py, eval/audit_episodes.py,
-# train/distill_thinks.py, data/ingest/convert_andy4.py) already reads
+# train/distill_thinks.py) already reads
 # `.jsonl.gz` transparently, so gzipping in place here doesn't drop data from
 # the training pipeline.
 set -uo pipefail
