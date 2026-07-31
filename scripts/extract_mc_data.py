@@ -10,7 +10,7 @@ matches the server version Emil actually plays on; the block-tag dump gives
 `bot/src/controls.rs` the interaction families (doors, trapdoors, buttons,
 crops, tillable dirt, beds) so `use {intent}` decides what a right-click can do
 from server data instead of a hand-kept list; the loot dump feeds the generated
-knowledge sheet (data/datasets/knowledge/gen/loot-reference.md via
+knowledge sheet (data/datasets/knowledge/loot-reference.md via
 data/ingest/fetch_minecraft_data.py). Re-run after a server upgrade:
 
     python3 scripts/extract_mc_data.py                # default container 'minecraft'

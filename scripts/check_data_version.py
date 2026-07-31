@@ -2,7 +2,7 @@
 """Guard against the P0-3 knowledge-gap regressing silently: assert data/mc/VERSION
 matches the server version pinned in server/compose.yml, that the two jar-derived
 dumps (recipes.json, loot_tables.json) exist, AND that the RAG-served sheets generated
-from those dumps (data/datasets/knowledge/gen/recipes-reference.md, loot-reference.md)
+from those dumps (data/datasets/knowledge/recipes-reference.md, loot-reference.md)
 were regenerated for the same version — re-extracting the dumps but forgetting
 data/ingest/fetch_minecraft_data.py would leave stale sheets confidently claiming
 "exact ground truth" for the wrong version, undetectable by the dump-level check alone.
@@ -25,7 +25,10 @@ import sys
 REPO = pathlib.Path(__file__).resolve().parent.parent
 COMPOSE = REPO / "server" / "compose.yml"
 MC_DIR = REPO / "data" / "mc"
-GEN_DIR = REPO / "data" / "datasets" / "knowledge" / "gen"
+# Generated sheets live at the TOP level of the knowledge dir (2026-07-31: moved out
+# of gen/ — KnowledgeStore::open never descends into subdirectories, so the gen/-era
+# sheets were never retrievable).
+GEN_DIR = REPO / "data" / "datasets" / "knowledge"
 # Sheets generated from the jar dumps by data/ingest/fetch_minecraft_data.py; each embeds
 # its source version in the version note this exact phrase comes from (_jar_version_note).
 JAR_SHEETS = ("recipes-reference.md", "loot-reference.md")
@@ -82,7 +85,7 @@ def main() -> int:
                 f"data/mc/VERSION ({data_ver!r}) != server/compose.yml VERSION "
                 f"({server_ver!r}) — server was upgraded; re-run "
                 "scripts/extract_mc_data.py against the current server jar to refresh "
-                "data/mc/* and the gen/recipes-reference.md + gen/loot-reference.md "
+                "data/mc/* and the recipes-reference.md + loot-reference.md "
                 "sheets (data/ingest/fetch_minecraft_data.py)."
             )
 

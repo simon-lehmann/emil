@@ -27,11 +27,11 @@ Outputs (all under the repo, CPU/IO only — no GPU, no training):
   * data/ingest/item_names.json             the allowlist (snake_case names) used by
                                              schematic_to_buildplan.py / scenario review to
                                              confirm a block/item name actually exists.
-  * data/datasets/knowledge/gen/foods-reference.md
-  * data/datasets/knowledge/gen/enchantments-reference.md
-  * data/datasets/knowledge/gen/mobs-roster-reference.md
-  * data/datasets/knowledge/gen/recipes-reference.md   (from data/mc/recipes.json)
-  * data/datasets/knowledge/gen/loot-reference.md      (from data/mc/loot_tables.json)
+  * data/datasets/knowledge/foods-reference.md
+  * data/datasets/knowledge/enchantments-reference.md
+  * data/datasets/knowledge/mobs-roster-reference.md
+  * data/datasets/knowledge/recipes-reference.md   (from data/mc/recipes.json)
+  * data/datasets/knowledge/loot-reference.md      (from data/mc/loot_tables.json)
 
 NAME CONVENTION: minecraft-data uses snake_case, no namespace ("oak_planks"). The bot serves
 and resolves azalea's PascalCase Debug form ("OakPlanks") via fold_name() -> from_str()
@@ -420,10 +420,10 @@ def gen_recipes(mc: dict) -> str:
              "stone-tier cobble** (cobblestone / cobbled deepslate / blackstone). The "
              "recipe accepts any member of that family — oak/cobblestone are shown because "
              "that's what the bot's curated recipe table uses.",
-             "- Names are in the bot's PascalCase form. `craft` in the tool vocabulary only "
-             "knows a small curated recipe table (early/mid game); recipes here beyond that "
-             "table document the goal even when the agent must gather/smelt/trade the result "
-             "instead of crafting it directly.", "",
+             "- Names are in the bot's PascalCase form. The bot's own crafting knows only a "
+             "small curated recipe table (early/mid game); recipes here beyond that table "
+             "document the goal even when the result must be gathered, smelted or traded "
+             "for instead of crafted directly.", "",
              "| Item | Ingredients | Makes |",
              "| --- | --- | --- |"]
     for name in _RECIPE_PICKS:
@@ -666,7 +666,7 @@ def main() -> int:
     missing = [r for r in RESOURCES if not data.get(r)]
     if missing:
         print(f"ERROR: missing/empty resources for {version}: {', '.join(missing)}; "
-              f"not writing item_names.json or gen/ sheets", file=sys.stderr)
+              f"not writing item_names.json or generated sheets", file=sys.stderr)
         return 2
 
     # Allowlist. The azalea union is sticky-by-default: a flagless run picks up the
@@ -685,8 +685,11 @@ def main() -> int:
     print(f"wrote allowlist: {len(allow['items'])} items, {len(allow['blocks'])} blocks, "
           f"{len(allow['entities'])} entities -> {allow_path}")
 
-    # Generated knowledge sheets (minecraft-data sourced)
-    gen_dir = os.path.join(REPO_ROOT, "data", "datasets", "knowledge", "gen")
+    # Generated knowledge sheets (minecraft-data sourced). These land at the TOP
+    # level of the knowledge dir: KnowledgeStore::open walks it with a flat
+    # read_dir and never descends, so a sheet in a subdirectory is silently
+    # unretrievable (the gen/ era of these five sheets was never recalled once).
+    gen_dir = os.path.join(REPO_ROOT, "data", "datasets", "knowledge")
     os.makedirs(gen_dir, exist_ok=True)
     sheets = {
         "foods-reference.md": gen_foods,
@@ -701,7 +704,7 @@ def main() -> int:
             continue
         with open(os.path.join(gen_dir, fname), "w", encoding="utf-8") as fh:
             fh.write(md)
-        print(f"wrote knowledge sheet -> gen/{fname}")
+        print(f"wrote knowledge sheet -> {fname}")
 
     # Generated knowledge sheets (server-jar sourced — see module docstring)
     jar_sheets = {
@@ -721,7 +724,7 @@ def main() -> int:
             continue
         with open(os.path.join(gen_dir, fname), "w", encoding="utf-8") as fh:
             fh.write(md)
-        print(f"wrote knowledge sheet -> gen/{fname} (from data/mc/{dump_name})")
+        print(f"wrote knowledge sheet -> {fname} (from data/mc/{dump_name})")
     return 0
 
 

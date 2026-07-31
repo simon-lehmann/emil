@@ -28,8 +28,8 @@ Generated: 2026-07-21
   vocabulary survives into 26.2. Every sheet's version note now defers to that sheet; behavior
   claims about 26.2 content remain unverified framing.
 - **2026-07-21: recipes + loot tables closed the version gap entirely (no longer "unverified
-  framing" for these two sheets).** `gen/recipes-reference.md` and the new
-  `gen/loot-reference.md` are generated from `data/mc/recipes.json` /
+  framing" for these two sheets).** `recipes-reference.md` and the new
+  `loot-reference.md` are generated from `data/mc/recipes.json` /
   `data/mc/loot_tables.json` — dumped directly out of the running server's own
   `mojang_26.2.jar` by `scripts/extract_mc_data.py` (see `data/mc/VERSION`). This is exact
   ground truth for 26.2 itself, not a minecraft-data/wiki stand-in, and the bot loads the
@@ -90,18 +90,44 @@ Generated: 2026-07-21
   elder guardians threat profiles, ocean monument raiding, conduits, shipwrecks/ruins/buried
   treasure, fishing, kelp, sponges, and a per-phase is-it-worth-it guide. 16 sections.
 
-### Generated reference sheets (`gen/`)
+### Added 2026-07-29 (priorities cleanup — anti-hoarding, persistence, safepoints)
 
-Machine-generated from structured game data, regenerable via `data/ingest/fetch_minecraft_data.py`. Two different sources feed this directory now — see the 2026-07-21 version-assumptions note above for why:
+Live-run evidence (40 episodes ending 2026-07-29) showed the `stone-coal-smelting-torches`
+"Actionable Progression Checklist" chunk as the most-retrieved corpus chunk by a 2-4× margin,
+and Emil's observed behavior matched its emphasis: re-stockpiling torches daily, no chest use,
+no persistent base, tier progression stalled. Changes:
+
+- **progression-priorities** — NEW decision-guide sheet: the tier ladder as the yardstick
+  ("your stage is the best tool you own; the priority is the first missing rung"), the
+  upgrade rule (never re-earn a completed stage), chests-survive-death, one compounding base,
+  world persistence (placed stations are still standing — reuse, don't duplicate), the
+  write-it-down/maintain-memories habit, a day loop, and explicit stop-gathering thresholds.
+  8 sections.
+- **stone-coal-smelting-torches** — checklist section rewritten: torches demoted from a
+  stockpile-gate ("8-16 before proceeding") to a cheap one-craft side-product; the stage's
+  exit condition is now explicitly the stone pickaxe + furnace, pointing at iron.
+- **death-item-recovery** — new "safepoint" section: a stocked re-gear chest at spawn
+  (spare weapon/pickaxe/food/blocks) so a death becomes respawn → re-gear in seconds →
+  armed sprint that can actually beat the 5-minute despawn clock; waypoint chests when
+  working far from base.
+- **build-starter-base** — checklist gains the safepoint-stocking step.
+- **build-\* (all four)** — heading levels normalized `##` → `###`: the chunker splits on the
+  shallowest marker present and DROPS everything before its first occurrence, so each build
+  sheet's "Why it works" + plan-overview sections were unretrievable. Pre-edit originals
+  archived in `archive/pre-priorities-cleanup-20260729/` (subdirectories are not indexed).
+
+### Generated reference sheets (`*-reference`)
+
+Machine-generated from structured game data, regenerable via `data/ingest/fetch_minecraft_data.py`. **2026-07-31: moved from `gen/` to the top level of this directory** — the knowledge store never descends into subdirectories, so for the entire `gen/` era these five sheets were never once retrievable; only top-level placement puts them in recall. Two different sources feed these sheets — see the 2026-07-21 version-assumptions note above for why:
 
 **From the server's own jar (`data/mc/*.json`, exact 26.2 ground truth — extracted by `scripts/extract_mc_data.py`):**
-- **gen/recipes-reference** — key progression crafting recipes (tools, armor, utility blocks) with accurate ingredient counts (tag families collapsed to the bot's oak/cobblestone canon, e.g. "any wood species' planks").
-- **gen/loot-reference** — mob drops (all entities, per-roll drop chance / count range / "situational" flag) + key structure chest loot (top-level `chests/*`, including the nether fortress as `NetherBridge`). Village per-profession and Trial Chambers reward-tier loot exist in the full `data/mc/loot_tables.json` dump but aren't individually enumerated in the sheet.
+- **recipes-reference** — key progression crafting recipes (tools, armor, utility blocks) with accurate ingredient counts (tag families collapsed to the bot's oak/cobblestone canon, e.g. "any wood species' planks").
+- **loot-reference** — mob drops (all entities, per-roll drop chance / count range / "situational" flag) + key structure chest loot (top-level `chests/*`, including the nether fortress as `NetherBridge`). Village per-profession and Trial Chambers reward-tier loot exist in the full `data/mc/loot_tables.json` dump but aren't individually enumerated in the sheet.
 
 **From PrismarineJS/minecraft-data 1.21.11 (MIT) — stable-Java baseline, not 26.2-verified:**
-- **gen/foods-reference** — hunger + saturation values, best-first.
-- **gen/enchantments-reference** — enchantments by slot: max level, treasure/curse flags, incompatibilities.
-- **gen/mobs-roster-reference** — mob roster by category with hitbox sizes (combat stats stay in threats-combat-survival).
+- **foods-reference** — hunger + saturation values, best-first.
+- **enchantments-reference** — enchantments by slot: max level, treasure/curse flags, incompatibilities.
+- **mobs-roster-reference** — mob roster by category with hitbox sizes (combat stats stay in threats-combat-survival).
 
 **Known static gap — villager trades:** profession trade tables (what a Librarian/Armorer/etc. offers, at what emerald price, per tier) are **hardcoded in the vanilla server code, not data-driven** — there is no `data/minecraft/...` jar file to extract them from, unlike recipes/loot. `villager-trading.md` (hand-authored, minecraft.wiki-grounded) remains the only source for this and cannot be regenerated or version-checked the way the `gen/` sheets are.
 
