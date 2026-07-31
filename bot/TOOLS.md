@@ -1376,3 +1376,47 @@ placement is a window in which he cannot defend himself.
 limit, so nothing it says became false; documenting the new walk would change
 the model-visible bytes, which is an era concern and is deliberately not done
 here.
+
+## Amendment 2026-07-31 — `sneak`: the shift key joins the surface, IMPLEMENTED
+
+The controls cut kept "one shape per verb, a player's controls" and then left
+one player key with no verb at all. Shift is not only mechanism (the
+place-suppressor the body already performs): a player holds it *deliberately* —
+to work at a cliff edge without walking off it, and to get OUT of a boat. Both
+were impossible. Mounting shipped with `use{intent:"focus"}` ("mount a boat" is
+in its spec) while the only dismount path, `interact_entity{dismount:true}`'s
+crouch-tap, lost its last caller in the same cut — boarding a vehicle was a
+one-way door, and nothing in the observation even said "riding" (azalea this
+rev exposes no local passenger state, so it still doesn't).
+
+`sneak {on}` is the key, not a macro. `on:true` holds shift until `on:false`
+releases it; the result reports the key state (`sneaking`) and nothing more,
+because the key state is all the client can attest. Everything the key *does*
+is the game's own semantics, not harness behavior:
+
+- azalea's vanilla physics implements the edge-guard from this exact state
+  (`maybe_back_off_from_edge` keys off `trying_to_crouch`), so "will not walk
+  off an edge" is client physics, not a harness promise;
+- the same state rides out as the `shift` flag on `ServerboundPlayerInput`,
+  and the **server** dismounts a ridden vehicle on it — the crouch-tap trick
+  the dead `dismount` branch performed, now reachable as the key itself.
+
+Held state lives in `Shared::sneak_held` (the brain task never touches the
+ECS); `activity::tick` applies it each tick when no reflex holds the body.
+Three existing writers used to slam the crouch to `false` and would have
+silently eaten a held key — the activity-end unconditional release, the
+per-tick mechanism sneak of `use{intent:"hand"}`/placement, and the reflex
+`release()`. All three now route through the floor: mechanism ORs on top of
+the held key, releases drop *to* it, reflexes override it while they hold the
+body and restore it after (survival outranks the key; the key outlives the
+emergency).
+
+The observation carries `you.sneaking: true` while held, absent otherwise — a
+player feels their own shift key, and without the fact a forgotten sneak is a
+half-speed walk with no visible cause.
+
+Surface count 17 → 18; `data/mc/tools_controls1.json` regenerated in lockstep.
+Pinned by `the_sneak_key_and_its_release_are_described` (prompt) and the T0/T5
+dump tests. Repeating `sneak{on:true}` while already held is `no_effect`, not
+`ok:true` (the 2026-07-30 rule: a call that changed nothing may not claim it
+did), so the identical-call breaker sees repeats for what they are.

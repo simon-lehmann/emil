@@ -361,6 +361,25 @@
   },
   {
     "function": {
+      "description": "Hold or release SHIFT, your sneak key. \"on\":true holds it until you release it with \"on\":false — while held you move slowly and carefully and will not walk off an edge, and holding it while riding a boat or minecart gets you out. The observation shows `sneaking` while it is held.",
+      "name": "sneak",
+      "parameters": {
+        "properties": {
+          "on": {
+            "description": "true = hold the key, false = release it",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "on"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
       "description": "Move whole stacks between you and a container you can see (chest, barrel, or a slot-driven station): put stores items in, take pulls items out, and either may be empty (just looking reports the contents). Both together is one trip. Reports what moved and what the container holds.",
       "name": "transfer",
       "parameters": {

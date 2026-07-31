@@ -128,6 +128,13 @@ pub struct Shared {
     pub failure_counts: Arc<Mutex<std::collections::HashMap<u64, (u32, String)>>>,
     /// Set by reflexes to preempt the currently running skill.
     pub interrupt: Arc<AtomicBool>,
+    /// The deliberately held shift key (the `sneak` tool). A floor, not a
+    /// pulse: `activity::set_sneak` ORs mechanism sneaks onto it and the tick
+    /// re-asserts it whenever no reflex holds the body, so an activity ending
+    /// (whose unconditional release predates this key) cannot silently drop a
+    /// sneak the model chose to hold. Written by the brain task, applied to
+    /// the ECS on the tick thread only.
+    pub sneak_held: Arc<AtomicBool>,
     /// The drowning escape, while one is running (see `reflexes::drowning`).
     /// TICK-THREAD-ONLY: written and read on the 20 Hz tick and nowhere else.
     pub swim: Arc<Mutex<Option<crate::swim::SwimRun>>>,

@@ -552,7 +552,9 @@ fn steer(bot: &Client, pos: Vec3, feet: BlockPos, next: Option<BlockPos>) {
 fn release(bot: &Client, shared: &Shared, outcome: Option<String>) {
     bot.walk(WalkDirection::None);
     let _ = bot.set_jumping(false);
-    let _ = bot.set_crouching(false);
+    // Down to the deliberate floor, not to false: a `sneak` the model holds
+    // through an emergency is still held when the emergency ends.
+    let _ = bot.set_crouching(shared.sneak_held.load(Ordering::Relaxed));
     *shared.swim.lock() = None;
     shared.swimming.store(false, Ordering::Relaxed);
     shared.interrupt.store(false, Ordering::Relaxed);

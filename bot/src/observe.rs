@@ -784,6 +784,14 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
             you.insert("hazards".to_string(), json!(snap.hazards));
         }
     }
+    // The held shift key (self-state): shown while held, absent otherwise —
+    // a player feels their own key, and a sneak that stays on silently is a
+    // half-speed walk with no visible cause.
+    if shared.sneak_held.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some(you) = obs.get_mut("you").and_then(|v| v.as_object_mut()) {
+            you.insert("sneaking".to_string(), json!(true));
+        }
+    }
     obs
 }
 

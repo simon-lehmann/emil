@@ -1095,6 +1095,7 @@ pub fn all(cx: &SkillCx, writer: Arc<dyn MemoryWriter>) -> Vec<Box<dyn Tool>> {
         g(Box::new(Drop(cx.clone()))),
         g(Box::new(Transfer(cx.clone()))),
         g(Box::new(Ping(cx.clone()))),
+        g(Box::new(Sneak(cx.clone()))),
         // --- body macros ---
         g(Box::new(Goto(cx.clone()))),
         g(Box::new(Follow(cx.clone()))),
@@ -3019,6 +3020,44 @@ impl Tool for Ping {
         // walking and its clocks keep running — the spec's "costs nothing but
         // the call" is true by construction instead of by omission.
         SkillCx::await_outcome(activity::request_ping(radius)).await
+    }
+}
+
+/// The shift key as a control. No activity and no ECS: the tool flips
+/// `Shared::sneak_held` (the brain task must never touch the ECS) and
+/// `activity::tick` applies it on the next tick, exactly like a key press
+/// arriving between frames. Everything the key does from there is the game's
+/// own semantics — slow careful movement with azalea's vanilla edge-guard
+/// (`maybe_back_off_from_edge` keys off this state), and the server dismounting
+/// a ridden vehicle on the shift flag — not harness behavior.
+struct Sneak(SkillCx);
+
+#[async_trait]
+impl Tool for Sneak {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "sneak",
+            "Hold or release SHIFT, your sneak key. \"on\":true holds it until you release it \
+             with \"on\":false — while held you move slowly and carefully and will not walk off \
+             an edge, and holding it while riding a boat or minecart gets you out. The \
+             observation shows `sneaking` while it is held.",
+            json!({"type":"object","properties":{
+                "on":{"type":"boolean","description":"true = hold the key, false = release it"}
+            },"required":["on"]}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        let Some(on) = input["on"].as_bool() else {
+            return ToolResult::err("say on: true to hold or false to release");
+        };
+        let was = self.0.shared.sneak_held.swap(on, Ordering::Relaxed);
+        let (json, is_error) = if was == on {
+            controls::Outcome::fail(controls::Cause::NoEffect).fact("sneaking", on).render()
+        } else {
+            controls::Outcome::ok().fact("sneaking", on).render()
+        };
+        if is_error { ToolResult::err(json) } else { ToolResult::ok(json) }
     }
 }
 

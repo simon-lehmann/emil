@@ -367,6 +367,14 @@ pub fn tick(bot: &Client, shared: &Shared) {
         return;
     }
 
+    // Apply the deliberately held `sneak` key (brain-thread flag, ECS write
+    // here on the tick thread). Runs before the activity steps, so a mechanism
+    // sneak set below wins the tick; skipped while a reflex holds the body —
+    // its keys outrank the model's, and its release restores this floor.
+    if !shared.interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+        set_sneak(bot, shared, false);
+    }
+
     // Step the current activity, if any. Take it out of the slot while
     // stepping so a finishing activity can't be observed half-done.
     // No current activity: pop the next queued body action (Phase 6) so a
@@ -428,8 +436,9 @@ pub fn tick(bot: &Client, shared: &Shared) {
             // Release any sneak this activity held (see `set_sneak`). A crouch
             // that outlives its activity silently halves walking speed for the
             // rest of the session, so the release is unconditional and lives
-            // here, at the one place every activity ends.
-            set_sneak(bot, false);
+            // here, at the one place every activity ends. A deliberately held
+            // `sneak` key survives it: the release only drops to that floor.
+            set_sneak(bot, shared, false);
             if let Some((tool, _seq)) = run.from_queue {
                 // Queued (async) body action: report through the wake channel.
                 // A FAILURE flushes the rest of the plan — its remaining steps
@@ -1210,7 +1219,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             // of opening the screen. Held for the whole activity and released in
             // `finish` — a crouch that outlives its activity would silently
             // halve walking speed.
-            set_sneak(bot, *sneak);
+            set_sneak(bot, shared, *sneak);
             if *pillar {
                 pillar_step(
                     bot, snap, *item, display, *wanted, placed, base_foot, start_foot, start_left,
@@ -1246,7 +1255,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             // Same suppressor as PlaceBlock: without it, using the held item
             // while the crosshair sits on a chest opens the chest. This is the
             // entire mechanical content of `use {intent:"hand"}`.
-            set_sneak(bot, *sneak);
+            set_sneak(bot, shared, *sneak);
             use_item_step(
                 bot, snap, *item, display, *target, *aim, *hold_ms, phase, phase_start, acted,
                 state_before, held_before,
@@ -1795,8 +1804,11 @@ fn format_offers(offers: &[TradeOfferSnap], display: &str) -> String {
 /// `trade_index: None, dismount: false`, so the trade-fill/buy phases and the
 /// crouch-dismount branch are unreachable from the tool surface. D-trade
 /// (HARNESS_FIXPLAN.md) wired the ADDRESSING only; the machinery stays for the
-/// trade/riding follow-up. Until a tool passes them, no spec or result string
-/// may mention either parameter.
+/// trade follow-up. Until a tool passes them, no spec or result string may
+/// mention either parameter. The `dismount` branch is additionally SUPERSEDED
+/// (2026-07-31): the `sneak` control holds the same shift key the crouch-tap
+/// here taps, and the server dismounts on it — the live way out of a vehicle
+/// is `sneak`, and this branch stays only as dead machinery with its parent.
 #[allow(clippy::too_many_arguments)]
 fn interact_entity_step(
     bot: &Client,
@@ -3127,11 +3139,15 @@ fn ping_not_ready(awaiting: &str) -> controls::Outcome {
 /// state with every block interaction, so setting it here is what the click
 /// actually carries.
 ///
+/// `on` is the MECHANISM's want; `Shared::sneak_held` (the `sneak` tool) is a
+/// floor underneath it. Every writer routes through here, so releasing a
+/// mechanism sneak (`on: false`) restores the held key instead of dropping it.
+///
 /// Called from the tick thread only: it queries the client's own components, and
 /// the brain task must never touch the ECS (cross-task ECS locking deadlocks the
 /// client).
-fn set_sneak(bot: &Client, on: bool) {
-    let _ = bot.set_crouching(on);
+fn set_sneak(bot: &Client, shared: &Shared, on: bool) {
+    let _ = bot.set_crouching(on || shared.sneak_held.load(std::sync::atomic::Ordering::Relaxed));
 }
 
 /// Every item Emil is carrying, hotbar and backpack alike — the candidate set

@@ -24,6 +24,7 @@ Your controls are a player's controls:
 - `use` is RIGHT-CLICK, and it needs one word from you, because in Minecraft a right-click can mean two different things. `intent:"hand"` uses what you are HOLDING — eat, place a block, fill a bucket, till dirt, bone-meal a crop, light a fire. `intent:"focus"` operates the THING YOU ARE LOOKING AT by its own function — open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, see a villager's trades. The item and the target decide what actually happens; you only say which of the two you meant. (If you are looking at something usable while using the item in your hand, the block would normally swallow the click — the body sneaks for you so the item goes through.)
 - `equip` holds an item, `drop` throws it away, `transfer` moves stacks in and out of a container.
 - `ping` is how you LOOK for something you cannot see. It sweeps your surroundings and reports the surfaces around you — what kind, how many, and where the nearest one is. It stops at solid blocks, so it tells you what is around you, never what is buried behind or beneath. If you need a resource and none is in sight, ping before guessing at coordinates; you already know where things like ore and stone tend to be, so use that knowledge and go dig where it makes sense.
+- `sneak` is your SHIFT key, and it stays held until you release it with on:false: while it is held you move slowly and carefully and will not walk off an edge, and holding it while riding a boat or minecart gets you out. The observation shows `sneaking` while it is held — release it when you no longer need it.
 - EVERY result comes back as JSON, always starting with `ok`. Then the facts the world actually reported: `broke` lists positions verifiably gone, `got` is what landed in your inventory, `cause` names the problem in one word when something failed, `note` is a plain factual sentence when there is nothing more structured to say, and `repair` records how a name you wrote was interpreted. `verified:false` means the click happened but its effect could not be read back from the world — unconfirmed is not done. `"got":0` after a break means the drop did NOT arrive.
 - An action your body takes over answers with `queued` (or `already_running` / `already_queued` when it is already on it) and carries NO world facts. That is the difference between "the body accepted a plan" and "you have the thing" — nothing has been produced until you wake with the outcome.
 
@@ -188,6 +189,22 @@ mod tests {
                 p.contains("if it does not name you, it did not happen to you"),
                 "v2={v2}"
             );
+        }
+    }
+
+    /// The sneak key is described with its holds-until-released semantics and
+    /// both of its deliberate uses (edge care, vehicle exit). Mounting was in
+    /// the surface for a month with no way back out — the crouch-dismount
+    /// branch had no live caller since the controls cut (2026-07-26).
+    #[test]
+    fn the_sneak_key_and_its_release_are_described() {
+        for v2 in [false, true] {
+            let p = system_prompt("Emil", v2);
+            assert!(p.contains("`sneak` is your SHIFT key"), "v2={v2}");
+            assert!(p.contains("stays held until you release it"), "v2={v2}");
+            assert!(p.contains("will not walk off an edge"), "v2={v2}");
+            assert!(p.contains("riding a boat or minecart gets you out"), "v2={v2}");
+            assert!(p.contains("`sneaking`"), "v2={v2}: the obs fact is named");
         }
     }
 
