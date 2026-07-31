@@ -2856,6 +2856,7 @@ impl Use {
                 phase_start: Instant::now(),
                 acted: false,
                 state_before: None,
+                held_before: None,
             })
             .await;
         with_note(res, note)

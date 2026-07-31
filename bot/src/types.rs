@@ -1489,6 +1489,13 @@ pub enum Activity {
         /// Block-target mode: the target's state right before the use fired,
         /// so the report can say whether the click verifiably changed it (C7).
         state_before: Option<azalea::block::BlockState>,
+        /// The held stack (kind, count) right before the use fired — the
+        /// second witness for "did anything happen": a fired arrow or a
+        /// consumed bone-meal shows up here even when the block re-read
+        /// misses it. Both witnesses silent + a cell target = no_effect
+        /// (the pillar-loop lie, live 2026-07-28 and drill 2026-07-31:
+        /// 40+ ok:true/verified:false no-ops with a pickaxe in hand).
+        held_before: Option<(azalea::registry::Item, i32)>,
     },
     /// Right-click a named/nearest entity: mount a boat/minecart, open villager
     /// trading (list offers, or buy one by `trade_index`), or feed/tame an

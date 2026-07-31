@@ -1240,7 +1240,8 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             drop_step(bot, snap, want, display, *wanted, dropped, count_before, done_at)
         }
         Activity::UseItem {
-            item, display, target, aim, hold_ms, sneak, phase, phase_start, acted, state_before
+            item, display, target, aim, hold_ms, sneak, phase, phase_start, acted, state_before,
+            held_before
         } => {
             // Same suppressor as PlaceBlock: without it, using the held item
             // while the crosshair sits on a chest opens the chest. This is the
@@ -1248,7 +1249,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
             set_sneak(bot, *sneak);
             use_item_step(
                 bot, snap, *item, display, *target, *aim, *hold_ms, phase, phase_start, acted,
-                state_before,
+                state_before, held_before,
             )
         }
         Activity::InteractEntity {
@@ -1452,6 +1453,7 @@ fn use_item_step(
     phase_start: &mut Instant,
     acted: &mut bool,
     state_before: &mut Option<BlockState>,
+    held_before: &mut Option<(ItemKind, i32)>,
 ) -> Option<(String, bool)> {
     match *phase {
         UseItemPhase::Plan => {
@@ -1535,6 +1537,7 @@ fn use_item_step(
                 if let Some(t) = target {
                     *state_before = Some(block_at(bot, t));
                 }
+                *held_before = held_snapshot(bot);
                 match target {
                     // useOn-type items (flint & steel, bone meal, shears, hoes,
                     // block placement, …) act on the clicked block face — the
@@ -1591,13 +1594,19 @@ fn use_item_step(
                     false,
                 ));
             }
-            // Bare use has nowhere to read an outcome from — the click is
-            // reported as a click. A block target re-reads the block.
+            // Two witnesses decide what the use verifiably did: the target
+            // block's state, and the held stack (kind, count) — an arrow
+            // fired or a bone-meal consumed registers as a stack delta even
+            // when the block re-read sees nothing. Bare use with both
+            // witnesses silent stays a click-as-a-click (nothing readable
+            // exists); a CELL target with both silent is a fact: nothing
+            // happened there.
             let changed = match (target, *state_before) {
                 (Some(t), Some(b)) => block_at(bot, t) != b,
                 _ => false,
             };
-            Some(use_click_report(display, target, changed))
+            let stack_changed = *held_before != held_snapshot(bot);
+            Some(use_item_report(display, target, changed, stack_changed))
         }
     }
 }
@@ -2721,8 +2730,8 @@ fn bed_report(display: &str, pos: BlockPos, asleep: bool) -> (String, bool) {
 /// The `use` click report where no screen opened: EITHER a verified world read
 /// (the clicked block's state changed) or the click as a click —
 /// `verified:false`, no speculation about what the click might have done (C7).
-/// Shared by `use_block` and `use_item` so the two right-click families report
-/// the same way.
+/// The focus path (`use_block`): a bell or note block does something the
+/// client cannot read, so its silent re-read stays ok+unverified.
 fn use_click_report(display: &str, at: Option<BlockPos>, changed: bool) -> (String, bool) {
     let mut out = controls::Outcome::ok().fact("used", display);
     if let Some(p) = at {
@@ -2730,6 +2739,53 @@ fn use_click_report(display: &str, at: Option<BlockPos>, changed: bool) -> (Stri
     }
     out = if changed { out.fact("changed", true) } else { out.fact("verified", false) };
     out.render()
+}
+
+/// The HAND path's report — same C7 rule, plus the held-stack witness. With a
+/// cell target and BOTH witnesses silent (block unchanged, stack unchanged),
+/// "nothing happened there" is a verified fact and the result says so: the
+/// old ok:true/verified:false answer was the pillar-loop lie — a WoodenPickaxe
+/// "used at" a cell 40+ times in one drill night, every ack invisible to the
+/// repeated-call breaker because ok:true results are (TOOLS.md §Amendment
+/// 2026-07-29; live 2026-07-28, drill stages-20260731-210327 r1). A stack
+/// delta alone (arrow fired, food bitten, bone-meal consumed on a re-read the
+/// client missed) is something happening: reported as the click, unverified.
+fn use_item_report(
+    display: &str,
+    at: Option<BlockPos>,
+    changed: bool,
+    stack_changed: bool,
+) -> (String, bool) {
+    match (at, changed, stack_changed) {
+        (_, true, _) => {
+            let mut out = controls::Outcome::ok().fact("used", display).fact("changed", true);
+            if let Some(p) = at {
+                out = out.fact("at", controls::pos_json(p));
+            }
+            out.render()
+        }
+        (Some(p), false, false) => controls::Outcome::fail_phrased(controls::Cause::NoEffect)
+            .fact("used", display)
+            .fact("at", controls::pos_json(p))
+            .render(),
+        _ => {
+            let mut out = controls::Outcome::ok().fact("used", display).fact("verified", false);
+            if let Some(p) = at {
+                out = out.fact("at", controls::pos_json(p));
+            }
+            out.render()
+        }
+    }
+}
+
+/// The held stack as (kind, count) — the hand path's second outcome witness.
+fn held_snapshot(bot: &Client) -> Option<(ItemKind, i32)> {
+    let ecs = bot.ecs.read();
+    let inv = ecs.get::<azalea::entity::inventory::Inventory>(bot.entity)?;
+    match inv.held_item() {
+        ItemStack::Present(d) => Some((d.kind, d.count)),
+        _ => None,
+    }
 }
 
 /// The kill's `got` claim, scoped to the FIGHT: the baseline is taken on first
@@ -5794,6 +5850,37 @@ mod tests {
     /// C7: where the client can read the outcome, the result IS the read
     /// (`changed`/`mounted`); where it can't, the click is reported as a click
     /// with `verified:false` — and the speculation prose is gone.
+    /// The hand path's two-witness verdict: a cell target with the block AND
+    /// the held stack both unchanged is `no_effect` — the ok:true/verified:
+    /// false answer there was the pillar-loop lie (a pickaxe "used at" a cell
+    /// 40+ times in one drill night, invisible to the repeated-call breaker
+    /// because ok:true results are). A stack delta alone stays an unverified
+    /// click: something left his hand even if the block read missed it.
+    #[test]
+    fn hand_use_with_both_witnesses_silent_is_no_effect() {
+        use super::use_item_report;
+        let at = BlockPos::new(3, 78, 13);
+        // Nothing changed anywhere, cell named: the fact is "nothing happened".
+        let (json, err) = use_item_report("WoodenPickaxe", Some(at), false, false);
+        assert!(err);
+        assert_eq!(
+            json,
+            r#"{"ok":false,"used":"WoodenPickaxe","at":[3,78,13],"cause":"no_effect","note":"nothing changed"}"#
+        );
+        // Stack delta: an arrow fired / a bite taken — a click, unverified.
+        let (json, err) = use_item_report("Bow", None, false, true);
+        assert!(!err);
+        assert_eq!(json, r#"{"ok":true,"used":"Bow","verified":false}"#);
+        // Block changed: the verified read wins regardless of the stack.
+        let (json, err) = use_item_report("BoneMeal", Some(at), true, true);
+        assert!(!err);
+        assert_eq!(json, r#"{"ok":true,"used":"BoneMeal","changed":true,"at":[3,78,13]}"#);
+        // Bare use, both silent: nothing readable exists — click as a click.
+        let (json, err) = use_item_report("FishingRod", None, false, false);
+        assert!(!err);
+        assert_eq!(json, r#"{"ok":true,"used":"FishingRod","verified":false}"#);
+    }
+
     #[test]
     fn click_reports_are_verified_or_flagged_never_speculated() {
         use super::{interact_click_report, use_click_report};
