@@ -168,6 +168,95 @@ pub struct Config {
     /// nearest cell where his head would be in air, and swims there
     /// (`swim.rs`). Off restores "the model has ten seconds to notice".
     pub swim_reflex: bool,
+    /// Body-level combat engine (`EMIL_COMBAT_ENGINE=1` enables; default OFF —
+    /// repo convention: behavior-changing features ship as opt-in A/B knobs,
+    /// like stream_dispatch/obs_v2, and get promoted after validation). When
+    /// the brain directs `hit` at a hostile mob, the body sustains the whole
+    /// engagement at reflex timescale instead of landing a bounded swing:
+    /// cooldown-timed swings, hit-and-jump-back spacing vs melee mobs,
+    /// jump-strafe gap-closing vs ranged mobs, and the creeper flinch
+    /// (`combat.rs`; STAGE_PLAN.md §2 P8 / §11 decision 5). The brain keeps
+    /// target + posture — the engine never picks targets and never flees.
+    /// Off restores the D-hitent bounded-swing behavior unchanged.
+    pub combat_engine: bool,
+    /// Stage handshake (`EMIL_HOLD_BRAIN=1`, STAGE_PLAN.md §5.2/§11.1): join
+    /// the server but hold the brain — no LLM call, no episode file, not even
+    /// the session header — until `stage_go_file` exists; the body idles under
+    /// reflexes meanwhile. The hold window is where the stage runner scaffolds
+    /// the world (clear/kit/tp/time/summon), so Emil's first observation is a
+    /// settled world and an inventory he simply *has* (P1: the stage must be
+    /// invisible to him — nothing about the hold may reach chat, observations,
+    /// or tool results). Requires `stage_go_file`, and refuses the live server:
+    /// stage machinery may never touch the live world.
+    pub hold_brain: bool,
+    /// The go signal for `hold_brain`: the stage runner touches this file when
+    /// world scaffolding is verified. The bot only ever polls for existence —
+    /// it never creates, writes, or deletes the file. The runner owns it; a
+    /// bot that consumed it would re-hold forever on a crash-rejoin while the
+    /// runner believes go was already given.
+    pub stage_go_file: Option<String>,
+    /// Drill provenance (`EMIL_STAGE_META`, a JSON object from the stage
+    /// runner: id/registry_version/spec_hash/rollout), stamped verbatim as the
+    /// session header's top-level `stage` field. Header-only by design (P1):
+    /// episode_gate.py's narrow drill admission keys on it, and it never
+    /// renders into an observation or training row.
+    pub stage_meta: Option<serde_json::Value>,
+}
+
+/// Stage-handshake env parse (the pure half, testable without process env).
+/// Unlike `parse_env`, every violation here is FATAL rather than
+/// warn-and-default, because each default would be worse than dying:
+/// - `EMIL_STAGE_META` set but not a JSON object → an episode recorded
+///   WITHOUT its stage stamp can never be admitted to training
+///   (episode_gate keys on the stamp), so recording it silently is data
+///   loss dressed as a run;
+/// - `EMIL_HOLD_BRAIN=1` without a go file → the brain holds forever with
+///   nothing to release it, a run that looks alive and never turns;
+/// - `EMIL_HOLD_BRAIN=1` on the live server → stage machinery may never
+///   touch the live world (STAGE_PLAN.md §10).
+fn stage_from_env(
+    hold_raw: Option<&str>,
+    go_raw: Option<&str>,
+    meta_raw: Option<&str>,
+    live: bool,
+) -> Result<(bool, Option<String>, Option<serde_json::Value>), String> {
+    let hold_brain = matches!(hold_raw, Some(v) if !v.is_empty() && v != "0");
+    let stage_go_file = go_raw.filter(|s| !s.is_empty()).map(str::to_string);
+    let stage_meta = match meta_raw {
+        None => None,
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(v) if v.is_object() => Some(v),
+            Ok(v) => {
+                return Err(format!(
+                    "EMIL_STAGE_META={raw:?} parses as JSON but not as an object ({v}) — the \
+                     session header's `stage` stamp must be the runner's \
+                     {{id, registry_version, spec_hash, rollout}} object; refusing to start"
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "EMIL_STAGE_META={raw:?} is not valid JSON ({e}) — a drill episode without \
+                     its stage stamp can never be admitted to training, so recording one \
+                     silently would be data loss; refusing to start"
+                ));
+            }
+        },
+    };
+    if hold_brain && live {
+        return Err(
+            "EMIL_HOLD_BRAIN=1 on the live server (MC_PORT 25565) — stage machinery may never \
+             touch the live world (STAGE_PLAN.md §10); refusing to start"
+                .into(),
+        );
+    }
+    if hold_brain && stage_go_file.is_none() {
+        return Err(
+            "EMIL_HOLD_BRAIN=1 without EMIL_STAGE_GO_FILE — the brain would hold forever with \
+             no go signal to release it; refusing to start"
+                .into(),
+        );
+    }
+    Ok((hold_brain, stage_go_file, stage_meta))
 }
 
 /// The one process-wide Config (A12 residue): `main()` and `start_brain()`
@@ -193,6 +282,19 @@ impl Config {
         // training/eval/smoke run: non-live runs get sandboxed memory dirs
         // unless explicitly overridden.
         let live = mc_port == 25565;
+        // Stage handshake — fatal on violation, never warn-and-default (see
+        // `stage_from_env` for why each default would be worse than dying).
+        let (hold_brain, stage_go_file, stage_meta) = stage_from_env(
+            std::env::var("EMIL_HOLD_BRAIN").ok().as_deref(),
+            std::env::var("EMIL_STAGE_GO_FILE").ok().as_deref(),
+            std::env::var("EMIL_STAGE_META").ok().as_deref(),
+            live,
+        )
+        .unwrap_or_else(|e| {
+            tracing::error!("{e}");
+            eprintln!("{e}");
+            std::process::exit(2);
+        });
         Self {
             mc_host: env_or("MC_HOST", "127.0.0.1"),
             mc_port,
@@ -254,6 +356,10 @@ impl Config {
             turn_fuse_ok: parse_env("EMIL_TURN_FUSE_OK", 20),
             craft_chain: env_or("EMIL_CRAFT_CHAIN", "1") != "0",
             swim_reflex: env_or("EMIL_SWIM_REFLEX", "1") != "0",
+            combat_engine: env_or("EMIL_COMBAT_ENGINE", "0") != "0",
+            hold_brain,
+            stage_go_file,
+            stage_meta,
         }
     }
 
@@ -319,7 +425,9 @@ mod tests {
             "memory_index_max", "memory_index_chars", "live", "stream_dispatch", "speculate",
             "abort_on_error", "transport_fail_threshold", "two_speed", "act_max_tokens",
             "plan_every", "tool_choice", "obs_v2", "progression_imperatives",
-            "turn_fuse", "turn_fuse_ok", "craft_chain", "swim_reflex",
+            "turn_fuse", "turn_fuse_ok", "craft_chain", "swim_reflex", "combat_engine",
+            // stage handshake (absent knobs serialize as null — still present)
+            "hold_brain", "stage_go_file", "stage_meta",
             // era stamps riding beside the config fields
             "tool_surface", "result_shape", "bot_built",
         ] {
@@ -330,6 +438,44 @@ mod tests {
         assert_eq!(obj["bot_built"], 1234);
         // pre-A12 header shape kept: tool_choice is a string, never null
         assert!(obj["tool_choice"].is_string(), "tool_choice: {:?}", obj["tool_choice"]);
+    }
+
+    #[test]
+    fn stage_meta_parses_verbatim_and_anything_else_is_fatal() {
+        // The runner's object passes through verbatim — this exact value is
+        // what EpisodeLog stamps as the session header's top-level `stage`.
+        let meta = r#"{"id":"combat_zombie_1v1","registry_version":1,"spec_hash":"ab12","rollout":3}"#;
+        let (hold, go, stage) =
+            stage_from_env(Some("1"), Some("/tmp/go"), Some(meta), false).unwrap();
+        assert!(hold);
+        assert_eq!(go.as_deref(), Some("/tmp/go"));
+        let stage = stage.unwrap();
+        assert_eq!(stage["id"], "combat_zombie_1v1");
+        assert_eq!(stage["registry_version"], 1);
+        assert_eq!(stage["rollout"], 3);
+        // Unset knobs: no hold, no go file, no stamp — the ordinary session.
+        assert_eq!(stage_from_env(None, None, None, false).unwrap(), (false, None, None));
+        // Set-but-broken stamp is FATAL, never None: an episode recorded
+        // without its stamp can't be admitted, so recording it is data loss.
+        let err = stage_from_env(None, None, Some("{not json"), false).unwrap_err();
+        assert!(err.contains("EMIL_STAGE_META"), "{err}");
+        assert!(err.contains("{not json"), "{err}");
+        // Valid JSON that isn't an object is equally unusable as a stamp.
+        assert!(stage_from_env(None, None, Some("[1,2]"), false).is_err());
+        assert!(stage_from_env(None, None, Some("\"combat\""), false).is_err());
+    }
+
+    #[test]
+    fn hold_brain_requires_a_go_file_and_refuses_the_live_server() {
+        // The two startup refusals: a hold with no release, and a hold aimed
+        // at the live world (STAGE_PLAN.md §10 — stages never touch :25565).
+        let err = stage_from_env(Some("1"), None, None, false).unwrap_err();
+        assert!(err.contains("EMIL_STAGE_GO_FILE"), "{err}");
+        let err = stage_from_env(Some("1"), Some("/tmp/go"), None, true).unwrap_err();
+        assert!(err.contains("live"), "{err}");
+        // "0" (and empty) mean off, and off constrains nothing — even on live.
+        assert_eq!(stage_from_env(Some("0"), None, None, true).unwrap(), (false, None, None));
+        assert_eq!(stage_from_env(Some(""), None, None, true).unwrap(), (false, None, None));
     }
 
     #[test]

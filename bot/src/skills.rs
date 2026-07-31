@@ -1585,6 +1585,31 @@ impl Tool for Hunt {
         }
         match resolve_hit_target(&self.0, &raw, Some(1)) {
             Ok(Target::Entity { entity, display }) => {
+                // Combat engine (EMIL_COMBAT_ENGINE, STAGE_PLAN.md P8): `hunt`
+                // at a HOSTILE mob is the same engagement order `hit` gives —
+                // by the surface's own semantics hunt is the verb for a target
+                // beyond reach, and the stage rollouts (2026-07-30) showed it
+                // is the verb the model reaches for at distance. Same verified
+                // start before the ack, same `engaging` ack shape, same
+                // BodyDone completion — attributed to THIS call, tool name
+                // "hunt", since that is the call the model made. Animals
+                // (hunt's bread and butter), players, and anything not in the
+                // monster snapshot keep the existing chase untouched.
+                if self.0.shared.combat_engine() {
+                    let hostile = {
+                        let snap = self.0.shared.snapshot.lock();
+                        snap.monsters.iter().any(|m| m.entity == entity)
+                    };
+                    if hostile {
+                        let rx = crate::combat::request_engage(crate::combat::EngageOrder {
+                            target: entity,
+                            display,
+                            tool: "hunt",
+                            args: input.clone(),
+                        });
+                        return SkillCx::await_outcome(rx).await;
+                    }
+                }
                 let label = format!("hunting the {display}");
                 self.0.enqueue_body(
                     Activity::HuntMob {
@@ -2091,6 +2116,32 @@ impl Tool for Hit {
                 }
             }
             Target::Entity { entity, display } => {
+                // Combat engine (EMIL_COMBAT_ENGINE, STAGE_PLAN.md P8): with
+                // the engine on, `hit` at a HOSTILE mob is an engagement order
+                // — the body sustains the whole fight at reflex timescale
+                // (cooldown-timed swings, spacing, the creeper flinch) until
+                // the target is down/lost or the brain issues a new body
+                // action. The ack is verified on the tick thread before it is
+                // sent ("engaging X" only if the engagement actually started),
+                // and the real outcome arrives later as a BodyDone wake,
+                // attributed to this call. Players and passive animals keep
+                // the bounded-swing path either way — the engine fights mobs
+                // the brain names, nothing else.
+                if self.0.shared.combat_engine() {
+                    let hostile = {
+                        let snap = self.0.shared.snapshot.lock();
+                        snap.monsters.iter().any(|m| m.entity == entity)
+                    };
+                    if hostile {
+                        let rx = crate::combat::request_engage(crate::combat::EngageOrder {
+                            target: entity,
+                            display,
+                            tool: "hit",
+                            args: input.clone(),
+                        });
+                        return SkillCx::await_outcome(rx).await;
+                    }
+                }
                 // A swing at something already in reach is a swing; chasing it
                 // across the map is `hunt`, a body macro. The boundary is real
                 // (D-hitent): beyond the short hit bound the call refuses, and
@@ -3533,6 +3584,7 @@ mod tests {
             pos: at(10.0),
             dist: 10.0,
             vel: Vec3::default(),
+            swelling: false,
         });
         snap.animals.push(AnimalSnap { entity: cow, kind: EntityKind::Cow, pos: at(3.0), dist: 3.0 });
         snap.villagers.push(AnimalSnap {
@@ -4253,5 +4305,107 @@ mod tests {
         tx.send((r#"{"ok":true}"#.into(), false)).unwrap();
         let res = task.await.unwrap();
         assert!(!res.is_error, "the served probe resolves the tool call: {}", res.content);
+    }
+
+    /// Hunt routing (2026-07-30): with the combat engine ON, `hunt` at a
+    /// hostile in the monster snapshot is an engagement order — the REAL run
+    /// path, through `Hunt::run` and the tick thread's verified start. The ack
+    /// is the engine's `engaging` shape, recognised as an ACK by the breaker
+    /// (`is_queue_ack`), and the installed engagement is attributed to `hunt`.
+    #[tokio::test]
+    async fn hunt_at_a_hostile_is_an_engagement_order_when_the_engine_is_on() {
+        use crate::types::{MonsterSnap, Snapshot};
+        use lc_core::Tool as _;
+
+        let cx = headless_cx("hunt-engine-hostile");
+        let bot = cx.bot.clone();
+        let shared = cx.shared.clone();
+        let zombie = bot.ecs.write().spawn_empty().id();
+        let mut snap = Snapshot::default();
+        snap.monsters.push(MonsterSnap {
+            entity: zombie,
+            kind: EntityKind::Zombie,
+            pos: azalea::Vec3::new(10.0, 64.0, 0.0),
+            dist: 10.0,
+            vel: azalea::Vec3::default(),
+            swelling: false,
+        });
+        *shared.snapshot.lock() = snap.clone();
+        shared.set_combat_engine(true);
+
+        let hunt = super::Hunt(cx);
+        let tool_cx = lc_core::ToolCx { cwd: std::env::temp_dir() };
+        let task =
+            tokio::spawn(async move { hunt.run(serde_json::json!({"target":"Zombie"}), &tool_cx).await });
+
+        // Serve the engage order as the tick thread would. Bounded: on a
+        // routing regression the task resolves via the queue instead and the
+        // engagement assertions below fail.
+        for _ in 0..1000 {
+            crate::combat::tick(&bot, &shared, &snap);
+            if task.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let res = task.await.unwrap();
+        assert!(!res.is_error, "the verified start acks: {}", res.content);
+        assert!(
+            res.content.contains(r#""engaging":"Zombie""#),
+            "the ack is the engine's engaging shape: {}",
+            res.content
+        );
+        // Breaker protection: the engaging ack is an ACK, never an outcome —
+        // it must not clear a failure streak (the queued-ack hole, 2026-07-29).
+        assert!(
+            crate::controls::is_queue_ack(&res.content),
+            "the hunt engage ack must read as an ack to the breaker: {}",
+            res.content
+        );
+        let slot = shared.combat.lock();
+        let run = slot.as_ref().expect("the engagement is installed");
+        assert_eq!(run.target, zombie);
+        assert_eq!(run.tool, "hunt", "the completion will be attributed to the call made");
+        assert!(shared.body_queue.lock().is_empty(), "nothing was queued — the engine owns it");
+    }
+
+    /// And the engine fights ONLY hostiles the brain names: `hunt` at an
+    /// animal — hunt's bread and butter — takes the existing chase path with
+    /// the engine on, byte-identical to the engine-off result, and installs
+    /// no engagement.
+    #[tokio::test]
+    async fn hunt_at_an_animal_keeps_the_chase_untouched_with_the_engine_on() {
+        use crate::types::{AnimalSnap, Snapshot};
+        use lc_core::Tool as _;
+
+        let run_hunt = |tag: &str, engine: bool| {
+            let cx = headless_cx(tag);
+            let shared = cx.shared.clone();
+            let cow = cx.bot.ecs.write().spawn_empty().id();
+            let mut snap = Snapshot::default();
+            snap.animals.push(AnimalSnap {
+                entity: cow,
+                kind: EntityKind::Cow,
+                pos: azalea::Vec3::new(8.0, 64.0, 0.0),
+                dist: 8.0,
+            });
+            *shared.snapshot.lock() = snap;
+            shared.set_combat_engine(engine);
+            (super::Hunt(cx), shared)
+        };
+        let tool_cx = lc_core::ToolCx { cwd: std::env::temp_dir() };
+
+        let (hunt_off, _) = run_hunt("hunt-animal-off", false);
+        let off = hunt_off.run(serde_json::json!({"target":"Cow"}), &tool_cx).await;
+
+        let (hunt_on, shared_on) = run_hunt("hunt-animal-on", true);
+        let on = hunt_on.run(serde_json::json!({"target":"Cow"}), &tool_cx).await;
+
+        assert_eq!(on.content, off.content, "the animal chase must be byte-identical");
+        assert_eq!(on.is_error, off.is_error);
+        assert!(shared_on.combat.lock().is_none(), "no engagement for an animal");
+        let q = shared_on.body_queue.lock();
+        assert_eq!(q.len(), 1, "the chase queued exactly as before");
+        assert_eq!(q.front().unwrap().tool, "hunt");
     }
 }

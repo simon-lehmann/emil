@@ -1,6 +1,7 @@
 mod activity;
 mod block_tags;
 mod brain;
+mod combat;
 mod config;
 mod controls;
 mod drops;
@@ -114,7 +115,29 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
     match event {
         azalea::Event::Spawn => {
             if !state.shared.brain_started.swap(true, Ordering::SeqCst) {
-                start_brain(bot.clone(), state.shared.clone());
+                let cfg = Config::global();
+                match cfg.stage_go_file.clone() {
+                    // Stage hold (STAGE_PLAN.md §5.2): joined and in-world, body
+                    // idling under reflexes, brain unstarted — no LLM call, no
+                    // episode file. The runner scaffolds the world in this
+                    // window; nothing about the hold may reach Emil (P1), so
+                    // the only output here is tracing. Config construction
+                    // already refused hold-on-live and hold-without-go-file.
+                    Some(go) if cfg.hold_brain => {
+                        let bot = bot.clone();
+                        let shared = state.shared.clone();
+                        tokio::spawn(async move {
+                            hold_brain_until_go(&go).await;
+                            start_brain(bot.clone(), shared.clone());
+                            // The Spawn-time wake below was dropped (no brain
+                            // channel existed yet); re-send it so the first
+                            // turn happens now and reads like any other join:
+                            // "you spawned into the world".
+                            shared.send(GameEvent::Spawned);
+                        });
+                    }
+                    _ => start_brain(bot.clone(), state.shared.clone()),
+                }
             }
             state.shared.send(GameEvent::Spawned);
         }
@@ -327,6 +350,24 @@ fn parse_death(line: &str) -> Option<String> {
     None
 }
 
+/// Stage-handshake hold (STAGE_PLAN.md §5.2, §11.1): poll until the runner's
+/// go file exists. Existence is the entire protocol — the bot never creates,
+/// writes, or deletes the file. It is the runner's: a bot that consumed it
+/// would re-hold forever on a crash-rejoin while the runner believes go was
+/// already given. 250 ms keeps the post-scaffold start latency well under one
+/// world tick's worth of consequence while costing nothing.
+async fn hold_brain_until_go(go: &str) {
+    let held = std::time::Instant::now();
+    tracing::info!("stage hold: brain held until {go} exists (EMIL_HOLD_BRAIN)");
+    while !std::path::Path::new(go).exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    tracing::info!(
+        "stage go: {go} present after {:.1}s held — starting the brain",
+        held.elapsed().as_secs_f32()
+    );
+}
+
 /// Rejoin notice (A-O1): what the disconnect ended — the in-flight body work
 /// from the handoff note — stated as the loss it was. Whether that work still
 /// matters is his judgment, not the harness's.
@@ -341,6 +382,7 @@ fn start_brain(bot: Client, shared: Shared) {
     shared.set_observation_config(cfg.obs_v2, cfg.progression_imperatives);
     shared.set_craft_chain(cfg.craft_chain);
     shared.set_swim_reflex(cfg.swim_reflex);
+    shared.set_combat_engine(cfg.combat_engine);
     // Standing plan: reload across restarts (same live/sandbox split as the
     // diary it lives beside) so a supervisor bounce doesn't wipe the day-plan.
     {
@@ -394,7 +436,7 @@ fn start_brain(bot: Client, shared: Shared) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let log = std::sync::Arc::new(
-        episode::EpisodeLog::create(
+        episode::EpisodeLog::create_with_stage(
             &cfg.episode_dir,
             &cfg.mc_username,
             &cfg.llm_model,
@@ -408,6 +450,9 @@ fn start_brain(bot: Client, shared: Shared) {
             // (OBSERVATION_OVERHAUL.md §7, CONTROLS_OVERHAUL.md §7: mixed
             // shapes/eras are indistinguishable after the fact without them).
             cfg.header(bot_built),
+            // Drill provenance (STAGE_PLAN.md §6): the runner's stage object,
+            // verbatim, header-only. None on every non-drill session.
+            cfg.stage_meta.clone(),
         )
         .expect("cannot create episode log"),
     );

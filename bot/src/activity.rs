@@ -6,7 +6,7 @@ use azalea::core::direction::Direction;
 use azalea::ecs::prelude::*;
 use azalea::entity::metadata::{
     AbstractAnimal, AbstractBoat, AbstractMinecart, AbstractMonster, AbstractVillager, AirSupply,
-    IronGolem, Item, ItemItem, OnFire, Player,
+    IronGolem, IsIgnited, Item, ItemItem, OnFire, Player, SwellDir,
 };
 use azalea::block::fluid_state::FluidKind;
 use azalea::entity::{
@@ -402,12 +402,24 @@ pub fn tick(bot: &Client, shared: &Shared) {
     let interrupted = shared.interrupt.load(std::sync::atomic::Ordering::Relaxed);
     let outcome = if interrupted {
         bot.stop_pathfinding();
+        // Name the holder. The hold carries the same reason its abort did
+        // ("preempted: retreating at low health"), so a call issued INTO the
+        // hold fails identically to the one the reflex cut down — the old
+        // hardcoded "reflex" made 103 of one day's 151 interruptions
+        // anonymous (live 2026-07-30).
+        let by = shared.reflex_hold_by().unwrap_or_else(|| "reflex".to_string());
         Some(
             controls::Outcome::fail_phrased(controls::Cause::Interrupted)
-                .fact("by", "reflex")
+                .fact("by", by)
                 .render(),
         )
     } else {
+        // The body is stepping model work again, so no reflex holds it. This
+        // is what ends a retreat hold when a NEW order takes over mid-flee —
+        // the pathfinder-idle check in reflexes::tick can't see that case,
+        // because the new walk keeps `ExecutingPath` alive. The drowning
+        // escape never reaches here (the `swimming` early return above).
+        shared.clear_reflex_hold();
         step(bot, shared, &snap, &mut run)
     };
 
@@ -2560,9 +2572,18 @@ fn drop_tally(inventory: &[(String, i32)], kind_display: &str) -> i32 {
 fn got_delta(now: i32, base: Option<i32>) -> i32 {
     let Some(base) = base else { return 0 };
     let diff = now - base;
-    // Baseline and `now` come from the same counter over the same kind, so a
-    // negative diff is a bookkeeping bug, not a world event. Never report it.
-    debug_assert!(diff >= 0, "got tally went backwards: now {now} < base {base}");
+    // A negative diff means the tallied item LEFT the inventory mid-dig by a
+    // route this counter can't see — this was a debug_assert calling it "a
+    // bookkeeping bug, not a world event", until a world event did it live: a
+    // craft-chain consumed the BirchLog a birch dig had baselined
+    // (`panicked at 'got tally went backwards: now 0 < base 1'`, 2026-07-30,
+    // on the tick thread of the running bot). Crafts interleave with queued
+    // digs by design (install_action pauses them), so the honest answer is
+    // the clamp — what was verifiably picked up is no longer answerable —
+    // logged so the interleave stays visible in bot.log.
+    if diff < 0 {
+        tracing::warn!("got tally went backwards (now {now} < base {base}) — tallied item left the inventory mid-dig");
+    }
     diff.max(0)
 }
 
@@ -2735,8 +2756,9 @@ fn hunt_kill_report(kind_display: &str, drops: &[String]) -> (String, bool) {
 }
 
 /// Items whose count rose between two inventory snapshots, as `"N Kind"` strings
-/// (nearest to the model's vocabulary) — the drop report for a `hunt_mob` kill.
-fn inv_gain(before: &[(String, i32)], after: &[(String, i32)]) -> Vec<String> {
+/// (nearest to the model's vocabulary) — the drop report for a `hunt_mob` kill
+/// and for the combat engine's target-down report (same C7 baseline rule).
+pub(crate) fn inv_gain(before: &[(String, i32)], after: &[(String, i32)]) -> Vec<String> {
     let mut out = Vec::new();
     for (item, n) in after {
         let prev = before.iter().find(|(i, _)| i == item).map(|(_, c)| *c).unwrap_or(0);
@@ -4299,12 +4321,22 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
             // Wider projection (one extra Copy component, `&Physics`) on the
             // SAME distance-capped monster iteration — not a new scan. Monsters
             // are already 20 Hz + survival-critical; vel feeds looming/closing.
-            let mut q = ecs.query_filtered::<(Entity, &Position, &EntityKindComponent, &Physics), (
+            // The two optional creeper metadata reads (`SwellDir`/`IsIgnited`)
+            // ride the same iteration and are `None` for every other kind —
+            // they feed the combat engine's flinch (`combat::flinch_trigger`).
+            let mut q = ecs.query_filtered::<(
+                Entity,
+                &Position,
+                &EntityKindComponent,
+                &Physics,
+                Option<&SwellDir>,
+                Option<&IsIgnited>,
+            ), (
                 With<AbstractMonster>,
                 Without<LocalEntity>,
                 Without<Dead>,
             )>();
-            for (entity, position, kind, physics) in q.iter(&ecs) {
+            for (entity, position, kind, physics, swell, ignited) in q.iter(&ecs) {
                 let dist = bot_pos.distance_to(**position);
                 if dist <= 24.0 {
                     monsters.push(MonsterSnap {
@@ -4313,6 +4345,8 @@ fn build_snapshot(bot: &Client, shared: &Shared) -> Snapshot {
                         pos: **position,
                         dist,
                         vel: physics.velocity,
+                        swelling: swell.is_some_and(|s| s.0 > 0)
+                            || ignited.is_some_and(|i| i.0),
                     });
                 }
             }
@@ -5297,6 +5331,7 @@ mod tests {
             pos: Vec3::new(10.0, 64.0, 0.0),
             dist: 10.0,
             vel: Vec3::default(),
+            swelling: false,
         });
 
         // The unified lookup finds all three; the absent entity is None.
@@ -5688,13 +5723,14 @@ mod tests {
         assert_eq!(got_delta(drop_tally(&noisy, kind), base), 1);
     }
 
-    /// The ≥0 clamp is backed by a debug assert: a backwards tally is a
-    /// bookkeeping bug, never something to report to the model.
+    /// A backwards tally clamps to 0 and NEVER panics: it is reachable from a
+    /// world event, not only from bookkeeping bugs — a craft-chain consumed
+    /// the very item a paused dig had baselined and the old debug_assert took
+    /// down the tick thread of the live bot (2026-07-30). Whatever the cause,
+    /// "got -7" must not reach the model and the process must not die over it.
     #[test]
-    #[should_panic(expected = "got tally went backwards")]
-    #[cfg(debug_assertions)]
-    fn a_backwards_got_tally_trips_the_debug_assert() {
-        let _ = got_delta(3, Some(10));
+    fn a_backwards_got_tally_clamps_to_zero_without_panicking() {
+        assert_eq!(got_delta(3, Some(10)), 0);
     }
 
     /// C8 (D-hitent): `hit` on an entity is a bounded swing, not a pursuit —

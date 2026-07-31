@@ -530,12 +530,29 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
     // model must never have to guess whether it's mid-plan — issuing new body
     // actions replaces what's shown here; just talking leaves it running.
     {
-        let doing = shared.activity.lock().as_ref().and_then(|run| {
-            run.from_queue.map(|_| {
-                let label = run.queue_label.as_deref().unwrap_or("busy");
-                format!("{label} ({}s in)", run.started.elapsed().as_secs())
+        // A combat engagement is body work: while one runs it IS what the
+        // body is doing (facts only — who, for how long, swings sent). The
+        // engagement and a queued activity never coexist (a new body action
+        // ends the engagement), so the or_else never hides one.
+        let engagement = crate::combat::doing_line(shared);
+        let engaged = engagement.is_some();
+        // A reflex holding the body (fleeing, swimming for air) outranks a
+        // queued run: the run is starved while the hold lasts, and showing it
+        // as "doing" would claim work the body isn't doing. Without this line
+        // the drowning escape stalled every call for up to a minute with
+        // nothing in the observation saying why.
+        let doing = engagement.or_else(|| shared.reflex_hold_line()).or_else(|| {
+            shared.activity.lock().as_ref().and_then(|run| {
+                run.from_queue.map(|_| {
+                    let label = run.queue_label.as_deref().unwrap_or("busy");
+                    format!("{label} ({}s in)", run.started.elapsed().as_secs())
+                })
             })
         });
+        // The defensive reflex holding a mob off is body activity too
+        // (doctrine 2026-07-30): a fight the body is having must be visible
+        // where body work is visible, not only as aftermath events.
+        let doing = doing_with_defense(doing, engaged, shared.defending_line());
         let queued: Vec<String> =
             shared.body_queue.lock().iter().map(|b| b.label.clone()).collect();
         if doing.is_some() || !queued.is_empty() {
@@ -985,7 +1002,7 @@ const HOSTILE_EARSHOT: f64 = 8.0;
 /// `None` yaw (no look data yet) keeps the gate open — absent data must not
 /// blind. Nearly-vertical offsets count as in-cone: there is no facing to
 /// argue about for something directly above or below.
-fn in_fov(bot_pos: Vec3, yaw: Option<f32>, target: Vec3) -> bool {
+pub(crate) fn in_fov(bot_pos: Vec3, yaw: Option<f32>, target: Vec3) -> bool {
     let Some(yaw) = yaw else { return true };
     let (dx, dz) = (target.x - bot_pos.x, target.z - bot_pos.z);
     let horiz = (dx * dx + dz * dz).sqrt();
@@ -1006,11 +1023,33 @@ fn facing8(yaw: f32) -> &'static str {
     DIRS[(((yaw / 45.0).round() as i32) & 7) as usize]
 }
 
+/// Merge the defensive reflex's live defense (`Shared::defending_line`) into
+/// the body `doing` line, pure. While an engagement runs the engine owns the
+/// fight and its own line already reports it — the reflex is suppressed then
+/// (same gate, `combat::engaged`), so a lingering defense fact from the
+/// seconds before the engagement must not double-report. Alongside a queued
+/// activity both facts hold at once — the body really is digging AND holding a
+/// zombie off — so the line carries both.
+fn doing_with_defense(
+    doing: Option<String>,
+    engaged: bool,
+    defending: Option<String>,
+) -> Option<String> {
+    if engaged {
+        return doing;
+    }
+    match (doing, defending) {
+        (Some(d), Some(f)) => Some(format!("{d} — {f}")),
+        (None, f @ Some(_)) => f,
+        (d, None) => d,
+    }
+}
+
 /// Coarse radial motion of `to` (moving with velocity `vel`) relative to
 /// `from`: "closing" if approaching `from`, "leaving" if receding, else
 /// "static". Manual dot/normalize to avoid assuming `Vec3` helper methods; the
 /// 0.05 blocks/tick band is a heuristic (walk ≈ 0.21/tick), not a salience score.
-fn approach(from: Vec3, to: Vec3, vel: Vec3) -> &'static str {
+pub(crate) fn approach(from: Vec3, to: Vec3, vel: Vec3) -> &'static str {
     let (dx, dy, dz) = (from.x - to.x, from.y - to.y, from.z - to.z);
     let dist = (dx * dx + dy * dy + dz * dz).sqrt();
     if dist < 1e-3 {
@@ -1047,6 +1086,35 @@ mod tests {
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3 { x, y, z }
+    }
+
+    /// Doctrine 2026-07-30: the defensive reflex's live defense shows in
+    /// `body.doing` like any other body work — alone, or alongside the queued
+    /// activity it is protecting — and never double-reports under an
+    /// engagement (the engine's own line is the report then, and the reflex is
+    /// suppressed anyway).
+    #[test]
+    fn the_defense_joins_the_doing_line_except_under_an_engagement() {
+        let def = || Some("defending yourself against the Zombie".to_string());
+        assert_eq!(
+            doing_with_defense(None, false, def()).as_deref(),
+            Some("defending yourself against the Zombie")
+        );
+        assert_eq!(
+            doing_with_defense(Some("collecting OakLog (12s in)".into()), false, def()).as_deref(),
+            Some("collecting OakLog (12s in) — defending yourself against the Zombie")
+        );
+        assert_eq!(
+            doing_with_defense(Some("engaging the Zombie (3s in, 2 swings)".into()), true, def())
+                .as_deref(),
+            Some("engaging the Zombie (3s in, 2 swings)"),
+            "the engine owns the fight: its line is the whole report"
+        );
+        assert_eq!(doing_with_defense(None, false, None), None);
+        assert_eq!(
+            doing_with_defense(Some("walking to (10, 64, 3)".into()), false, None).as_deref(),
+            Some("walking to (10, 64, 3)")
+        );
     }
 
     /// A throwaway log — `observation` only writes a provenance row to it.
@@ -1383,6 +1451,7 @@ mod tests {
             pos: v(0.5, 64.0, z),
             dist: 3.0,
             vel: v(0.0, 0.0, 0.0),
+            swelling: false,
         };
         let obs_with = |yaw: f32, z: f64| {
             let shared = Shared::default();
@@ -1470,6 +1539,7 @@ mod tests {
                 pos: v(10.0, 64.0, 0.0),
                 dist: 3.0, // stale: captured before the sprint
                 vel: v(0.0, 0.0, 0.0),
+                swelling: false,
             }],
             animals: vec![crate::types::AnimalSnap {
                 entity: Entity::PLACEHOLDER,

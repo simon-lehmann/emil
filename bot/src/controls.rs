@@ -485,18 +485,21 @@ pub struct Outcome {
     facts: Vec<(String, serde_json::Value)>,
 }
 
-/// Whether a rendered outcome is a QUEUE ACK rather than an outcome: the body
-/// accepted a plan and nothing has happened yet (C11 — `queued` /
-/// `already_running` / `already_queued`).
+/// Whether a rendered outcome is an ACK rather than an outcome: the body
+/// accepted work and nothing has happened yet (C11 — `queued` /
+/// `already_running` / `already_queued`, plus the combat engine's `engaging` /
+/// `already_engaging`, which are the same statement for an engagement).
 ///
 /// It matters to the circuit breaker, which used to read every `ok:true` as
 /// proof the call worked and clear the failure streak. An ack is `ok:true` and
 /// proves nothing, so a call that queues and then fails a second later could be
 /// re-issued forever at no cost. The real outcome reaches the breaker from the
-/// activity pump when the body reports it.
+/// activity pump (or the combat engine's finish) when the body reports it.
 pub fn is_queue_ack(rendered: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(rendered).is_ok_and(|v| {
-        ["queued", "already_running", "already_queued"].iter().any(|k| v.get(k).is_some())
+        ["queued", "already_running", "already_queued", "engaging", "already_engaging"]
+            .iter()
+            .any(|k| v.get(k).is_some())
     })
 }
 

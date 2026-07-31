@@ -29,6 +29,10 @@ pub fn now_ts_ms() -> u64 {
 }
 
 impl EpisodeLog {
+    /// Stage-less convenience used by tests across the crate; runtime always
+    /// goes through `create_with_stage` (main.rs passes Config::stage_meta,
+    /// which is None on every non-drill session).
+    #[cfg(test)]
     pub fn create(
         dir: &str,
         npc: &str,
@@ -37,6 +41,27 @@ impl EpisodeLog {
         sandboxed: bool,
         mc_port: u16,
         config: Value,
+    ) -> std::io::Result<Self> {
+        Self::create_with_stage(dir, npc, model, system_prompt, sandboxed, mc_port, config, None)
+    }
+
+    /// `create` plus the drill-provenance stamp (STAGE_PLAN.md §6): `stage` is
+    /// the stage runner's `{id, registry_version, spec_hash, rollout}` object
+    /// (Config::stage_meta), written VERBATIM as a top-level `stage` field
+    /// beside `sandboxed`. Header-only by design (P1): episode_gate.py's
+    /// narrow drill admission keys on it, and it must never render into a
+    /// training row. `None` writes no field at all — absent, not null — so
+    /// presence alone separates a drill from a bench/smoke episode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_stage(
+        dir: &str,
+        npc: &str,
+        model: &str,
+        system_prompt: &str,
+        sandboxed: bool,
+        mc_port: u16,
+        config: Value,
+        stage: Option<Value>,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = PathBuf::from(dir).join(format!("ep-{}-{}.jsonl", now_ts(), npc));
@@ -47,12 +72,16 @@ impl EpisodeLog {
         // `config` carries the behavior-shaping knobs + a binary fingerprint —
         // header-only provenance (a model name alone couldn't identify the
         // degenerate-v6.0 or stale-binary episodes; see quarantine MANIFEST).
-        log.line(json!({
+        let mut header = json!({
             "kind": "session", "ts": now_ts(),
             "npc": npc, "model": model, "system_prompt": system_prompt,
             "sandboxed": sandboxed, "mc_port": mc_port,
             "config": config,
-        }));
+        });
+        if let Some(stage) = stage {
+            header.as_object_mut().expect("session header is an object").insert("stage".into(), stage);
+        }
+        log.line(header);
         Ok(log)
     }
 
@@ -268,7 +297,7 @@ mod tests {
     use super::*;
     use lc_core::WindowOp;
 
-    fn temp_log() -> EpisodeLog {
+    fn temp_dir() -> String {
         // Unique dir per call: the log file name is second-granular, and
         // `create` opens in append mode — a shared dir would interleave tests.
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -277,7 +306,11 @@ mod tests {
             std::process::id(),
             N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         ));
-        EpisodeLog::create(dir.to_str().unwrap(), "Test", "m", "sys", true, 0, json!({})).unwrap()
+        dir.to_str().unwrap().to_string()
+    }
+
+    fn temp_log() -> EpisodeLog {
+        EpisodeLog::create(&temp_dir(), "Test", "m", "sys", true, 0, json!({})).unwrap()
     }
 
     fn rows(log: &EpisodeLog) -> Vec<Value> {
@@ -346,6 +379,33 @@ mod tests {
         assert_eq!(rows[8]["id"], "bad1");
         assert_eq!(rows[8]["name"], "craft");
         assert_eq!(rows[8]["raw"], "{\"item\":\"Stic", "the raw fragment survives verbatim");
+    }
+
+    /// STAGE_PLAN.md §6: the drill-provenance stamp is a top-level `stage`
+    /// field in the SESSION HEADER ONLY, written verbatim; a session without
+    /// one has no `stage` key at all (absent, not null) — episode_gate.py's
+    /// drill admission keys on presence.
+    #[test]
+    fn stage_stamp_is_verbatim_in_the_session_header_and_absent_without_one() {
+        let stage = json!({
+            "id": "combat_zombie_1v1", "registry_version": 1,
+            "spec_hash": "ab12cd", "rollout": 3,
+        });
+        let log = EpisodeLog::create_with_stage(
+            &temp_dir(), "Test", "m", "sys", true, 25567, json!({}), Some(stage.clone()),
+        )
+        .unwrap();
+        log.turn("obs");
+        let staged = rows(&log);
+        assert_eq!(staged[0]["kind"], "session");
+        assert_eq!(staged[0]["stage"], stage, "the stamp must survive verbatim");
+        assert_eq!(staged[0]["sandboxed"], true);
+        // header-only: the stamp never rides on any later row (P1)
+        assert!(staged[1].get("stage").is_none());
+
+        // no stage → no key (create delegates with None)
+        let plain = temp_log();
+        assert!(rows(&plain)[0].get("stage").is_none(), "absent, not null");
     }
 
     /// A10 round-trip: the raw fragment written is the raw fragment read back,

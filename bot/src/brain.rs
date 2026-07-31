@@ -77,6 +77,20 @@ fn plan_turn_notes(safe: bool, stuck: Option<(u32, String)>) -> Vec<String> {
     notes
 }
 
+/// The two-speed lane pick, pure: a full-reasoning plan turn fires when one is
+/// due at a safe moment, when the identical-failure escalation trips, or when
+/// the body raised a threat wake — a hostile started closing on him, or the
+/// defensive reflex landed its first swing of an encounter (doctrine
+/// 2026-07-30). The threat wake rides the SAME forced-plan path the unsafe
+/// escalation bar uses: "it's not safe" is precisely the case the plan lane
+/// exists for — the engage/retreat/ignore decision should happen while the
+/// mob is still at distance, not after the reflex has silently resolved the
+/// fight. The wake never stacks turns: it is a single consumed flag, and the
+/// turn it forces is the one that would have run anyway.
+fn plan_lane(plan_due: bool, stuck: bool, threat_wake: bool) -> bool {
+    plan_due || stuck || threat_wake
+}
+
 /// Layer 3: the deliberation loop. Event-driven and perpetual; each wake is
 /// one lc-agent turn in which the model may chain several tool calls.
 pub struct Brain {
@@ -226,6 +240,11 @@ impl Brain {
             // plan is empty) and get an explicit nudge event so the model knows
             // this turn is FOR planning.
             if self.two_speed {
+                // The threat wake (reflexes: aggro onset / first defensive
+                // swing) is consumed here, once — whatever the mob does next,
+                // this buys exactly one plan-lane turn. Without two-speed the
+                // flag is moot: every turn already runs full reasoning.
+                let threat_wake = self.shared.take_threat_wake();
                 let (safe, planning) = {
                     let snap = self.shared.snapshot.lock();
                     let hurt = raw.iter().any(|e| {
@@ -250,7 +269,7 @@ impl Brain {
                 } else {
                     self.shared.take_failure_escalation_at(6)
                 };
-                if planning || stuck.is_some() {
+                if plan_lane(planning, stuck.is_some(), threat_wake) {
                     self.agent.set_params(self.plan_params.clone());
                     self.shared.clear_failure_counts();
                     self.log.event("turn_mode", "plan");
@@ -465,6 +484,12 @@ fn describe(ev: &GameEvent) -> String {
         GameEvent::LostSight { what, dir, dist } => {
             format!("lost sight of {what} — slipped behind cover {dir}{dist}")
         }
+        // Onset-tense on purpose: the wake fires the moment the closing starts,
+        // and by the time the line is read the mob has moved — the observation's
+        // own `hostile_mobs` line carries its current state.
+        GameEvent::Threat { what, dir, dist } => {
+            format!("the {what} {dir}{dist} started closing in on you")
+        }
         GameEvent::BodyDone { tool, msg, is_error } => {
             if *is_error {
                 format!("{tool} failed: {msg}")
@@ -486,6 +511,10 @@ enum Rank {
     Ambient,
     World,
     DirectedChat,
+    /// A hostile started closing (the aggro think-trigger) — survival cluster,
+    /// so it survives truncation and sorts above conversation, below the
+    /// hits-already-landing tier.
+    Threat,
     Damage,
     Reflex,
     Respawn,
@@ -531,6 +560,8 @@ fn summarize_events(raw: &[GameEvent], me: &str) -> Vec<String> {
             // The orienting cue: worth surfacing above ambient chatter, but it
             // never outranks a player talking to us or the survival cluster.
             GameEvent::LostSight { .. } => rows.push((Rank::World, describe(ev))),
+            // The aggro onset (once per mob-encounter, so no coalescing).
+            GameEvent::Threat { .. } => rows.push((Rank::Threat, describe(ev))),
             GameEvent::Chat { sender, content } => {
                 // Own messages never rank as directed (belt-and-braces: the
                 // event source already drops them — self-chat loop, 2026-07-21).
@@ -969,6 +1000,38 @@ mod tests {
             vec![PLAN_NUDGE.to_string()],
             "an ordinary due plan turn carries only the nudge"
         );
+    }
+
+    #[test]
+    fn a_threat_wake_forces_the_plan_lane() {
+        // Doctrine 2026-07-30: the aggro/first-swing wake rides the SAME
+        // forced-plan path as the unsafe escalation bar — unsafe and not due,
+        // it is still a full-reasoning turn, because deciding about the mob is
+        // what that lane exists for.
+        assert!(plan_lane(false, false, true), "a threat wake alone forces the plan lane");
+        assert!(plan_lane(false, true, false), "the escalation bar still does");
+        assert!(plan_lane(true, false, false), "a due safe plan turn still does");
+        assert!(!plan_lane(false, false, false), "an ordinary unsafe turn stays in the act lane");
+    }
+
+    #[test]
+    fn a_threat_onset_states_the_fact_and_ranks_with_the_survival_cluster() {
+        // The line is onset-tense (the mob has moved by read time; the
+        // hostile_mobs render carries its current state) and outranks
+        // conversation without outranking hits already landing.
+        let raw = vec![
+            GameEvent::Chat { sender: "bob".into(), content: "Emil help".into() },
+            GameEvent::Threat { what: "Zombie".into(), dir: "NE".into(), dist: 12 },
+            GameEvent::Damaged { health: 15.0 },
+        ];
+        let out = summarize_events(&raw, "Emil");
+        let idx = |needle: &str| out.iter().position(|l| l.contains(needle)).unwrap();
+        assert_eq!(
+            out[idx("Zombie")],
+            "the Zombie NE12 started closing in on you"
+        );
+        assert!(idx("took damage") < idx("Zombie"), "landed hits outrank the onset");
+        assert!(idx("Zombie") < idx("Emil help"), "the onset outranks conversation");
     }
 
     #[test]

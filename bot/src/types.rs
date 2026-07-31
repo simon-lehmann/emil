@@ -38,6 +38,13 @@ pub enum GameEvent {
     /// vision: an attended object's sudden offset captures attention. It wakes
     /// the model; it never acts on its own (reflexes stay survival-only).
     LostSight { what: String, dir: String, dist: u32 },
+    /// A hostile started closing on us (doctrine 2026-07-30: aggro is a think
+    /// trigger). Fired by the tick thread once per mob-encounter, the moment a
+    /// snapshot monster's velocity turns toward us — the earliest point at
+    /// which engage/retreat/ignore is a decision worth a full-reasoning turn,
+    /// instead of the reflex resolving the encounter in silence. `dir`/`dist`
+    /// are the observation's own compass rendering, captured at onset.
+    Threat { what: String, dir: String, dist: u32 },
     /// A QUEUED body action finished (Phase 6: movement yields the turn).
     /// Movement tools return an immediate ack; the real outcome arrives as this
     /// wake event once the tick thread finishes (or fails) the queued action.
@@ -45,6 +52,45 @@ pub enum GameEvent {
     /// A harness-level notice surfaced to the model verbatim (e.g. the
     /// disconnect handoff: "you were disconnected mid-task; interrupted: ...").
     Notice(String),
+}
+
+/// How long after its last swing the defensive reflex still counts as
+/// actively defending. Roughly two weapon cooldowns plus the mob's
+/// re-approach: past this with no further swing, the fight has ended or moved
+/// on, and claiming "defending yourself" would be the harness stating a stale
+/// fact as a current one.
+const DEFEND_LINGER: Duration = Duration::from_secs(3);
+
+/// The defensive reflex's live defense, for visibility only (see
+/// `Shared::defending`): who it last swung at and when. Freshness is judged by
+/// `Shared::defending_line` against `DEFEND_LINGER`.
+#[derive(Debug, Clone)]
+pub struct Defending {
+    /// PascalCase mob name ("Zombie") — the `{:?}` of its `EntityKind`.
+    pub display: String,
+    pub last_swing: Instant,
+}
+
+/// A reflex holding the body (low-health retreat, drowning escape), for
+/// visibility only — the reflexes themselves stay in reflexes.rs. Two strings
+/// because the same hold is reported in two places: `by` is the label an
+/// interrupted call's result carries (the same string `activity::abort` was
+/// called with), `doing` is the `body.doing` phrasing of what the body is
+/// actually up to. Cleared when the hold demonstrably ends: the drowning
+/// escape's `release`, the first stepped activity after it (the body is doing
+/// model work again), or the flee walk's pathfinder going idle.
+#[derive(Debug, Clone)]
+pub struct ReflexHold {
+    pub by: String,
+    pub doing: String,
+    pub started: Instant,
+    /// The hold's WORK is over (flee walk finished) but the interrupt window
+    /// it opened has not closed yet — calls killed in the remainder of the
+    /// turn still carry `by`, while `doing` stops rendering (claiming
+    /// "fleeing" after the walk ended would be a stale fact). Live
+    /// 2026-07-30: a 12-block flee finished in ~2 s and the gotos the model
+    /// issued TO ESCAPE, later that same turn, died anonymous again.
+    pub ended: bool,
 }
 
 /// Shared between the azalea event handler (sync-ish, per-tick) and the brain
@@ -98,6 +144,38 @@ pub struct Shared {
     /// a "cap" that caps nothing while still aborting the model's plan every
     /// minute. During the cooldown the emergency is the model's to handle.
     pub swim_gave_up: Arc<Mutex<Option<Instant>>>,
+    /// The combat engagement in flight, if any (`combat::CombatRun`).
+    /// Written on the tick thread only; brain-side readers (observation,
+    /// death label, the `hit` skill's engine gate) only render from it.
+    pub combat: Arc<Mutex<Option<crate::combat::CombatRun>>>,
+    /// `EMIL_COMBAT_ENGINE` (Config::combat_engine) — stored plainly, NOT
+    /// inverted like `swim_off`: the engine is off by default, so the
+    /// all-false `Default` (tests) matches the config default.
+    pub combat_engine_on: Arc<AtomicBool>,
+    /// Set by the tick thread when a threat wake fires (a hostile started
+    /// closing, or the defensive reflex landed the first swing of an
+    /// encounter); consumed once at the next turn start, where it forces the
+    /// plan lane the same way the unsafe failure-escalation bar does. A flag,
+    /// not a queue: however many wakes land before the brain gets there, they
+    /// buy exactly one forced plan turn — wakes never stack turns.
+    pub threat_wake: Arc<AtomicBool>,
+    /// Per-mob once-per-encounter latches for the threat wakes (see
+    /// `reflexes::ThreatWatch`). Tick-thread-only.
+    pub threat_watch: Arc<Mutex<crate::reflexes::ThreatWatch>>,
+    /// The defensive reflex's live state: the mob it last swung at and when.
+    /// The reflex itself stays stateless per tick; this is only its
+    /// VISIBILITY — `body.doing` and the death record read it through
+    /// `defending_line`, so a fight the body is having shows where body work
+    /// shows, never only as aftermath events.
+    pub defending: Arc<Mutex<Option<Defending>>>,
+    /// The reflex currently holding the body, if any (see `ReflexHold`).
+    /// Written on the tick thread; the observation and the interrupt-kill in
+    /// `activity::tick` only render from it. Without it, a call issued while
+    /// the body was fleeing died with an unlabeled "something else took over"
+    /// and nothing in the next observation said the hold was still on — 103 of
+    /// 151 interruption results in one live day were that unlabeled kind
+    /// (2026-07-30).
+    pub reflex_hold: Arc<Mutex<Option<ReflexHold>>>,
     /// Health at the previous tick, for damage detection.
     pub last_health: Arc<Mutex<f32>>,
     /// Ensures the brain task is only spawned once across respawns.
@@ -770,6 +848,11 @@ pub struct MonsterSnap {
     /// component, no new scan). Feeds the Phase-4 looming term and the observe
     /// "closing" marker.
     pub vel: Vec3,
+    /// A creeper mid-swell (`SwellDir > 0` or ignited) — the hiss a player
+    /// flinches from, read off the same monster query (two optional metadata
+    /// components, no new scan). Always `false` for every other mob kind.
+    /// Feeds the combat engine's creeper flinch (`combat::flinch_trigger`).
+    pub swelling: bool,
 }
 
 /// A passive animal near the bot (slow-cadence capture). Carries the entity id
@@ -1541,6 +1624,81 @@ impl Shared {
         !self.swim_off.load(Ordering::Relaxed)
     }
 
+    /// Install the combat-engine flag from `Config` (A12: the knob lives in
+    /// Config so the episode header stamps it; this is only the runtime copy).
+    pub fn set_combat_engine(&self, on: bool) {
+        self.combat_engine_on.store(on, Ordering::Relaxed);
+    }
+
+    pub fn combat_engine(&self) -> bool {
+        self.combat_engine_on.load(Ordering::Relaxed)
+    }
+
+    /// A threat wake fired (tick thread): the next turn runs in the plan lane.
+    pub fn note_threat_wake(&self) {
+        self.threat_wake.store(true, Ordering::Relaxed);
+    }
+
+    /// Consume the threat wake at turn start. One swap, however many wakes
+    /// landed since the last turn — the flag buys one plan turn, never a stack.
+    pub fn take_threat_wake(&self) -> bool {
+        self.threat_wake.swap(false, Ordering::Relaxed)
+    }
+
+    /// The defensive reflex landed a swing at `display` just now (tick thread).
+    pub fn note_defensive_swing(&self, display: String) {
+        *self.defending.lock() = Some(Defending { display, last_swing: Instant::now() });
+    }
+
+    /// The plain fact for `body.doing` and the death record while the
+    /// defensive reflex is actively holding a mob off — its last swing was
+    /// within `DEFEND_LINGER`. A stale entry reads as `None`: the defense
+    /// ended with the danger, and there is nothing to clear.
+    pub fn defending_line(&self) -> Option<String> {
+        self.defending
+            .lock()
+            .as_ref()
+            .filter(|d| d.last_swing.elapsed() < DEFEND_LINGER)
+            .map(|d| format!("defending yourself against the {}", d.display))
+    }
+
+    /// A reflex took the body (tick thread). `by` is the same label the
+    /// in-flight activity's abort carried, so every report of this hold names
+    /// it identically; `doing` is the `body.doing` phrasing.
+    pub fn note_reflex_hold(&self, by: &str, doing: String) {
+        *self.reflex_hold.lock() =
+            Some(ReflexHold { by: by.to_string(), doing, started: Instant::now(), ended: false });
+    }
+
+    /// The hold ended (escape released, model work stepping again, flee walk
+    /// done). Idempotent — clearing an empty slot is nothing.
+    pub fn clear_reflex_hold(&self) {
+        *self.reflex_hold.lock() = None;
+    }
+
+    /// The label an interrupted call's result carries while a reflex holds the
+    /// body — the reflex's own abort reason, not a generic "reflex".
+    pub fn reflex_hold_by(&self) -> Option<String> {
+        self.reflex_hold.lock().as_ref().map(|h| h.by.clone())
+    }
+
+    /// The bare `body.doing`/death-record fact while a reflex holds the body.
+    /// `None` once the hold's work has ended — attribution (`by`) outlives the
+    /// work, the "doing" claim must not.
+    pub fn reflex_hold_doing(&self) -> Option<String> {
+        self.reflex_hold.lock().as_ref().filter(|h| !h.ended).map(|h| h.doing.clone())
+    }
+
+    /// `reflex_hold_doing` with the hold's age, matching the queued-run
+    /// `body.doing` format.
+    pub fn reflex_hold_line(&self) -> Option<String> {
+        self.reflex_hold
+            .lock()
+            .as_ref()
+            .filter(|h| !h.ended)
+            .map(|h| format!("{} ({}s in)", h.doing, h.started.elapsed().as_secs()))
+    }
+
     pub fn craft_chain(&self) -> bool {
         !self.craft_chain_off.load(Ordering::Relaxed)
     }
@@ -1818,6 +1976,17 @@ impl Shared {
     /// clears its own signature; a failure bumps the count and re-stamps the
     /// premises (position + inventory) it failed under.
     pub fn note_call_outcome(&self, name: &str, args: &serde_json::Value, content: &str, is_error: bool) {
+        // An interrupted call never ran to a verdict — a reflex (or a death)
+        // took the body out from under it — so its outcome proves nothing
+        // about the call itself, in either direction. Counting it as a failure
+        // turned "the body was busy" into a `repeated_call` refusal claiming
+        // the call "already failed from this same state" — false on both
+        // clauses, 120 such refusals in one live day (2026-07-30). Not
+        // counting it as a success either: an interrupted streak-holder must
+        // not wipe a real streak.
+        if is_error && content.contains("\"cause\":\"interrupted\"") {
+            return;
+        }
         let sig = Self::call_sig(name, args);
         let key = Self::subject_sig(name, args);
         let mut breaker = self.call_breaker.lock();
@@ -2081,9 +2250,28 @@ impl Shared {
     /// at the death tick, where it is the only remaining trace of the decision
     /// that got him killed (`GameEvent::Died::doing`).
     pub fn doing_label(&self) -> Option<String> {
-        let slot = self.activity.lock();
-        let run = slot.as_ref()?;
-        run.queue_label.clone().or_else(|| Some(run.kind.doing_phrase()))
+        // A combat engagement is body work too — a death mid-fight must say
+        // so, or the record is a location and nothing else.
+        if let Some(label) = crate::combat::death_label(self) {
+            return Some(label);
+        }
+        // A reflex holding the body outranks whatever sits (starved) in the
+        // activity slot: a death mid-flee or mid-escape must say so, and the
+        // stalled activity wasn't what the body was doing.
+        if let Some(line) = self.reflex_hold_doing() {
+            return Some(line);
+        }
+        {
+            let slot = self.activity.lock();
+            if let Some(run) = slot.as_ref() {
+                return run.queue_label.clone().or_else(|| Some(run.kind.doing_phrase()));
+            }
+        }
+        // The defensive reflex mid-defense is body work too: a death then must
+        // say so ("you were defending yourself against the Zombie at the
+        // time") — before this, a death with only the reflex in flight
+        // recorded a location and nothing else.
+        self.defending_line()
     }
 
     /// The unresolved death site, if it is still worth acting on. Clears
@@ -2329,6 +2517,38 @@ fn chat_tokens(s: &str) -> std::collections::HashSet<String> {
 mod tests {
     use super::*;
 
+    /// The threat wake is a single consumed flag: bursts collapse to one
+    /// forced plan turn, and the turn that reads it clears it — wakes never
+    /// stack turns (doctrine 2026-07-30).
+    #[test]
+    fn the_threat_wake_flag_is_consumed_once() {
+        let s = Shared::default();
+        assert!(!s.take_threat_wake(), "nothing raised: nothing to take");
+        s.note_threat_wake();
+        s.note_threat_wake(); // a burst of wakes before the brain gets there
+        assert!(s.take_threat_wake(), "one plan turn bought");
+        assert!(!s.take_threat_wake(), "…and exactly one");
+    }
+
+    /// The defense's visibility is a LIVE fact: fresh after a swing (and the
+    /// death record reads the same words), gone once the last swing is stale —
+    /// there is nothing to clear, staleness IS the end of the claim.
+    #[test]
+    fn defending_line_reports_only_a_live_defense() {
+        let s = Shared::default();
+        assert!(s.defending_line().is_none());
+        assert!(s.doing_label().is_none());
+        s.note_defensive_swing("Zombie".into());
+        assert_eq!(s.defending_line().as_deref(), Some("defending yourself against the Zombie"));
+        // A death mid-defense records what the body was doing.
+        assert_eq!(s.doing_label().as_deref(), Some("defending yourself against the Zombie"));
+        // Stale (past DEFEND_LINGER): the fight ended or moved on.
+        s.defending.lock().as_mut().unwrap().last_swing =
+            Instant::now() - DEFEND_LINGER - Duration::from_millis(1);
+        assert!(s.defending_line().is_none(), "a stale swing is not a live defense");
+        assert!(s.doing_label().is_none());
+    }
+
     /// A QUEUED call's failure must reach the breaker, and its ack must not
     /// clear it. Live 2026-07-29: `hit{"target":"#16"}` at a birch trunk 6 m
     /// overhead, 39 times — every call answered `ok:true, queued`, every one
@@ -2362,6 +2582,70 @@ mod tests {
             s.check_call_blocked("hit", &args).is_some(),
             "an ack must not disarm a streak the body's failures built"
         );
+    }
+
+    /// An interrupted call never ran — a reflex took the body out from under
+    /// it — so it must not arm the breaker. Live 2026-07-30: retrying a `goto`
+    /// into a low-health flee (rational — the walk was cut down, not proven
+    /// wrong) built a streak, and the breaker then refused the same call with
+    /// "already failed from this same state" — 120 such refusals in one day,
+    /// each one a false claim about a call that was never tested. Nor may an
+    /// interruption CLEAR a real streak: it says nothing in that direction
+    /// either.
+    #[test]
+    fn call_breaker_ignores_interrupted_outcomes() {
+        let s = Shared::default();
+        let args = serde_json::json!({"target": "-31,63,26", "allow_break": true});
+        let cut = r#"{"ok":false,"by":"preempted: retreating at low health","cause":"interrupted","note":"something else took over"}"#;
+        for _ in 0..5 {
+            s.note_call_outcome("goto", &args, cut, true);
+        }
+        assert!(
+            s.check_call_blocked("goto", &args).is_none(),
+            "interruptions are not failures of the call — no streak"
+        );
+        assert!(s.check_error_blocked("goto", &args).is_none(), "nor for the error breaker");
+        // A real streak stands through an interruption.
+        let err = r#"{"ok":false,"at":[-3,60,-20],"cause":"unreachable","note":"no route reached it"}"#;
+        for _ in 0..3 {
+            s.note_call_outcome("goto", &args, err, true);
+        }
+        assert!(s.check_call_blocked("goto", &args).is_some(), "three real failures block");
+        s.note_call_outcome("goto", &args, cut, true);
+        assert!(
+            s.check_call_blocked("goto", &args).is_some(),
+            "an interruption must not disarm a streak real failures built"
+        );
+    }
+
+    /// The hold is the reflex's visibility: `by` labels the kills, `doing`
+    /// (with its age) is the `body.doing` line and the death record, and a
+    /// cleared hold leaves nothing behind.
+    #[test]
+    fn reflex_hold_labels_kills_and_body_doing_until_cleared() {
+        let s = Shared::default();
+        assert!(s.reflex_hold_by().is_none());
+        assert!(s.reflex_hold_line().is_none());
+        s.note_reflex_hold(
+            "preempted: retreating at low health",
+            "fleeing the Zombie toward (-34, 37)".to_string(),
+        );
+        assert_eq!(s.reflex_hold_by().as_deref(), Some("preempted: retreating at low health"));
+        assert_eq!(
+            s.reflex_hold_line().as_deref(),
+            Some("fleeing the Zombie toward (-34, 37) (0s in)")
+        );
+        // The death record names the hold, not the starved activity slot.
+        assert_eq!(s.doing_label().as_deref(), Some("fleeing the Zombie toward (-34, 37)"));
+        // Work over, interrupt window still open: `by` keeps labeling kills,
+        // the "doing" claim stops (it would be a stale fact).
+        s.reflex_hold.lock().as_mut().unwrap().ended = true;
+        assert_eq!(s.reflex_hold_by().as_deref(), Some("preempted: retreating at low health"));
+        assert!(s.reflex_hold_line().is_none(), "an ended hold is not 'doing' anything");
+        assert!(s.doing_label().is_none());
+        s.clear_reflex_hold();
+        assert!(s.reflex_hold_by().is_none());
+        assert!(s.doing_label().is_none());
     }
 
     #[test]
