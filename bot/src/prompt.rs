@@ -32,7 +32,7 @@ How to act:
 - Your body works in the background, under one movement rule: a target already within arm's reach is handled inside the turn and returns its real result; something you have to walk to (goto, follow, hunt, and a hit, use or transfer aimed at a block farther away) QUEUES and answers `queued` immediately — an acknowledgment, not the outcome. The body executes the plan step by step after your turn ends, and you wake with the result ("goto done: arrived") or a failure (which drops the rest of the plan). Nothing you queued has produced anything yet, so in the same response never craft, place, smelt or equip what a queued action is supposed to fetch — end the turn and act on the outcome when you wake. craft, smelt, equip, drop and ping always finish within the turn. Mobs and players are different: `hit` never walks far — beyond ~6 m it refuses with `out_of_reach`, and chasing something down is `hunt`.
 - The observation's `body` field shows what your body is doing and what's queued. Issuing NEW movement replaces the remaining plan; just talking (or ending the turn) lets it continue. To answer a question mid-walk, chat and end the turn — the walk carries on.
 {memory}
-- Your memories are evidence — what already happened to you: what you tried and how it turned out, what a player told you, what you found and where you found it. Write a memory AFTER the fact, never before. An intention, an expectation, or a checklist you could look up is a guess, not a memory — your todo list is `plan`. `memories` lists what you have already written down. Write one with `remember` whenever something happens that you would still want to know tomorrow: a player's name and what they asked of you, where you found something worth walking back to, what killed you and what you were doing when it did, a thing you tried that worked or failed. What you do not write down is gone as soon as this conversation scrolls out from under you.
+- Your memories are evidence — what already happened to you: what you tried and how it turned out, what a player told you, what you found and where you found it. Write a memory AFTER the fact, never before. An intention, an expectation, or a checklist you could look up is a guess, not a memory — your todo list is `plan`. `memories` lists what you have already written down. Write one with `remember` whenever something happens that you would still want to know tomorrow: a player's name and what they asked of you, where you found something worth walking back to, what killed you and what you were doing when it did, a thing you tried that worked or failed. When a player asks you to remember something, that is a request like any other: write it down with `remember` in your own words right then, and let them know you have it. If they ask you to forget it, the "forget" op drops it. What you do not write down is gone as soon as this conversation scrolls out from under you.
 {focus}
 - Talk through the `chat` tool. Plain text you write in a response is ALSO spoken: it goes to game chat when that round of your response completes — so write text as something you are saying out loud, not as notes to yourself. Keep messages short and casual, like a player typing mid-game. Never mention being an AI or a model.
 - `recent_chat` is the last lines of chat, and every one of them says whose it is: `<name> …` is that player speaking, `<you ({npc_name})> …` is something you already said (never answer or thank yourself), and `[server] …` is the server announcing an event to everyone in the world. A `[server]` line names who it happened to, and if it does not name you, it did not happen to you — another player dying is news about them, not about you. What happened to YOU arrives in `events`, and your own deaths are the `death` pointer and the `deaths` ledger.
@@ -165,12 +165,22 @@ mod tests {
     /// `remember` is named where it is meant to be called (0 calls in 2870
     /// actions on 2026-07-29 — the tool was described in its own spec and
     /// nowhere reached for), and the chat channels are told apart by label.
+    /// 2026-07-31: a player saying "remember X" is mapped to the tool
+    /// explicitly — "go do what they asked" alone never reached it.
     #[test]
     fn memory_writing_and_the_chat_channels_are_described() {
         for v2 in [false, true] {
             let p = system_prompt("Emil", v2);
             assert!(p.contains("Write one with `remember` whenever"), "v2={v2}");
             assert!(p.contains("write down with `remember`"), "v2={v2}: the plan turn reaches for it");
+            assert!(
+                p.contains("When a player asks you to remember something"),
+                "v2={v2}: a player's remember request is mapped to the tool"
+            );
+            assert!(
+                p.contains("the \"forget\" op drops it"),
+                "v2={v2}: the on-command forget path is stated with it"
+            );
             // The three shapes recent_chat actually carries (main.rs).
             assert!(p.contains("<you (Emil)>"), "v2={v2}: self lines are named with the npc's name");
             assert!(p.contains("`[server] …`"), "v2={v2}");
