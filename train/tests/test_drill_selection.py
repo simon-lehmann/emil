@@ -30,6 +30,7 @@ from fixtures import FIXTURE_EPOCH, FIXTURE_OBS, session_row, write_episode  # n
 STAGE_ID = "combat_zombie_1v1"
 
 _DRILL_ENV_KEYS = ("DRILL_EPISODES", "DRILL_RESULTS", "DRILL_K_EFF",
+                   "DRILL_K_REC", "DRILL_SETBACK_MARKERS",
                    "DRILL_MAX_PER_STAGE", "DRILL_MAX_FRAC")
 
 
@@ -151,7 +152,9 @@ def test_selection_rule_completion_guards_and_par():
             result_row(eps[4], 4, turns=6),   # exactly the ceiling -> selected
             result_row(eps[5], 5, turns=3),   # selected
         ]
-        with drill_env(DRILL_EPISODES="1"):
+        # K_rec pinned to K_eff: this test is about the EFFICIENT boundary;
+        # the recovery band between the two knobs has its own tests below.
+        with drill_env(DRILL_EPISODES="1", DRILL_K_REC="1.5"):
             examples, drops, meta = bd.build_from_drills(rows, "SYS", 1.0)
     assert len(examples) == 2
     assert all(ex.source == "drills" for ex in examples)
@@ -176,7 +179,7 @@ def test_selection_rule_honors_the_k_eff_knob():
                5: write_drill(d, FIXTURE_EPOCH + 5, [HIT])}
         rows = [result_row(eps[4], 4, turns=6),   # 6 > ceil(1.0 * 4) now
                 result_row(eps[5], 5, turns=3)]
-        with drill_env(DRILL_EPISODES="1", DRILL_K_EFF="1.0"):
+        with drill_env(DRILL_EPISODES="1", DRILL_K_EFF="1.0", DRILL_K_REC="1.0"):
             examples, _drops, meta = bd.build_from_drills(rows, "SYS", 1.0)
     assert [ex.meta["drill_turns"] for ex in examples] == [3]
     assert meta["stages"][0]["dropped_by_reason"]["over_par"] == 1
@@ -442,8 +445,8 @@ def test_end_to_end_build_writes_drill_provenance_into_the_manifest():
         assert st["rollouts_seen"] == 3 and st["selected"] == 2
         assert st["dropped_by_reason"] == {
             "no_completion": 1, "guard_tripped": 0, "over_par": 0,
-            "gate_excluded": 0, "no_engagement": 0, "dedup": 0,
-            "per_stage_cap": 0, "frac_cap": 0}
+            "no_setback": 0, "gate_excluded": 0, "no_engagement": 0,
+            "dedup": 0, "per_stage_cap": 0, "frac_cap": 0}
         assert d["frac_cap"]["max_frac"] == 0.9
         assert d["frac_cap"]["trimmed_examples"] == 0
         assert "drills" in manifest["drops"]
@@ -488,6 +491,110 @@ def test_combat_rows_require_an_engine_engagement():
         with drill_env(DRILL_EPISODES="1"):
             selected, _ = bd.select_drills([result_row(silent, 3)], _gate())
         assert [r["rollout"] for r in selected] == [3]
+
+
+# --------------------------------------------------------------------------------------
+# K_rec recovery admission + variant-aware ranking (LOOP_PLAN P3)
+# --------------------------------------------------------------------------------------
+def _obs_health(salt, health) -> str:
+    obs = json.loads(FIXTURE_OBS)
+    obs["you"]["inventory"] = [f"OakLog x{salt}"]
+    obs["you"]["health"] = health
+    return json.dumps(obs, sort_keys=True, separators=(",", ":"))
+
+
+def write_drill_with_health(dir_path: str, epoch: int, healths,
+                            result='{"ok":true}') -> str:
+    """One craft-turn per health value — a falling sequence is the `damage`
+    setback marker, read off the observations like the selector does."""
+    rows = [session_row("controls-1", sandboxed=True, mc_port=25566,
+                        stage=_stage_stamp(epoch % 100))]
+    for i, h in enumerate(healths):
+        rows += [
+            {"kind": "turn", "ts": i, "obs": _obs_health(f"{epoch % 997}-{i}", h)},
+            {"kind": "action", "ts": i, "name": "craft",
+             "arguments": {"item": "OakPlanks", "count": 4}},
+            {"kind": "result", "ts": i, "name": "craft", "content": result,
+             "is_error": False},
+        ]
+    return write_episode(dir_path, rows, name=f"ep-{epoch}-Emil.jsonl")
+
+
+def test_recovery_needs_a_setback_and_the_k_rec_budget():
+    # par 4, K_eff 1.5 -> efficient <= 6; K_rec 2.0 -> recovery <= 8.
+    with tempfile.TemporaryDirectory() as d, drill_env():
+        eff = write_drill(d, 1784800101, [CRAFT])                        # turns 5
+        rec = write_drill(d, 1784800102, [CRAFT, CRAFT2],                # turns 8
+                          result='{"ok":false,"cause":"unreachable"}')   # setback
+        slow = write_drill(d, 1784800103, [HIT])                         # turns 8, clean
+        rows = [
+            result_row(eff, 1, turns=5),
+            result_row(rec, 2, turns=8),
+            result_row(slow, 3, turns=8),
+            result_row(write_drill(d, 1784800104, [CRAFT]), 4, turns=9),  # over K_rec
+        ]
+        selected, meta = bd.select_drills(rows, _gate())
+        assert sorted(r["rollout"] for r in selected) == [1, 2]
+        stats = meta["stages"][0]
+        assert stats["dropped_by_reason"]["no_setback"] == 1, \
+            "slow-but-clean must drop as no_setback, not ride the recovery class"
+        assert stats["dropped_by_reason"]["over_par"] == 1
+        sel = meta["selected_as"]
+        assert sel[os.path.abspath(eff)]["class"] == "efficient"
+        assert sel[os.path.abspath(rec)]["class"] == "recovery"
+        assert "failed_call" in sel[os.path.abspath(rec)]["setbacks"]
+        assert stats["selected_by_class"] == {"efficient": 1, "recovery": 1}
+
+
+def test_a_health_drop_is_a_damage_setback():
+    with tempfile.TemporaryDirectory() as d, drill_env():
+        hurt = write_drill_with_health(d, 1784800111, [20, 14])  # damage mid-run
+        rows = [result_row(hurt, 1, turns=8)]                    # past K_eff
+        selected, meta = bd.select_drills(rows, _gate())
+        assert [r["rollout"] for r in selected] == [1]
+        info = meta["selected_as"][os.path.abspath(hurt)]
+        assert info["class"] == "recovery" and "damage" in info["setbacks"]
+        # ...and with the damage marker disabled, the same trajectory is
+        # just slow: the marker list is an explicit dial, not a heuristic.
+        with drill_env(DRILL_SETBACK_MARKERS="failed_call"):
+            selected2, meta2 = bd.select_drills(rows, _gate())
+        assert selected2 == []
+        assert meta2["stages"][0]["dropped_by_reason"]["no_setback"] == 1
+
+
+def test_per_stage_cap_round_robins_across_variants():
+    # Two kits; raw-turns ranking would keep both easy-kit runs. The cap must
+    # take the best of EACH variant first (P6: k distinct solutions).
+    with tempfile.TemporaryDirectory() as d, drill_env():
+        rows = []
+        for rollout, (vidx, turns, calls) in enumerate([
+                (0, 1, [CRAFT]), (0, 2, [HIT, CRAFT]),
+                (1, 3, [HIT]), (1, 4, [CRAFT, HIT])], start=1):
+            ep = write_drill(d, 1784800120 + rollout, calls)
+            row = result_row(ep, rollout, turns=turns)
+            row["variant"] = {"idx": vidx, "inventory": [], "scaffold": []}
+            rows.append(row)
+        selected, meta = bd.select_drills(rows, _gate(), max_per_stage=2)
+        assert sorted(r["rollout"] for r in selected) == [1, 3], \
+            "cap must keep the best of each variant, not the two easiest-kit runs"
+        stats = meta["stages"][0]
+        assert stats["dropped_by_reason"]["per_stage_cap"] == 2
+        assert stats["selected_by_variant"] == {"v0": 1, "v1": 1}
+
+
+def test_dedup_is_scoped_to_the_variant():
+    # The same call-name sequence under two kits is two solutions; under one
+    # kit it is one solution twice.
+    with tempfile.TemporaryDirectory() as d, drill_env():
+        rows = []
+        for rollout, vidx in [(1, 0), (2, 0), (3, 1)]:
+            ep = write_drill(d, 1784800130 + rollout, [CRAFT])
+            row = result_row(ep, rollout, turns=2)
+            row["variant"] = {"idx": vidx, "inventory": [], "scaffold": []}
+            rows.append(row)
+        selected, meta = bd.select_drills(rows, _gate())
+        assert sorted(r["rollout"] for r in selected) == [1, 3]
+        assert meta["stages"][0]["dropped_by_reason"]["dedup"] == 1
 
 
 if __name__ == "__main__":

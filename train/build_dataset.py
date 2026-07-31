@@ -1452,13 +1452,28 @@ DRILL_RESULT_FIELDS = frozenset({
 # when unset this whole source is inert — a build that doesn't ask for drills is
 # byte-identical to one built before this source existed.
 DRILL_K_EFF_DEFAULT = 1.5          # completion must land inside ceil(par_turns * K_eff)
+DRILL_K_REC_DEFAULT = 2.0          # ...or inside ceil(par_turns * K_rec) WITH a setback
 DRILL_MAX_PER_STAGE_DEFAULT = 50   # selected trajectories per stage_id
 DRILL_MAX_FRAC_DEFAULT = 0.4       # drills may not outnumber organic play (§8)
+
+# The two shapes §3 keeps: *efficient success* inside K_eff, and *tight
+# recovery* — completion despite a mid-trajectory setback, inside the looser
+# K_rec budget. Golden-path-only selection manufactures the brittleness the
+# stage pivot exists to fix; recovery-shape data is exactly what the live
+# corpus lacks (a live setback is usually a death chain, not a recovery).
+# Which setbacks count is env-tunable (DRILL_SETBACK_MARKERS, comma list) so
+# the list can be set from real rollout batches like par itself:
+#   failed_call — an ok:false WORLD result (repeated_call refusals and
+#                 round-abort cancelled rows are harness bookkeeping, not
+#                 setbacks; rewarding flailing is the failure mode here)
+#   damage      — you.health fell between consecutive observations
+#   death       — the obs deaths ledger grew mid-trajectory
+DRILL_SETBACK_MARKERS_DEFAULT = "failed_call,damage,death"
 
 # Every reason a seen rollout does not train, counted per stage in the MANIFEST —
 # the no-silent-caps rule: a trajectory that vanishes must vanish into a number.
 DRILL_DROP_REASONS = ("no_completion", "guard_tripped", "over_par",
-                      "gate_excluded", "no_engagement", "dedup",
+                      "no_setback", "gate_excluded", "no_engagement", "dedup",
                       "per_stage_cap", "frac_cap")
 
 # Same episode-filename shape audit_drill accepts; a result row pointing anywhere
@@ -1587,6 +1602,51 @@ def _drill_call_names(records: list[dict]) -> tuple:
     return tuple(p["name"] for t in turns for p in t["pairs"] if p.get("name"))
 
 
+def _drill_setbacks(records: list[dict]) -> list[str]:
+    """The setback markers present in a trajectory, for the K_rec recovery
+    class. Conservative by construction: every marker is body/world truth
+    read off the recorded rows — never model self-report — and anything
+    unparseable is silence, not a marker."""
+    found: set[str] = set()
+    prev_health, prev_deaths = None, None
+    for ev in records:
+        kind = ev.get("kind")
+        if kind == "result" and not ev.get("cancelled"):
+            c = ev.get("content")
+            c = c if isinstance(c, dict) else (json.loads(c) if isinstance(c, str)
+                                               and c.startswith("{") else None)
+            if isinstance(c, dict) and c.get("ok") is False \
+                    and c.get("cause") != "repeated_call":
+                found.add("failed_call")
+        elif kind == "turn" and isinstance(ev.get("obs"), str):
+            try:
+                obs = json.loads(ev["obs"])
+            except json.JSONDecodeError:
+                continue
+            you = obs.get("you") or {}
+            health = you.get("health")
+            if isinstance(health, (int, float)):
+                if prev_health is not None and health < prev_health:
+                    found.add("damage")
+                prev_health = health
+            deaths = obs.get("deaths")
+            if isinstance(deaths, list):
+                if prev_deaths is not None and len(deaths) > prev_deaths:
+                    found.add("death")
+                prev_deaths = len(deaths)
+    return sorted(found)
+
+
+def _drill_variant_key(row: dict) -> str:
+    """One kit variant = one ranking pool. The registry's variant idx is the
+    key when present; otherwise the canonical JSON of the variant object, so
+    rows from a runner predating idx still group correctly."""
+    v = row.get("variant")
+    if isinstance(v, dict) and isinstance(v.get("idx"), int):
+        return f"v{v['idx']}"
+    return json.dumps(v, sort_keys=True)
+
+
 def _drill_engaged(records: list[dict]) -> bool:
     """Combat stages train the engage/disengage DECISION, so a selectable
     combat trajectory must contain one: the combat engine's `engaging` ack on
@@ -1618,12 +1678,33 @@ def select_drills(rows: list[dict], gate: GateConfig,
     one exists. Selection compares only within one registry_version (the
     stages.json registry rule), so mixed-version rows for a stage fail the build.
 
+    Beyond K_eff there is the K_rec recovery class (LOOP_PLAN P3): a
+    completion that missed the efficient cut but landed inside
+    ceil(K_rec * par) AND carries a setback marker (_drill_setbacks) is
+    selected as "recovery" — completion despite the world going off-script
+    is the data class the stage pivot exists for. Over K_eff with NO
+    setback is just slow and drops as no_setback; over K_rec drops as
+    over_par regardless.
+
     Then, within a stage: gate check (excluded episodes skip with a counted
     reason — they could never render), near-dup dedup on the ordered tool-call
     name sequence keeping the lowest-turns representative, and the
-    DRILL_MAX_PER_STAGE cap preferring lowest turns."""
+    DRILL_MAX_PER_STAGE cap. Dedup and the cap are VARIANT-AWARE: the dedup
+    key includes the kit variant and the cap round-robins across variants
+    (LOOP_PLAN P3) — ranking raw turns across variants preferentially keeps
+    easiest-kit trajectories and silently undoes P6-the-principle (k
+    DISTINCT solutions, not n copies of the easy one)."""
     if k_eff is None:
         k_eff = _drill_env("DRILL_K_EFF", DRILL_K_EFF_DEFAULT, float)
+    k_rec = _drill_env("DRILL_K_REC", DRILL_K_REC_DEFAULT, float)
+    if k_rec < k_eff:
+        raise DrillSelectionError(
+            f"DRILL_K_REC={k_rec} < DRILL_K_EFF={k_eff} — the recovery budget "
+            f"cannot be tighter than the efficient one")
+    markers_enabled = frozenset(
+        m.strip() for m in os.environ.get(
+            "DRILL_SETBACK_MARKERS", DRILL_SETBACK_MARKERS_DEFAULT).split(",")
+        if m.strip())
     if max_per_stage is None:
         max_per_stage = _drill_env("DRILL_MAX_PER_STAGE",
                                    DRILL_MAX_PER_STAGE_DEFAULT, int)
@@ -1634,6 +1715,11 @@ def select_drills(rows: list[dict], gate: GateConfig,
 
     selected_all: list[dict] = []
     stages_meta: list[dict] = []
+    # abspath(episode) -> {"class": efficient|recovery|uncalibrated,
+    #                      "setbacks": [...]} — provenance for the MANIFEST,
+    # carried beside the rows (never on them: the row shape is the runner
+    # contract and the selector may not invent fields on it).
+    selected_as: dict[str, dict] = {}
     for sid in sorted(by_stage):
         srows = by_stage[sid]
         versions = sorted({(r.get("registry_version"), r.get("spec_hash"))
@@ -1651,6 +1737,7 @@ def select_drills(rows: list[dict], gate: GateConfig,
 
         # -- the selection rule -------------------------------------------------
         cands: list[dict] = []
+        pending_class: dict[int, str] = {}  # id(row) -> efficient|recovery?|uncalibrated
         for r in srows:
             if not r.get("completion"):
                 reasons["no_completion"] += 1
@@ -1666,7 +1753,14 @@ def select_drills(rows: list[dict], gate: GateConfig,
             par = r.get("par_turns")
             if par is None:
                 stats["par"] = "uncalibrated"
-            elif turns > math.ceil(k_eff * par):
+                pending_class[id(r)] = "uncalibrated"
+            elif turns <= math.ceil(k_eff * par):
+                pending_class[id(r)] = "efficient"
+            elif turns <= math.ceil(k_rec * par):
+                # Recovery CANDIDATE — confirmed only if the episode carries a
+                # setback marker (checked below where the records are read).
+                pending_class[id(r)] = "recovery?"
+            else:
                 reasons["over_par"] += 1
                 continue
             ep = r.get("episode")
@@ -1678,7 +1772,7 @@ def select_drills(rows: list[dict], gate: GateConfig,
                     f"promises an episode; a bug, not data")
             cands.append(r)
 
-        # -- gate + dedup, lowest turns first -----------------------------------
+        # -- gate + setback confirmation + variant-aware dedup ------------------
         cands.sort(key=lambda r: (r["turns"], r.get("rollout") or 0, r["episode"]))
         seen_seqs: set[tuple] = set()
         kept: list[dict] = []
@@ -1702,28 +1796,69 @@ def select_drills(rows: list[dict], gate: GateConfig,
                       f"an engine engagement (incidental/reflex kill) — "
                       f"dropped", file=sys.stderr)
                 continue
-            seq = _drill_call_names(records)
+            klass = pending_class[id(r)]
+            marks: list[str] = []
+            if klass == "recovery?":
+                marks = [m for m in _drill_setbacks(records) if m in markers_enabled]
+                if not marks:
+                    # Past the efficient budget with nothing going wrong is
+                    # just slow — the recovery class exists for trajectories
+                    # the world knocked off-script, not for meandering.
+                    reasons["no_setback"] += 1
+                    continue
+                klass = "recovery"
+            # Dedup within the kit variant: the same call-name sequence under
+            # a different kit is a different solution and both stay.
+            vkey = _drill_variant_key(r)
+            seq = (vkey, _drill_call_names(records))
             if seq in seen_seqs:
                 reasons["dedup"] += 1
                 continue
             seen_seqs.add(seq)
+            selected_as[os.path.abspath(r["episode"])] = \
+                {"class": klass, "setbacks": marks}
             kept.append(r)
 
-        # -- per-stage cap ------------------------------------------------------
+        # -- per-stage cap, round-robin across variants --------------------------
         if len(kept) > max_per_stage:
-            over = kept[max_per_stage:]
+            groups: dict[str, list[dict]] = {}
+            for r in kept:  # kept is already lowest-turns-first within itself
+                groups.setdefault(_drill_variant_key(r), []).append(r)
+            capped: list[dict] = []
+            while len(capped) < max_per_stage:
+                took = False
+                for vkey in sorted(groups):
+                    if groups[vkey] and len(capped) < max_per_stage:
+                        capped.append(groups[vkey].pop(0))
+                        took = True
+                if not took:
+                    break
+            over = [r for r in kept if r not in capped]
             reasons["per_stage_cap"] = len(over)
             print(f"drills: {sid}: per-stage cap {max_per_stage} trims "
-                  f"{len(over)} trajectory(ies), turns "
-                  f"{[r['turns'] for r in over]}", file=sys.stderr)
-            kept = kept[:max_per_stage]
+                  f"{len(over)} trajectory(ies) round-robin across variants, "
+                  f"turns {[r['turns'] for r in over]}", file=sys.stderr)
+            for r in over:
+                selected_as.pop(os.path.abspath(r["episode"]), None)
+            kept = capped
 
         stats["selected"] = len(kept)
+        by_class: dict[str, int] = {}
+        by_variant: dict[str, int] = {}
+        for r in kept:
+            info = selected_as.get(os.path.abspath(r["episode"])) or {}
+            by_class[info.get("class", "?")] = by_class.get(info.get("class", "?"), 0) + 1
+            v = _drill_variant_key(r)
+            by_variant[v] = by_variant.get(v, 0) + 1
+        stats["selected_by_class"] = by_class
+        stats["selected_by_variant"] = by_variant
         selected_all.extend(kept)
         stages_meta.append(stats)
 
-    return selected_all, {"k_eff": k_eff, "max_per_stage": max_per_stage,
-                          "stages": stages_meta}
+    return selected_all, {"k_eff": k_eff, "k_rec": k_rec,
+                          "setback_markers": sorted(markers_enabled),
+                          "max_per_stage": max_per_stage,
+                          "stages": stages_meta, "selected_as": selected_as}
 
 
 def scrub_drills(selected: list[dict]) -> None:
@@ -1811,8 +1946,11 @@ def build_from_drills(rows: list[dict], system_prompt: str, min_score: float,
             raise DrillSelectionError(f"rendered example {ex.ex_id} matches no "
                                       f"selected rollout")
         ex.source = "drills"
+        sel = meta.get("selected_as", {}).get(os.path.abspath(r["episode"])) or {}
         ex.meta = {**ex.meta, "stage": r["stage_id"],
-                   "rollout": r.get("rollout"), "drill_turns": r["turns"]}
+                   "rollout": r.get("rollout"), "drill_turns": r["turns"],
+                   "selected_as": sel.get("class"),
+                   "setbacks": sel.get("setbacks", [])}
     return examples, drops, meta
 
 
