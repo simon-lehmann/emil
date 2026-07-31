@@ -36,6 +36,14 @@ Endpoints:
                                  train); /api/train/rows?eligible=1 pages only
                                  the rows a rebuild would pick up;  /stats
     GET /api/train/flags         current review flags;  POST /api/train/flag|unflag
+    GET /api/obsaudit            facts-audit state (LOOP_PLAN P1): ratings so far;
+                                 /current = the live episode's newest observation;
+                                 /turns?ep= + /row?ep=&i= walk any warm episode;
+                                 row payloads carry "followup" — the turn's
+                                 action/result/event rows, the judge's evidence;
+                                 /queue = the machine auditor's findings
+                                 (eval/audit_obs.py) joined with rated state;
+                                 POST /api/obsaudit/rate|unrate {episode,i,sha1,verdict,note,src}
     GET /api/memory/knowledge    the RAG corpus;  /api/memory/doc, /api/memory/diary
     GET /api/tail?pos=<byte>     new records from the live episode since <byte>
     GET /api/episode/<id>?pos=   the same, for a specific (possibly cold) episode
@@ -614,16 +622,226 @@ def api_flags() -> dict:
     }
 
 
+# ------------------------------------------------- observation facts audit
+# LOOP_PLAN.md P1 leg 1: ~50 rendered observations judged by a human — is
+# anything stated false, missing, or misleading? Rated live against the
+# camera (src:"live") or walked through a past episode's turns (src:"walk").
+# Same shape as dataset review flags: an append-only log keyed to
+# (episode, row, sha1), folded into current state on read. The observation
+# being rated is identified by row identity and re-read server-side — the
+# client never supplies observation content.
+
+OBS_AUDIT_FILE = ROOT / "data" / "review" / "obs_audit.jsonl"
+OBS_VERDICTS = {"faithful", "false", "missing", "misleading"}
+OBS_SOURCES = {"live", "walk"}
+OBS_AUDIT_TARGET = 50
+
+
+def turn_indices(path: Path) -> list[dict]:
+    """Row index + ts of every kind:"turn" record — the rows that carry the
+    rendered observation, i.e. the walkable spine of the audit."""
+    st = path.stat()
+
+    def compute() -> list[dict]:
+        out = []
+        with path.open("rb") as fh:
+            for i, raw in enumerate(fh):
+                if b'"turn"' not in raw:
+                    continue
+                rec = safe_json(raw.decode("utf-8", "replace"))
+                if rec and rec.get("kind") == "turn" and "obs" in rec:
+                    out.append({"i": i, "ts": rec.get("ts")})
+        return out
+
+    return cached(f"turns:{path}:{st.st_size}", 300, compute)
+
+
+def obs_turn_row(path: Path, i: int) -> dict | None:
+    rows = rows_at(path, [i])
+    rec = rows[0]["row"] if rows else None
+    if not rec or rec.get("kind") != "turn" or "obs" not in rec:
+        return None
+    return rec
+
+
+def turn_followup(path: Path, i: int) -> list[dict]:
+    """What the world did after this observation: the action/result/event rows
+    between this turn and the next. An observation alone is hard to judge from
+    a transcript — the strongest evidence of "false" or "missing" is the
+    outcome (an obs claiming a reachable tree next to a result saying
+    unreachable IS the finding). Compacted and capped: the judge needs the
+    gist, not a second transcript pane."""
+    turns = turn_indices(path)
+    nxt = next((t["i"] for t in turns if t["i"] > i), None)
+    # Cap the raw read too: a turn that never yields (the old reflex-spam
+    # pattern) can put hundreds of rows between two turn rows.
+    stop = min(nxt if nxt is not None else len(line_offsets(path)), i + 1 + 200)
+    out: list[dict] = []
+    for r in rows_at(path, range(i + 1, stop)):
+        rec = r["row"]
+        kind = rec.get("kind")
+        if kind not in ("action", "result", "event"):
+            continue
+        if kind == "event":
+            # event rows have no name/content fields; event id + detail are the story
+            name, content = rec.get("event"), rec.get("detail")
+        elif kind == "action":
+            name, content = rec.get("name"), rec.get("arguments")
+        else:
+            name, content = rec.get("name"), rec.get("content")
+        item: dict = {"kind": kind}
+        if name:
+            item["name"] = str(name)
+        if content is not None:
+            s = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            item["content"] = s[:300]
+        if kind == "result" and rec.get("is_error"):
+            item["err"] = True
+        out.append(item)
+        if len(out) >= 30:
+            break
+    return out
+
+
+def read_obs_audit() -> dict:
+    """Fold the append-only log into current state, keyed 'episode:index'."""
+    state: dict[str, dict] = {}
+    if not OBS_AUDIT_FILE.is_file():
+        return state
+    for line in OBS_AUDIT_FILE.read_text(errors="replace").splitlines():
+        rec = safe_json(line)
+        if not rec or "episode" not in rec or "i" not in rec:
+            continue
+        key = f"{rec['episode']}:{rec['i']}"
+        if rec.get("action") == "unrate":
+            state.pop(key, None)
+        else:
+            state[key] = rec
+    return state
+
+
+def obs_rate(path: Path, i: int, verdict: str, note: str, src: str, action: str) -> dict:
+    rec = {
+        "ts": int(time.time()),
+        "action": action,
+        "episode": path.name.split(".jsonl")[0],
+        "i": i,
+        "sha1": row_sha1(path, i),
+        "verdict": verdict,
+        "note": note[:MAX_NOTE],
+        "src": src,
+    }
+    OBS_AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with OBS_AUDIT_FILE.open("a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    return rec
+
+
+def api_obs_audit() -> dict:
+    state = read_obs_audit()
+    by_verdict: dict[str, int] = {}
+    for rec in state.values():
+        v = rec.get("verdict", "?")
+        by_verdict[v] = by_verdict.get(v, 0) + 1
+    return {
+        "ratings": sorted(state.values(), key=lambda r: -r["ts"]),
+        "by_verdict": by_verdict,
+        "total": len(state),
+        "target": OBS_AUDIT_TARGET,
+        "verdicts": sorted(OBS_VERDICTS),
+        "path": str(OBS_AUDIT_FILE.relative_to(ROOT)),
+    }
+
+
+def obs_payload(path: Path, i: int) -> dict:
+    """One auditable observation, with everything the client needs to rate it."""
+    rec = obs_turn_row(path, i)
+    if rec is None:
+        return {}
+    ep = path.name.split(".jsonl")[0]
+    rated = read_obs_audit().get(f"{ep}:{i}")
+    return {
+        "episode": ep,
+        "i": i,
+        "sha1": row_sha1(path, i),
+        "ts": rec.get("ts"),
+        "obs": rec.get("obs", ""),
+        "followup": turn_followup(path, i),
+        "rated": ({"verdict": rated.get("verdict"), "note": rated.get("note", "")}
+                  if rated else None),
+    }
+
+
+OBS_FINDINGS_FILE = ROOT / "data" / "review" / "obs_findings.jsonl"
+
+
+def api_obs_queue() -> dict:
+    """The machine auditor's findings (eval/audit_obs.py --write) joined with
+    the human's adjudication state — the audit inverted: the machine reads
+    episodes in bulk and emits claims, the human only confirms or rejects
+    them. sha1 is re-derived from the episode file at read time; a finding
+    whose episode rotated away (sweep results, archived, deleted) is listed
+    with sha1:null + stale:true so the page shows it as unratable instead of
+    silently dropping it."""
+    if not OBS_FINDINGS_FILE.is_file():
+        return {"generated_at": None, "sources_n": 0, "findings": []}
+    lines = OBS_FINDINGS_FILE.read_text(errors="replace").splitlines()
+    header = safe_json(lines[0]) if lines else None
+    if not isinstance(header, dict):
+        header = {}
+    state = read_obs_audit()
+    findings = []
+    for line in lines[1:]:
+        rec = safe_json(line)
+        if not rec or "episode" not in rec or "i" not in rec:
+            continue
+        path = resolve_episode(str(rec["episode"]))
+        sha = None
+        if path is not None and path.suffix != ".gz":
+            try:
+                sha = row_sha1(path, int(rec["i"]))
+            except (TypeError, ValueError):
+                sha = None
+        rated = state.get(f"{rec['episode']}:{rec['i']}")
+        findings.append({
+            **rec,
+            "sha1": sha,
+            "stale": sha is None,
+            "rated": ({"verdict": rated.get("verdict"), "note": rated.get("note", "")}
+                      if rated else None),
+        })
+    return {"generated_at": header.get("generated_at"),
+            "sources_n": len(header.get("sources") or []),
+            "findings": findings}
+
+
+def api_obs_current() -> dict:
+    """The newest observation of the live episode — what the camera is looking
+    at right now, which is the only thing "live" rating is honest about."""
+    path = live_episode()
+    if path is None or path.suffix == ".gz":
+        return {"live": False}
+    turns = turn_indices(path)
+    if not turns:
+        return {"live": False, "episode": path.name.split(".jsonl")[0]}
+    live = time.time() - path.stat().st_mtime < LIVE_WINDOW_S
+    return {"live": live, "n_turns": len(turns), **obs_payload(path, turns[-1]["i"])}
+
+
 def api_memory_knowledge() -> dict:
     # Deliberately non-recursive, mirroring lc_rag::KnowledgeStore::open, which
     # walks the directory with a flat read_dir and skips anything that is not a
     # top-level *.md. Files in subdirectories are NOT in the RAG, so listing
     # them as if they were would misrepresent what Emil can recall — they are
-    # reported separately as unloaded instead.
+    # reported separately as unloaded instead. archive/ is exempt: sheets are
+    # retired INTO it precisely because subdirectories are unretrievable (see
+    # the corpus INDEX.md), and its copies shadow same-named live sheets — a
+    # "move them up to include them" nudge there would undo a deliberate cut.
     unloaded = sorted(
         str(p.relative_to(KNOWLEDGE_DIR))
         for p in KNOWLEDGE_DIR.rglob("*.md")
         if p.parent != KNOWLEDGE_DIR
+        and p.relative_to(KNOWLEDGE_DIR).parts[0] != "archive"
     )
     docs = []
     for p in sorted(KNOWLEDGE_DIR.glob("*.md")):
@@ -1187,8 +1405,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length).decode("utf-8", "replace")
 
     def do_POST(self):
-        """The camera toggle, the camera view, and dataset review flags — the
-        only non-GETs on this service.
+        """The camera toggle, the camera view, dataset review flags, and
+        observation-audit ratings — the only non-GETs on this service.
 
         Literal paths; no parameter reaches any command line. Bodies are read
         for exactly two of them, and both validate every field against something
@@ -1223,6 +1441,41 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": f"reason must be one of {sorted(FLAG_REASONS)}"}, 400)
             rec = add_flag(path, i, reason, str(body.get("note", "")), "unflag" if unflagging else "flag")
             return self.send_json({"ok": True, "record": rec, **api_flags()})
+
+        if u.path in ("/api/obsaudit/rate", "/api/obsaudit/unrate"):
+            # Same discipline as dataset flags: every field is checked against
+            # something this server already knows. The observation is
+            # identified by (episode, row, sha1) and re-read here — the client
+            # never supplies observation content — and the sha1 must still
+            # match, so a rating cannot silently attach to a row that changed
+            # under it. The note is the sole free text: length-capped, stored
+            # as a JSON string, never interpreted.
+            body = safe_json(self.read_body(16 * 1024)) or {}
+            path = resolve_episode(str(body.get("episode", "")))
+            if not path or path.suffix == ".gz":
+                return self.send_json({"error": "unknown or archived episode"}, 404)
+            try:
+                i = int(body.get("i"))
+            except (TypeError, ValueError):
+                return self.send_json({"error": "i must be an integer"}, 400)
+            if obs_turn_row(path, i) is None:
+                return self.send_json({"error": "not an observation (turn) row"}, 400)
+            if str(body.get("sha1", "")) != row_sha1(path, i):
+                return self.send_json(
+                    {"error": "row changed since it was served — reload and re-rate"}, 409)
+            unrating = u.path.endswith("unrate")
+            verdict = str(body.get("verdict", ""))
+            if not unrating and verdict not in OBS_VERDICTS:
+                return self.send_json(
+                    {"error": f"verdict must be one of {sorted(OBS_VERDICTS)}"}, 400)
+            src = str(body.get("src", "live"))
+            if src not in OBS_SOURCES:
+                return self.send_json(
+                    {"error": f"src must be one of {sorted(OBS_SOURCES)}"}, 400)
+            rec = obs_rate(path, i, "" if unrating else verdict,
+                           str(body.get("note", "")), src,
+                           "unrate" if unrating else "rate")
+            return self.send_json({"ok": True, "record": rec, **api_obs_audit()})
 
         if u.path == "/api/chat/send":
             body = safe_json(self.read_body(8 * 1024)) or {}
@@ -1266,8 +1519,10 @@ class Handler(BaseHTTPRequestHandler):
             # Pages and assets: a fixed allowlist. Client input is matched
             # against these literals and never joined onto STATIC.
             PAGES = {"/": "index.html", "/index.html": "index.html",
-                     "/training": "training.html", "/memory": "memory.html"}
-            ASSETS = {"/app.js", "/style.css", "/training.js", "/memory.js", "/nav.js"}
+                     "/training": "training.html", "/memory": "memory.html",
+                     "/obsaudit": "obsaudit.html"}
+            ASSETS = {"/app.js", "/style.css", "/training.js", "/memory.js", "/nav.js",
+                      "/obsaudit.js"}
             if u.path in PAGES:
                 return self.send_file(STATIC / PAGES[u.path])
             if u.path in ASSETS:
@@ -1307,6 +1562,30 @@ class Handler(BaseHTTPRequestHandler):
                                        **with_verdicts(page)})
             if u.path == "/api/train/flags":
                 return self.send_json(api_flags())
+            if u.path == "/api/obsaudit":
+                return self.send_json(api_obs_audit())
+            if u.path == "/api/obsaudit/current":
+                return self.send_json(api_obs_current())
+            if u.path == "/api/obsaudit/queue":
+                return self.send_json(api_obs_queue())
+            if u.path == "/api/obsaudit/turns":
+                path = resolve_episode(q.get("ep", [""])[0])
+                if not path or path.suffix == ".gz":
+                    return self.send_json({"error": "unknown or archived episode"}, 404)
+                return self.send_json({"episode": path.name.split(".jsonl")[0],
+                                       "turns": turn_indices(path)})
+            if u.path == "/api/obsaudit/row":
+                path = resolve_episode(q.get("ep", [""])[0])
+                if not path or path.suffix == ".gz":
+                    return self.send_json({"error": "unknown or archived episode"}, 404)
+                try:
+                    i = int(q.get("i", [""])[0])
+                except ValueError:
+                    return self.send_json({"error": "i must be an integer"}, 400)
+                payload = obs_payload(path, i)
+                if not payload:
+                    return self.send_json({"error": "not an observation (turn) row"}, 404)
+                return self.send_json(payload)
             if u.path == "/api/train/stats":
                 path = resolve_train(q.get("file", [""])[0])
                 if not path:

@@ -159,3 +159,52 @@ are now ALL quarantined. v7 flips to a clean start:
     (15.12.4 verified/staged).
 13. **Multi-NPC society** once one NPC is stable (azalea `SwarmBuilder`; watch
     pathfinding CPU).
+
+## 2026-07-30 — training stages: the data factory (STAGE_PLAN.md)
+
+The live flywheel hit a structural wall (death-ledger analysis: 151 deaths,
+120 in one day, median 18s apart — respawn chains; and no mid-game data can
+exist for states he never reaches). Pivot: **training stages** — drill
+worlds that manufacture trajectories, with world-truth selection
+(turns-to-outcome vs par, guards as disqualifiers) and a scrub auditor
+guaranteeing zero stage references in anything that trains. Designed, built,
+and smoke-proven in one day; STAGE_PLAN.md §12 carries the build log and the
+amendments the rollouts forced. First selectable combat data exists
+(ds-ed9f875ed7ed and successors).
+
+Sequencing for everything below now lives in **LOOP_PLAN.md** (2026-07-30):
+bench v4 first (the instrument), then the obs_v2 judgment and the base
+decision *with* it, then the selector's missing statistics, then one small
+drill-inclusive cycle. Standing rule: no new stages/senses/roster until
+that cycle closes.
+
+Now blocking, in order:
+1. **obs_v2 representation judgment** — drills record obs_v2; the gate keeps
+   ALL of it out of training until the representation is judged good. This
+   decision is upstream of the entire stage pipeline.
+2. **Turn latency** — every combat finding points at the same number (~5-10s
+   per decision vs ~5s encounter physics). The Qwen3.6 -Fast candidate
+   (108 tok/s, branch qwen36-35b-a3b) is the lever; capability eval doubles
+   as stage rollouts.
+3. **combat_retreat enablement** — the pack stage proved avoidance is his
+   actual (correct) 3v1 behavior; retreat is the frame that scores it.
+4. Par calibration + floor scripts (STAGE_PLAN.md §9), then the first
+   drill-inclusive dataset build behind DRILL_MAX_FRAC.
+5. **Furnace fuel transfer misreport** (bot) — bench-confirmed 2026-07-30:
+   `smelt` answers ok:true "loaded 8x BirchLog + BirchLog into furnace,
+   ~80s to finish" while the furnace stays "not lit; fuel slot empty"
+   forever (sweep-20260730-205951-t*/s5_torches/mock.jsonl — 3/3 trials).
+   Success-shaped lie, same family as TOOLS.md §Amendment 2026-07-29. It
+   parks s5_torches out of the bench (suite v5) until fixed.
+6. **Unaddressable-name family** (bot) — machine audit 2026-07-31
+   (eval/audit_obs.py over live/bench episodes, 16 findings): the obs
+   offers names the targeting layer refuses — boats (known,
+   `vehicles` list), bare mob names after LOS races, `#N` object ids gone
+   stale by action time, a CraftingTable. Contract fix: every string the
+   renderer emits as an entity must resolve, or not be emitted (lockstep,
+   like the tool table). Not a training-data blocker — drill episodes
+   show 0 hits — but every live turn it burns is a wasted decision.
+7. **Stalls invisible in the obs** (bot) — 3× "already walking to (X)"
+   for 3+ turns with you.pos frozen and nothing in the observation saying
+   so (one within 30 min of the 07-31 live restart). The obs should
+   surface "no progress toward X for Ns" — states facts, not advice.

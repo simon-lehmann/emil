@@ -104,8 +104,25 @@ def test_system_prompt_comes_from_the_newest_era_matching_episode():
                                           system_prompt="LIVE PROMPT")],
                           name="ep-1784800100-Emil.jsonl")
 
-            assert bd.get_system_prompt(d) == "LIVE PROMPT", \
-                "a controls-1 build must skip sandboxed/obs_v2/legacy episodes"
+            # Since the P1 gate flip (2026-07-31, eval/OBS_V2_MEMO.md) an
+            # obs_v2 episode IS current-era, so its prompt is the newest
+            # acceptable one; sandboxed episodes stay skipped.
+            assert bd.get_system_prompt(d) == "V2 PROMPT", \
+                "a controls-1 build must skip sandboxed/legacy episodes, and " \
+                "obs_v2 is admissible by default since 2026-07-31"
+
+            # A pre-judgment rebuild (OBS_V2_EPISODES=0) still fences the
+            # obs_v2 prompt out — the escape hatch keeps working.
+            saved = os.environ.get("OBS_V2_EPISODES")
+            try:
+                os.environ["OBS_V2_EPISODES"] = "0"
+                assert bd.get_system_prompt(d) == "LIVE PROMPT", \
+                    "OBS_V2_EPISODES=0 must fence the obs_v2 prompt back out"
+            finally:
+                if saved is None:
+                    os.environ.pop("OBS_V2_EPISODES", None)
+                else:
+                    os.environ["OBS_V2_EPISODES"] = saved
 
             # The archaeology build keeps its own era's prompt too — not the
             # newest controls-1 one.

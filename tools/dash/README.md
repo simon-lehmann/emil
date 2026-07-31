@@ -49,6 +49,15 @@ DGX Spark                                Cloudflare edge          you
      value: rejected unless it is one of fourteen literal actions, and every
      number that reaches `control.json` is computed server-side from the fixed
      stops in `CAM_DIST` / `CAM_EL`. There is no angle a caller can type.
+   * `POST /api/obsaudit/rate|unrate` — the observation facts audit
+     (LOOP_PLAN P1). Same discipline as dataset flags: the observation is
+     identified by (episode, row index, row sha1) and re-read server-side —
+     the client never supplies observation content, the episode id is
+     regex-validated and resolved against a directory listing, the verdict
+     and src are matched against fixed sets, and the sha1 must still match
+     the row or the rating is refused (409). The note is free text: capped,
+     stored as a JSON string in `data/review/obs_audit.jsonl`, never
+     interpreted.
    * `POST /api/chat/send` — the one genuinely free-form string in this
      service. It is stripped of control characters and `§` codes, collapsed to
      one line, capped at 256 chars, and written as a JSON *string* into the

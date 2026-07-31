@@ -4,6 +4,7 @@ const NAV = [
   ["/", "overview", "live state, box, camera, transcript"],
   ["/training", "training data", "the SFT dataset the flywheel builds"],
   ["/memory", "memory", "what the RAG can recall: knowledge corpus + diary"],
+  ["/obsaudit", "obs audit", "rate what his observation claims against the camera (LOOP_PLAN P1)"],
 ];
 
 function mountNav(active) {

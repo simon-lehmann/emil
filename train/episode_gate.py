@@ -18,12 +18,30 @@ The gates, in the order they are evaluated:
 
   SANDBOX GUARD           Eval/smoke episodes (any non-25565 port) never train.
                           Their world facts are only true in throwaway worlds.
+                          One narrow, opt-in exception (STAGE_PLAN.md §6): a
+                          DRILL — sandboxed AND carrying a top-level `stage`
+                          header stamp ({"id", "registry_version", "spec_hash",
+                          "rollout"}, written by the bot) — may pass this gate
+                          when DRILL_EPISODES=1 asks for it. The stamp is the
+                          admission path: bench/smoke episodes never carry it,
+                          so they stay unconditionally excluded, and a build
+                          that does not opt in gets no drills at all. Only
+                          THIS gate relaxes — a drill recorded by a stale
+                          harness is still stale, an obs_v2 drill still saw
+                          the wrong observation — so every gate below applies
+                          to drills unchanged.
 
   OBSERVATION SHAPE       EMIL_OBS_V2=1 episodes saw a different observation (4
                           egocentric layers + `#N` references, not the flat
-                          nearby_blocks noun list). OBSERVATION_OVERHAUL.md §7 is
-                          explicit that nothing from that work trains before the
-                          representation is judged good. OBS_V2_EPISODES=1 opts in.
+                          nearby_blocks noun list). OBSERVATION_OVERHAUL.md §7
+                          held everything from that work out of training until
+                          the representation was judged good — and on 2026-07-31
+                          it WAS: eval/OBS_V2_MEMO.md (facts audit: 0 machine
+                          findings over all 32 drill episodes / 69 transitions;
+                          bench A/B within noise on every stage; 2.41× token
+                          cost accepted). obs_v2 episodes are admissible BY
+                          DEFAULT since then; OBS_V2_EPISODES=0 is the explicit
+                          escape hatch for rebuilding a pre-judgment dataset.
 
   TOOL SURFACE            2026-07-26's controls overhaul was a hard cut, not a
                           rename. Under EMIL_TOOL_CHOICE=required the old shapes
@@ -95,8 +113,11 @@ class GateConfig:
     tool_surface: str = "controls-1"
     min_epoch: int = DEFAULT_EPISODE_MIN_EPOCH
     harness_min_built: int = DEFAULT_HARNESS_MIN_BUILT
-    allow_obs_v2: bool = False
+    # True since 2026-07-31 — the P1 judgment (eval/OBS_V2_MEMO.md). Flip
+    # back per-build with OBS_V2_EPISODES=0, never by editing this default.
+    allow_obs_v2: bool = True
     mixed_surface: bool = False
+    allow_drill: bool = False
 
     @classmethod
     def from_env(cls, tool_surface: str, **overrides) -> "GateConfig":
@@ -107,8 +128,9 @@ class GateConfig:
             tool_surface=tool_surface,
             min_epoch=_env_int("EPISODE_MIN_EPOCH", DEFAULT_EPISODE_MIN_EPOCH),
             harness_min_built=_env_int("HARNESS_MIN_BUILT", DEFAULT_HARNESS_MIN_BUILT),
-            allow_obs_v2=os.environ.get("OBS_V2_EPISODES", "0") != "0",
+            allow_obs_v2=os.environ.get("OBS_V2_EPISODES", "1") != "0",
             mixed_surface=os.environ.get("CONTROLS_MIXED", "0") != "0",
+            allow_drill=os.environ.get("DRILL_EPISODES", "0") != "0",
         )
         base.update({k: v for k, v in overrides.items() if v is not None})
         return cls(**base)
@@ -156,7 +178,9 @@ def harness_build(session: dict) -> int | None:
 DROP_REASONS = {
     "pre_cutoff_episodes": "recorded before the honest-harness era floor",
     "sandboxed_episodes": "sandbox/eval world — its facts are not true here",
-    "obs_v2_episodes": "obs_v2 observation shape, not yet judged good for training",
+    "obs_v2_episodes": "obs_v2 observation shape, excluded by this build's "
+                       "explicit OBS_V2_EPISODES=0 (judged good 2026-07-31, "
+                       "eval/OBS_V2_MEMO.md — admissible by default since)",
     "tool_surface_mismatch": "a different tool surface than this build's",
     "stale_harness_episodes": "recorded by a harness older than the current floor",
 }
@@ -182,7 +206,11 @@ def session_drop(session: dict, cfg: GateConfig) -> str | None:
     config = session.get("config") or {}
 
     if session.get("sandboxed"):
-        return "sandboxed_episodes"
+        # STAGE_PLAN.md §6: a stage-stamped drill may pass this one gate when
+        # the build opts in. Same drop key either way — MANIFEST stat names are
+        # part of the record — and the gates below still apply to what passes.
+        if not (cfg.allow_drill and session.get("stage")):
+            return "sandboxed_episodes"
 
     if not cfg.allow_obs_v2 and config.get("obs_v2"):
         return "obs_v2_episodes"
