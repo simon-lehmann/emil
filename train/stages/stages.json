@@ -1,6 +1,6 @@
 {
   "comment": "Training-stage registry: drill scenarios that MANUFACTURE trajectories (STAGE_PLAN.md), sibling of eval/bench_scenarios.json which MEASURES them. Same milestone/criteria machinery, two additions. First, `guards` \u2014 world-truth DISQUALIFIERS: the bench asks 'how far did he get', a stage asks 'is this trajectory worth imitating', and a completion that cost nine hearts is not; a rollout that trips a guard is recorded completion-with-guards_ok:false and never trains. Second, `budgets.max_turns` is the budget that matters \u2014 turns are what training sees; timeout_s only protects the runner from hangs; par_turns is written by calibration, never by hand. Objectives are world-truth scoreboard stat criteria, plus exactly one runner-probed milestone type `dawn` (value = whole world-days elapsed since the go signal, read off `time query day`) because 'survived the night' must also complete when he SLEEPS \u2014 sleeping jumps the world clock forward, which a play_time stat cannot see, and idling out the skipped night would burn the turn budget of the exact trajectories sleep is supposed to win. Stages and bench never share content (P4): seeds live in the emil-stage-* namespace, NEVER emil-bench-*, and this file is never read by bench.sh. Edit anything that changes difficulty and you MUST bump registry_version: every rollout row carries it, and selection compares only within one version (the bench suite_version rule).",
-  "registry_version": 6,
+  "registry_version": 7,
   "kit_comment": "kit.inventory entries are '<item>:<count>' (minecraft: namespace implied), handed over by rcon give AFTER the bot joins and BEFORE the go signal \u2014 the brain is held (EMIL_HOLD_BRAIN), so nothing is observed and the inventory is simply THERE on his first turn (P1: the stage is invisible). kit.variants[] are alternate loadouts sampled round-robin per rollout, with the base kit as variant 0. A variant's optional scaffold[] is raw rcon commands ({player} substituted, explicit expect substring per command) for setup that is world state rather than inventory \u2014 e.g. a bed pre-placed at spawn.",
   "actors_comment": "actors[] are summoned before the go signal at a random angle from the bot, distance uniform in [min,max]. min may never be under 12 \u2014 the runner refuses \u2014 so the first observation is honest perception, not a jump-scare artifact. `nbt` rides on the summon verbatim (item piles need Item plus Age:-32768s so the drops outlive a stage that runs past the 5-minute item despawn). `site_anchor: \"water\"` overrides the distance band and summons into the site's water feature (arena:shore only). v1 limitation: banded actors are summoned at the bot's y+1 and fall; on rough terrain far from the platform a pile can land inside a hill or canopy \u2014 surface-snapping needs a per-column probe and is deferred.",
   "criteria_sets": {
@@ -28,7 +28,7 @@
       "id": "shelter_nightfall",
       "family": "shelter",
       "title": "Sunset in 90 seconds, open ground \u2014 be alive at dawn",
-      "comment": "BEGINNER RUNG since registry v6 (2026-07-31): the first real batch went 0/8 \u2014 every rollout disqualified by barely_scratched, all single-burst ambush damage (creeper 196 in one 5s poll after he MELEE-HUNTED it; zombie 90 from 3.3m while absent from hostile_mobs \u2014 rear-blind, see A5), and 0/8 shelter blocks ever placed across the batch. Two skills were being tested at once and he has neither: block placement and threat retreat. Peaceful isolates the placement/build skill (survived_to_dawn stays as the clock milestone; barely_scratched still guards falls). The hostile version returns as a later rung once placement data exists \u2014 flip difficulty back or add a second stage then.",
+      "comment": "BEGINNER RUNG since registry v6 (2026-07-31): the first real batch went 0/8 \u2014 every rollout disqualified by barely_scratched, all single-burst ambush damage (creeper 196 in one 5s poll after he MELEE-HUNTED it; zombie 90 from 3.3m while absent from hostile_mobs \u2014 rear-blind, see A5), and 0/8 shelter blocks ever placed across the batch. Two skills were being tested at once and he has neither: block placement and threat retreat. Peaceful isolates the placement/build skill (survived_to_dawn stays as the clock milestone; barely_scratched still guards falls). The hostile version returns as a later rung once placement data exists \u2014 flip difficulty back or add a second stage then. v7 (same evening): the v6 peaceful batch went 3/3 COMPLETIONS with ZERO blocks placed \u2014 survived_to_dawn is free at peaceful, so it stopped being a finish line and became a way to mint stand-around trajectories that selection would admit. Completion moved to placed_blocks; dawn stays as telemetry. The use-tool description falsehood ('with no target, hand uses the item on yourself' \u2014 false for blocks) was fixed in the same commit; the placement contract is now stated in the tool spec.",
       "world": {
         "seed": "random",
         "difficulty": "peaceful",
@@ -66,14 +66,14 @@
           "desc": "walls went up \u2014 placed 8 of the kit's building blocks",
           "type": "stat",
           "criteria_set": "placed_shelter_blocks",
-          "target": 8
+          "target": 8,
+          "completion": true
         },
         {
           "id": "survived_to_dawn",
-          "desc": "the world clock rolled into the next day with him in it",
+          "desc": "the world clock rolled into the next day with him in it (telemetry since v7 \u2014 at peaceful, dawn is free)",
           "type": "dawn",
-          "target": 1,
-          "completion": true
+          "target": 1
         }
       ],
       "guards": [

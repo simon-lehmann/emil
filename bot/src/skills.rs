@@ -2555,10 +2555,12 @@ impl Tool for Use {
              bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — \
              open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, \
              see a villager's trades. Both take an optional target (\"#3\", \"x,y,z\", or a \
-             mob/player name); with no target, \"hand\" uses the item on yourself and \
-             \"focus\" operates the thing your crosshair is on. Placing a block at the \
-             coordinates you are standing in makes the body jump and place under itself — \
-             one block, one block of height.",
+             mob/player name). With no target, \"focus\" operates whatever the crosshair is \
+             on, and \"hand\" applies the held item to your own body — only items usable on \
+             yourself have that meaning (eating, drinking); a held block does nothing to your \
+             body, so a placement always carries a target: \"x,y,z\" is the cell the placed \
+             block ends up in. Placing a block at the coordinates you are standing in makes \
+             the body jump and place under itself — one block, one block of height.",
             json!({"type":"object","properties":{
                 "intent":{"type":"string","enum":["hand","focus"],"description":"\"hand\" = use the held item; \"focus\" = operate the thing you're aimed at"},
                 "item":{"type":"string","description":"hand intent only; defaults to what you're already holding"},
