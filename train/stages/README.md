@@ -8,7 +8,10 @@ never share content: separate scenario file, separate seed namespace
 ./train/stages/run_stages.sh --stage shelter_nightfall --rollouts 8
 ```
 
-- **Registry**: `stages.json` (registry_version 5 as of 2026-07-30). Seven
+- **Registry**: `stages.json` (registry_version 6 as of 2026-07-31 —
+  shelter_nightfall dropped to peaceful as the beginner rung after the
+  first real batch went 0/8 on ambush damage with zero blocks placed;
+  the stage's own comment carries the evidence). Seven
   stages: shelter_nightfall, respawn_recovery, build_hut_t1, and four combat
   stages — combat_zombie_1v1, combat_skeleton_cover, combat_zombie_pack
   (enabled; the runner exports `EMIL_COMBAT_ENGINE=1` for family=combat),

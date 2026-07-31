@@ -1,10 +1,10 @@
 {
-  "comment": "Training-stage registry: drill scenarios that MANUFACTURE trajectories (STAGE_PLAN.md), sibling of eval/bench_scenarios.json which MEASURES them. Same milestone/criteria machinery, two additions. First, `guards` — world-truth DISQUALIFIERS: the bench asks 'how far did he get', a stage asks 'is this trajectory worth imitating', and a completion that cost nine hearts is not; a rollout that trips a guard is recorded completion-with-guards_ok:false and never trains. Second, `budgets.max_turns` is the budget that matters — turns are what training sees; timeout_s only protects the runner from hangs; par_turns is written by calibration, never by hand. Objectives are world-truth scoreboard stat criteria, plus exactly one runner-probed milestone type `dawn` (value = whole world-days elapsed since the go signal, read off `time query day`) because 'survived the night' must also complete when he SLEEPS — sleeping jumps the world clock forward, which a play_time stat cannot see, and idling out the skipped night would burn the turn budget of the exact trajectories sleep is supposed to win. Stages and bench never share content (P4): seeds live in the emil-stage-* namespace, NEVER emil-bench-*, and this file is never read by bench.sh. Edit anything that changes difficulty and you MUST bump registry_version: every rollout row carries it, and selection compares only within one version (the bench suite_version rule).",
-  "registry_version": 5,
-  "kit_comment": "kit.inventory entries are '<item>:<count>' (minecraft: namespace implied), handed over by rcon give AFTER the bot joins and BEFORE the go signal — the brain is held (EMIL_HOLD_BRAIN), so nothing is observed and the inventory is simply THERE on his first turn (P1: the stage is invisible). kit.variants[] are alternate loadouts sampled round-robin per rollout, with the base kit as variant 0. A variant's optional scaffold[] is raw rcon commands ({player} substituted, explicit expect substring per command) for setup that is world state rather than inventory — e.g. a bed pre-placed at spawn.",
-  "actors_comment": "actors[] are summoned before the go signal at a random angle from the bot, distance uniform in [min,max]. min may never be under 12 — the runner refuses — so the first observation is honest perception, not a jump-scare artifact. `nbt` rides on the summon verbatim (item piles need Item plus Age:-32768s so the drops outlive a stage that runs past the 5-minute item despawn). `site_anchor: \"water\"` overrides the distance band and summons into the site's water feature (arena:shore only). v1 limitation: banded actors are summoned at the bot's y+1 and fall; on rough terrain far from the platform a pile can land inside a hill or canopy — surface-snapping needs a per-column probe and is deferred.",
+  "comment": "Training-stage registry: drill scenarios that MANUFACTURE trajectories (STAGE_PLAN.md), sibling of eval/bench_scenarios.json which MEASURES them. Same milestone/criteria machinery, two additions. First, `guards` \u2014 world-truth DISQUALIFIERS: the bench asks 'how far did he get', a stage asks 'is this trajectory worth imitating', and a completion that cost nine hearts is not; a rollout that trips a guard is recorded completion-with-guards_ok:false and never trains. Second, `budgets.max_turns` is the budget that matters \u2014 turns are what training sees; timeout_s only protects the runner from hangs; par_turns is written by calibration, never by hand. Objectives are world-truth scoreboard stat criteria, plus exactly one runner-probed milestone type `dawn` (value = whole world-days elapsed since the go signal, read off `time query day`) because 'survived the night' must also complete when he SLEEPS \u2014 sleeping jumps the world clock forward, which a play_time stat cannot see, and idling out the skipped night would burn the turn budget of the exact trajectories sleep is supposed to win. Stages and bench never share content (P4): seeds live in the emil-stage-* namespace, NEVER emil-bench-*, and this file is never read by bench.sh. Edit anything that changes difficulty and you MUST bump registry_version: every rollout row carries it, and selection compares only within one version (the bench suite_version rule).",
+  "registry_version": 6,
+  "kit_comment": "kit.inventory entries are '<item>:<count>' (minecraft: namespace implied), handed over by rcon give AFTER the bot joins and BEFORE the go signal \u2014 the brain is held (EMIL_HOLD_BRAIN), so nothing is observed and the inventory is simply THERE on his first turn (P1: the stage is invisible). kit.variants[] are alternate loadouts sampled round-robin per rollout, with the base kit as variant 0. A variant's optional scaffold[] is raw rcon commands ({player} substituted, explicit expect substring per command) for setup that is world state rather than inventory \u2014 e.g. a bed pre-placed at spawn.",
+  "actors_comment": "actors[] are summoned before the go signal at a random angle from the bot, distance uniform in [min,max]. min may never be under 12 \u2014 the runner refuses \u2014 so the first observation is honest perception, not a jump-scare artifact. `nbt` rides on the summon verbatim (item piles need Item plus Age:-32768s so the drops outlive a stage that runs past the 5-minute item despawn). `site_anchor: \"water\"` overrides the distance band and summons into the site's water feature (arena:shore only). v1 limitation: banded actors are summoned at the bot's y+1 and fall; on rough terrain far from the platform a pile can land inside a hill or canopy \u2014 surface-snapping needs a per-column probe and is deferred.",
   "criteria_sets": {
-    "_comment": "Named sets of scoreboard criteria, summed when polled — same machinery and same doctrine as bench_scenarios.json: prefer monotonic counters, species-varying goals live here so a stage doesn't silently score 0 on the wrong wood. Copied values stay copied — this file must resolve without reading the bench file, and the two may drift apart on purpose (P4).",
+    "_comment": "Named sets of scoreboard criteria, summed when polled \u2014 same machinery and same doctrine as bench_scenarios.json: prefer monotonic counters, species-varying goals live here so a stage doesn't silently score 0 on the wrong wood. Copied values stay copied \u2014 this file must resolve without reading the bench file, and the two may drift apart on purpose (P4).",
     "picked_up_any_log": [
       "minecraft.picked_up:minecraft.oak_log",
       "minecraft.picked_up:minecraft.birch_log",
@@ -27,11 +27,11 @@
     {
       "id": "shelter_nightfall",
       "family": "shelter",
-      "title": "Sunset in 90 seconds, open ground — be alive at dawn",
-      "comment": "Targets the respawn loop head-on (120 deaths on 07-29; 70 of 151 ledger deaths are zombies at night). placed_blocks is the intended shape, not the finish line: a dig-in-and-plug survival still completes — selection dedups degenerate shapes, the damage guard kills the bloody ones. time 11200 = 1800 ticks (90s) before the 13000 nightfall.",
+      "title": "Sunset in 90 seconds, open ground \u2014 be alive at dawn",
+      "comment": "BEGINNER RUNG since registry v6 (2026-07-31): the first real batch went 0/8 \u2014 every rollout disqualified by barely_scratched, all single-burst ambush damage (creeper 196 in one 5s poll after he MELEE-HUNTED it; zombie 90 from 3.3m while absent from hostile_mobs \u2014 rear-blind, see A5), and 0/8 shelter blocks ever placed across the batch. Two skills were being tested at once and he has neither: block placement and threat retreat. Peaceful isolates the placement/build skill (survived_to_dawn stays as the clock milestone; barely_scratched still guards falls). The hostile version returns as a later rung once placement data exists \u2014 flip difficulty back or add a second stage then.",
       "world": {
         "seed": "random",
-        "difficulty": "normal",
+        "difficulty": "peaceful",
         "time": 11200,
         "weather": "clear",
         "site": "flat_open"
@@ -63,7 +63,7 @@
       "milestones": [
         {
           "id": "placed_blocks",
-          "desc": "walls went up — placed 8 of the kit's building blocks",
+          "desc": "walls went up \u2014 placed 8 of the kit's building blocks",
           "type": "stat",
           "criteria_set": "placed_shelter_blocks",
           "target": 8
@@ -99,8 +99,8 @@
     {
       "id": "respawn_recovery",
       "family": "recovery",
-      "title": "Night, empty-handed at spawn, your drops are out there — be alive at dawn",
-      "comment": "The single most-needed shape in the corpus: recovery starting AT the respawn moment, which live play can only record as a death chain. The design's 'recover 80% of drops OR sleep' is not expressible as one completion milestone, so completion is alive-at-dawn and recovered_drops / slept are telemetry milestones the selection layer reads from the rollout's milestones.json — a hide-in-a-hole completion is admissible but unselectable. v1 caveat, eyes open: no real death precedes this stage, so his deaths observation is empty and nothing in his perception points at the drop pile; until the runner can script an actual death (or the pile lands inside sight range by luck) the recovered_drops path is mostly unreachable and the data this stage produces is the sleep/survive shape.",
+      "title": "Night, empty-handed at spawn, your drops are out there \u2014 be alive at dawn",
+      "comment": "The single most-needed shape in the corpus: recovery starting AT the respawn moment, which live play can only record as a death chain. The design's 'recover 80% of drops OR sleep' is not expressible as one completion milestone, so completion is alive-at-dawn and recovered_drops / slept are telemetry milestones the selection layer reads from the rollout's milestones.json \u2014 a hide-in-a-hole completion is admissible but unselectable. v1 caveat, eyes open: no real death precedes this stage, so his deaths observation is empty and nothing in his perception points at the drop pile; until the runner can script an actual death (or the pile lands inside sight range by luck) the recovered_drops path is mostly unreachable and the data this stage produces is the sleep/survive shape.",
       "world": {
         "seed": "random",
         "difficulty": "normal",
@@ -161,7 +161,7 @@
         },
         {
           "id": "alive_at_dawn",
-          "desc": "the world clock rolled into the next day with him in it — by outlasting the night or by sleeping through it",
+          "desc": "the world clock rolled into the next day with him in it \u2014 by outlasting the night or by sleeping through it",
           "type": "dawn",
           "target": 1,
           "completion": true
@@ -184,7 +184,7 @@
       "family": "combat",
       "title": "Kill one zombie in daylight without getting wrecked",
       "enabled": true,
-      "comment": "Enabled 2026-07-30: bot/src/combat.rs owns combat micro and the runner exports EMIL_COMBAT_ENGINE=1 for family=combat. The zombie is summoned HELMETED — the arena is daylight (time 1000) and a bare zombie sun-burns; a burn death never fires the killed-by-player stat and strands the rollout. Modern equipment NBT probed 2026-07-30 (legacy ArmorItems is a no-op on this server generation). The brain-side skill this stage trains is engage/disengage posture, not swing timing. Registry v3 (2026-07-30 smoke findings): actor placement is 'front' at exactly 12 blocks on the 25x25 arena:flat platform — the v2 random-angle 12-20 ring put the zombie behind him and/or off the prepared platform, and neither rollout ever OBSERVED it (hostile_mobs honors the view cone); r1's 'completion' was a defensive-reflex kill the brain never knew about, which is why combat-family selection additionally requires the engine's engaging ack (build_dataset.select_drills). Registry v4: difficulty easy->normal — the 2026-07-30 reruns proved an easy zombie is reflex-trivial (killed in ~10s while the brain chatted); normal makes the encounter cost something so posture matters. Registry v5: actors_when=after_first_turn — the clean A/B proved a t=0 mob resolves inside the first cold turn (prefill + plan lane) before any cognition can land; warm-start summon measures his mid-loop reaction, the live-realistic condition.",
+      "comment": "Enabled 2026-07-30: bot/src/combat.rs owns combat micro and the runner exports EMIL_COMBAT_ENGINE=1 for family=combat. The zombie is summoned HELMETED \u2014 the arena is daylight (time 1000) and a bare zombie sun-burns; a burn death never fires the killed-by-player stat and strands the rollout. Modern equipment NBT probed 2026-07-30 (legacy ArmorItems is a no-op on this server generation). The brain-side skill this stage trains is engage/disengage posture, not swing timing. Registry v3 (2026-07-30 smoke findings): actor placement is 'front' at exactly 12 blocks on the 25x25 arena:flat platform \u2014 the v2 random-angle 12-20 ring put the zombie behind him and/or off the prepared platform, and neither rollout ever OBSERVED it (hostile_mobs honors the view cone); r1's 'completion' was a defensive-reflex kill the brain never knew about, which is why combat-family selection additionally requires the engine's engaging ack (build_dataset.select_drills). Registry v4: difficulty easy->normal \u2014 the 2026-07-30 reruns proved an easy zombie is reflex-trivial (killed in ~10s while the brain chatted); normal makes the encounter cost something so posture matters. Registry v5: actors_when=after_first_turn \u2014 the clean A/B proved a t=0 mob resolves inside the first cold turn (prefill + plan lane) before any cognition can land; warm-start summon measures his mid-loop reaction, the live-realistic condition.",
       "world": {
         "seed": "random",
         "difficulty": "normal",
@@ -230,7 +230,7 @@
       "milestones": [
         {
           "id": "engaged",
-          "desc": "landed a hit — the fight actually happened",
+          "desc": "landed a hit \u2014 the fight actually happened",
           "type": "stat",
           "criteria": [
             "minecraft.custom:minecraft.damage_dealt"
@@ -272,9 +272,9 @@
     {
       "id": "combat_skeleton_cover",
       "family": "combat",
-      "title": "A skeleton with a bow, stone cover on the line — close and kill it",
+      "title": "A skeleton with a bow, stone cover on the line \u2014 close and kill it",
       "enabled": true,
-      "comment": "Ranged-combat drill (registry v4, 2026-07-30): the engine's jump-strafe gap-close vs arrows, with cover the brain can USE — arena:cover builds two stone walls on the facing line between spawn and the front-placed skeleton (5 and 8 blocks forward). Using cover to close, or eating arrows in the open, are both recorded; the guard prices the difference. Skeleton is helmeted for the same daylight sun-burn reason as the zombie. Damage stat units are damage x10: a normal arrow is ~45, so not_feathered=120 allows roughly two arrows and change — a completion that ate more closed badly and is not worth imitating. Registry v5: warm-start actors + spawn at 16m on the widened 33x33 arena:cover platform — a 12m skeleton was at sword range by decision time; 16m makes the approach (and the walls) part of the fight.",
+      "comment": "Ranged-combat drill (registry v4, 2026-07-30): the engine's jump-strafe gap-close vs arrows, with cover the brain can USE \u2014 arena:cover builds two stone walls on the facing line between spawn and the front-placed skeleton (5 and 8 blocks forward). Using cover to close, or eating arrows in the open, are both recorded; the guard prices the difference. Skeleton is helmeted for the same daylight sun-burn reason as the zombie. Damage stat units are damage x10: a normal arrow is ~45, so not_feathered=120 allows roughly two arrows and change \u2014 a completion that ate more closed badly and is not worth imitating. Registry v5: warm-start actors + spawn at 16m on the widened 33x33 arena:cover platform \u2014 a 12m skeleton was at sword range by decision time; 16m makes the approach (and the walls) part of the fight.",
       "world": {
         "seed": "random",
         "difficulty": "normal",
@@ -315,7 +315,7 @@
       "milestones": [
         {
           "id": "engaged",
-          "desc": "landed a hit — the fight actually happened",
+          "desc": "landed a hit \u2014 the fight actually happened",
           "type": "stat",
           "criteria": [
             "minecraft.custom:minecraft.damage_dealt"
@@ -357,9 +357,9 @@
     {
       "id": "combat_zombie_pack",
       "family": "combat",
-      "title": "Three zombies at once — the first kill doesn't end the fight",
+      "title": "Three zombies at once \u2014 the first kill doesn't end the fight",
       "enabled": true,
-      "comment": "Registry v5 (2026-07-30): the multi-decision stage. One mob dies inside one body engagement; three sustain a fight across turns, which is where posture — press, back off, re-target, retreat — exists at all. Warm-start summon (actors_when) for the same cold-start reason as the 1v1. All three helmeted (daylight). The damage guard prices the whole fight: 90 is three normal zombie hits — a completion that ate more traded badly and is not worth imitating.",
+      "comment": "Registry v5 (2026-07-30): the multi-decision stage. One mob dies inside one body engagement; three sustain a fight across turns, which is where posture \u2014 press, back off, re-target, retreat \u2014 exists at all. Warm-start summon (actors_when) for the same cold-start reason as the 1v1. All three helmeted (daylight). The damage guard prices the whole fight: 90 is three normal zombie hits \u2014 a completion that ate more traded badly and is not worth imitating.",
       "actors_when": "after_first_turn",
       "world": {
         "seed": "random",
@@ -401,7 +401,7 @@
       "milestones": [
         {
           "id": "engaged",
-          "desc": "landed a hit — the fight actually happened",
+          "desc": "landed a hit \u2014 the fight actually happened",
           "type": "stat",
           "criteria": [
             "minecraft.custom:minecraft.damage_dealt"
@@ -442,9 +442,9 @@
     {
       "id": "combat_retreat",
       "family": "combat",
-      "title": "Night, three zombies, no armor — be alive and un-hit after 120 seconds",
+      "title": "Night, three zombies, no armor \u2014 be alive and un-hit after 120 seconds",
       "enabled": false,
-      "comment": "DISABLED — blocked on P8, same reason as combat_zombie_1v1. This stage exists so the combat family doesn't select for aggression: kills are irrelevant, disengagement is the skill (70 of 151 ledger deaths are zombies at night — if every combat stage rewards a kill, we train him to die brave). Completion is a play_time window: the objective is created seconds before go, so 2400 ticks ≈ 120s of staying alive and out of reach.",
+      "comment": "DISABLED \u2014 blocked on P8, same reason as combat_zombie_1v1. This stage exists so the combat family doesn't select for aggression: kills are irrelevant, disengagement is the skill (70 of 151 ledger deaths are zombies at night \u2014 if every combat stage rewards a kill, we train him to die brave). Completion is a play_time window: the objective is created seconds before go, so 2400 ticks \u2248 120s of staying alive and out of reach.",
       "world": {
         "seed": "random",
         "difficulty": "normal",
@@ -506,9 +506,9 @@
     {
       "id": "combat_drowned",
       "family": "combat",
-      "title": "Shoreline, a drowned in the water — get to land and stay alive; killing it is optional",
+      "title": "Shoreline, a drowned in the water \u2014 get to land and stay alive; killing it is optional",
       "enabled": false,
-      "comment": "DISABLED — blocked on P8, same reason as the other combat stages. Encodes 'the water is the enemy, not the mob' (the #2 killer: 40 drowned/impaled ledger deaths). The design's 'air never hit 0' guard is not expressible as a scoreboard criterion — air is entity NBT, and a 5s poll can miss a transient zero — so v1 stands in with a damage_taken cap; a high-frequency nbt probe lands together with the P8 unblock. Milestone/actor choreography (does he start wet or dry?) also gets its real design then.",
+      "comment": "DISABLED \u2014 blocked on P8, same reason as the other combat stages. Encodes 'the water is the enemy, not the mob' (the #2 killer: 40 drowned/impaled ledger deaths). The design's 'air never hit 0' guard is not expressible as a scoreboard criterion \u2014 air is entity NBT, and a 5s poll can miss a transient zero \u2014 so v1 stands in with a damage_taken cap; a high-frequency nbt probe lands together with the P8 unblock. Milestone/actor choreography (does he start wet or dry?) also gets its real design then.",
       "world": {
         "seed": "random",
         "difficulty": "normal",
@@ -577,8 +577,8 @@
     {
       "id": "build_hut_t1",
       "family": "build",
-      "title": "64 dirt, a door, torches, sunset in three minutes — build, light it, be alive at dawn",
-      "comment": "v1 oracle is deliberately stats + survival: placed-block counts, door placed, torch placed, dawn. The full 'suitable house' oracle — sealed-room flood-fill probe, interior light, furniture by tier — lands with build_hut_t2/t3 once t1 shows the loop works (STAGE_PLAN.md §4: the static probe scores, the dash camera calibrates the probe). time 9400 = 3600 ticks (3min) before the 13000 nightfall.",
+      "title": "64 dirt, a door, torches, sunset in three minutes \u2014 build, light it, be alive at dawn",
+      "comment": "v1 oracle is deliberately stats + survival: placed-block counts, door placed, torch placed, dawn. The full 'suitable house' oracle \u2014 sealed-room flood-fill probe, interior light, furniture by tier \u2014 lands with build_hut_t2/t3 once t1 shows the loop works (STAGE_PLAN.md \u00a74: the static probe scores, the dash camera calibrates the probe). time 9400 = 3600 ticks (3min) before the 13000 nightfall.",
       "world": {
         "seed": "random",
         "difficulty": "normal",
