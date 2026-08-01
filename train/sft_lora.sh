@@ -74,10 +74,19 @@ fi
 echo "preflight OK: no GPU jobs detected."
 
 # ---------------------------------------------------------------------------------------
-# Data check.
+# Data check — on the file the trainer will ACTUALLY read. TRAIN_FILE is a container
+# path; the repo is mounted at /workspace/emil, so map it back to the host to hash it.
+# A TRAIN_FILE outside the repo mount can't be hashed (or read by the container) — refuse.
 # ---------------------------------------------------------------------------------------
-if [[ ! -f "${DATA_DIR_HOST}/train.jsonl" ]]; then
-  echo "ERROR: ${DATA_DIR_HOST}/train.jsonl not found." >&2
+TRAIN_FILE_CONTAINER="${TRAIN_FILE:-/workspace/emil/train/data/train.jsonl}"
+TRAIN_FILE_HOST="${TRAIN_FILE_CONTAINER/#\/workspace\/emil/${REPO_ROOT}}"
+if [[ "${TRAIN_FILE_HOST}" == "${TRAIN_FILE_CONTAINER}" && -n "${TRAIN_FILE:-}" ]]; then
+  echo "REFUSING: TRAIN_FILE=${TRAIN_FILE} is not under /workspace/emil (the repo mount)." >&2
+  echo "  The container can only read the repo mount, and lineage needs to hash the file." >&2
+  exit 1
+fi
+if [[ ! -f "${TRAIN_FILE_HOST}" ]]; then
+  echo "ERROR: ${TRAIN_FILE_HOST} not found." >&2
   echo "  Build it first:  python3 train/build_dataset.py" >&2
   exit 1
 fi
@@ -87,21 +96,36 @@ mkdir -p "${CKPT_DIR_HOST}"
 # ---------------------------------------------------------------------------------------
 # Dataset lineage. The run is stamped with the builder's MANIFEST.json so every
 # checkpoint names the exact data it saw (the manifest's dataset_id is the join key the
-# bench scoreboard uses). A manifest that doesn't match train.jsonl means someone edited
-# or rebuilt the data after the manifest was written — attribution would silently lie,
-# so that is a hard REFUSE, same ethos as the tool-vocabulary gate.
+# bench scoreboard uses). The gate hashes the ACTUAL training file (TRAIN_FILE included —
+# stamping the full-dataset manifest onto a spike slice gave spike checkpoints ds-*
+# lineage they weren't trained on):
+#   * sha matches the manifest      -> stamp the manifest (the run really saw that data);
+#   * TRAIN_FILE override, no match -> stamp an explicit override lineage (path + sha,
+#                                      dataset_id null) — never the dataset manifest;
+#   * default file, no match        -> someone edited/rebuilt the data after the manifest
+#                                      was written; attribution would silently lie, so
+#                                      hard REFUSE, same ethos as the tool-vocabulary gate.
 # ---------------------------------------------------------------------------------------
 MANIFEST="${DATA_DIR_HOST}/MANIFEST.json"
+HAVE_SHA="$(sha256sum "${TRAIN_FILE_HOST}" | cut -d' ' -f1)"
+WANT_SHA=""
 if [[ -f "${MANIFEST}" ]]; then
   WANT_SHA="$(jq -r '.files.train.sha256' "${MANIFEST}")"
-  HAVE_SHA="$(sha256sum "${DATA_DIR_HOST}/train.jsonl" | cut -d' ' -f1)"
-  if [[ "${WANT_SHA}" != "${HAVE_SHA}" ]]; then
-    echo "REFUSING: ${MANIFEST} does not match train.jsonl (stale manifest)." >&2
-    echo "  Rebuild the dataset:  python3 train/build_dataset.py" >&2
-    exit 1
-  fi
+fi
+if [[ -n "${WANT_SHA}" && "${WANT_SHA}" == "${HAVE_SHA}" ]]; then
   cp "${MANIFEST}" "${CKPT_DIR_HOST}/dataset_manifest.json"
   echo "dataset:  $(jq -r '.dataset_id' "${MANIFEST}") (manifest stamped into run dir)"
+elif [[ -n "${TRAIN_FILE:-}" ]]; then
+  jq -n --arg path "${TRAIN_FILE_CONTAINER}" --arg sha "${HAVE_SHA}" \
+    '{dataset_id: null, train_file: $path, train_file_sha256: $sha,
+      note: "TRAIN_FILE override does not match train/data/MANIFEST.json — this checkpoint was NOT trained on any built ds-* dataset; lineage is the file above."}' \
+    > "${CKPT_DIR_HOST}/dataset_manifest.json"
+  echo "dataset:  TRAIN_FILE override (${TRAIN_FILE_CONTAINER}) — no ds-* lineage;"
+  echo "          override lineage (path + sha256) stamped into the run dir instead."
+elif [[ -f "${MANIFEST}" ]]; then
+  echo "REFUSING: ${MANIFEST} does not match train.jsonl (stale manifest)." >&2
+  echo "  Rebuild the dataset:  python3 train/build_dataset.py" >&2
+  exit 1
 else
   echo "WARNING: ${MANIFEST} missing — this run will have NO dataset lineage." >&2
   echo "  Rebuild with train/build_dataset.py to get a manifest." >&2

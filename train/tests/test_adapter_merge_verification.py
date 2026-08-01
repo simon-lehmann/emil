@@ -10,7 +10,11 @@
 * W4A4 calibration hard-fails when the chat template rejects a row — no
   json.dumps fallback text ever calibrates activation scales;
 * every calibration render carries the serve-time tools block (T4: the served
-  format always does — a tools-free render is a distribution shift).
+  format always does — a tools-free render is a distribution shift);
+* the mtp draft head survives the WHOLE pipeline (2026-08-01): one shared model
+  class resolution, load parity vs the base index, post-merge tensor parity,
+  and post-quant survival of every ignore-listed tensor — with source-level
+  asserts so no call site can be deleted silently.
 
 Stub tensors/modules stand in for torch (unavailable outside the container);
 the verification math is the same arithmetic either way.
@@ -198,6 +202,75 @@ def test_tensor_parity_catches_a_dropped_mtp_head():
             raise AssertionError("dropped mtp tensor must abort the merge")
         _index(out, ["model.layers.0.w", "mtp.fc.weight", "lm_head.weight"])
         merge_lora.verify_tensor_parity(base, out)  # parity -> no raise
+
+
+def test_load_parity_catches_a_class_that_never_materialized_the_mtp_head():
+    # The other half of the same guard: the ADAPTER path's delta verification is
+    # blind to tensors the model class never materialized (no adapter attaches
+    # to a module that does not exist), so the LOADED state dict must be checked
+    # against the base index before any expensive work.
+    with tempfile.TemporaryDirectory() as root:
+        base = os.path.join(root, "base")
+        _index(base, ["model.layers.0.w", "mtp.fc.weight"])
+        try:
+            merge_lora.verify_load_parity(base, {"model.layers.0.w"})
+        except RuntimeError as exc:
+            assert "mtp.fc.weight" in str(exc)
+        else:
+            raise AssertionError("a load that dropped mtp tensors must raise")
+        # full parity (extra loaded tensors are fine — buffers etc.) -> no raise
+        merge_lora.verify_load_parity(
+            base, {"model.layers.0.w", "mtp.fc.weight", "rotary.inv_freq"})
+
+
+def test_post_save_check_scopes_to_ignore_listed_tensors_and_catches_mtp_loss():
+    # Full parity is impossible post-quant (Linear weights repack into
+    # weight_packed/scales), so the post-save check covers exactly what the
+    # ignore list promises to keep BF16 — the mtp draft head above all. A
+    # quantized output missing it would serve at ~71 instead of ~108 tok/s
+    # while looking perfectly servable.
+    class _Cfg:  # no hybrid_override_pattern: the non-Nemotron default path
+        pass
+    ignore = qn.build_ignore(_Cfg())
+    with tempfile.TemporaryDirectory() as root:
+        base, out = os.path.join(root, "base"), os.path.join(root, "out")
+        _index(base, ["model.layers.0.mlp.up.weight", "mtp.fc.weight",
+                      "lm_head.weight", "model.norm.weight"])
+        # quantized output: Linear weights repacked, mtp DROPPED
+        _index(out, ["model.layers.0.mlp.up.weight_packed",
+                     "model.layers.0.mlp.up.weight_scale",
+                     "lm_head.weight", "model.norm.weight"])
+        try:
+            qn.verify_kept_tensors_survived(base, out, ignore)
+        except RuntimeError as exc:
+            assert "mtp.fc.weight" in str(exc)
+        else:
+            raise AssertionError("a quant output missing mtp tensors must raise")
+        # with the head intact, the repacked Linears must NOT fail the check
+        _index(out, ["model.layers.0.mlp.up.weight_packed",
+                     "model.layers.0.mlp.up.weight_scale",
+                     "mtp.fc.weight", "lm_head.weight", "model.norm.weight"])
+        qn.verify_kept_tensors_survived(base, out, ignore)
+
+
+def test_pipeline_call_sites_cannot_silently_lose_the_parity_checks():
+    # Lockstep-style source assertions: deleting a call site fails the suite.
+    merge_main = inspect.getsource(merge_lora.main)
+    assert "verify_tensor_parity(" in merge_main, \
+        "merge_lora.main must verify tensor parity after saving"
+    assert "verify_load_parity(" in merge_main, \
+        "merge_lora.main must verify the load materialized every base tensor"
+    assert "resolve_model_class(" in merge_main, \
+        "merge must load through the shared class resolution (not a hardcoded Auto class)"
+    quant_main = inspect.getsource(qn.main)
+    assert "verify_load_parity(" in quant_main, \
+        "quantize main must verify the load (delta verification alone is blind to " \
+        "tensors the class never materialized)"
+    assert "verify_kept_tensors_survived(" in quant_main, \
+        "quantize main must verify ignore-listed tensors survived oneshot's save"
+    assert "resolve_model_class(" in quant_main
+    # one definition, both callers — quantize must alias merge_lora's resolver
+    assert qn.resolve_model_class is merge_lora.resolve_model_class
 
 
 def test_quantize_default_ignore_keeps_the_mtp_head_bf16():

@@ -38,6 +38,10 @@ RUNNER = REPO / "train" / "stages" / "run_stages.sh"
 # 2026-08-01 (registry v9, DOJO_PLAN.md §5): the contract gained `seed_level`;
 # the field below is spliced onto the v4 capture and MUST be replaced by a
 # verbatim row from the first night_wait_t1 batch.
+# 2026-08-01 fixwave (registry v10): the contract gained `env_fail` (null =
+# scaffolding healthy; "companion_died"/"mock_died" = the rollout ended on a
+# scaffolding failure, not Emil's). Spliced like seed_level — the golden row
+# still awaits verbatim re-capture from the first real post-v10 batch.
 GOLDEN = json.loads(
     '{"stage_id":"combat_zombie_1v1","family":"combat","registry_version":4,'
     '"spec_hash":"cc1df06bd8cb752ec28cda433a6fb4c7eeb9e03d913494001f3ea79ff6512d1e",'
@@ -45,6 +49,7 @@ GOLDEN = json.loads(
     '"variant":{"idx":0,"inventory":["wooden_sword:1"],"scaffold":[]},'
     '"seed_level":0,'
     '"completion":true,"guards_ok":true,"turns":3,"par_turns":null,"wall_s":11,'
+    '"env_fail":null,'
     '"episode":"/x/rollout-001/episodes/ep-1785420494-Emil.jsonl"}'
 )
 

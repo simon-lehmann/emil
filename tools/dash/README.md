@@ -31,7 +31,11 @@ DGX Spark                                Cloudflare edge          you
 3. **The origin can almost nothing.** `server.py` serves GETs that read files
    and run a fixed set of read-only probes. There is no endpoint that writes,
    execs, or takes a path from the client (episode ids are regex-validated and
-   resolved against a directory listing, never joined onto a path).
+   resolved against a directory listing, never joined onto a path). The regex
+   is anchored on this NPC's name and also accepts the stage runner's tagged
+   episodes — `ep-<ts>-<npc>_<tag>` with a 1–8 char alphanumeric tag, the
+   common shape now that stage runs tag their lanes — without letting a
+   different NPC whose name merely extends ours slip in.
 
    The exceptions are the camera and the chat box, and they are worth being
    precise about. All of them work the same way, and the shape is the point:
@@ -59,11 +63,13 @@ DGX Spark                                Cloudflare edge          you
      stored as a JSON string in `data/review/obs_audit.jsonl`, never
      interpreted.
    * `POST /api/dojo/comment|uncomment`, `/api/dojo/idea[/status|/delete]` —
-     dojo review stores. The stage id is validated against the registry the
-     server itself reads, idea status against a fixed set, and delete/status
-     only reference server-issued ids; title and note are free text, capped,
-     stored as JSON strings in `data/review/dojo_{comments,ideas}.jsonl`,
-     never interpreted. Append-only with tombstones, like dataset flags.
+     dojo review stores. On create the stage id is validated against the
+     registry the server itself reads (uncomment skips that check, so a
+     comment on a since-removed stage stays deletable), idea status against a
+     fixed set, and delete/status only reference server-issued ids; title and
+     note are free text, capped, stored as JSON strings in
+     `data/review/dojo_{comments,ideas}.jsonl`, never interpreted.
+     Append-only with tombstones, like dataset flags.
    * `POST /api/chat/send` — the one genuinely free-form string in this
      service. It is stripped of control characters and `§` codes, collapsed to
      one line, capped at 256 chars, and written as a JSON *string* into the

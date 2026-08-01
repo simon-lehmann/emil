@@ -52,7 +52,9 @@ if [ -n "$PLAN" ]; then
   [ "${#ENTRIES[@]}" -ge 1 ] && [ "${#ENTRIES[@]}" -le "${#LANE_SIDES[@]}" ] \
     || die "--plan needs 1-${#LANE_SIDES[@]} stage=n entries (one lane each)"
   for e in "${ENTRIES[@]}"; do
-    [[ "$e" =~ ^([a-z0-9_]+)=([0-9]+)$ ]] || die "bad --plan entry '$e' (want stage_id=n)"
+    # n >= 1 in the regex: a stage=0 lane would be skipped at launch, shifting
+    # every later lane's index so failure messages name the wrong lane.
+    [[ "$e" =~ ^([a-z0-9_]+)=([1-9][0-9]*)$ ]] || die "bad --plan entry '$e' (want stage_id=n, n >= 1)"
     L_STAGE+=("${BASH_REMATCH[1]}"); L_ROLLOUTS+=("${BASH_REMATCH[2]}"); L_START+=(1)
   done
 else
@@ -73,7 +75,7 @@ N_LANES="${#L_STAGE[@]}"
 log "pre-building emil-bot once (lanes would serialize on the cargo lock)"
 ( cd "$REPO_DIR/bot" && cargo build --quiet ) || die "cargo build failed"
 
-LANE_PIDS=()
+LANE_PIDS=(); LANE_LABELS=()
 cleanup() {
   for pid in "${LANE_PIDS[@]:-}"; do
     kill "$pid" 2>/dev/null || true
@@ -91,7 +93,9 @@ for i in $(seq 0 $(( N_LANES - 1 ))); do
   "$RUNNER" --stage "${L_STAGE[$i]}" --rollouts "${L_ROLLOUTS[$i]}" \
     --rollout-start "${L_START[$i]}" --sides "$sides" --run-tag "$tag" \
     > >(sed "s/^/[$tag] /") 2>&1 &
-  LANE_PIDS+=($!)
+  # Label recorded NEXT TO the pid: a skipped lane must never shift which
+  # lane a failure message names.
+  LANE_PIDS+=($!); LANE_LABELS+=("$lane ('${L_STAGE[$i]}', tag $tag)")
   # Stagger lane starts: not for the game servers (disjoint), but so the two
   # bots' cold prefills don't land on vLLM in the same instant.
   [ "$i" -lt $(( N_LANES - 1 )) ] && sleep 8
@@ -99,7 +103,7 @@ done
 
 for i in "${!LANE_PIDS[@]}"; do
   if ! wait "${LANE_PIDS[$i]}"; then
-    log "lane $(( i + 1 )) FAILED"
+    log "lane ${LANE_LABELS[$i]} FAILED"
     FAIL=1
   fi
 done

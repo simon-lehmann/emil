@@ -11,7 +11,6 @@ Usage:
     python data/ingest/fetch_staged.py --only voyager           # small, MIT (~7 MB)
     python data/ingest/fetch_staged.py --only qa700k            # 299 MB, CC BY-NC-SA
     python data/ingest/fetch_staged.py --only craftassist       # 562 MB, MIT (needs id remap)
-    python data/ingest/fetch_staged.py --only andy4             # 172 MB, Andy 1.0 (naming clause!)
     python data/ingest/fetch_staged.py --only craftassist_dialogue  # 22 MB, MIT
     python data/ingest/fetch_staged.py --only arqade            # 241 MB, CC BY-SA (archive.org)
     python data/ingest/fetch_staged.py --list                   # show sources + sizes
@@ -51,22 +50,10 @@ SOURCES = {
         "url": "https://craftassist.s3-us-west-2.amazonaws.com/pubr/house_data.tar.gz",
         "dest": "craftassist/house_data.tar.gz",
     },
-    "andy4": {
-        "desc": "Sweaterdog/Andy-4-base ShareGPT decision corpus (47,437 convs) — "
-                "Andy 1.0 license (naming/credit clause, see STAGED.md), 172 MB",
-        "kind": "http-multi",
-        "files": [
-            {"url": "https://huggingface.co/datasets/Sweaterdog/Andy-4-base/"
-                    "resolve/main/Dataset-base-1.parquet",
-             "dest": "andy4/Dataset-base-1.parquet",
-             "sha256": "db47aa4c63efbf7be82e9f965178651830ff56778a7ed76cede7581cbb49040c",
-             "size": 171612045},
-            {"url": "https://huggingface.co/datasets/Sweaterdog/Andy-4-base/"
-                    "resolve/main/README.md", "dest": "andy4/README.md"},
-            {"url": "https://huggingface.co/datasets/Sweaterdog/Andy-4-base/"
-                    "resolve/main/LICENSE", "dest": "andy4/LICENSE"},
-        ],
-    },
+    # andy4: DELETED by decision — do not re-add. Mindcraft FRAMEWORK playthrough
+    # data, not players; the converted batch leaked !commands / "Code output" /
+    # Andy-names into npc-v10's mix. Simon's call: never re-fetch. See STAGED.md
+    # §5 (STATUS 2026-07-31, entry retained as the record).
     "craftassist_dialogue": {
         "desc": "facebookresearch CraftAssist DIALOGUE corpus (NL -> action dicts) — "
                 "MIT, 22 MB",

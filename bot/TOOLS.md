@@ -1440,19 +1440,58 @@ is ~10 real minutes, so it could not express "wait out the night", and it was as
   `waiting for morning` / `waiting for a reply` / `waiting (~Ns)`. Idle wakes (~45s) still
   fire — those reconsideration turns are the skill under training, and ending the turn
   again continues the wait.
-- **Conditions are facts**: morning = day clock enters [0,12000) (already morning →
-  immediate ok, nothing queued); chat = any chat line after enqueue (`Shared::chat_epoch`,
-  bumped in `send` — whether it *answers* him is his call on the wake turn); `seconds` are
-  GAME seconds, measured wrap-aware off `day_time_now` so a fast-ticking server compresses
-  the wait (frozen clock falls back to one tick per body tick).
+- **Conditions are facts**: morning = day clock enters [0,12000) (already daytime →
+  `cause:"no_effect"` with the `day_time` fact, nothing queued — the sneak rule: a call
+  that changed nothing may not claim it did, and the old immediate `ok` cleared the
+  repeated-call breaker on every re-issue); chat = any chat line after the wait STARTS
+  (`Shared::chat_epoch` — whether it *answers* him is his call on the wake turn); `seconds`
+  are GAME seconds, measured wrap-aware off `day_time_now` so a fast-ticking server
+  compresses the wait. A frozen day clock (`doDaylightCycle false` anchors rate 0) is
+  detected at 100 consecutive zero-delta body ticks (~5 s at the 20 Hz body tick — a live
+  clock advances ~1/tick, so zero-deltas past that are not jitter) and from the crossing
+  pays wall-equivalent time, detection window credited in full, until a nonzero delta
+  re-anchors it (`activity::wait_ticks_credit`; before this, `wait{seconds:N}` under a
+  frozen clock hung for the whole wall cap).
+- **Baselines date from the first body tick, not the ack** (`WaitState`, created by
+  `activity::step`): chat epoch, day-clock reading and the wall-cap deadline all belong to
+  when the wait actually starts. Snapshotted at enqueue, a wait queued behind a two-minute
+  goto completed instantly with `ok:true, waited_s:120`, and a chat line that arrived
+  while it sat queued — already visible in his obs — counted as the wake; the wait waits
+  for the NEXT one.
 - **Every end names its wake reason**: `woke: morning|chat|done|gave_up` + `waited_s`, all
   `ok:true`; a reflex cut renders the standard `cause:"interrupted", by:<holder>` (breaker-
   exempt at `types.rs` note_call_outcome). `gave_up` is the `EMIL_WAIT_CAP_S` hang net
-  (default 720 wall-s, absolute from enqueue — pause/resume via `install_with` cannot
-  stretch it) with the unmet condition stated (`still night` / `no one spoke`).
+  (default 720 wall-s, absolute from the wait's actual start — pause/resume via
+  `install_with` cannot stretch it) with the unmet condition stated (`still night` /
+  `no one spoke` / `the asked seconds had not passed`).
 - **Breaker**: wake results are successes and clear streaks; the exact-args repeat breaker
   still guards spam-waiting. State rides in the `Activity` variant, so a paused wait
   resumes with its accumulated game time intact.
 - Prompt line rewritten (`prompt.rs` `{focus}` block); dump regenerated; pins:
   `test_tool_table_lockstep.py` (`seconds (1,600)`, `until ["morning","chat"]`,
   `required []`).
+
+## Amendment 2026-08-01 #2 — `use{intent:"hand"}`: durability is the third witness, IMPLEMENTED
+
+Not a tool-surface change — no call shape moves and no spec text changes. Two halves of one
+missing witness in the hand path's verdict (`activity::use_item_report`):
+
+- **A durability-only effect false-failed.** Flint & steel used on a ground block creates
+  fire in the cell ADJACENT to the clicked one, so the block re-read at the target saw
+  nothing and the held (kind, count) was unchanged — a legal, working use reported
+  `cause:"no_effect"`. The held snapshot (`activity::held_witness`) now carries the item's
+  `Damage` component: a durability tick is an effect, and the result stays the click
+  (`ok:true, verified:false`) exactly like a count delta.
+- **The no-target arm still lied.** Bare `use{intent:"hand"}` holding a pickaxe returned
+  `ok:true, verified:false` — the live 2026-07-28 pillar-loop pattern, 20×, each rep
+  clearing the breaker (§Amendment 2026-07-29 closed the cell-target half only). The
+  no-target case now runs the same verdict: block witness absent, held (kind, count) AND
+  durability unchanged renders `{"ok":false,"held":<item>,"cause":"no_effect",
+  "note":"nothing changed"}` — `held`, not `used`, because nothing verifiably left the
+  hand. The verdict flips ONLY when every witness is silent: a pearl thrown, a bite
+  finished or a durability tick still reports the click, unverified where the world effect
+  cannot be read (a rod cast moves nothing readable and accepts the `no_effect` verdict —
+  the facts in the result are true either way).
+
+Pinned by `hand_use_with_all_witnesses_silent_is_no_effect` and
+`a_durability_tick_is_an_effect_witness`.

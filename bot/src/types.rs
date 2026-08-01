@@ -1198,6 +1198,27 @@ pub enum WaitUntil {
     GameSeconds(u64),
 }
 
+/// A running wait's accounting, created by `activity::step` on the wait's
+/// FIRST body tick — never at enqueue. Every baseline here dates from when
+/// the wait actually starts: captured at enqueue, a wait queued behind a
+/// two-minute goto completed instantly with `ok:true, waited_s:120`, and a
+/// chat line that arrived while it was still queued (already visible in his
+/// obs) counted as the wake.
+pub struct WaitState {
+    /// `Shared::chat_epoch` at the first body tick; a bump since means a
+    /// line arrived after the wait started.
+    pub chat_epoch_start: u64,
+    /// Day-clock reading at the previous step, for wrap-aware deltas.
+    pub last_day_time: Option<u64>,
+    /// Game ticks accumulated across steps (survives pause/resume).
+    pub ticks_elapsed: u64,
+    /// Consecutive zero-delta body ticks — the frozen-day-clock detector
+    /// (`activity::wait_ticks_credit`).
+    pub still_ticks: u32,
+    /// Absolute wall-clock hang net (EMIL_WAIT_CAP_S), from the first tick.
+    pub cap_at: Instant,
+}
+
 pub enum Activity {
     /// Body-side pause (the `goto` pattern applied to time): hold the slot
     /// doing nothing until the condition holds, the wall cap passes, or a
@@ -1207,14 +1228,11 @@ pub enum Activity {
     /// never stretch because something briefly interleaved with it.
     Wait {
         until: WaitUntil,
-        /// `Shared::chat_epoch` at enqueue; a bump since means a line arrived.
-        chat_epoch_start: u64,
-        /// Day-clock reading at the previous step, for wrap-aware deltas.
-        last_day_time: Option<u64>,
-        /// Game ticks accumulated across steps (survives pause/resume).
-        ticks_elapsed: u64,
-        /// Absolute wall-clock hang net, set at enqueue (EMIL_WAIT_CAP_S).
-        cap_at: Instant,
+        /// `None` until the wait's first body tick — baselines belong to
+        /// when the wait STARTS, not to the ack (see `WaitState`). `Some`
+        /// survives pause/resume, so accumulated game time and the ABSOLUTE
+        /// cap hold across an interleaved awaited action.
+        state: Option<WaitState>,
     },
     Hunt {
         target: String,
@@ -1530,13 +1548,16 @@ pub enum Activity {
         /// Block-target mode: the target's state right before the use fired,
         /// so the report can say whether the click verifiably changed it (C7).
         state_before: Option<azalea::block::BlockState>,
-        /// The held stack (kind, count) right before the use fired — the
-        /// second witness for "did anything happen": a fired arrow or a
+        /// The held stack (kind, count, damage) right before the use fired —
+        /// the second witness for "did anything happen": a fired arrow or a
         /// consumed bone-meal shows up here even when the block re-read
-        /// misses it. Both witnesses silent + a cell target = no_effect
-        /// (the pillar-loop lie, live 2026-07-28 and drill 2026-07-31:
-        /// 40+ ok:true/verified:false no-ops with a pickaxe in hand).
-        held_before: Option<(azalea::registry::Item, i32)>,
+        /// misses it, and a durability tick (flint & steel lights the CELL
+        /// NEXT TO the clicked block, so the block re-read sees nothing) is
+        /// an effect the count alone misses. All witnesses silent =
+        /// no_effect, cell target or bare (the pillar-loop lie, live
+        /// 2026-07-28 and drill 2026-07-31: 40+ ok:true/verified:false
+        /// no-ops with a pickaxe in hand).
+        held_before: Option<(azalea::registry::Item, i32, Option<i32>)>,
     },
     /// Right-click a named/nearest entity: mount a boat/minecart, open villager
     /// trading (list offers, or buy one by `trade_index`), or feed/tame an

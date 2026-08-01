@@ -61,10 +61,18 @@ they share the endpoint):
    now) BEFORE teardown; bench_ci refuses dirty-tree capability numbers.
 4. **Teardown** (your call, live goes dark): stop the live.sh supervisor task, then
    `docker rm -f qwen-npc`.
-5. **Spike** — container/tokenizer/arch shakeout on 200 rows:
+5. **Spike** — container/tokenizer/arch shakeout on 200 rows. Slice the spike
+   FRESH from the current build (the built splits in `train/data/` are
+   gitignored, so any `train-spike200.jsonl` lying around is a previous era's —
+   the Jul-20 one predates two era cuts and a tool surface; never reuse a stale
+   slice):
+   `head -n 200 train/data/train.jsonl > train/data/train-spike200.jsonl`
    `MODEL=Qwen/Qwen3.6-35B-A3B RUN_NAME=npc-v11-spike EPOCHS=2 \`
    `TRAIN_FILE=/workspace/emil/train/data/train-spike200.jsonl TRAIN_IMAGE=emil-train \`
    `LOAD_BEST=0 ./train/sft_lora.sh`
+   The spike checkpoint gets an explicit OVERRIDE lineage (`dataset_id: null` +
+   the slice's path/sha256), not the dataset manifest — a spike must never claim
+   `ds-*` lineage it wasn't trained on (see § Dataset lineage).
    Spike checklist: (a) container transformers knows `Qwen3_5MoeForConditionalGeneration`
    (mamba kernels are Nemotron baggage, harmless); (b) FORMAT-VERIFY — render one
    training example vs a captured Qwen serve exchange (last verified for Nemotron
@@ -203,9 +211,14 @@ Sanitization gates (all counted in the build's `dropped (...)` line — verify i
 
 **Dataset lineage (2026-07-23, the "which data actually helps" chain).** Every build
 writes `train/data/MANIFEST.json`: a content-derived `dataset_id`, per-source mix,
-builder args/rev, and drop counters. The id then travels the whole flywheel —
-`sft_lora.sh` stamps it into the run dir as `dataset_manifest.json` (and REFUSES on a
-manifest that doesn't match `train.jsonl`), `merge_lora.py` and `quantize_nvfp4.py`
+builder args/rev, and drop counters (plus `builder_diff_sha256` on a dirty-tree
+build, so a rebuild can at least verify the same dirty state). The id then travels
+the whole flywheel — `sft_lora.sh` hashes the file the trainer will ACTUALLY read
+and stamps the manifest into the run dir as `dataset_manifest.json` only when the
+sha matches (default `train.jsonl` + mismatch = hard REFUSE; a `TRAIN_FILE`
+override that doesn't match gets an explicit override lineage instead —
+`dataset_id: null` + the file's path/sha256 — so spike checkpoints can't claim
+`ds-*` lineage), `merge_lora.py` and `quantize_nvfp4.py`
 carry it forward as `lineage.json` in the model dirs, and `eval/bench.sh` records
 `dataset_id` + `train_run` in each bench run's `meta.json` (auto-read from the serving
 container's model dir; `MODEL_PATH=` overrides). `python3 eval/attribution.py` joins
@@ -213,7 +226,7 @@ it all: dataset roster (id → mix → which runs trained on it) + bench ledger 
 stages passed → dataset behind the weights).
 
 **Ablation builds**: `--sources episodes,scenarios` (tokens: the five buckets or a
-converted corpus's own name, e.g. `andy4`) restricts the mix; the id-keyed split is
+converted corpus's own name) restricts the mix; the id-keyed split is
 untouched, so per-source checkpoints bench against each other on identical val
 membership. Each ablation gets its own `dataset_id` for the scoreboard.
 
@@ -358,7 +371,9 @@ skips the end-of-train best-model reload — it crashes on current peft↔transf
 version skew *after* all checkpoints are safely written.
 
 > **Tiny sets (<200 examples): use `EPOCHS=2`.** The 3-epoch default overfits a small
-> set; spike slices live in `train/data/*spike*.jsonl`.
+> set; slice spike files fresh from the current build (`head -n 200
+> train/data/train.jsonl > train/data/train-spike200.jsonl` — the built splits are
+> gitignored, so an existing spike file is a previous era's data).
 
 ### 4. Merge (with proof)
 
@@ -411,7 +426,7 @@ into step 1.
 | `RUN_NAME` | sft_lora.sh | run id. Default `npc-<timestamp>`. |
 | `MODEL` | sft_lora.sh / quantize | base (default Nemotron BF16) / model to quantize. |
 | `TRAIN_IMAGE` / `QUANT_IMAGE` | sft_lora.sh / quantize_nvfp4.sh | container image — use `emil-train`. |
-| `TRAIN_FILE` / `VAL_FILE` | sft_lora.sh | dataset overrides (spike slices). |
+| `TRAIN_FILE` / `VAL_FILE` | sft_lora.sh | dataset overrides (spike slices; container paths under `/workspace/emil`). An override whose sha doesn't match the manifest stamps override lineage (`dataset_id: null` + path/sha), never the dataset manifest. |
 | `LOAD_BEST` | sft_lora.py | `0` skips the crash-prone end-of-train best-model reload. |
 | `EPOCHS` / `LEARNING_RATE` | sft_lora.sh / .py | training length / LR. Default 3 / 2e-4. |
 | `QUANT_SCHEME` | quantize_nvfp4.py | `NVFP4A16` (weight-only, use this) or `NVFP4` (W4A4). |
@@ -438,7 +453,8 @@ into step 1.
 Format details that can only be pinned against a **live serve** are tagged
 `FORMAT-VERIFY` (`grep -rn FORMAT-VERIFY train/`). The important one: training examples
 render through the base tokenizer's chat template into the same tool-call surface vLLM's
-`qwen3_coder` parser emits at serve time (verified for the current base 2026-07-20:
+parser emits at serve time (last verified for the NEMOTRON base 2026-07-20:
 `<tool_call><function=…><parameter=…>` XML, tool results as `<tool_response>` user
-turns, empty `<think></think>` on non-reasoning examples). Re-verify after any base or
-parser change: render one training example and diff against a served exchange.
+turns, empty `<think></think>` on non-reasoning examples — INVALID for Qwen3.6 until
+redone, see npc-v11 runbook step 5b). Re-verify after any base or parser change:
+render one training example and diff against a served exchange.

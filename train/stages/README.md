@@ -8,16 +8,19 @@ never share content: separate scenario file, separate seed namespace
 ./train/stages/run_stages.sh --stage shelter_nightfall --rollouts 8
 ```
 
-- **Registry**: `stages.json` (registry_version 8 as of 2026-08-01 — v6
+- **Registry**: `stages.json` (registry_version 10 as of 2026-08-01 — v6
   dropped shelter_nightfall to peaceful as the beginner rung after the
   first real batch went 0/8 on ambush damage with zero blocks placed;
-  v8 added the social family; each stage's own comment carries the
-  evidence). Ten stages: shelter_nightfall, respawn_recovery, build_hut_t1,
+  v8 added the social family; v9 the focus family + seeds; v10 motion-gated
+  `near` scoring and pulled the companion onto the platform; each stage's
+  own comment carries the evidence). Eleven stages: shelter_nightfall,
+  respawn_recovery, build_hut_t1,
   four combat stages — combat_zombie_1v1, combat_skeleton_cover,
   combat_zombie_pack (enabled; the runner exports `EMIL_COMBAT_ENGINE=1` for
-  family=combat), combat_retreat + combat_drowned (still disabled) — and two
+  family=combat), combat_retreat + combat_drowned (still disabled) — two
   social stages: follow_leader (scripted companion) + instruction_craft
-  (injected chat). Combat actors are
+  (injected chat) — and one focus stage: night_wait_t1 (body-side wait +
+  seed ladder). Combat actors are
   summoned HELMETED (daylight sun-burn strands the killed-by-player stat)
   with the modern `equipment:{head:{…}}` NBT — legacy ArmorItems is a silent
   no-op on this server generation.
@@ -27,26 +30,53 @@ never share content: separate scenario file, separate seed namespace
   rollout N plays on one while the next fresh world generates on the other.
   The runner hard-refuses :25565/live and :25566/bench by port and by
   container name.
+- **Side locks**: ownership is enforced, not assumed — each invocation takes
+  a non-blocking flock per owned side
+  (`results/.side-locks/side-<letter>.lock`, held on an open fd for the
+  whole run, released by the kernel on exit so a crash can't leave a stale
+  lock) and dies naming the holder if a side is taken. probe_tick.sh takes
+  the same lock for its side. Without this, a second invocation claiming an
+  in-use side would `docker compose stop` another run's container
+  mid-rollout.
+- **Run/episode identity**: run ids are
+  `stages-<YYYYMMDD-HHMMSS>-<stage>[-tag]-p<pid>` — the pid suffix keeps two
+  untagged same-second invocations from sharing a results dir (the timestamp
+  prefix stays first; the dash sorts on it). The pid also rides in
+  `RUN_STAMP`, so minted seeds can't collide either. Episode filenames carry
+  `EMIL_EPISODE_TAG`: an explicit `--run-tag` (1-8 lowercase alphanumeric,
+  enforced runner-side to fail before any server is touched) wins; untagged
+  runs default the tag to the side LETTER (`ep-<ts>-Emil_a.jsonl`), so
+  episodes from different sides can never share an id.
 - **Parallel lanes**: `run_parallel.sh` runs two lanes at once — same stage
   split across lanes (`--stage X --rollouts 8`: lane 1 gets rollouts 1–4 on
   a,b; lane 2 gets 5–8 on c,d) or one stage per lane (`--plan
-  follow_leader=6,shelter_nightfall=8`). Each lane is an ordinary
-  run_stages.sh with a disjoint side pair, a `--run-tag` (rides in run ids,
-  seeds, and the episode filename via `EMIL_EPISODE_TAG` —
-  `ep-<ts>-Emil_l1.jsonl` — so same-second starts can't mint colliding
-  episode ids), and a disjoint rollout range. vLLM batches the two bots
+  follow_leader=6,shelter_nightfall=8`; every lane's n must be >= 1). Each
+  lane is an ordinary
+  run_stages.sh with a disjoint side pair, a `--run-tag` (`l1`/`l2`), and a
+  disjoint rollout range; the side locks make lane collisions structurally
+  impossible. vLLM batches the two bots
   (`--max-num-seqs 4`); per-stream tok/s drops under batching, so two lanes
   is the ceiling on this box.
 - **Companion + injected chat** (social family): a `companion` block gives a
   stage a scripted second player — a real survival-mode emil-bot body driven
   through eval/mock_llm.py by a per-rollout script from `gen_companion.py`
-  (greet → ask → waypoint walk paced by `wait_for` gates on Emil's distance
-  in the companion's own observation → done-line). It joins during the hold
-  window, is tp'd ≥12m front (actors' honest-perception rule), and releases
-  on the same go file. A `chat_script` block injects bodiless player chat
+  (greet → ask → waypoint walk paced by `wait_for` gates on the follower's
+  distance in the companion's own observation → done-line; the follower name
+  is `--follower`, passed as `$MC_USERNAME` by the runner). It joins during
+  the hold window, is tp'd 10–12m front (10-block minimum keeps it out of
+  arm's reach; 12-block maximum keeps it ON the ±12 arena:flat platform —
+  v10 pulled place_distance from 14, which landed it on natural terrain),
+  and releases on the same go file. The runner verifies the mock's port is
+  actually listening before the companion bot launches, and watches both
+  pids every poll — a companion or mock that dies mid-rollout ends the
+  rollout as `env_fail` (see Results). A `chat_script` block injects
+  bodiless player chat
   (tellraw shaped as vanilla chat — the chatctl.py path) after the first
   turn. New probe types: milestone `near` (cumulative 5s polls within
-  `radius` of the companion), guard `stall` (consecutive still polls outside
+  `radius` of the companion, counted ONLY while the companion has moved ≥1
+  block since the last counted poll — its script ends parked, and
+  co-location with a parked leader is loitering, not following), guard
+  `stall` (consecutive still polls outside
   `near_exempt` of the companion — standing still ends a follow; standing
   still at the companion's side is arrival). Name pools are stage content
   and must never contain real players' names.
@@ -65,7 +95,13 @@ never share content: separate scenario file, separate seed namespace
   Exceeding `budgets.max_turns` stops the rollout.
 - **Results**: `results/<run-id>/results.jsonl`, one fixed-shape row per
   rollout (`stage_id, family, registry_version, spec_hash, rollout, seed,
-  variant, completion, guards_ok, turns, par_turns, wall_s, episode`);
+  variant, seed_level, completion, guards_ok, turns, par_turns, wall_s,
+  env_fail, episode` — pinned by
+  train/tests/test_runner_results_contract.py). `env_fail` is null when the
+  scaffolding stayed healthy; `"companion_died"` / `"mock_died"` mark a
+  rollout the runner ended because the scripted companion or its mock brain
+  died mid-rollout — a scaffolding failure, never Emil's, and never
+  admissible as one;
   per-rollout `milestones.json` carries the detail the selection layer needs
   (e.g. respawn_recovery's recovered-OR-slept rule). `family` feeds the
   builder's combat rule: a combat completion with no engine `engaging` ack in
@@ -118,7 +154,7 @@ Perfect biome matching is explicitly not a v1 goal.
   too — the reflex holds the line, it never silently resolves fights, and
   reflex kills never train.
 
-## Focus family: seeds + tick boost (registry v9, DOJO_PLAN.md)
+## Focus family: seeds + tick boost (registry v9/v10, DOJO_PLAN.md)
 
 The `focus` family drills attention control against the body-side `wait` (v2).
 Three additions ride with it, all runner-side:
@@ -132,9 +168,14 @@ Three additions ride with it, all runner-side:
   text; `seed_level` rides in every results row and through `selected_as`.
 - **`STAGE_TICK_BOOST=N`** (env, default off): raises `tick rate` to 20×N
   while the newest turn's `body.doing` shows `waiting …`, restores otherwise
-  (2s polls while boosted). focus-family only, ceiling 20; run
-  `./train/stages/probe_tick.sh` once per server generation before first use
-  and note the result in the boosting stage's registry comment. `tick_boost`
+  (2s polls while boosted). focus-family only, ceiling 20. The probe is a
+  hard precondition: `./train/stages/probe_tick.sh --rate <20×N>` writes
+  `results/tick_probe_ok.json` on ALL PASS, and run_stages.sh refuses a
+  boost without that stamp, with a stamp older than 24h, or with a stamp
+  whose `boost_max` (probed rate / 20) doesn't cover the requested N —
+  `tick rate` is sent best-effort, so an unprobed server generation would
+  silently run a "boosted" batch at 20 tps. Note the result in the boosting
+  stage's registry comment too. `tick_boost`
   is recorded in the run's meta.json.
 - **Red/green protocol**: a red batch (pre-change bot_rev) proves the gap and
   never feeds `DRILL_RESULTS`; only green batches (post-change, seeded) are

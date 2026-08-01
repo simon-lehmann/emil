@@ -2,9 +2,12 @@
 
 AI research project: a **local model** playing Minecraft as a player-like NPC on
 Simon's server. Body written in Rust (azalea); brain is any OpenAI-compatible
-endpoint — **Nemotron 3 Nano 30B-A3B** (hybrid Mamba+MoE, ~3.6B active params)
-served NVFP4 by vLLM on the DGX Spark at ~80 tok/s, fine-tuned on logged
-gameplay through the train → merge → quantize → serve → eval flywheel.
+endpoint — **Qwen3.6-35B-A3B** (MoE, ~3B active params, hybrid linear attention)
+served NVFP4 by vLLM on the DGX Spark at ~110 tok/s (the `-Fast` mixed-precision
+build with its MTP draft head, spec-decode on), fine-tuned on logged gameplay
+through the train → merge → quantize → serve → eval flywheel. (Nemotron 3 Nano
+was the base until 2026-08-01; retired — see `serve/qwen.sh`'s header for the
+like-for-like numbers.)
 
 ## The goal
 
@@ -41,7 +44,7 @@ responsible for fast things* — the split a nervous system uses.
 | Layer | Rate | Who | Job |
 |-------|------|-----|-----|
 | **Reflexes** (`reflexes.rs`) | 20 Hz | pure code | melee mobs in range, retreat at low health, damage→wake. Preempts skills. |
-| **Skills / activities** (`skills.rs`, `activity.rs`) | seconds | classical code | the 19-tool vocabulary (`bot/TOOLS.md`) as `lc_core::Tool`s — movement, combat, mining, crafting, containers, chat, memory. Pathfinding & combat timing are code. Movement ENQUEUES (Phase 6): the tool returns an ack, the body works the plan on the tick thread, completion arrives as a wake event — cognition and locomotion run concurrently. |
+| **Skills / activities** (`skills.rs`, `activity.rs`) | seconds | classical code | the 18-tool vocabulary (`bot/TOOLS.md`) as `lc_core::Tool`s — movement, combat, mining, crafting, containers, chat, memory. Pathfinding & combat timing are code. Movement ENQUEUES (Phase 6): the tool returns an ack, the body works the plan on the tick thread, completion arrives as a wake event — cognition and locomotion run concurrently. |
 | **Deliberation** (`brain.rs`) | ~1 s, event-driven | the model | each wake is one **lc-agent turn**: observation in, the model chains tool calls (quick ones resolve in-turn, movement queues), then yields. |
 
 The brain wakes on events (chat, damage, reflex fired, a queued body action
@@ -78,20 +81,31 @@ No x-ray, no through-wall targeting; what walls hide, Emil doesn't know
   `lc-provider` (streaming OpenAI client), and `lc-rag`, **vendored from
   lehmann-code** (2026-07-19, v0.2.13) so emil is self-contained and owns
   their evolution. The repo root is the cargo workspace.
-- `server/` — offline-mode **training/eval** server (compose), `127.0.0.1:25566`.
-- `serve/` — vLLM serve scripts: `nemotron.sh` (the base; Marlin MoE backend —
-  the proven NVFP4 path on sm_121), `gemma.sh` (evaluated alternate),
-  `ornith.sh` (previous era, kept for reproducing old checkpoints).
+- `server/` — offline-mode **training/eval** server plus the four stage-drill
+  sides `mc-stage-a…d` (one compose file; all `127.0.0.1`-only: `:25566` eval,
+  `:25567–25569`/`:25571` drills).
+- `serve/` — vLLM serve scripts: `qwen.sh` (the base; MTP spec decode on, MoE
+  backend on auto — see its header for the dead-ends), `nemotron.sh` and
+  `ornith.sh` (previous eras, kept for reproducing old checkpoints),
+  `gemma.sh` (evaluated alternate).
 - `run/` — `npc.sh` (launch one NPC; env-driven), `live.sh` (supervised
   continuous live run — the data-collection mode).
-- `eval/` — the measuring stick: controlled runs on :25566 + `scoreboard.py`;
+- `eval/` — the measuring stick: `bench.sh` (the 5-stage world-truth capability
+  ladder, suite-versioned) + controlled runs on :25566 + `scoreboard.py`;
   `bench_tps.py` (serve-side decode + tool-call gate for model candidates),
   `audit_episodes.py` (memory-leak audit for the training pool).
   **All checkpoint metrics come from here, never from the live run.**
-- `train/` — the flywheel: `build_dataset.py` (episodes + scenarios + QA +
-  converted sources), `sft_lora.py` (LoRA), `merge_lora.py` (merge with
-  expert-exact verification), `quantize_nvfp4.py`, `Dockerfile` (the
-  `emil-train` image with compiled Mamba kernels).
+- `train/` — the flywheel: `build_dataset.py` (episodes + drills + scenarios +
+  QA + converted sources), `sft_lora.py` (LoRA), `merge_lora.py` (merge with
+  expert-exact + tensor-parity verification), `quantize_nvfp4.py`, `Dockerfile`
+  (the `emil-train` image with compiled Mamba kernels).
+- `train/stages/` — the **drill factory** (`STAGE_PLAN.md`, `DOJO_PLAN.md`):
+  scripted sandbox worlds on the stage sides that manufacture targeted
+  trajectories (shelter, recovery, social follow/instruction drills) for the
+  dataset; selection is turns-to-outcome, and stage references never enter
+  training data.
+- `tools/dash/` — the ops dashboard (episodes, flags, obs findings, dojo tab
+  for drill runs).
 - `data/episodes/` — append-only JSONL gameplay logs (gitignored) — the flywheel's fuel.
 - `data/sessions/` — per-NPC agent history (its memory across restarts).
 - `data/ingest/` — staged external sources (wiki, QA, Voyager, CraftAssist …),
@@ -103,7 +117,7 @@ No x-ray, no through-wall targeting; what walls hide, Emil doesn't know
 ## Running an NPC
 
 ```bash
-./serve/nemotron.sh                              # vLLM on :8000 (see dgx-spark runbook)
+./serve/qwen.sh                                  # vLLM on :8000 (see dgx-spark runbook)
 docker compose -f server/compose.yml up -d       # training server on :25566
 run/npc.sh                                       # joins as Emil, model-driven
 ```
@@ -132,17 +146,19 @@ numbers incomparable across checkpoints.
    2026-07-17: it died to slimes, was asked later what killed it, and answered
    "Slimes!" from reloaded memory).
 3. **The skill body for survival** ✅ — the tool vocabulary (`bot/TOOLS.md`;
-   frozen core + logged amendments, 19 tools as of 2026-07-22): chat, goto,
-   follow_player, wait, hunt_player, hunt_mob, mine_block, place_block, craft
-   (crafting + smelting unified), equip, eat, remember, use_block, use_chest,
-   drop_item, use_item, interact_entity, set_plan, plan_step_done. Primitives
-   only; ordering and goals stay in the model.
+   frozen core + logged amendments; 18 tools as of 2026-08-01, reshaped by the
+   2026-07-26 controls overhaul into player controls — one shape per verb):
+   chat, craft, drop, end_turn, equip, follow, goto, hit, hunt, ping,
+   plan_step_done, remember, set_plan, smelt, sneak, transfer, use, wait.
+   Primitives only; ordering and goals stay in the model.
 4. **The model program** (the actual research — see below, in progress):
-   Minecraft knowledge, synthetic training data, RAG for knowledge + memories,
-   SFT flywheel on the Spark. Base model is **Nemotron 3 Nano 30B-A3B**
-   (2.3× the decode speed of the previous 9B dense base at higher agentic
-   quality); the full LoRA → merge → NVFP4 → serve cycle is verified
-   end-to-end on it. Continuous live-server data collection via `run/live.sh`.
+   Minecraft knowledge, synthetic + drill training data, RAG for knowledge +
+   memories, SFT flywheel on the Spark. Base model is **Qwen3.6-35B-A3B**
+   (`-Fast` NVFP4 build; ~1.7× Nemotron's decode like-for-like, MTP draft head
+   validated for tool calls). The full LoRA → merge → NVFP4 → serve cycle was
+   verified end-to-end on the Nemotron era; the first Qwen cycle (npc-v11,
+   `train/README.md`) is in progress. Continuous live-server data collection
+   via `run/live.sh`.
 5. **Beat the game** — dragon down, measured by the advancement log; then the
    NPC retires to its real job: living on the server with people.
 6. **Stretch** — multi-NPC society (the runtime is cheap).
@@ -161,7 +177,8 @@ The lanes and where they stand:
 - **Synthetic training data** — *pipeline shipped.* The scenario **factory**
   (`data/ingest/factory/`) mass-generates decision traces in the exact served
   format and promotes only what passes mechanical gates + LLM judge + refute.
-  Plus curated QA, converted external sets (Andy-4 …), and filtered/scored
+  Plus curated QA, converted external sets (CraftAssist dialogue …), drill
+  trajectories from the stage worlds (`train/stages/`), and filtered/scored
   real episodes from `data/episodes/` (SFT is a filter, not a reformat).
   Corrected replays of the bot's own mistakes are the remaining stub
   (`build_from_replays`).
@@ -172,9 +189,10 @@ The lanes and where they stand:
   on the current base.* `build_dataset.py` → `sft_lora.sh` (LoRA in the
   `emil-train` image) → `merge_lora.py` (merge into the base, with expert-exact
   verification — a silently half-merged MoE must never reach serving) →
-  `quantize_nvfp4.py` (weight-only NVFP4, calibration-free; Marlin serves
-  W4A16 so activation scales would be dead weight) → `serve/nemotron.sh` →
-  controlled eval (`eval/run_eval.sh`) vs. the previous checkpoint.
+  `quantize_nvfp4.py` (weight-only NVFP4, calibration-free; the serving
+  kernels are W4A16 so activation scales would be dead weight) →
+  `serve/qwen.sh` → controlled eval (`eval/run_eval.sh`, `eval/bench.sh`) vs.
+  the previous checkpoint.
   Merged-then-quantized replaces runtime LoRA hot-swap: ~3× decode on this
   bandwidth-bound box and the quantizer calibrates the weights actually
   served. Real-world interactions stream in via `run/live.sh` (data only —
@@ -209,11 +227,13 @@ The lanes and where they stand:
   the lever.
 
 ## Box constraints (DGX Spark)
-vLLM: `cu130-nightly` only, pin `--max-model-len` + `--gpu-memory-utilization`
-(0.5 for the 30B-A3B NVFP4). MoE NVFP4 must run the **Marlin** backend
-(`--moe-backend marlin`) — the low-batch winner on sm_121. No speculative
-decoding (corrupts tool calls). Tear down other GPU jobs before a training
-run. See `~/.claude/skills/dgx-spark`.
+vLLM: `cu130-nightly` only; pin `--max-model-len` and the KV budget
+(`serve/qwen.sh` pins KV bytes directly — the unified-memory pool is shared
+with the OS, and the 0.9 default has taken the box down). MoE backend stays on
+auto for the Qwen base (Marlin — the Nemotron-era default — is illegal with
+the unquantized MTP head; see `serve/qwen.sh`). **Ngram** speculative decoding
+corrupts tool calls and stays off; **MTP** spec decode is validated and on.
+Tear down other GPU jobs before a training run. See `~/.claude/skills/dgx-spark`.
 
 ## Related work
 - **Voyager** (GPT-4 + Mineflayer): our lane, but frontier-API prompting; we swap

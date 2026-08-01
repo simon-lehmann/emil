@@ -34,7 +34,8 @@ const FAMILIES = {
 let DATA = null;
 
 const when = (ts) => (ts ? new Date(ts * 1000).toLocaleString() : "?");
-// run dirs are stages-YYYYMMDD-HHMMSS-<stage>; show the date part readably
+// run dirs are stages-YYYYMMDD-HHMMSS-<suffix> (suffix varies — stage id,
+// runner pid); only the leading timestamp is parsed, the rest passes through
 const runStamp = (run) => {
   const m = /^stages-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})/.exec(run || "");
   return m ? `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}` : run || "?";
@@ -88,7 +89,7 @@ function resultLine(s) {
   const trips = r.guard_trips ? ` · <span class="warn">${r.guard_trips} guard-tripped</span>` : "";
   return `${r.runs} run${r.runs === 1 ? "" : "s"} · ${r.rollouts} rollouts · ` +
     `${r.completions} completions (<span class="${r.clean ? "ok" : "dim"}">${r.clean} clean</span>)` +
-    `${trips} · last ${runStamp(r.last_run)} (v${r.last_version})`;
+    `${trips} · last ${esc(runStamp(r.last_run))} (v${esc(r.last_version)})`;
 }
 
 function datasetLine(s) {
@@ -118,7 +119,7 @@ function stageCard(s) {
       (c) => `<div class="cmt">
         <span class="when">${when(c.ts)}</span>
         <span class="txt">${esc(c.note)}</span>
-        <button class="x" data-act="cmt-del" data-stage="${esc(s.id)}" data-id="${c.id}"
+        <button class="x" data-act="cmt-del" data-stage="${esc(s.id)}" data-id="${esc(c.id)}"
                 title="delete this comment">✕</button>
       </div>`,
     )
@@ -196,7 +197,7 @@ function render() {
         const btns = DATA.idea_statuses
           .map(
             (st) => `<button class="btn ${i.status === st ? "on" : ""}"
-                       data-act="idea-status" data-id="${i.id}" data-status="${esc(st)}">${esc(st)}</button>`,
+                       data-act="idea-status" data-id="${esc(i.id)}" data-status="${esc(st)}">${esc(st)}</button>`,
           )
           .join("");
         return `<div class="rowcard idea ${i.status === "open" ? "" : "done"}">
@@ -204,7 +205,7 @@ function render() {
             <b>${esc(i.title)}</b>
             <span class="dim">${when(i.ts)}</span>
             <span class="btns">${btns}
-              <button class="btn" data-act="idea-del" data-id="${i.id}" title="delete">✕</button>
+              <button class="btn" data-act="idea-del" data-id="${esc(i.id)}" title="delete">✕</button>
             </span>
           </div>
           ${i.note ? `<pre>${esc(i.note)}</pre>` : ""}
@@ -213,7 +214,15 @@ function render() {
       .join("") || "<span class='dim'>no ideas yet — write the first one above</span>";
 }
 
-async function act(url, body) {
+/* One POST at a time: the triggering button is disabled while it's in flight
+ * (and inflight guards the Enter-key path, which has no button), so a
+ * double-click can't mint two comments/ideas or tombstone twice. A success
+ * re-render replaces the button anyway; re-enabling matters on error. */
+let inflight = false;
+async function act(url, body, btn) {
+  if (inflight) return false;
+  inflight = true;
+  if (btn) btn.disabled = true;
   try {
     DATA = await post(url, body);
     render();
@@ -221,32 +230,36 @@ async function act(url, body) {
   } catch (e) {
     alert(e.message);
     return false;
+  } finally {
+    inflight = false;
+    if (btn) btn.disabled = false;
   }
 }
 
-function addComment(stage) {
+function addComment(stage, btn) {
   const inp = $(`cmt-in-${stage}`);
   const note = inp.value.trim();
-  if (note) act("/api/dojo/comment", { stage, note }); // re-render rebuilds the input empty
+  if (note) act("/api/dojo/comment", { stage, note }, btn); // re-render rebuilds the input empty
 }
 
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-act]");
-  if (!b) return;
+  if (!b || b.disabled) return;
   const { act: a, stage, id, status } = b.dataset;
-  if (a === "cmt-add") addComment(stage);
-  else if (a === "cmt-del") act("/api/dojo/uncomment", { stage, id: Number(id) });
-  else if (a === "idea-add") {
+  if (a === "cmt-add") addComment(stage, b);
+  else if (a === "cmt-del") {
+    if (confirm("Delete this comment?")) act("/api/dojo/uncomment", { stage, id: Number(id) }, b);
+  } else if (a === "idea-add") {
     const title = $("idea-title").value.trim();
     if (!title) return;
-    act("/api/dojo/idea", { title, note: $("idea-note").value.trim() }).then((ok) => {
+    act("/api/dojo/idea", { title, note: $("idea-note").value.trim() }, b).then((ok) => {
       if (!ok) return;
       $("idea-title").value = "";
       $("idea-note").value = "";
     });
-  } else if (a === "idea-status") act("/api/dojo/idea/status", { id: Number(id), status });
+  } else if (a === "idea-status") act("/api/dojo/idea/status", { id: Number(id), status }, b);
   else if (a === "idea-del") {
-    if (confirm("Delete this idea?")) act("/api/dojo/idea/delete", { id: Number(id) });
+    if (confirm("Delete this idea?")) act("/api/dojo/idea/delete", { id: Number(id) }, b);
   }
 });
 

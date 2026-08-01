@@ -31,7 +31,10 @@ services:
       - ./data:/data
     stdin_open: true
     tty: true
-    restart: unless-stopped
+    # Harness-managed like the stage sides below: nothing resurrects a
+    # sandbox at boot next to the live server (unified memory — a stray 2G
+    # JVM is real pressure on this box).
+    restart: "no"
 
   # ---- training-stage sandboxes (train/stages/run_stages.sh) -----------------
   # Two alternating drill servers so the stage runner can double-buffer world

@@ -179,8 +179,11 @@ server. Handled as **runner scaffolding, never bot behavior**:
 - **Prerequisite probe** (`train/stages/probe_tick.sh`, run once per server generation,
   results noted in the registry comment): azalea client health at 10× — join, stand,
   walk 20 blocks, dig one block, get hit once — no kick, no rubber-banding, no phantom
-  positions. If the probe fails, `focus` stages still work: unboosted `night_wait_t1` is
-  ~10 wall-minutes per rollout — slow, not broken.
+  positions. Since the 2026-08-01 fixwave the probe is ENFORCED, not advised: on ALL
+  PASS it writes `train/stages/results/tick_probe_ok.json`, and run_stages.sh refuses
+  `STAGE_TICK_BOOST > 1` unless that stamp exists, is under 24h old, and covers the
+  requested boost (`boost_max = rate/20`). If the probe fails, `focus` stages still
+  work: unboosted `night_wait_t1` is ~10 wall-minutes per rollout — slow, not broken.
 - **Game-time denomination**: the wait itself measures by day-clock (§2), the `dawn`
   milestone counts wraps, `max_turns` counts turns — all boost-invariant. The known
   wall-clock/game-tick mismatches (`day_time_now`'s 20 tps constant between SetTime

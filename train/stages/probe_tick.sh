@@ -12,8 +12,11 @@
 #      alone, exactly the part a wall-clock-ticking client could get wrong.
 #
 # Usage: ./train/stages/probe_tick.sh [--side a] [--rate 200] [--hold 60]
-# PASS/FAIL per check on stdout; note the result + date in the registry
-# comment of the stage that boosts.
+# PASS/FAIL per check on stdout. On ALL PASS it writes
+# train/stages/results/tick_probe_ok.json — run_stages.sh REFUSES
+# STAGE_TICK_BOOST > 1 without that stamp (fresh < 24h, boost covered), so
+# "run the probe first" is enforced, not advised. Note the result + date in
+# the registry comment of the stage that boosts.
 
 set -euo pipefail
 
@@ -30,11 +33,22 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 COMPOSE="$REPO_DIR/server/compose.yml"
+command -v jq >/dev/null || { echo "jq not found on PATH (writes the pass stamp)" >&2; exit 2; }
 
 declare -A ALL_CTR=(  [a]=mc-stage-a [b]=mc-stage-b [c]=mc-stage-c [d]=mc-stage-d )
 declare -A ALL_PORT=( [a]=25567 [b]=25568 [c]=25569 [d]=25571 )
 CTR="${ALL_CTR[$SIDE]:-}"; PORT="${ALL_PORT[$SIDE]:-}"
 [ -n "$CTR" ] || { echo "unknown side '$SIDE' (a-d)" >&2; exit 2; }
+
+# Same side-ownership lock as run_stages.sh: the cleanup below compose-stops
+# this side, which must never land on another run's mid-rollout container.
+LOCK_DIR="$SCRIPT_DIR/results/.side-locks"
+mkdir -p "$LOCK_DIR"
+SIDE_LOCK="$LOCK_DIR/side-$SIDE.lock"
+exec {SIDE_LOCK_FD}>>"$SIDE_LOCK"
+flock -n "$SIDE_LOCK_FD" \
+  || { echo "side '$SIDE' is owned by another run — holder: $(cat "$SIDE_LOCK" 2>/dev/null || echo '<unknown>')" >&2; exit 1; }
+printf 'pid %s probe_tick since %s\n' "$$" "$(date -Is)" > "$SIDE_LOCK"
 
 PROBE_USER="ProbeTick"
 FAILS=0
@@ -64,8 +78,15 @@ R_QUERY="$(rcon "tick query" || true)"
 say "tick query reply: ${R_QUERY:-<empty>}"
 R_SET="$(rcon "tick rate $RATE" || true)"
 say "tick rate $RATE reply: ${R_SET:-<empty>}"
-[ -n "$R_SET" ] && verdict "tick-rate-cmd" 1 "reply text above — pin it in run_stages.sh if you make the send checked" \
-                || verdict "tick-rate-cmd" 0 "no reply — this server generation may not have /tick"
+# A rejection ("Unknown or incomplete command …") is also a non-empty reply,
+# so mere non-emptiness proved nothing. Success must name the rate it set and
+# must not read as an error.
+if [ -n "$R_SET" ] && grep -q "$RATE" <<<"$R_SET" \
+    && ! grep -qiE 'unknown|incorrect|incomplete|error' <<<"$R_SET"; then
+  verdict "tick-rate-cmd" 1 "reply names the rate — pin the text in run_stages.sh if you make the send checked"
+else
+  verdict "tick-rate-cmd" 0 "reply does not read as a successful set — this server generation may not have /tick"
+fi
 
 # -- 2. the clock actually runs at RATE ---------------------------------------
 G1="$(rcon "time query gametime" | grep -oE '[0-9]+' | head -1 || echo 0)"
@@ -104,8 +125,19 @@ fi
 rcon "tick rate 20" >/dev/null 2>&1 || true
 echo
 if [ "$FAILS" = 0 ]; then
-  echo "ALL PASS — note 'probe_tick ${RATE}tps PASS $(date +%F)' in the boosting stage's registry comment"
+  # The stamp is what run_stages.sh checks before honoring STAGE_TICK_BOOST:
+  # rate/boost_max bound how far a boost may go, probed_epoch bounds how old
+  # the evidence may be (24h). Written only on ALL PASS.
+  STAMP="$SCRIPT_DIR/results/tick_probe_ok.json"
+  mkdir -p "$SCRIPT_DIR/results"
+  jq -n --argjson rate "$RATE" --argjson hold "$HOLD" --arg side "$SIDE" \
+    --arg probed_at "$(date -Is)" --argjson probed_epoch "$(date +%s)" \
+    '{rate: $rate, boost_max: (($rate / 20) | floor), hold_s: $hold,
+      side: $side, probed_at: $probed_at, probed_epoch: $probed_epoch}' \
+    > "$STAMP"
+  echo "ALL PASS — stamp written: $STAMP (boost_max $(( RATE / 20 )), valid 24h)."
+  echo "Note 'probe_tick ${RATE}tps PASS $(date +%F)' in the boosting stage's registry comment."
 else
-  echo "$FAILS FAILURE(S) — do not set STAGE_TICK_BOOST; unboosted focus stages still work (just slow)"
+  echo "$FAILS FAILURE(S) — no stamp written; STAGE_TICK_BOOST stays refused. Unboosted focus stages still work (just slow)."
   exit 1
 fi

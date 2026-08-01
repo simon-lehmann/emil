@@ -126,7 +126,10 @@ done
 [ -n "$STAGE_ID" ] || die "usage: run_stages.sh --stage <id> --rollouts <n>"
 [[ "$ROLLOUTS" =~ ^[0-9]+$ ]] && [ "$ROLLOUTS" -ge 1 ] || die "--rollouts must be a positive integer"
 [[ "$ROLLOUT_START" =~ ^[0-9]+$ ]] && [ "$ROLLOUT_START" -ge 1 ] || die "--rollout-start must be a positive integer"
-[[ "$RUN_TAG" =~ ^[a-z0-9]*$ ]] || die "--run-tag must be lowercase alphanumeric (it rides in run ids and seeds)"
+# 1-8 chars is the bot's EMIL_EPISODE_TAG contract (config.rs) — enforce it
+# HERE so a too-long tag dies before any server is touched, not at bot launch.
+[[ -z "$RUN_TAG" || "$RUN_TAG" =~ ^[a-z0-9]{1,8}$ ]] \
+  || die "--run-tag must be 1-8 lowercase alphanumeric chars (it rides in run ids, seeds, and episode filenames)"
 
 # ---- side resolution + hard safety guards ------------------------------------
 # The letters in --sides resolve against the fixed tables above; anything not
@@ -156,6 +159,23 @@ for c in "${SIDE_CTR[@]}"; do
 done
 N_SIDES="${#SIDE_CTR[@]}"
 
+# ---- side ownership locks ----------------------------------------------------
+# One invocation owns its sides EXCLUSIVELY for its whole lifetime: without a
+# lock, a second invocation claiming an in-use side `docker compose stop`s
+# another run's container mid-rollout. Non-blocking flock per side, held on an
+# open fd until this process exits — the kernel releases it with the fd, so a
+# crash can never leave a stale lock. The file CONTENT names the holder for
+# the die message; it is advisory text, never the lock itself.
+LOCK_DIR="$SCRIPT_DIR/results/.side-locks"
+mkdir -p "$LOCK_DIR"
+for sl in "${SIDE_LETTERS[@]}"; do
+  side_lock="$LOCK_DIR/side-$sl.lock"
+  exec {side_lock_fd}>>"$side_lock"   # append-open: a failed claim must not clobber the holder note
+  flock -n "$side_lock_fd" \
+    || die "side '$sl' is owned by another run — holder: $(cat "$side_lock" 2>/dev/null || echo '<unknown>')"
+  printf 'pid %s stage %s tag %s since %s\n' "$$" "$STAGE_ID" "${RUN_TAG:-<none>}" "$(date -Is)" > "$side_lock"
+done
+
 # ---- stage lookup ------------------------------------------------------------
 STAGE_JSON="$(jq -c --arg id "$STAGE_ID" '.stages[] | select(.id == $id)' "$REGISTRY")"
 [ -n "$STAGE_JSON" ] || die "unknown stage '$STAGE_ID' — known: $(jq -r '[.stages[].id] | join(", ")' "$REGISTRY")"
@@ -181,6 +201,22 @@ if [ "$STAGE_TICK_BOOST" -gt 1 ]; then
   [ "$STAGE_FAMILY" = "focus" ] \
     || die "STAGE_TICK_BOOST is focus-family only — '$STAGE_FAMILY' stages touch wall-clock subsystems that desync at speed (DOJO_PLAN.md §6)"
   [ "$STAGE_TICK_BOOST" -le 20 ] || die "STAGE_TICK_BOOST $STAGE_TICK_BOOST is past the tested ceiling (20)"
+  # The probe is a precondition, not advice: `tick rate` is sent best-effort,
+  # so a server generation without it runs a whole "boosted" batch at 20 tps
+  # and records it as boosted. probe_tick.sh writes the stamp on ALL PASS;
+  # require it fresh and covering the requested boost.
+  TICK_STAMP="$SCRIPT_DIR/results/tick_probe_ok.json"
+  TICK_STAMP_HINT="run: ./train/stages/probe_tick.sh --rate $(( 20 * STAGE_TICK_BOOST ))"
+  [ -f "$TICK_STAMP" ] \
+    || die "STAGE_TICK_BOOST=$STAGE_TICK_BOOST but no probe stamp at $TICK_STAMP — $TICK_STAMP_HINT"
+  STAMP_EPOCH="$(jq -r '.probed_epoch // 0' "$TICK_STAMP")"
+  STAMP_BOOST="$(jq -r '.boost_max // 0' "$TICK_STAMP")"
+  [[ "$STAMP_EPOCH" =~ ^[0-9]+$ && "$STAMP_BOOST" =~ ^[0-9]+$ ]] \
+    || die "probe stamp $TICK_STAMP is malformed — $TICK_STAMP_HINT"
+  [ $(( $(date +%s) - STAMP_EPOCH )) -le 86400 ] \
+    || die "probe stamp $TICK_STAMP is older than 24h ($(jq -r '.probed_at // "?"' "$TICK_STAMP")) — $TICK_STAMP_HINT"
+  [ "$STAMP_BOOST" -ge "$STAGE_TICK_BOOST" ] \
+    || die "probe stamp covers boost x$STAMP_BOOST ($(( STAMP_BOOST * 20 )) tps), requested x$STAGE_TICK_BOOST — $TICK_STAMP_HINT"
 fi
 
 # pre_go (default) or after_first_turn — see the summon-site comment in the
@@ -199,10 +235,11 @@ PAR_TURNS="$(jq -c '.budgets.par_turns // null' <<<"$STAGE_JSON")"
 # Seeds: "random" mints one emil-stage-* seed per rollout; a list round-robins.
 # The namespace is enforced — a bench seed in this file is content sharing
 # with the measuring stick (P4), and that is a config error, not a choice.
-# The tag rides in the stamp so two lanes minting seeds for the same stage in
-# the same second still mint DISTINCT seeds (P6: a duplicated seed is a
-# duplicated world layout).
-RUN_STAMP="$(date +%s)${RUN_TAG:+-$RUN_TAG}"
+# The pid and tag ride in the stamp so two invocations minting seeds for the
+# same stage in the same second still mint DISTINCT seeds (P6: a duplicated
+# seed is a duplicated world layout) — the pid covers the untagged manual
+# case the tag cannot.
+RUN_STAMP="$(date +%s)-p$$${RUN_TAG:+-$RUN_TAG}"
 SEED_LIST=()
 if [ "$(jq -r '.world.seed | if type == "string" then . else "list" end' <<<"$STAGE_JSON")" != "random" ]; then
   mapfile -t SEED_LIST < <(jq -r '.world.seed[]' <<<"$STAGE_JSON")
@@ -346,11 +383,16 @@ N_G="${#G_ID[@]}"
 HAS_COMPANION="$(jq 'has("companion")' <<<"$STAGE_JSON")"
 COMP_PLACE_DIST=0
 if [ "$HAS_COMPANION" = "true" ]; then
-  COMP_PLACE_DIST="$(jq -r '.companion.place_distance // 14' <<<"$STAGE_JSON")"
-  # Same honest-perception minimum as actors: the first observation must not
-  # open with a player inside arm's reach that no play could explain.
-  [ "$COMP_PLACE_DIST" -ge 12 ] \
-    || die "$STAGE_ID: companion place_distance $COMP_PLACE_DIST is under the 12-block honest-perception minimum"
+  COMP_PLACE_DIST="$(jq -r '.companion.place_distance // 10' <<<"$STAGE_JSON")"
+  # Companion minimum is 10, not the actors' 12: the honest-perception rule
+  # exists to keep a summoned THREAT out of jump-scare range, and a player
+  # standing 10 blocks off is ordinary server life — while the arena:flat
+  # platform ends at ±12, so 14 was teleporting the companion 2+ blocks past
+  # the prepared ground onto natural terrain (suffocation/fall risk).
+  [ "$COMP_PLACE_DIST" -ge 10 ] \
+    || die "$STAGE_ID: companion place_distance $COMP_PLACE_DIST is under the 10-block minimum (arm's-reach opener)"
+  [ "$COMP_PLACE_DIST" -le 12 ] \
+    || die "$STAGE_ID: companion place_distance $COMP_PLACE_DIST is past the ±12 arena:flat platform edge (unprepared ground)"
 fi
 HAS_CHAT="$(jq 'has("chat_script")' <<<"$STAGE_JSON")"
 CHAT_AT_TURN=1
@@ -445,7 +487,11 @@ send_chat_script() {  # container rollout-n — inject the scripted player's lin
 }
 
 # ---- preflight ---------------------------------------------------------------
-RUN_ID="stages-$(date +%Y%m%d-%H%M%S)-$STAGE_ID${RUN_TAG:+-$RUN_TAG}"
+# The pid suffix makes two untagged invocations in the same second mint
+# distinct run dirs (a shared RESULTS_DIR truncates the first run's
+# results.jsonl). The timestamp prefix stays FIRST: tools/dash globs
+# stages-*/ and picks the last run lexicographically off that prefix.
+RUN_ID="stages-$(date +%Y%m%d-%H%M%S)-$STAGE_ID${RUN_TAG:+-$RUN_TAG}-p$$"
 RESULTS_DIR="$SCRIPT_DIR/results/$RUN_ID"
 RESULTS_JSON="$RESULTS_DIR/results.jsonl"
 
@@ -529,8 +575,14 @@ stage_bot_pids() {
 }
 
 stop_bot() {  # launcher-pid port — fresh session per rollout means a real stop
-  local launcher="$1" port="$2" pid
-  kill -TERM "-$launcher" 2>/dev/null || true
+  local launcher="${1:-0}" port="$2" pid
+  # Group-kill only a REAL launcher pid: with launcher unset/0 the target is
+  # "-0" — the runner's OWN process group. cleanup() calls this with
+  # ${BOT_PID:-0}, so before the first launch that kill would TERM the runner
+  # itself (and, under run_parallel, the sibling lane sharing the group).
+  if [ "$launcher" -gt 0 ] 2>/dev/null; then
+    kill -TERM "-$launcher" 2>/dev/null || true
+  fi
   sleep 4
   for pid in $(stage_bot_pids "$port"); do kill -TERM "$pid" 2>/dev/null || true; done
   sleep 2
@@ -541,7 +593,13 @@ cleanup() {
   stop_bot "${BOT_PID:-0}" "${CUR_PORT:-0}" 2>/dev/null || true
   [ -n "${LEADER_PID:-}" ] && kill -TERM "-${LEADER_PID}" 2>/dev/null || true
   [ -n "${MOCK_PID:-}" ] && kill "$MOCK_PID" 2>/dev/null || true
-  [ -n "${PREP_PID:-}" ] && kill "$PREP_PID" 2>/dev/null || true
+  # The prepare runs in its own process group (set -m at launch): TERM the
+  # GROUP, not just the function's shell — a bare pid kill leaves an in-flight
+  # `docker compose up` child alive to finish AFTER the compose stop below and
+  # resurrect the side.
+  if [ "${PREP_PID:-0}" -gt 0 ] 2>/dev/null; then
+    kill -TERM "-$PREP_PID" 2>/dev/null || true
+  fi
   # Drill sandboxes don't idle next to a live server and a GPU serve. Stop
   # ONLY the sides this lane owns — another lane may still be mid-rollout on
   # its own pair.
@@ -733,6 +791,11 @@ run_rollout() {
   vi=$(( (n - 1) % N_VAR ))
   local variant; variant="$(variant_json "$vi")"
 
+  # Episode-filename tag (bot: EMIL_EPISODE_TAG, 1-8 [A-Za-z0-9]): an explicit
+  # --run-tag wins; untagged runs default to the SIDE LETTER, so episodes from
+  # two sides started in the same second can never share an id.
+  local ep_tag="${RUN_TAG:-${SIDE_LETTERS[$side]}}"
+
   R_DIR="$RESULTS_DIR/rollout-$(printf '%03d' "$n")"
   mkdir -p "$R_DIR/episodes" "$R_DIR/session" "$R_DIR/diary"
   GO_FILE="$R_DIR/go"
@@ -789,7 +852,7 @@ run_rollout() {
     EMIL_HOLD_BRAIN=1 \
     EMIL_STAGE_GO_FILE="$GO_FILE" \
     EMIL_STAGE_META="$meta" \
-    EMIL_EPISODE_TAG="$RUN_TAG" \
+    EMIL_EPISODE_TAG="$ep_tag" \
     setsid bash "$REPO_DIR/run/npc.sh" >"$bot_log" 2>&1 &
   BOT_PID=$!
   CUR_PORT="$port"
@@ -890,6 +953,7 @@ run_rollout() {
     [ -n "${ez:-}" ] || die "r$n: could not parse Emil's position from '$pos_b'"
     comp_meta="$(python3 "$SCRIPT_DIR/gen_companion.py" --registry "$REGISTRY" \
       --stage "$STAGE_ID" --rollout "$n" --pos "$ex $ey $ez" \
+      --follower "$MC_USERNAME" \
       --stamp "$RUN_STAMP" --out "$R_DIR/leader/script.json")" \
       || die "r$n: companion script generation failed"
     COMP_NAME="$(jq -r '.name' <<<"$comp_meta")"
@@ -898,6 +962,17 @@ run_rollout() {
       --port "$mock_port" --trace "$R_DIR/leader/mock-trace.jsonl" \
       >"$R_DIR/leader/mock.log" 2>&1 &
     MOCK_PID=$!
+    # The mock is the companion's brain: prove the port is actually listening
+    # before a bot is pointed at it. A mock that died on bind would otherwise
+    # burn the full rollout and record the silence as Emil's failure.
+    local mock_up=0
+    for _ in $(seq 1 15); do
+      kill -0 "$MOCK_PID" 2>/dev/null || break
+      ss -ltn 2>/dev/null | grep -q ":$mock_port " && { mock_up=1; break; }
+      sleep 1
+    done
+    [ "$mock_up" = 1 ] \
+      || die "r$n: mock LLM never bound :$mock_port (pid ${MOCK_PID}, alive=$(kill -0 "$MOCK_PID" 2>/dev/null && echo yes || echo no)) — see $R_DIR/leader/mock.log"
     # A second emil-bot process: same body, mock brain, own dirs under the
     # rollout (never $R_DIR/episodes — count_turns reads that — and never
     # data/sandbox — these episodes are not data and carry no stage stamp).
@@ -936,6 +1011,7 @@ run_rollout() {
   # Loop-body probe state (bare, not local-scoped by accident of subshell
   # reads — same discipline as DAYS_ELAPSED): near counts, stall run, chat.
   NEAR_COUNT=(); STILL_RUN=0; LAST_EPOS=""; CHAT_SENT=0; TICK_BOOSTED=0
+  LEADER_CPOS=""; ENV_FAIL=""
   start="$(date +%s)"
   touch "$GO_FILE"
   log "r$n: GO — brain released (timeout ${TIMEOUT_S}s, max_turns $MAX_TURNS)"
@@ -956,12 +1032,34 @@ run_rollout() {
     # Companion-relative probes — maintained here so the state survives the
     # ms_value/guard_value subshells (the DAYS_ELAPSED rule).
     if [ -n "$COMP_NAME" ]; then
+      # near counts are gated on leader MOTION: the companion script ends in a
+      # long stationary idle, and polls against a parked leader would let
+      # loitering at the endpoint complete a follow drill (co-location is not
+      # following). A poll counts only if the leader has moved >=1 block since
+      # the last poll that COUNTED — the reference advances on counted polls,
+      # so a parked leader yields at most one trailing count per displacement.
+      lpos_out="$(rcon "$ctr" "data get entity $COMP_NAME Pos")" || lpos_out=""
+      lpos="$(grep -oE '\-?[0-9]+\.?[0-9]*d' <<<"$lpos_out" | tr -d 'd' | head -3 | tr '\n' ' ')"
+      leader_moved=0
+      if [ -n "$lpos" ]; then
+        if [ -z "$LEADER_CPOS" ]; then
+          LEADER_CPOS="$lpos"   # first sighting seeds the reference; counts start with motion
+        else
+          leader_moved="$(awk -v a="$LEADER_CPOS" -v b="$lpos" 'BEGIN{
+            split(a, p, " "); split(b, q, " ");
+            dx = p[1] - q[1]; dy = p[2] - q[2]; dz = p[3] - q[3];
+            print ((dx*dx + dy*dy + dz*dz >= 1) ? 1 : 0)}')"
+        fi
+      fi
+      counted_any=0
       for m in $(seq 0 $((N_MS - 1))); do
         [ "${M_TYPE[$m]}" = "near" ] || continue
-        if [ "$(near_probe "$ctr" "$COMP_NAME" "${M_SPEC[$m]}")" = "1" ]; then
+        if [ "$leader_moved" = "1" ] && [ "$(near_probe "$ctr" "$COMP_NAME" "${M_SPEC[$m]}")" = "1" ]; then
           NEAR_COUNT[$m]=$(( ${NEAR_COUNT[$m]:-0} + 1 ))
+          counted_any=1
         fi
       done
+      [ "$counted_any" = "1" ] && LEADER_CPOS="$lpos"
     fi
     if [ "$STALL_G" -ge 0 ]; then
       # Two identical Pos replies 5s apart = a still poll. Consecutive still
@@ -1057,6 +1155,22 @@ run_rollout() {
       died=1
       break
     fi
+    # Scaffolding health: a dead companion or mock brain turns the rest of
+    # the rollout into Emil failing at a stage that no longer exists. End it
+    # now and record env_fail — distinguishable from his failure, and the
+    # selection layer must never admit it as one.
+    if [ -n "$COMP_NAME" ]; then
+      if [ -n "${MOCK_PID:-}" ] && ! kill -0 "$MOCK_PID" 2>/dev/null; then
+        ENV_FAIL="mock_died"
+      elif [ -n "${LEADER_PID:-}" ] && ! kill -0 "$LEADER_PID" 2>/dev/null \
+          && [ -z "$(stage_bot_pids "$port" "$COMP_NAME")" ]; then
+        ENV_FAIL="companion_died"
+      fi
+      if [ -n "$ENV_FAIL" ]; then
+        log "r$n: $ENV_FAIL at ${now}s — ending rollout (scaffolding failure, not Emil's) — see $R_DIR/leader/"
+        break
+      fi
+    fi
   done
   local wall_s=$(( $(date +%s) - start ))
   if [ "$TICK_BOOSTED" = 1 ]; then
@@ -1121,15 +1235,17 @@ run_rollout() {
     --argjson turns "$turns" --argjson par_turns "$PAR_TURNS" \
     --argjson wall_s "$wall_s" --arg episode "${episode:-}" \
     --argjson seed_level "$seed_level" \
+    --arg env_fail "$ENV_FAIL" \
     '{stage_id: $stage_id, family: $family, registry_version: $registry_version,
       spec_hash: $spec_hash, rollout: $rollout, seed: $seed, variant: $variant,
       seed_level: $seed_level,
       completion: $completion, guards_ok: $guards_ok, turns: $turns,
       par_turns: $par_turns, wall_s: $wall_s,
+      env_fail: (if $env_fail == "" then null else $env_fail end),
       episode: (if $episode == "" then null else $episode end)}' \
     >> "$RESULTS_JSON"
 
-  log "r$n: $([ "$pass" = 1 ] && echo COMPLETION || echo "no completion") guards_ok=$guards_ok turns=$turns wall=${wall_s}s"
+  log "r$n: $([ "$pass" = 1 ] && echo COMPLETION || echo "no completion") guards_ok=$guards_ok turns=$turns wall=${wall_s}s${ENV_FAIL:+ env_fail=$ENV_FAIL}"
 }
 
 # ---- rollout loop, double-buffered -------------------------------------------
@@ -1146,9 +1262,15 @@ for N in $(seq "$ROLLOUT_START" "$ROLLOUT_END"); do
   SIDE=$(( (N - ROLLOUT_START) % N_SIDES ))
   NEXT_SIDE=$(( (N - ROLLOUT_START + 1) % N_SIDES ))
   if [ "$N" -lt "$ROLLOUT_END" ] && [ "$N_SIDES" -gt 1 ]; then
+    # set -m gives the background prepare its OWN process group, so cleanup
+    # can TERM the group and take any in-flight `docker compose up` child
+    # down with it (a pid-only kill lets that child finish after cleanup's
+    # compose stop and leave a stray sandbox server running).
+    set -m
     prepare_server "$NEXT_SIDE" "$(seed_for $((N + 1)))" "$RUN_ID-r$((N + 1))" \
       >>"$RESULTS_DIR/prepare.log" 2>&1 &
     PREP_PID=$!
+    set +m
   fi
   run_rollout "$N" "$SIDE" "$(seed_for "$N")"
   if [ "$N" -lt "$ROLLOUT_END" ]; then

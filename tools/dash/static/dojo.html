@@ -53,6 +53,9 @@
       .idea .rowcard-head .btns { margin-left: auto; display: flex; gap: 6px; }
       .idea.done { opacity: 0.55; }
       .idea.done:hover { opacity: 1; }
+
+      /* a POST in flight disables its button (dojo.js); make that visible */
+      button:disabled { opacity: 0.4; cursor: default; pointer-events: none; }
     </style>
   </head>
   <body>

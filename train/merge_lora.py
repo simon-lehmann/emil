@@ -22,6 +22,30 @@ import os
 import random
 
 
+def resolve_model_class(config):
+    """Same resolution rule as sft_lora.py: honor config.architectures, then fallbacks.
+
+    Lives HERE (not quantize_nvfp4.py) so merge and quantize load through the SAME
+    class: merge-time tensor parity proves nothing about what quantize loads if the
+    two resolve different classes (AutoModelForCausalLM materialized the Qwen3.6
+    `mtp.*` draft head only by luck of the auto_map; a class mismatch is exactly
+    how half the pipeline stays unguarded)."""
+    import transformers
+    # Remote-code checkpoints must go through the Auto class (same WHY as
+    # sft_lora.py: a native class of the same name can be a different arch).
+    if "AutoModelForCausalLM" in (getattr(config, "auto_map", None) or {}):
+        return transformers.AutoModelForCausalLM
+    for arch in getattr(config, "architectures", None) or []:
+        cls = getattr(transformers, arch, None)
+        if cls is not None:
+            return cls
+    for name in ("AutoModelForImageTextToText", "AutoModelForVision2Seq", "AutoModel"):
+        cls = getattr(transformers, name, None)
+        if cls is not None:
+            return cls
+    raise RuntimeError("no loadable model class found")
+
+
 def patch_peft_weight_conversion():
     """WHY: peft 0.19.1's transformers-v5 weight-conversion shim passes kwargs
     (e.g. distributed_operation) that transformers 5.6.0's WeightConverter
@@ -180,6 +204,32 @@ def verify_tensor_parity(base: str, out_dir: str):
           f"in the merged output", flush=True)
 
 
+def verify_load_parity(base: str, loaded_names) -> None:
+    """Every tensor in the base checkpoint's safetensors index must exist in the
+    LOADED model's state dict — BEFORE any expensive work consumes the load.
+    verify_tensor_parity catches a drop only after save; this is the same guard
+    at load time, because the delta verification on the ADAPTER path is blind to
+    tensors the model class never materialized (it samples LoRA modules, and no
+    adapter ever attaches to a module that does not exist)."""
+    base_names = base_tensor_names(base)
+    if base_names is None:
+        print("=" * 72, flush=True)
+        print("WARN: no local safetensors index for the base — LOAD-parity check "
+              "SKIPPED.\nWARN: if the base ships an mtp.* draft head, NOTHING has "
+              "verified the loaded\nWARN: model materialized it — check "
+              "model.state_dict() by hand before going on.", flush=True)
+        print("=" * 72, flush=True)
+        return
+    missing = sorted(base_names - set(loaded_names))
+    if missing:
+        raise RuntimeError(
+            f"LOAD DROPPED {len(missing)} base tensor(s) — the model class did "
+            f"not materialize them (first: {missing[:5]}). Anything saved from "
+            f"this model would silently lose them. Do NOT quantize/serve.")
+    print(f"load parity OK: all {len(base_names)} base tensors materialized",
+          flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True)
@@ -190,11 +240,14 @@ def main():
     args = ap.parse_args()
 
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoConfig, AutoTokenizer
 
-    print(f"loading base {args.base} (bf16)...")
-    model = AutoModelForCausalLM.from_pretrained(
+    config = AutoConfig.from_pretrained(args.base, trust_remote_code=True)
+    cls = resolve_model_class(config)
+    print(f"loading base {args.base} via {cls.__name__} (bf16)...")
+    model = cls.from_pretrained(
         args.base, torch_dtype=torch.bfloat16, trust_remote_code=True)
+    verify_load_parity(args.base, model.state_dict())
 
     model = attach_and_merge_verified(model, args.adapter, args.sample)
 

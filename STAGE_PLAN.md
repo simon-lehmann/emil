@@ -258,9 +258,13 @@ fresh-world plumbing. Differences:
 3. **Scoring.** Bench's milestone poller, plus guards, plus
    turns-to-completion counted from episode rows (the episode is the
    source of truth for turns; the scoreboard is the source of truth for
-   the objective). Result row per rollout:
-   `{stage_id, registry_version, spec_hash, rollout, seed, variant,
-   completion: bool, guards_ok: bool, turns, par_turns, wall_s, episode}`.
+   the objective). Result row per rollout (as built — the shape is pinned
+   by train/tests/test_runner_results_contract.py):
+   `{stage_id, family, registry_version, spec_hash, rollout, seed, variant,
+   seed_level, completion: bool, guards_ok: bool, turns, par_turns, wall_s,
+   env_fail, episode}` — `env_fail` (null | "companion_died" | "mock_died")
+   marks a rollout ended by a scaffolding death, distinguishable from
+   Emil's own failure.
 4. **Reset: always a fresh world, double-buffered.** No region snapshots
    (fidelity risk isn't worth it). Instead the runner hides the world-cycle
    cost with two sandbox server instances that alternate — mc-stage-a

@@ -40,6 +40,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODEL_ID = "mock-oracle"
 
+# The live tool surface, by NAME only. data/mc/tools_controls1.json is the
+# exact `body["tools"]` dump the dataset builder locks to; descriptions and
+# schemas in it churn, names are the contract. Resolved off this file's own
+# location so the server can be started from any cwd.
+REPO = pathlib.Path(__file__).resolve().parents[1]
+TOOLS_DUMP = REPO / "data" / "mc" / "tools_controls1.json"
+
+
+def known_tools(path: pathlib.Path = TOOLS_DUMP) -> frozenset:
+    """Tool names from the surface dump. A missing or unreadable dump is a
+    hard error, never a skipped check: a script that only *looks* validated
+    is worse than one that isn't."""
+    try:
+        names = {t["function"]["name"] for t in json.loads(path.read_text())}
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        raise RuntimeError(f"cannot read the tool table at {path}: {e}") from e
+    if not names:
+        raise RuntimeError(f"tool table {path} lists no tools")
+    return frozenset(names)
+
 
 def load_script(path: str) -> list[dict]:
     """Expand a script file into a flat list of one-call-per-request steps.
@@ -90,10 +110,21 @@ def load_script(path: str) -> list[dict]:
     """
     raw = json.loads(pathlib.Path(path).read_text())
     default_hold = float(raw.get("default_hold_s", 30))
+    # Every step is a tool call (there are no other step kinds), so every
+    # step's name is checked against the live surface at load. A stale script
+    # naming a deleted tool used to load fine and fail only at runtime, as
+    # harness tool errors — which is to say, it silently corrupted what the
+    # calibration run was measuring. `end_turn` is allowed unconditionally:
+    # it is the yield call this server answers with on its own.
+    tools = known_tools()
     steps: list[dict] = []
     for i, step in enumerate(raw.get("steps", [])):
         if "tool" not in step:
             raise ValueError(f"step {i} has no 'tool': {step}")
+        if step["tool"] not in tools and step["tool"] != "end_turn":
+            raise ValueError(
+                f"{path}: step {i} calls unknown tool {step['tool']!r} — "
+                f"not in {TOOLS_DUMP} (knows: {', '.join(sorted(tools))})")
         for gate in ("wait_for", "skip_if"):
             if gate in step and parse_condition(step[gate]) is None:
                 raise ValueError(f"step {i} has a malformed {gate}: {step[gate]}")

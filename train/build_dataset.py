@@ -1445,7 +1445,7 @@ def build_from_converted(conv_dir: str,
 DRILL_RESULT_FIELDS = frozenset({
     "stage_id", "family", "registry_version", "spec_hash", "rollout", "seed",
     "variant", "seed_level", "completion", "guards_ok", "turns", "par_turns",
-    "wall_s", "episode",
+    "wall_s", "env_fail", "episode",
 })
 # DRILL_RESULTS (colon-separated paths and/or globs of results.jsonl) names those
 # rows; it is honored only while DRILL_EPISODES=1 also opens the admission path, and
@@ -2545,11 +2545,12 @@ def build_manifest(args, train_path: str, val_path: str,
         except Exception:
             return ""
 
+    builder_dirty = bool(git("status", "--porcelain"))
     manifest = {
         "dataset_id": dataset_id,
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "builder_rev": git("rev-parse", "--short", "HEAD") or "unknown",
-        "builder_dirty": bool(git("status", "--porcelain")),
+        "builder_dirty": builder_dirty,
         "tool_surface": ACTIVE_TOOL_SURFACE,
         "args": {
             "sources": args.sources, "min_score": args.min_score,
@@ -2580,6 +2581,14 @@ def build_manifest(args, train_path: str, val_path: str,
         "mix": {"train": by_source(train), "val": by_source(val)},
         "drops": drops,
     }
+    if builder_dirty:
+        # A dirty build's rev alone cannot reproduce it (ds-5c08fff6f048 records
+        # builder_rev 819186a + dirty:true, built from then-uncommitted code —
+        # the rev can't rebuild that data). The diff hash lets a future rebuild
+        # at least VERIFY whether the same dirty state is present. Untracked
+        # files stay uncovered — `git diff HEAD` does not see them.
+        manifest["builder_diff_sha256"] = hashlib.sha256(
+            git("diff", "HEAD").encode("utf-8")).hexdigest()
     if floor_stats is not None:
         manifest["real_floor_repetition"] = floor_stats
     if near_dup is not None:
@@ -2702,7 +2711,8 @@ def main() -> int:
     # ABLATION KNOB: restrict the build to a subset of sources so that per-source
     # checkpoints can be trained and benched against each other. Tokens are the five
     # top-level buckets (episodes, scenarios, replays, knowledge_qa, converted) or a
-    # converted corpus's own meta.source name (e.g. andy4). The id-keyed split is
+    # converted corpus's own meta.source name (andy4 was one, before its deletion —
+    # see data/ingest/STAGED.md §5). The id-keyed split is
     # untouched by filtering: every surviving example lands in the same train/val
     # half it would in the full build, so ablation scores stay comparable.
     ap.add_argument("--sources", default="all",
@@ -3018,9 +3028,22 @@ def main() -> int:
     # put 3 of 4 recovery completions there, leaving 5 recovery rows to train.
     organic = [ex for ex in all_examples if ex.source != "drills"]
     drill_exs = [ex for ex in all_examples if ex.source == "drills"]
+    # A drill's near-dup twin trains too: key_map spans ALL examples, but drills
+    # bypass the split — so an organic example sharing a cluster with a drill
+    # would otherwise land in val while its near-twin (the drill) trains, the
+    # exact leakage the cluster keys exist to prevent. Pin those organics to
+    # train BEFORE the split; everything else splits as before.
+    drill_keys = {key_map.get(ex.ex_id, ex.ex_id) for ex in drill_exs}
+    pinned = [ex for ex in organic
+              if key_map.get(ex.ex_id, ex.ex_id) in drill_keys]
+    if pinned:
+        organic = [ex for ex in organic
+                   if key_map.get(ex.ex_id, ex.ex_id) not in drill_keys]
+        print(f"near-dup: {len(pinned)} organic example(s) share a cluster "
+              f"with a drill -> pinned to train")
     train, val = split_examples(organic, args.val_frac, args.split_seed,
                                 key_map=key_map)
-    train += drill_exs
+    train += pinned + drill_exs
     # REAL-DATA FLOOR: train-side only, after the deterministic split (which is
     # untouched); val never sees a repeated copy.
     train, floor_stats = apply_real_floor(train, args.real_floor)

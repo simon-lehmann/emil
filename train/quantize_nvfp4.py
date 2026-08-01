@@ -9,8 +9,11 @@ serving kernel on sm_121, is W4A16, and weight-only needs no calibration data.
 W4A4 ("NVFP4") remains available via QUANT_SCHEME for native-FP4 paths; it calibrates
 on our own served-format training data rather than generic web text.
 """
+import glob
 import json
 import os
+import re
+import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -33,22 +36,10 @@ MAX_SEQ_LEN = int(os.environ.get("CALIB_SEQ_LEN", "2048"))
 CALIB_TOOLS = os.environ.get("CALIB_TOOLS", collation.DEFAULT_TOOLS_PATH)
 
 
-def resolve_model_class(config):
-    """Same resolution rule as sft_lora.py: honor config.architectures, then fallbacks."""
-    import transformers
-    # Remote-code checkpoints must go through the Auto class (same WHY as
-    # sft_lora.py: a native class of the same name can be a different arch).
-    if "AutoModelForCausalLM" in (getattr(config, "auto_map", None) or {}):
-        return transformers.AutoModelForCausalLM
-    for arch in getattr(config, "architectures", None) or []:
-        cls = getattr(transformers, arch, None)
-        if cls is not None:
-            return cls
-    for name in ("AutoModelForImageTextToText", "AutoModelForVision2Seq", "AutoModel"):
-        cls = getattr(transformers, name, None)
-        if cls is not None:
-            return cls
-    raise RuntimeError("no loadable model class found")
+# resolve_model_class moved to merge_lora (2026-08-01): merge and quantize must
+# load through the SAME class, or merge-time tensor parity proves nothing about
+# what quantize loads. One definition, both callers.
+resolve_model_class = merge_lora.resolve_model_class
 
 
 def calib_texts(tokenizer, path: str | None = None, max_n: int | None = None,
@@ -141,6 +132,64 @@ def build_ignore(config):
     return ignore
 
 
+def _matches_ignore(tensor_name: str, ignore: list[str]) -> bool:
+    """Does this base tensor belong to a module the ignore list keeps BF16?
+    Same semantics as compressed-tensors' matching: an `re:` entry is a regex
+    (matched against the tensor name and its module name), a plain entry is an
+    exact module name."""
+    module = tensor_name.rsplit(".", 1)[0]
+    for pat in ignore:
+        if pat.startswith("re:"):
+            if re.match(pat[3:], tensor_name) or re.match(pat[3:], module):
+                return True
+        elif module == pat:
+            return True
+    return False
+
+
+def _output_tensor_names(out_dir: str) -> set:
+    """Tensor names actually saved in out_dir — the index when sharded, else the
+    safetensors headers directly (a small quant can land as one un-indexed file)."""
+    idx = os.path.join(out_dir, "model.safetensors.index.json")
+    if os.path.isfile(idx):
+        with open(idx, encoding="utf-8") as fh:
+            return set(json.load(fh)["weight_map"])
+    names: set = set()
+    for path in glob.glob(os.path.join(out_dir, "*.safetensors")):
+        with open(path, "rb") as fh:
+            (hdr_len,) = struct.unpack("<Q", fh.read(8))
+            header = json.loads(fh.read(hdr_len))
+        names.update(k for k in header if k != "__metadata__")
+    return names
+
+
+def verify_kept_tensors_survived(base: str, out_dir: str, ignore: list[str]) -> None:
+    """After oneshot saves, every base tensor the ignore list promised to keep
+    BF16 — the Qwen3.6 `mtp.*` draft head above all — must be in the output.
+    Full tensor parity is impossible post-quant (Linear weights repack into
+    weight_packed/scales), so the check scopes to exactly the ignore-listed
+    tensors, which are saved verbatim or lost. A loss here means the output
+    serves ~71 instead of ~108 tok/s and must not look servable."""
+    base_names = merge_lora.base_tensor_names(base)
+    if base_names is None:
+        print("=" * 72, flush=True)
+        print("[quant] WARN: no local safetensors index for the source model — "
+              "keep-list\n[quant] WARN: survival check SKIPPED; verify mtp.* "
+              "tensors exist in the output\n[quant] WARN: index by hand before "
+              "serving.", flush=True)
+        print("=" * 72, flush=True)
+        return
+    kept = {n for n in base_names if _matches_ignore(n, ignore)}
+    missing = sorted(kept - _output_tensor_names(out_dir))
+    if missing:
+        raise RuntimeError(
+            f"QUANT DROPPED {len(missing)} ignore-listed tensor(s) that must "
+            f"survive unquantized (first: {missing[:5]}). The output is "
+            f"missing weights it promised to keep — do NOT serve it.")
+    print(f"[quant] keep-list survival OK: all {len(kept)} ignore-listed base "
+          f"tensor(s) present in the output", flush=True)
+
+
 def main():
     from transformers import AutoConfig, AutoTokenizer
     from llmcompressor import oneshot
@@ -169,6 +218,13 @@ def main():
         print(f"[quant] merging adapter {ADAPTER} (delta-verified)", flush=True)
         model = merge_lora.attach_and_merge_verified(model, ADAPTER)
 
+    # LOAD parity (2026-08-01): the delta verification above is blind to tensors
+    # the model class never materialized (no adapter attaches to a module that
+    # does not exist) — so prove the LOADED model carries every tensor in the
+    # source checkpoint's index BEFORE spending an hour quantizing weights that
+    # already lost the mtp.* draft head.
+    merge_lora.verify_load_parity(MODEL, model.state_dict())
+
     # Same fix as merge_lora.py: NemotronH remote code declares _tied_weights_keys
     # as a LIST (v4 convention); transformers 5.6.0's save path calls .keys() on
     # it. tie_word_embeddings=False, so the attribute is vestigial — null it.
@@ -182,12 +238,13 @@ def main():
     # NVFP4 calibration grew to 77 GB RSS by layer 45/53 and earlyoom killed it
     # twice (2026-07-20). QUANT_SCHEME=NVFP4 restores W4A4 for native-FP4 paths.
     scheme = os.environ.get("QUANT_SCHEME", "NVFP4A16")
+    ignore = build_ignore(config)
     recipe = QuantizationModifier(
         targets="Linear",
         scheme=scheme,
         # conv/norm layers are not Linear and are skipped automatically;
         # the rest of the keep-list is model-aware (see build_ignore).
-        ignore=build_ignore(config),
+        ignore=ignore,
     )
 
     if scheme.endswith("A16"):
@@ -207,6 +264,10 @@ def main():
             num_calibration_samples=len(texts),
             output_dir=OUT_DIR,
         )
+    # Post-save survival (2026-08-01): oneshot's save is the last place the
+    # mtp.* head can silently vanish — die here, before the dir starts looking
+    # servable.
+    verify_kept_tensors_survived(MODEL, OUT_DIR, ignore)
     tokenizer.save_pretrained(OUT_DIR)
 
     # Lineage: wrap the merged model's lineage.json (written by merge_lora.py) so the

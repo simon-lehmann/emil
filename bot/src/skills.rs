@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use std::str::FromStr;
 
@@ -1854,12 +1854,18 @@ impl Tool for Wait {
                 return ToolResult::err(json);
             }
             (Some("morning"), None) => {
-                // Already morning: nothing to wait out, and a queued wait that
-                // resolves on its first step would still burn a wake on it.
-                if matches!(self.0.shared.day_time_now(), Some(t) if t < 12000) {
-                    let (json, _) =
-                        controls::Outcome::ok().note("it's already morning").render();
-                    return ToolResult::ok(json);
+                // Already daytime: nothing to wait out — `no_effect`, the
+                // `sneak` precedent (a call that changed nothing may not
+                // claim it did). The old ok:true no-op cleared the repeated-
+                // call breaker on every re-issue. `day_time` is the fact;
+                // day breaks at tick 0, so at tick 11900 "already morning"
+                // would be false.
+                if let Some(t) = self.0.shared.day_time_now().filter(|t| *t < 12000) {
+                    let (json, _) = controls::Outcome::fail(controls::Cause::NoEffect)
+                        .fact("day_time", t)
+                        .note("it is daytime")
+                        .render();
+                    return ToolResult::err(json);
                 }
                 (WaitUntil::Morning, "waiting for morning".to_string())
             }
@@ -1876,15 +1882,12 @@ impl Tool for Wait {
                 (WaitUntil::GameSeconds(n), format!("waiting (~{n}s)"))
             }
         };
-        let kind = Activity::Wait {
-            until,
-            chat_epoch_start: self.0.shared.chat_epoch.load(Ordering::SeqCst),
-            last_day_time: self.0.shared.day_time_now(),
-            ticks_elapsed: 0,
-            // Absolute, set here: a pause/resume mid-wait must not extend it.
-            cap_at: Instant::now() + Duration::from_secs(self.0.shared.wait_cap_s()),
-        };
-        self.0.enqueue_body(kind, "wait", label, &input)
+        // Baselines (chat epoch, day clock, wall cap) are captured on the
+        // wait's FIRST body tick, not here: a wait can sit queued behind a
+        // minutes-long walk, and enqueue-time baselines made it complete the
+        // moment it started (`ok:true, waited_s:120` behind a 2-minute goto)
+        // and let a chat line he had already seen count as the wake.
+        self.0.enqueue_body(Activity::Wait { until, state: None }, "wait", label, &input)
     }
 }
 
@@ -4381,6 +4384,44 @@ mod tests {
         tx.send((r#"{"ok":true}"#.into(), false)).unwrap();
         let res = task.await.unwrap();
         assert!(!res.is_error, "the served probe resolves the tool call: {}", res.content);
+    }
+
+    /// `wait{until:"morning"}` in daylight is `no_effect`, the `sneak`
+    /// precedent: a call that changed nothing may not claim it did. The old
+    /// `ok:true` no-op cleared the repeated-call breaker on every re-issue.
+    /// The result states the clock fact — day breaks at tick 0, so "already
+    /// morning" would be a lie at day tick 11900. At night the wait queues
+    /// with NO baselines: they date from the first body tick, not the ack.
+    #[tokio::test]
+    async fn wait_for_morning_in_daylight_is_no_effect_and_queues_stateless_at_night() {
+        use crate::types::{Activity, DayClock, WaitUntil};
+        use lc_core::Tool as _;
+
+        let day = |base_ticks| {
+            Some(DayClock { base_ticks, rate: 0.0, at: std::time::Instant::now() })
+        };
+        let tool_cx = lc_core::ToolCx { cwd: std::env::temp_dir() };
+
+        let cx = headless_cx("wait-morning-day");
+        *cx.shared.day_time.lock() = day(3400);
+        let res = super::Wait(cx).run(serde_json::json!({"until":"morning"}), &tool_cx).await;
+        assert!(res.is_error, "a no-op wait is an error: {}", res.content);
+        assert_eq!(
+            res.content,
+            r#"{"ok":false,"day_time":3400,"cause":"no_effect","note":"it is daytime"}"#
+        );
+
+        let cx = headless_cx("wait-morning-night");
+        let shared = cx.shared.clone();
+        *shared.day_time.lock() = day(13000);
+        let res = super::Wait(cx).run(serde_json::json!({"until":"morning"}), &tool_cx).await;
+        assert!(!res.is_error, "night queues the wait: {}", res.content);
+        assert!(crate::controls::is_queue_ack(&res.content), "the ack is an ack: {}", res.content);
+        let queued = shared.body_queue.lock().pop_front().expect("the wait is on the queue");
+        assert!(
+            matches!(queued.kind, Activity::Wait { until: WaitUntil::Morning, state: None }),
+            "baselines are created on the first body tick, not at enqueue"
+        );
     }
 
     /// Hunt routing (2026-07-30): with the combat engine ON, `hunt` at a

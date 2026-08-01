@@ -66,7 +66,10 @@ def main() -> int:
     ap.add_argument("--registry", required=True)
     ap.add_argument("--stage", required=True)
     ap.add_argument("--rollout", type=int, required=True)
-    ap.add_argument("--pos", required=True, help='"x y z" — Emil\'s settled position')
+    ap.add_argument("--pos", required=True, help='"x y z" — the follower\'s settled position')
+    ap.add_argument("--follower", default="Emil",
+                    help="username the companion's player_within gates watch "
+                         "(the runner passes $MC_USERNAME)")
     ap.add_argument("--stamp", required=True, help="run stamp (seeds the RNG with --rollout)")
     ap.add_argument("--out", required=True, help="where to write the mock_llm script")
     args = ap.parse_args()
@@ -102,7 +105,7 @@ def main() -> int:
     rng = random.Random(f"{args.stamp}-{args.rollout}")
     wps = gen_waypoints(rng, (x, y, z), n_wp, float(step_lo), float(step_hi), bound)
 
-    within = lambda r: {"player_within": ["Emil", r]}
+    within = lambda r: {"player_within": [args.follower, r]}
     steps: list[dict] = [
         # Let Emil's cold first turn land before anyone speaks (the A4 lesson:
         # anything at t=0 resolves before cognition can).

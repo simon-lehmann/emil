@@ -79,8 +79,15 @@ STATIC = Path(__file__).resolve().parent / "static"
 EPISODES = ROOT / "data" / "episodes"
 DIARY = ROOT / "data" / "diary"
 RESULTS = ROOT / "eval" / "results"
-EPISODE_RE = re.compile(r"^ep-\d+-[A-Za-z0-9_]{1,16}$")
 NPC = os.environ.get("MC_USERNAME", "Emil")
+# Episode files are ep-<ts>-<npc>.jsonl[.gz], or ep-<ts>-<npc>_<tag>.jsonl[.gz]
+# for tagged runs (stage-runner lanes, side letters a/b/c/d). The bot enforces
+# tag = [A-Za-z0-9]{1,8} and the whole <npc>_<tag> component ≤ 32 chars; the
+# lookahead mirrors that cap. Anchoring on THIS npc's name is what lets the
+# glob below stay broad: a different npc whose name merely extends ours
+# (Emilia vs Emil) matches the glob but not this regex.
+EPISODE_RE = re.compile(
+    rf"^ep-\d+-(?=[A-Za-z0-9_]{{1,32}}$){re.escape(NPC)}(?:_[A-Za-z0-9]{{1,8}})?$")
 LIVE_WINDOW_S = 20 * 60
 
 # Probes are cheap but not free (nvidia-smi ~50ms, docker ps ~80ms). The page
@@ -113,7 +120,9 @@ def sh(*cmd: str, timeout: float = 5.0) -> str:
 
 
 def episode_files() -> list[Path]:
-    files = [p for p in EPISODES.glob(f"ep-*-{NPC}.jsonl*") if EPISODE_RE.match(p.name.split(".jsonl")[0])]
+    # The glob is deliberately loose (it must catch ep-<ts>-<npc>_<tag> too);
+    # the anchored EPISODE_RE is what keeps other npcs' episodes out.
+    files = [p for p in EPISODES.glob(f"ep-*-{NPC}*.jsonl*") if EPISODE_RE.match(p.name.split(".jsonl")[0])]
     return sorted(files, key=lambda p: int(p.name.split("-")[1]), reverse=True)
 
 
@@ -924,10 +933,28 @@ def dojo_append(path: Path, rec: dict) -> dict:
     return rec
 
 
+_dojo_id_lock = threading.Lock()
+_dojo_id_count = 0
+
+
+def dojo_new_id() -> int:
+    """A server-issued id: epoch ms shifted up three digits plus a process-wide
+    counter, because ThreadingHTTPServer runs POSTs concurrently and a bare ms
+    stamp let a double-click mint the same id twice (one idea silently folded
+    over the other; one comment tombstone deleted both). Still an integer, so
+    the bare-ms ids already in the JSONL parse and fold unchanged — and being
+    strictly smaller, they keep sorting older. Stays well under 2^53, so the
+    id survives a round-trip through the page's JSON."""
+    global _dojo_id_count
+    with _dojo_id_lock:
+        _dojo_id_count = (_dojo_id_count + 1) % 1000
+        return int(time.time() * 1000) * 1000 + _dojo_id_count
+
+
 def read_dojo_comments() -> dict:
     """Fold the append-only comment log into per-stage lists. A comment's
-    identity is its server-issued id (epoch ms); a delete is a tombstone, so
-    the file stays a history rather than a state blob."""
+    identity is its server-issued id (dojo_new_id); a delete is a tombstone,
+    so the file stays a history rather than a state blob."""
     by_stage: dict[str, list] = {}
     if not DOJO_COMMENTS_FILE.is_file():
         return by_stage
@@ -1638,29 +1665,37 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "record": rec, **api_obs_audit()})
 
         if u.path in ("/api/dojo/comment", "/api/dojo/uncomment"):
-            # Same discipline as dataset flags: the stage id is validated
-            # against the registry this server itself reads, the note is the
-            # sole free text (length-capped, stored as a JSON string, never
-            # interpreted), and a delete only tombstones a server-issued id.
+            # Same discipline as dataset flags: on create the stage id is
+            # validated against the registry this server itself reads, the
+            # note is the sole free text (length-capped, stored as a JSON
+            # string, never interpreted), and a delete only tombstones a
+            # server-issued id (and skips the registry check, so a comment
+            # outlives its stage without becoming undeletable).
             body = safe_json(self.read_body(16 * 1024)) or {}
             stage = str(body.get("stage", ""))
-            if stage not in stage_ids():
-                return self.send_json({"error": "unknown stage"}, 404)
             if u.path.endswith("uncomment"):
+                # No registry check on delete: a comment on a stage that has
+                # since been removed or renamed must stay deletable, and the
+                # tombstone only echoes a stage string back into a JSON log —
+                # it is never interpreted. Creation below still validates.
+                if not stage:
+                    return self.send_json({"error": "empty stage"}, 400)
                 try:
                     cid = int(body.get("id"))
                 except (TypeError, ValueError):
                     return self.send_json({"error": "id must be an integer"}, 400)
                 dojo_append(DOJO_COMMENTS_FILE,
                             {"ts": int(time.time()), "action": "delete",
-                             "stage": stage, "id": cid})
+                             "stage": stage[:MAX_TITLE], "id": cid})
             else:
+                if stage not in stage_ids():
+                    return self.send_json({"error": "unknown stage"}, 404)
                 note = str(body.get("note", "")).strip()
                 if not note:
                     return self.send_json({"error": "empty comment"}, 400)
                 dojo_append(DOJO_COMMENTS_FILE,
                             {"ts": int(time.time()), "action": "comment",
-                             "stage": stage, "id": int(time.time() * 1000),
+                             "stage": stage, "id": dojo_new_id(),
                              "note": note[:MAX_NOTE]})
             return self.send_json({"ok": True, **api_dojo()})
 
@@ -1676,7 +1711,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": "empty title"}, 400)
                 dojo_append(DOJO_IDEAS_FILE,
                             {"ts": int(time.time()), "action": "idea",
-                             "id": int(time.time() * 1000),
+                             "id": dojo_new_id(),
                              "title": title[:MAX_TITLE],
                              "note": str(body.get("note", "")).strip()[:MAX_NOTE]})
             else:

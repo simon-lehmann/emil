@@ -274,21 +274,32 @@ fn stage_from_env(
 /// `EMIL_EPISODE_TAG` parse. Fatal on violation like the stage handshake: the
 /// tag exists to prevent episode-id collisions between parallel lanes, and a
 /// silently-dropped tag would reintroduce exactly the collision it guards
-/// against. Constraints: 1-8 chars, ASCII alphanumeric — the filename's name
-/// component (`<npc>_<tag>`) must stay inside the `[A-Za-z0-9_]{1,16}` shape
-/// every episode-id consumer (dash EPISODE_RE, gate epoch regex) matches.
-fn episode_tag_from_env(raw: Option<&str>) -> Result<Option<String>, String> {
+/// against. Constraints: the tag is 1-8 chars, ASCII alphanumeric, AND the
+/// filename's whole name component (`<npc>_<tag>`) must fit the
+/// `[A-Za-z0-9_]{1,32}` shape every episode-id consumer (dash EPISODE_RE,
+/// gate epoch regex) matches — the combined length is enforced here, at
+/// parse, because the username is the other half of that contract.
+fn episode_tag_from_env(raw: Option<&str>, username: &str) -> Result<Option<String>, String> {
     match raw {
         None => Ok(None),
         Some("") => Ok(None),
-        Some(t) if t.len() <= 8 && t.chars().all(|c| c.is_ascii_alphanumeric()) => {
-            Ok(Some(t.to_string()))
-        }
-        Some(t) => Err(format!(
+        Some(t) if t.len() > 8 || !t.chars().all(|c| c.is_ascii_alphanumeric()) => Err(format!(
             "EMIL_EPISODE_TAG={t:?} must be 1-8 ASCII alphanumeric chars — it rides in the \
              episode filename's name component, and dropping it silently would reintroduce \
              the parallel-lane episode-id collision it exists to prevent; refusing to start"
         )),
+        Some(t) => {
+            let name = format!("{username}_{t}");
+            if name.len() > 32 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(format!(
+                    "episode filename name component {name:?} (MC_USERNAME + \"_\" + \
+                     EMIL_EPISODE_TAG) must fit [A-Za-z0-9_]{{1,32}} — the shape every \
+                     episode-id consumer (dash EPISODE_RE, gate epoch regex) matches; \
+                     refusing to start"
+                ));
+            }
+            Ok(Some(t.to_string()))
+        }
     }
 }
 
@@ -328,16 +339,18 @@ impl Config {
             eprintln!("{e}");
             std::process::exit(2);
         });
-        let episode_tag = episode_tag_from_env(std::env::var("EMIL_EPISODE_TAG").ok().as_deref())
-            .unwrap_or_else(|e| {
-                tracing::error!("{e}");
-                eprintln!("{e}");
-                std::process::exit(2);
-            });
+        let mc_username = env_or("MC_USERNAME", "Emil");
+        let episode_tag =
+            episode_tag_from_env(std::env::var("EMIL_EPISODE_TAG").ok().as_deref(), &mc_username)
+                .unwrap_or_else(|e| {
+                    tracing::error!("{e}");
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                });
         Self {
             mc_host: env_or("MC_HOST", "127.0.0.1"),
             mc_port,
-            mc_username: env_or("MC_USERNAME", "Emil"),
+            mc_username,
             mc_auth: env_or("MC_AUTH", "offline"),
             llm_base_url: env_or("LLM_BASE_URL", "http://127.0.0.1:8000/v1"),
             // Base-agnostic alias: every serve/*.sh answers to `emil-base`, so
@@ -445,6 +458,29 @@ mod tests {
         // valid and unset values stay silent
         assert_eq!(parse_with_warning::<u32>("LLM_CONTEXT_WINDOW", Some("8192"), 20480), (8192, None));
         assert_eq!(parse_with_warning::<u32>("LLM_CONTEXT_WINDOW", None, 20480), (20480, None));
+    }
+
+    /// The episode filename's name component is `<npc>_<tag>`, and every
+    /// consumer (dash EPISODE_RE, gate epoch regex) matches it as
+    /// `[A-Za-z0-9_]{1,32}` — the comment used to promise the combined shape
+    /// while only the tag half was checked, so a long username rode a valid
+    /// tag straight past the contract.
+    #[test]
+    fn episode_tag_and_username_must_fit_the_name_component_together() {
+        // The tag's own shape, unchanged: 1-8 ASCII alphanumeric, fatal past it.
+        assert_eq!(episode_tag_from_env(None, "Emil").unwrap(), None);
+        assert_eq!(episode_tag_from_env(Some(""), "Emil").unwrap(), None);
+        assert_eq!(episode_tag_from_env(Some("a1"), "Emil").unwrap(), Some("a1".to_string()));
+        assert!(episode_tag_from_env(Some("ninechars"), "Emil").is_err());
+        assert!(episode_tag_from_env(Some("a-b"), "Emil").is_err());
+        // Combined length: 23-char name + "_" + 8-char tag = 32 fits exactly;
+        // one more username char breaks the contract and must be fatal.
+        assert!(episode_tag_from_env(Some("12345678"), &"a".repeat(23)).is_ok());
+        assert!(episode_tag_from_env(Some("12345678"), &"a".repeat(24)).is_err());
+        // A username char outside [A-Za-z0-9_] cannot ride into the filename.
+        assert!(episode_tag_from_env(Some("a"), "bad name").is_err());
+        // No tag, no name component contract to enforce here.
+        assert_eq!(episode_tag_from_env(None, &"a".repeat(40)).unwrap(), None);
     }
 
     #[test]

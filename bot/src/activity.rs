@@ -488,25 +488,69 @@ pub fn tick(bot: &Client, shared: &Shared) {
     }
 }
 
+/// Consecutive zero-delta body ticks after which the day clock is ruled
+/// frozen. Body ticks run at the client's ~20 Hz game tick (`tick` is called
+/// from `azalea::Event::Tick`), and a live clock (rate ≥ 1) is extrapolated
+/// at ≥ 20 ticks per wall second off its anchor (`Shared::day_time_now`), so
+/// it advances ~1 tick per body tick — consecutive zero deltas only ever come
+/// from sub-tick rounding jitter. 100 body ticks (~5 s) of an unmoving
+/// reading is far past any jitter and past the ~20-game-tick SetTime anchor
+/// cadence: the clock is frozen (`doDaylightCycle false` anchors rate 0).
+const WAIT_FROZEN_CLOCK_TICKS: u32 = 100;
+
+/// Game ticks one body tick of a wait is worth. A moving clock pays the
+/// wrap-aware delta; no clock anchor yet pays the 20 tps wall fallback; a
+/// clock ruled frozen (`WAIT_FROZEN_CLOCK_TICKS`, counted in `still_ticks`)
+/// pays wall-equivalent time — 1 per ~20 Hz body tick, with the detection
+/// window credited in full at the crossing so `seconds:N` under a frozen
+/// clock still completes in ~N wall seconds — until a nonzero delta arrives
+/// (a rate change or `/time set` re-anchors the clock). Without this a
+/// frozen clock zeroed every delta and `wait{seconds:N}` hung for the whole
+/// 720 s wall cap.
+fn wait_ticks_credit(prev: Option<u64>, now: Option<u64>, still_ticks: &mut u32) -> u64 {
+    match (prev, now) {
+        (Some(prev), Some(now)) if now != prev => {
+            *still_ticks = 0;
+            if now >= prev { now - prev } else { now + 24000 - prev }
+        }
+        (Some(_), Some(_)) => {
+            *still_ticks = still_ticks.saturating_add(1);
+            match (*still_ticks).cmp(&WAIT_FROZEN_CLOCK_TICKS) {
+                std::cmp::Ordering::Less => 0,
+                std::cmp::Ordering::Equal => WAIT_FROZEN_CLOCK_TICKS as u64,
+                std::cmp::Ordering::Greater => 1,
+            }
+        }
+        _ => 1,
+    }
+}
+
 /// One tick of the active activity. Returns Some((message, is_error)) when done.
 fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -> Option<(String, bool)> {
     match &mut run.kind {
-        Activity::Wait { until, chat_epoch_start, last_day_time, ticks_elapsed, cap_at } => {
+        Activity::Wait { until, state } => {
+            let now_dt = shared.day_time_now();
+            // Baselines date from HERE — the wait's first body tick — never
+            // from the ack: enqueue-time baselines let a wait queued behind
+            // a two-minute goto complete instantly with `waited_s:120`, and
+            // made a chat line that arrived while it was queued (already in
+            // his obs that turn) count as the wake.
+            let st = state.get_or_insert_with(|| crate::types::WaitState {
+                chat_epoch_start: shared.chat_epoch.load(std::sync::atomic::Ordering::SeqCst),
+                last_day_time: now_dt,
+                ticks_elapsed: 0,
+                still_ticks: 0,
+                // Absolute from the actual start: a pause/resume mid-wait
+                // must not extend it.
+                cap_at: Instant::now() + Duration::from_secs(shared.wait_cap_s()),
+            });
             // Game-time accounting off the day clock, wrap-aware, so a
             // fast-ticking server compresses the wait instead of desyncing
-            // it. A frozen clock (rate 0 / no packet yet) credits one game
-            // tick per body tick — the 20 tps wall fallback.
-            let now_dt = shared.day_time_now();
-            let ticked = match (*last_day_time, now_dt) {
-                (Some(prev), Some(now)) if now != prev => {
-                    if now >= prev { now - prev } else { now + 24000 - prev }
-                }
-                (Some(_), Some(_)) => 0,
-                _ => 1,
-            };
-            *ticks_elapsed += ticked;
-            *last_day_time = now_dt;
-            let waited_s = (*ticks_elapsed / 20) as i64;
+            // it; a clock ruled frozen credits wall-equivalent ticks
+            // (`wait_ticks_credit`).
+            st.ticks_elapsed += wait_ticks_credit(st.last_day_time, now_dt, &mut st.still_ticks);
+            st.last_day_time = now_dt;
+            let waited_s = (st.ticks_elapsed / 20) as i64;
             let woke = |reason: &str| {
                 Some(
                     controls::Outcome::ok()
@@ -521,23 +565,24 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -
                 }
                 WaitUntil::Chat
                     if shared.chat_epoch.load(std::sync::atomic::Ordering::SeqCst)
-                        != *chat_epoch_start =>
+                        != st.chat_epoch_start =>
                 {
                     return woke("chat");
                 }
-                WaitUntil::GameSeconds(n) if *ticks_elapsed >= *n * 20 => {
+                WaitUntil::GameSeconds(n) if st.ticks_elapsed >= *n * 20 => {
                     return woke("done");
                 }
                 _ => {}
             }
-            // The hang net. Absolute (set at enqueue), so an interleaved
-            // awaited action pausing/resuming this wait never stretches it.
-            // Honest and ok:true — the condition did NOT hold; "woke" says so.
-            if Instant::now() >= *cap_at {
+            // The hang net. Absolute (set at the first tick), so an
+            // interleaved awaited action pausing/resuming this wait never
+            // stretches it. Honest and ok:true — the condition did NOT
+            // hold; "woke" says so.
+            if Instant::now() >= st.cap_at {
                 let unmet = match until {
                     WaitUntil::Morning => "still night",
                     WaitUntil::Chat => "no one spoke",
-                    WaitUntil::GameSeconds(_) => "the day clock stalled",
+                    WaitUntil::GameSeconds(_) => "the asked seconds had not passed",
                 };
                 return Some(
                     controls::Outcome::ok()
@@ -1520,7 +1565,7 @@ fn use_item_step(
     phase_start: &mut Instant,
     acted: &mut bool,
     state_before: &mut Option<BlockState>,
-    held_before: &mut Option<(ItemKind, i32)>,
+    held_before: &mut Option<(ItemKind, i32, Option<i32>)>,
 ) -> Option<(String, bool)> {
     match *phase {
         UseItemPhase::Plan => {
@@ -1662,12 +1707,15 @@ fn use_item_step(
                 ));
             }
             // Two witnesses decide what the use verifiably did: the target
-            // block's state, and the held stack (kind, count) — an arrow
-            // fired or a bone-meal consumed registers as a stack delta even
-            // when the block re-read sees nothing. Bare use with both
-            // witnesses silent stays a click-as-a-click (nothing readable
-            // exists); a CELL target with both silent is a fact: nothing
-            // happened there.
+            // block's state, and the held stack (kind, count, damage) — an
+            // arrow fired or a bone-meal consumed registers as a stack
+            // delta, and a durability tick registers where BOTH of those
+            // stay silent (flint & steel acts on the cell adjacent to the
+            // clicked block) even when the block re-read sees nothing. All
+            // witnesses silent is a fact, with or without a cell target:
+            // nothing readable happened. The re-read happens here, after
+            // USE_SETTLE, so the server's stack/durability update has
+            // landed before the comparison.
             let changed = match (target, *state_before) {
                 (Some(t), Some(b)) => block_at(bot, t) != b,
                 _ => false,
@@ -2811,15 +2859,17 @@ fn use_click_report(display: &str, at: Option<BlockPos>, changed: bool) -> (Stri
     out.render()
 }
 
-/// The HAND path's report — same C7 rule, plus the held-stack witness. With a
-/// cell target and BOTH witnesses silent (block unchanged, stack unchanged),
-/// "nothing happened there" is a verified fact and the result says so: the
-/// old ok:true/verified:false answer was the pillar-loop lie — a WoodenPickaxe
-/// "used at" a cell 40+ times in one drill night, every ack invisible to the
-/// repeated-call breaker because ok:true results are (TOOLS.md §Amendment
-/// 2026-07-29; live 2026-07-28, drill stages-20260731-210327 r1). A stack
-/// delta alone (arrow fired, food bitten, bone-meal consumed on a re-read the
-/// client missed) is something happening: reported as the click, unverified.
+/// The HAND path's report — same C7 rule, plus the held-stack witness (kind,
+/// count, damage). With EVERY witness silent (block unchanged, stack and
+/// durability unchanged), "nothing happened" is a verified fact and the
+/// result says so, cell target or bare: the old ok:true/verified:false
+/// answer was the pillar-loop lie — a WoodenPickaxe "used" 40+ times in one
+/// drill night (and bare `use{intent:"hand"}` 20× live 2026-07-28), every
+/// ack invisible to the repeated-call breaker because ok:true results are
+/// (TOOLS.md §Amendment 2026-07-29; drill stages-20260731-210327 r1). A
+/// stack delta alone (arrow fired, food bitten, a durability tick from a
+/// use whose world effect the client cannot read) is something happening:
+/// reported as the click, unverified.
 fn use_item_report(
     display: &str,
     at: Option<BlockPos>,
@@ -2838,6 +2888,11 @@ fn use_item_report(
             .fact("used", display)
             .fact("at", controls::pos_json(p))
             .render(),
+        // Bare use, all witnesses silent: `held` (not `used`) — nothing
+        // verifiably left the hand, so the result may not claim a use.
+        (None, false, false) => controls::Outcome::fail_phrased(controls::Cause::NoEffect)
+            .fact("held", display)
+            .render(),
         _ => {
             let mut out = controls::Outcome::ok().fact("used", display).fact("verified", false);
             if let Some(p) = at {
@@ -2848,12 +2903,24 @@ fn use_item_report(
     }
 }
 
-/// The held stack as (kind, count) — the hand path's second outcome witness.
-fn held_snapshot(bot: &Client) -> Option<(ItemKind, i32)> {
+/// The held stack as (kind, count, damage) — the hand path's second outcome
+/// witness. Damage rides along because some uses spend ONLY durability:
+/// flint & steel lights the cell ADJACENT to the clicked block, so the block
+/// re-read at the target sees nothing and (kind, count) is unchanged — the
+/// durability tick is the one readable proof the click did something.
+fn held_snapshot(bot: &Client) -> Option<(ItemKind, i32, Option<i32>)> {
     let ecs = bot.ecs.read();
     let inv = ecs.get::<azalea::entity::inventory::Inventory>(bot.entity)?;
-    match inv.held_item() {
-        ItemStack::Present(d) => Some((d.kind, d.count)),
+    held_witness(inv.held_item())
+}
+
+/// `held_snapshot` on an already-read stack (split out for the tests, which
+/// have no ECS to hang an inventory on).
+fn held_witness(stack: &ItemStack) -> Option<(ItemKind, i32, Option<i32>)> {
+    match stack {
+        ItemStack::Present(d) => {
+            Some((d.kind, d.count, d.get_component::<Damage>().map(|c| c.amount)))
+        }
         _ => None,
     }
 }
@@ -5918,14 +5985,15 @@ mod tests {
     /// C7: where the client can read the outcome, the result IS the read
     /// (`changed`/`mounted`); where it can't, the click is reported as a click
     /// with `verified:false` — and the speculation prose is gone.
-    /// The hand path's two-witness verdict: a cell target with the block AND
-    /// the held stack both unchanged is `no_effect` — the ok:true/verified:
-    /// false answer there was the pillar-loop lie (a pickaxe "used at" a cell
-    /// 40+ times in one drill night, invisible to the repeated-call breaker
-    /// because ok:true results are). A stack delta alone stays an unverified
-    /// click: something left his hand even if the block read missed it.
+    /// The hand path's witness verdict: block, held (kind, count) AND
+    /// durability all unchanged is `no_effect` — the ok:true/verified:false
+    /// answer was the pillar-loop lie (a pickaxe "used at" a cell 40+ times
+    /// in one drill night, and bare `use{intent:"hand"}` with a pickaxe 20×
+    /// live 2026-07-28, invisible to the repeated-call breaker because
+    /// ok:true results are). A stack delta alone stays an unverified click:
+    /// something left his hand even if the block read missed it.
     #[test]
-    fn hand_use_with_both_witnesses_silent_is_no_effect() {
+    fn hand_use_with_all_witnesses_silent_is_no_effect() {
         use super::use_item_report;
         let at = BlockPos::new(3, 78, 13);
         // Nothing changed anywhere, cell named: the fact is "nothing happened".
@@ -5943,10 +6011,126 @@ mod tests {
         let (json, err) = use_item_report("BoneMeal", Some(at), true, true);
         assert!(!err);
         assert_eq!(json, r#"{"ok":true,"used":"BoneMeal","changed":true,"at":[3,78,13]}"#);
-        // Bare use, both silent: nothing readable exists — click as a click.
-        let (json, err) = use_item_report("FishingRod", None, false, false);
-        assert!(!err);
-        assert_eq!(json, r#"{"ok":true,"used":"FishingRod","verified":false}"#);
+        // Bare use, all witnesses silent: the same verdict — `held`, not
+        // `used`, because nothing verifiably left the hand. The old ok:true/
+        // verified:false here was the no-target half of the pillar loop.
+        let (json, err) = use_item_report("WoodenPickaxe", None, false, false);
+        assert!(err);
+        assert_eq!(
+            json,
+            r#"{"ok":false,"held":"WoodenPickaxe","cause":"no_effect","note":"nothing changed"}"#
+        );
+    }
+
+    /// Durability is the third witness. Flint & steel used on a ground block
+    /// creates fire in the cell ADJACENT to the clicked one, so the block
+    /// re-read at the target and the held (kind, count) are both unchanged —
+    /// under the two-witness verdict that legal use false-failed `no_effect`.
+    /// The damage component is the one readable proof the click did something.
+    #[test]
+    fn a_durability_tick_is_an_effect_witness() {
+        use super::held_witness;
+        use azalea::inventory::components::Damage;
+        use azalea::inventory::{ItemStack, ItemStackData};
+        let worn = |amount| {
+            held_witness(&ItemStack::from(ItemKind::FlintAndSteel).with_component(Damage { amount }))
+        };
+        let (before, after) = (worn(3), worn(4));
+        // (kind, count) alone calls these equal — that was the hole.
+        assert_eq!(before.map(|(k, n, _)| (k, n)), after.map(|(k, n, _)| (k, n)));
+        assert_ne!(before, after, "a damage tick must register on the held witness");
+        // Count deltas (a pearl thrown, a bite finished) still register.
+        assert_ne!(
+            held_witness(&ItemStack::Present(ItemStackData::new(ItemKind::EnderPearl, 5))),
+            held_witness(&ItemStack::Present(ItemStackData::new(ItemKind::EnderPearl, 4))),
+        );
+        // An untouched stack is silent — the verdict only flips when every
+        // witness is.
+        assert_eq!(worn(3), worn(3));
+        assert_eq!(held_witness(&ItemStack::Empty), None);
+    }
+
+    /// The wait's game-time meter under the three clock regimes. A frozen day
+    /// clock (`doDaylightCycle false` anchors rate 0, so `day_time_now`
+    /// returns a constant) used to zero every delta forever: `ticks_elapsed`
+    /// never grew and `wait{seconds:N}` hung for the whole 720 s wall cap.
+    #[test]
+    fn a_frozen_day_clock_falls_back_to_wall_equivalent_ticks() {
+        use super::{wait_ticks_credit, WAIT_FROZEN_CLOCK_TICKS};
+        // A moving clock pays the wrap-aware delta and re-arms the detector.
+        let mut still = 5;
+        assert_eq!(wait_ticks_credit(Some(100), Some(103), &mut still), 3);
+        assert_eq!(still, 0);
+        assert_eq!(wait_ticks_credit(Some(23990), Some(10), &mut still), 20); // midnight wrap
+        // No clock anchor yet: the 20 tps wall fallback.
+        assert_eq!(wait_ticks_credit(None, None, &mut still), 1);
+        // A still reading pays nothing while under the frozen threshold
+        // (sub-tick rounding jitter must not be billed as wall time)...
+        let mut still = 0;
+        let mut total = 0;
+        for _ in 0..WAIT_FROZEN_CLOCK_TICKS - 1 {
+            total += wait_ticks_credit(Some(6000), Some(6000), &mut still);
+        }
+        assert_eq!(total, 0);
+        // ...the crossing rules the clock frozen and credits the detection
+        // window in full (seconds:N still completes in ~N wall seconds)...
+        assert_eq!(
+            wait_ticks_credit(Some(6000), Some(6000), &mut still),
+            WAIT_FROZEN_CLOCK_TICKS as u64
+        );
+        // ...and each body tick after that is one wall-equivalent game tick.
+        assert_eq!(wait_ticks_credit(Some(6000), Some(6000), &mut still), 1);
+        // A nonzero delta (rate change, /time set) resumes clock accounting
+        // and re-arms the detector.
+        assert_eq!(wait_ticks_credit(Some(6000), Some(6001), &mut still), 1);
+        assert_eq!(still, 0);
+        assert_eq!(wait_ticks_credit(Some(6001), Some(6001), &mut still), 0);
+    }
+
+    /// Wait baselines date from the wait's FIRST body tick, never the ack.
+    /// Captured at enqueue, a wait queued behind a two-minute goto completed
+    /// instantly with `ok:true, waited_s:120`, and a chat line that arrived
+    /// while it sat queued — already visible in his obs that turn — counted
+    /// as the wake for `until:"chat"`; the wait waits for the NEXT line.
+    #[test]
+    fn wait_baselines_date_from_the_first_body_tick_not_the_ack() {
+        use crate::types::{ActivityRun, Shared, WaitUntil};
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        let ecs = Arc::new(parking_lot::RwLock::new(azalea::ecs::world::World::new()));
+        let entity = ecs.write().spawn_empty().id();
+        let bot = azalea::Client::new(entity, ecs);
+        let shared = Shared::default();
+        let snap = Snapshot::default();
+        // The wait is enqueued, then a line lands while it is still queued.
+        let mut run = ActivityRun {
+            kind: Activity::Wait { until: WaitUntil::Chat, state: None },
+            started: Instant::now(),
+            done: None,
+            is_movement: true,
+            from_queue: Some(("wait", 1)),
+            queue_label: Some("waiting for a reply".into()),
+            queue_args: None,
+        };
+        shared.chat_epoch.fetch_add(1, Ordering::SeqCst);
+        // First body tick: the wait STARTS here — the queued-era line is not
+        // the wake, and the baselines (epoch, cap, clock) are created now.
+        assert!(super::step(&bot, &shared, &snap, &mut run).is_none());
+        match &run.kind {
+            Activity::Wait { state: Some(st), .. } => {
+                assert_eq!(st.chat_epoch_start, shared.chat_epoch.load(Ordering::SeqCst));
+                assert!(st.cap_at > Instant::now(), "the wall cap runs from the actual start");
+            }
+            _ => panic!("the first tick must create the wait state"),
+        }
+        // A line arriving AFTER the start is the wake, with waited time
+        // counted from the start (two body ticks, not the queued minutes).
+        shared.chat_epoch.fetch_add(1, Ordering::SeqCst);
+        let (msg, is_error) = super::step(&bot, &shared, &snap, &mut run).expect("woke");
+        assert!(!is_error);
+        assert!(msg.contains(r#""woke":"chat""#), "{msg}");
+        assert!(msg.contains(r#""waited_s":0"#), "{msg}");
     }
 
     #[test]
