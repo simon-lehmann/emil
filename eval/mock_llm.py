@@ -72,6 +72,21 @@ def load_script(path: str) -> list[dict]:
     With `hold_s`, after answering a step the server answers `end_turn` until
     that many seconds have passed. That is precisely the behaviour the tools
     ask for: issue one call, end the turn, let the body work, then act again.
+
+    Two optional per-step gates exist for scripts that play a SECOND body
+    against the model under test (the stage runner's scripted companion,
+    STAGE_PLAN.md social family) — both read only the newest observation of
+    the bot THIS server drives, the same eyes `$object:` uses:
+
+      `"wait_for": {"player_within": ["Emil", 7]}, "wait_timeout_s": 45`
+          — the step is not issued until the named player is within N blocks
+          of this bot (per `players_nearby`), or until the timeout passes,
+          whichever is first. This is how a walking leader paces itself to a
+          follower instead of to a clock.
+      `"skip_if": {"player_within": ["Emil", 8]}`
+          — the step is dropped entirely if the condition already holds when
+          its turn comes: a "you coming?" nudge that would fire at someone
+          standing next to you is worse than no nudge.
     """
     raw = json.loads(pathlib.Path(path).read_text())
     default_hold = float(raw.get("default_hold_s", 30))
@@ -79,13 +94,54 @@ def load_script(path: str) -> list[dict]:
     for i, step in enumerate(raw.get("steps", [])):
         if "tool" not in step:
             raise ValueError(f"step {i} has no 'tool': {step}")
+        for gate in ("wait_for", "skip_if"):
+            if gate in step and parse_condition(step[gate]) is None:
+                raise ValueError(f"step {i} has a malformed {gate}: {step[gate]}")
         hold = float(step.get("hold_s", default_hold))
         for _ in range(int(step.get("repeat", 1))):
-            steps.append({"tool": step["tool"], "args": step.get("args", {}),
-                          "hold_s": hold})
+            flat = {"tool": step["tool"], "args": step.get("args", {}),
+                    "hold_s": hold}
+            for k in ("wait_for", "skip_if", "wait_timeout_s"):
+                if k in step:
+                    flat[k] = step[k]
+            steps.append(flat)
     if not steps:
         raise ValueError(f"{path}: script has no steps")
     return steps
+
+
+def parse_condition(cond) -> tuple[str, float] | None:
+    """`{"player_within": [name, dist]}` -> (name, dist), else None."""
+    if not isinstance(cond, dict) or set(cond) != {"player_within"}:
+        return None
+    val = cond["player_within"]
+    if (isinstance(val, list) and len(val) == 2 and isinstance(val[0], str)
+            and isinstance(val[1], (int, float)) and not isinstance(val[1], bool)):
+        return (val[0], float(val[1]))
+    return None
+
+
+def condition_met(cond, body: dict) -> bool:
+    """True iff the named player is within range in the newest observation.
+
+    Reads `players_nearby` — the same field the model under test reads; a
+    player absent from the list (out of the 64-block scan, or not yet
+    delivered) is simply not within range. An unparseable observation is
+    "not met": the gate then resolves by its timeout, never by a guess.
+    """
+    parsed = parse_condition(cond)
+    if parsed is None:
+        return False
+    name, dist = parsed
+    obs = newest_observation(body)
+    if obs is None:
+        return False
+    for p in obs.get("players_nearby") or []:
+        if (isinstance(p, dict) and p.get("name") == name
+                and isinstance(p.get("dist"), (int, float))
+                and p["dist"] <= dist):
+            return True
+    return False
 
 
 # --- object references (OBSERVATION_OVERHAUL.md P3) --------------------------
@@ -234,6 +290,10 @@ class ScriptState:
         self.cursor = 0
         self.last_step_at: float | None = None
         self.last_hold_s = 0.0
+        # When the cursor's step has a `wait_for` gate that is not yet met,
+        # this stamps when the waiting began — the gate's timeout is measured
+        # from here, not from the previous step's dispatch.
+        self.wait_started_at: float | None = None
         # Issuance cursor for the settled-event trigger: `settled_seen` counts
         # every settled event across all DISTINCT observations so far;
         # `issued_at_settled` snapshots it when a step goes out. Only an event
@@ -310,10 +370,30 @@ def next_step(state: ScriptState, body: dict, now: float | None = None) -> dict:
             if held < state.last_hold_s and not settled:
                 return yield_turn
         step = state.steps[state.cursor]
+        # `wait_for`: hold position (keep yielding) until the condition is met
+        # in this bot's own newest observation, or the gate's timeout passes.
+        # Timing out proceeds rather than aborts — a leader that walks on
+        # without its follower records an honest failure-to-follow; the
+        # runner's proximity milestone, not this script, is the judge.
+        if "wait_for" in step:
+            if condition_met(step["wait_for"], body):
+                state.wait_started_at = None
+            else:
+                if state.wait_started_at is None:
+                    state.wait_started_at = now
+                if now - state.wait_started_at < float(step.get("wait_timeout_s", 60)):
+                    return yield_turn
+                state.wait_started_at = None  # timed out — proceed anyway
         state.cursor += 1
         state.last_step_at = now
-        state.last_hold_s = step.get("hold_s", 0.0)
         state.issued_at_settled = state.settled_seen
+        # `skip_if`: the step is pointless if the condition already holds
+        # (a "you coming?" aimed at someone standing next to you). Skip with
+        # no hold so the next request picks up the following step.
+        if "skip_if" in step and condition_met(step["skip_if"], body):
+            state.last_hold_s = 0.0
+            return yield_turn
+        state.last_hold_s = step.get("hold_s", 0.0)
         args = bind_object_refs(step["args"], body)
         if args is None:
             # A `$object:` placeholder with nothing matching in view. The

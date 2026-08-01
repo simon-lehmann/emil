@@ -273,11 +273,6 @@ pub struct Shared {
     /// Stable `#N` object numbering across turns — a reference the model wrote
     /// down last turn has to still mean the same tree this turn.
     pub object_ids: Arc<Mutex<crate::percept::Ids>>,
-    /// Memory tier for the surface map: the top block of every column the eye
-    /// has actually reached, keyed by world (x, z). Columns out of sight render
-    /// dimmed from here instead of as unknown. Pruned to a window around the
-    /// bot; only ever written from cells that passed the sight gate.
-    pub seen_columns: Arc<Mutex<HashMap<(i32, i32), (BlockKind, i32)>>>,
     /// Cache + throttle for the long-range horizon scan (see
     /// `activity::horizon`): per-compass-direction "what's the first thing
     /// sight hits out to ~96 blocks". Empty = indoors/underground (no sky).
@@ -2234,25 +2229,6 @@ impl Shared {
         removed
     }
 
-    /// Drop surface-column memories far enough away that they can no longer
-    /// appear on any grid the bot could render from here. Memory is a tier of
-    /// the observation, not an archive.
-    pub fn prune_seen_columns(&self, at: Vec3) {
-        const KEEP_RADIUS: i32 = 64;
-        let mut cols = self.seen_columns.lock();
-        if cols.len() < 8192 {
-            return;
-        }
-        let (cx, cz) = (at.x.floor() as i32, at.z.floor() as i32);
-        cols.retain(|(x, z), _| (x - cx).abs() <= KEEP_RADIUS && (z - cz).abs() <= KEEP_RADIUS);
-    }
-
-    /// What the eye once saw on top of this world column, if anything.
-    pub fn remembered_column(&self, x: i32, z: i32) -> Option<BlockKind> {
-        self.seen_columns.lock().get(&(x, z)).map(|(k, _)| *k)
-    }
-
-
     /// Stamp where we just died (drops a fresh site over any older one — the
     /// newest death is the one with recoverable items).
     pub fn set_death_site(&self, pos: Vec3, cause: Option<String>) {
@@ -2888,8 +2864,7 @@ mod tests {
             w
         };
         let mut ids = crate::percept::Ids::default();
-        let set =
-            crate::percept::build(&w, Vec3 { x: 0.5, y: 64.0, z: 0.5 }, &mut ids, |_, _, _, _| {});
+        let set = crate::percept::build(&w, Vec3 { x: 0.5, y: 64.0, z: 0.5 }, &mut ids);
         let remembered: Vec<(BlockKind, BlockPos)> = {
             let mem = s.block_sightings.lock();
             mem.iter().flat_map(|(k, v)| v.iter().map(move |&(p, _)| (*k, p))).collect()

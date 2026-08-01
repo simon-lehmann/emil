@@ -453,6 +453,8 @@ fn start_brain(bot: Client, shared: Shared) {
             // Drill provenance (STAGE_PLAN.md §6): the runner's stage object,
             // verbatim, header-only. None on every non-drill session.
             cfg.stage_meta.clone(),
+            // Parallel-lane filename disambiguator; None everywhere else.
+            cfg.episode_tag.as_deref(),
         )
         .expect("cannot create episode log"),
     );

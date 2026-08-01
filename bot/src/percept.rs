@@ -191,12 +191,13 @@ impl<'w, W: WorldView + ?Sized> VisiblePass<'w, W> {
         Some(VisibleBlock { pos: bp, kind, dist: d, object: 0 })
     }
 
-    /// The 15×15 top-down surface map. One column probe per cell plus one sight
-    /// ray — `O(cells)`, ~225 rays once per observation.
+    /// The top-down surface probe. One column probe per cell plus one sight
+    /// ray — `O(cells)`, ~225 rays once per pass.
     ///
-    /// Cells the eye cannot reach render `?`. That glyph is the point, not a
-    /// defect: it is the only thing in the observation that has ever made
-    /// exploration a rational action.
+    /// Not rendered (the passive map was cut 2026-08-01 — it consistently
+    /// misdirected the model; looking is `ping`). The probe survives because
+    /// sighting disproof (`surface_disproves`) needs it: it is what lets a
+    /// remembered block die when the eye resolves its column again.
     pub fn surface(&mut self, half: i32) -> Surface {
         let base: BlockPos = self.feet.into();
         let mut cells = Vec::with_capacity(((2 * half + 1) * (2 * half + 1)) as usize);
@@ -362,27 +363,16 @@ impl VisibleSet {
 }
 
 /// Build the whole per-turn perception in ONE pass. `ids` keeps object numbers
-/// stable across turns; `remember` is handed every surface column that was
-/// actually seen, so the memory tier can dim it in later turns.
+/// stable across turns.
 pub fn build<W: WorldView + ?Sized>(
     world: &W,
     feet: Vec3,
     ids: &mut dyn IdRegistry,
-    mut remember: impl FnMut(i32, i32, BlockKind, i32),
 ) -> VisibleSet {
     let mut pass = VisiblePass::new(world, feet);
     let mut blocks = pass.notable(VIS_RADIUS);
     let objects = group(&mut blocks, feet, ids);
     let surface = pass.surface(SURFACE_HALF);
-    for dz in -surface.half..=surface.half {
-        for dx in -surface.half..=surface.half {
-            if let Some(c) = surface.get(dx, dz) {
-                if let (true, Some(kind)) = (c.seen, c.kind) {
-                    remember(surface.origin.x + dx, surface.origin.z + dz, kind, surface.origin.y + c.dy);
-                }
-            }
-        }
-    }
     let sounds = pass.sounds();
     VisibleSet { feet, eye: pass.eye, blocks, objects, surface, sounds }
 }
@@ -398,11 +388,11 @@ pub struct VisibleBlock {
 
 
 
-/// One column of the surface map: the topmost block the probe found, how far
+/// One column of the surface probe: the topmost block the probe found, how far
 /// above or below the feet it sits, and whether the eye actually reached it.
 ///
-/// `seen: false` renders `?` — terrain we could not look at, which is the only
-/// honest answer and the one thing that makes exploring rational.
+/// `seen: false` means the column is unknown, not empty — disproof never
+/// fires on a column the eye did not reach.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cell {
     pub kind: Option<BlockKind>,
@@ -429,79 +419,7 @@ impl Surface {
         let i = (dz + self.half) * w + (dx + self.half);
         self.cells.get(i as usize).copied()
     }
-
-    /// The grid as text rows, north at the top. `remembered` answers "was this
-    /// column seen on an earlier turn" for cells the eye cannot reach now.
-    pub fn rows(&self, remembered: impl Fn(i32, i32) -> Option<BlockKind>) -> Vec<String> {
-        let mut rows = Vec::new();
-        for dz in -self.half..=self.half {
-            let mut row = String::new();
-            for dx in -self.half..=self.half {
-                if dx == 0 && dz == 0 {
-                    row.push('@');
-                    row.push(' ');
-                    continue;
-                }
-                let g = match self.get(dx, dz) {
-                    Some(c) if c.seen => glyph(c),
-                    _ => match remembered(dx, dz) {
-                        // Memory tier: shown, and marked as remembered.
-                        Some(_) => '·',
-                        None => '?',
-                    },
-                };
-                row.push(g);
-                row.push(' ');
-            }
-            rows.push(row.trim_end().to_string());
-        }
-        rows
-    }
 }
-
-/// One char per column. Material wins for the things worth walking to (trees,
-/// water, lava, ore, stations); ordinary ground gives way to `^`/`v` when the
-/// terrain steps, because for plain dirt the SHAPE is the information.
-pub fn glyph(c: Cell) -> char {
-    let Some(kind) = c.kind else { return '?' };
-    let name = format!("{kind:?}");
-    if name.contains("Lava") {
-        return '!';
-    }
-    if name.contains("Water") || name.contains("Ice") {
-        return '~';
-    }
-    if is_tree(kind) {
-        return 'T';
-    }
-    if name.ends_with("Leaves") {
-        return 'f';
-    }
-    if is_ore_kind(kind) {
-        return '*';
-    }
-    if crate::activity::is_station_kind(kind) {
-        return '=';
-    }
-    if c.dy >= 2 {
-        return '^';
-    }
-    if c.dy <= -2 {
-        return 'v';
-    }
-    if name.contains("Sand") || name.contains("Gravel") {
-        return 's';
-    }
-    if is_rock(kind) {
-        return '#';
-    }
-    '.'
-}
-
-/// Legend for the surface grid — one line, emitted next to the map.
-pub const SURFACE_LEGEND: &str =
-    "@ you  . ground  ^ up2+  v down2+  ~ water  ! lava  T tree  f leaves  \
-     s sand  # rock  * ore  = station  ? unseen  · remembered";
 
 // ---------------------------------------------------------------------------
 // Disproof: when memory meets the eye again
@@ -790,21 +708,15 @@ pub fn family(kind: BlockKind) -> String {
     name
 }
 
+/// Test-only since the glyph renderer died with the surface map (2026-08-01):
+/// the fake world's notable index keys on these.
+#[cfg(test)]
 fn is_tree(kind: BlockKind) -> bool {
     let name = format!("{kind:?}");
     ["Log", "Wood", "Stem", "Hyphae"].iter().any(|s| name.ends_with(s))
 }
 
-fn is_rock(kind: BlockKind) -> bool {
-    let name = format!("{kind:?}");
-    [
-        "Stone", "Deepslate", "Cobblestone", "Andesite", "Diorite", "Granite", "Tuff", "Basalt",
-        "Blackstone", "Netherrack", "EndStone", "Obsidian", "Bedrock", "Calcite",
-    ]
-    .iter()
-    .any(|s| name.contains(s))
-}
-
+#[cfg(test)]
 fn is_ore_kind(kind: BlockKind) -> bool {
     let name = format!("{kind:?}");
     name.ends_with("Ore") || name == "AncientDebris"
@@ -1047,18 +959,17 @@ mod tests {
         let (mut w, feet) = forest();
         w.wall_x(2, 64, 70, -7, 7);
         let surf = VisiblePass::new(&w, feet).surface(SURFACE_HALF);
-        let rows = surf.rows(|_, _| None);
-        assert_eq!(rows.len(), (2 * SURFACE_HALF + 1) as usize);
-        let map = rows.join("\n");
-        assert!(map.contains('@'), "the bot is on its own map:\n{map}");
-        assert!(map.contains('?'), "behind the wall is unseen:\n{map}");
-        // Everything beyond the wall (dx > 2) must be unknown.
+        assert_eq!(surf.cells.len(), ((2 * SURFACE_HALF + 1) * (2 * SURFACE_HALF + 1)) as usize);
+        // Everything beyond the wall (dx > 2) must be unknown — this is the
+        // gate that keeps disproof from firing on columns the eye never saw.
         for dz in -SURFACE_HALF..=SURFACE_HALF {
             for dx in 3..=SURFACE_HALF {
                 let c = surf.get(dx, dz).unwrap();
                 assert!(!c.seen, "({dx},{dz}) is behind a wall but marked seen");
             }
         }
+        // In the open the probe does see.
+        assert!(surf.get(1, 0).unwrap().seen, "open ground next to the feet is seen");
     }
 
     /// P9: the surface probe obeys the module's occlusion rule — an unloaded
@@ -1077,24 +988,6 @@ mod tests {
         assert_eq!(surf.get(2, 2).unwrap().kind, Some(BlockKind::GrassBlock));
     }
 
-    #[test]
-    fn surface_remembers_when_memory_has_the_column() {
-        let (mut w, feet) = forest();
-        w.wall_x(2, 64, 70, -7, 7);
-        let surf = VisiblePass::new(&w, feet).surface(SURFACE_HALF);
-        let rows = surf.rows(|dx, _| (dx > 2).then_some(BlockKind::GrassBlock));
-        let map = rows.join("\n");
-        assert!(map.contains('·'), "remembered columns are shown dimmed:\n{map}");
-    }
-
-    #[test]
-    fn surface_shows_the_tree_as_a_tree() {
-        let (w, feet) = forest();
-        let surf = VisiblePass::new(&w, feet).surface(SURFACE_HALF);
-        assert_eq!(glyph(surf.get(5, 0).unwrap()), 'T', "the trunk column reads T");
-        assert_eq!(glyph(surf.get(1, 0).unwrap()), '.', "flat grass reads .");
-    }
-
     // -- objects -----------------------------------------------------------
 
     /// The live 2026-07-26 absurdity: the model copied the whole rendered line
@@ -1105,7 +998,7 @@ mod tests {
     fn an_object_reference_tolerates_the_whole_rendered_line() {
         let (w, feet) = forest();
         let mut ids = Ids::default();
-        let set = build(&w, feet, &mut ids, |_, _, _, _| {});
+        let set = build(&w, feet, &mut ids);
         let first = set.objects.first().expect("the trunk is an object");
         let id = first.id;
         let rendered = first.render();
@@ -1237,7 +1130,7 @@ mod tests {
         w.wall_x(4, 64, 70, -3, 3);
         let feet = v(0.5, 64.0, 0.5);
         let mut ids = Ids::default();
-        let set = build(&w, feet, &mut ids, |_, _, _, _| {});
+        let set = build(&w, feet, &mut ids);
 
         let gone_in_grid = (BlockKind::BirchLog, BlockPos::new(2, 64, 1));
         let swapped_for_ground = (BlockKind::BirchLog, BlockPos::new(2, 63, -1));
@@ -1337,7 +1230,7 @@ mod tests {
             w.set(BlockPos::new(2, 62, -3), BlockKind::Water);
             let feet = v(0.5, 64.0, 0.5);
             let mut ids = Ids::default();
-            let set = build(&w, feet, &mut ids, |_, _, _, _| {});
+            let set = build(&w, feet, &mut ids);
             let mut s = String::new();
             for b in &set.blocks {
                 s.push_str(&format!("{:?}@{:?}#{} ", b.kind, b.pos, b.object));
@@ -1346,7 +1239,9 @@ mod tests {
                 s.push_str(&o.render());
                 s.push('|');
             }
-            s.push_str(&set.surface.rows(|_, _| None).join("\n"));
+            for c in &set.surface.cells {
+                s.push_str(&format!("{:?}/{}/{} ", c.kind, c.dy, c.seen));
+            }
             s.push_str(&set.sounds.join(";"));
             s
         }

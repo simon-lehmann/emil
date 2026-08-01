@@ -53,20 +53,17 @@ Plan, then act:
 /// The flat-list observation (v1): `nearby_blocks` plus `horizon`.
 const PERCEPTION_V1: &str = "You perceive like a player: you only see what is in your line of sight. Blocks and creatures behind walls or underground are invisible until something exposes them — so search caves, dig, and look around to discover things, and expect danger from what you cannot see. Under open sky, the observation's `horizon` lists what your sightline hits first in each compass direction out to ~96 blocks (\"NW: BirchLog ~42m\" = tree trunks that way; \"open 96m+\" = clear travel) — use it to aim your treks.";
 
-/// The four-layer egocentric observation (v2, `EMIL_OBS_V2=1`).
-///
-/// Read-only on purpose: models READ grid layouts at 55.8–72.5% and CONSTRUCT
-/// them at 16.1–53.6% ("Learning to Draw ASCII"). Emil reads the map; he is
-/// never asked to draw one.
-const PERCEPTION_V2: &str = "You perceive like a player: you only see what is in your line of sight. Blocks and creatures behind walls or underground are invisible until something exposes them. Your observation shows the world in layers, all measured from where you stand:
-- `surface` — a top-down map of the ground around you, north up, west left, you at the centre `@`. Read the legend. `?` is terrain you have NOT seen: it is not empty, it is unknown, and walking there is how you learn what is in it. `·` is somewhere you saw earlier and cannot see now.
+/// The egocentric layered observation (v2, `EMIL_OBS_V2=1`): objects with
+/// identity, distant sightlines, focus, sounds. The passive `surface` map was
+/// cut 2026-08-01 (it consistently misdirected him); looking is `ping`.
+const PERCEPTION_V2: &str = "You perceive like a player: you only see what is in your line of sight. Blocks and creatures behind walls or underground are invisible until something exposes them — so search caves, dig, and look around to discover things, and expect danger from what you cannot see. Your observation shows the world in layers, all measured from where you stand:
 - `objects` — the individual things in sight, each with a number: `#3 SpruceTree (-44,72,-31) 7m S — 5 visible, 5 tall`. Act on them BY NUMBER: `hit{\"target\":\"#3\"}`, `goto{\"target\":\"#3\"}`. That is always better than naming a kind, because the number refers to the exact thing you are looking at. Counts are what you can SEE — a trunk's far side is not visible and is not counted.
 - `distant` — what your sightline hits first in each compass direction out to ~96 blocks (\"NW: BirchLog ~42m\" = tree trunks that way; \"open 96m+\" = clear travel), plus how far you have explored each way. Use it to aim treks.
 A hostile you are not facing is not in `hostile_mobs` — you cannot see behind your back — but you HEAR what you cannot see: `sounds` gives a direction and rough loudness (\"lava crackling nearby to the SE\", \"Zombie noises close by to the NW\"). That is a real warning, act on it.";
 
 const MEMORY_V1: &str = "- Your spatial memory works for you: `known_places` lists things you've SEEN before with direction, distance, coordinates and how long ago you saw them (goto them to return), and `explored` shows how far you've been in each compass direction — when you need something new, head into an unexplored direction, not back over covered ground.";
 
-const MEMORY_V2: &str = "- Your spatial memory works for you: `known_places` lists things you've SEEN before with direction, distance, coordinates and how long ago you saw them (goto them to return), the `·` cells on your `surface` map are ground you have seen before and cannot see now, and `distant.coverage` shows how far you've been in each compass direction — when you need something new, head into an unexplored direction, not back over covered ground.";
+const MEMORY_V2: &str = "- Your spatial memory works for you: `known_places` lists things you've SEEN before with direction, distance, coordinates and how long ago you saw them (goto them to return), and `distant.coverage` shows how far you've been in each compass direction — when you need something new, head into an unexplored direction, not back over covered ground.";
 
 /// v1 has no rendered `focus` line (the line is a v2 layer), so the shared
 /// prompt must not claim one; this variant states only the default-aim rule.
@@ -122,6 +119,7 @@ mod tests {
         assert!(v2.contains("`sounds`") && v2.contains("Zombie noises close by to the NW"));
         assert!(v2.contains("`focus`"), "v2 describes its focus line");
         assert!(!v2.contains("`horizon`"), "v2 groups sightlines under `distant`");
+        assert!(!v2.contains("`surface`"), "the passive map is dead — the prompt must not describe it");
 
         let v1 = system_prompt("Emil", false);
         assert!(v1.contains("`horizon`") && v1.contains("~96 blocks"));

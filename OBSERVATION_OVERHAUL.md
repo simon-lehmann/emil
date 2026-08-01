@@ -15,6 +15,17 @@ what the measurements said, and what is still open.
 > notable starvation, P2 object identity, P4 sighting disproof) with their
 > test names, and closes §8.3.
 
+> **Amendment 2026-08-01 — the `surface` layer is removed.** Live observation
+> showed the passive 15×15 map consistently misdirecting the model, and it was
+> the single largest key in every observation (~22% of ~1.9k tokens/turn,
+> measured over ep-1785562482). Looking is an act: `ping` sweeps on demand,
+> farther (48 default / 100 max vs the map's 7), with the same
+> surface-honesty. The probe itself survives un-rendered — sighting disproof
+> (`percept::surface_disproves`, P4) still walks it. Gone with the render: the
+> glyph/legend/rows code and the `seen_columns` memory tier (`·` cells), whose
+> only consumer was the map. `objects`, `distant`, `focus` and `sounds` are
+> unchanged.
+
 ---
 
 ## 1. Why

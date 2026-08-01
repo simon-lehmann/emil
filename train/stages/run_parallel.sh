@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Parallel-lane driver for run_stages.sh: multiple drill rollouts genuinely at
+# once. Each lane is one ordinary run_stages.sh invocation that OWNS a disjoint
+# pair of stage sides (a,b / c,d), a distinct --run-tag (rides in run ids,
+# seeds, and episode filenames so nothing can collide across lanes), and a
+# disjoint rollout-number range. The lanes share exactly one thing: the vLLM
+# endpoint, which batches concurrent sequences (serve/qwen.sh --max-num-seqs 4).
+#
+# Box reality check (CLAUDE.md / dgx-spark): the GB10 is bandwidth-bound and
+# single-tenant. Two lanes is the sweet spot — per-stream tok/s drops under
+# batching, which stretches every rollout's wall clock against its
+# budgets.timeout_s. More than two lanes needs more stage sides than exist.
+#
+# Two modes:
+#   Split one stage across lanes:
+#     ./train/stages/run_parallel.sh --stage shelter_nightfall --rollouts 8
+#     (lane 1: rollouts 1-4 on sides a,b; lane 2: rollouts 5-8 on sides c,d)
+#   One lane per stage (different drills at once):
+#     ./train/stages/run_parallel.sh --plan follow_leader=6,shelter_nightfall=8
+#
+# Lanes write their own results/<run-id>/ dirs; nothing is merged here —
+# build_dataset's DRILL_RESULTS accepts multiple results.jsonl paths.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+RUNNER="$SCRIPT_DIR/run_stages.sh"
+
+log() { echo "[parallel $(date +%H:%M:%S)] $*"; }
+die() { echo "[parallel ABORT] $*" >&2; exit 1; }
+
+LANE_SIDES=("a,b" "c,d")   # each lane double-buffers its own pair
+
+STAGE_ID=""
+ROLLOUTS=0
+PLAN=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --stage)    STAGE_ID="${2:-}"; shift 2 ;;
+    --rollouts) ROLLOUTS="${2:-}"; shift 2 ;;
+    --plan)     PLAN="${2:-}"; shift 2 ;;
+    -h|--help)  sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) die "unknown argument '$1' (see --help)" ;;
+  esac
+done
+
+# Resolve both modes into parallel arrays: one entry per lane.
+L_STAGE=(); L_ROLLOUTS=(); L_START=()
+if [ -n "$PLAN" ]; then
+  [ -z "$STAGE_ID" ] || die "--plan and --stage are mutually exclusive"
+  IFS=',' read -ra ENTRIES <<<"$PLAN"
+  [ "${#ENTRIES[@]}" -ge 1 ] && [ "${#ENTRIES[@]}" -le "${#LANE_SIDES[@]}" ] \
+    || die "--plan needs 1-${#LANE_SIDES[@]} stage=n entries (one lane each)"
+  for e in "${ENTRIES[@]}"; do
+    [[ "$e" =~ ^([a-z0-9_]+)=([0-9]+)$ ]] || die "bad --plan entry '$e' (want stage_id=n)"
+    L_STAGE+=("${BASH_REMATCH[1]}"); L_ROLLOUTS+=("${BASH_REMATCH[2]}"); L_START+=(1)
+  done
+else
+  [ -n "$STAGE_ID" ] || die "usage: run_parallel.sh --stage <id> --rollouts <n> | --plan a=4,b=4"
+  [[ "$ROLLOUTS" =~ ^[0-9]+$ ]] && [ "$ROLLOUTS" -ge 2 ] \
+    || die "--rollouts must be >= 2 to be worth two lanes (use run_stages.sh for one)"
+  # Split as evenly as possible; lane 2's rollout numbers continue lane 1's so
+  # seeds and variant round-robin cover the same set a sequential run would.
+  HALF=$(( (ROLLOUTS + 1) / 2 ))
+  L_STAGE=("$STAGE_ID" "$STAGE_ID")
+  L_ROLLOUTS=("$HALF" $(( ROLLOUTS - HALF )))
+  L_START=(1 $(( HALF + 1 )))
+fi
+N_LANES="${#L_STAGE[@]}"
+
+# One cargo build up front: run/npc.sh rebuilds on launch, and two cold lanes
+# would serialize on the cargo target-dir lock at the worst moment (mid-join).
+log "pre-building emil-bot once (lanes would serialize on the cargo lock)"
+( cd "$REPO_DIR/bot" && cargo build --quiet ) || die "cargo build failed"
+
+LANE_PIDS=()
+cleanup() {
+  for pid in "${LANE_PIDS[@]:-}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+}
+trap cleanup EXIT
+
+FAIL=0
+for i in $(seq 0 $(( N_LANES - 1 ))); do
+  lane=$(( i + 1 ))
+  tag="l$lane"
+  sides="${LANE_SIDES[$i]}"
+  [ "${L_ROLLOUTS[$i]}" -ge 1 ] || continue
+  log "lane $lane: stage '${L_STAGE[$i]}' rollouts ${L_START[$i]}..$(( L_START[$i] + L_ROLLOUTS[$i] - 1 )) on sides $sides (tag $tag)"
+  "$RUNNER" --stage "${L_STAGE[$i]}" --rollouts "${L_ROLLOUTS[$i]}" \
+    --rollout-start "${L_START[$i]}" --sides "$sides" --run-tag "$tag" \
+    > >(sed "s/^/[$tag] /") 2>&1 &
+  LANE_PIDS+=($!)
+  # Stagger lane starts: not for the game servers (disjoint), but so the two
+  # bots' cold prefills don't land on vLLM in the same instant.
+  [ "$i" -lt $(( N_LANES - 1 )) ] && sleep 8
+done
+
+for i in "${!LANE_PIDS[@]}"; do
+  if ! wait "${LANE_PIDS[$i]}"; then
+    log "lane $(( i + 1 )) FAILED"
+    FAIL=1
+  fi
+done
+LANE_PIDS=()
+
+[ "$FAIL" = 0 ] || die "one or more lanes failed — see the [l*] output above"
+log "all $N_LANES lane(s) done. Results under $SCRIPT_DIR/results/ (one run dir per lane)."

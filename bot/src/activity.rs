@@ -4896,16 +4896,10 @@ fn visible_set(bot: &Client, shared: &Shared, pos: Option<Vec3>) -> Arc<crate::p
     let world = world.read();
     let view = crate::percept::LiveWorld(&world);
     let mut ids = shared.object_ids.lock();
-    let set = {
-        let mut cols = shared.seen_columns.lock();
-        crate::percept::build(&view, bot_pos, &mut *ids, |x, z, kind, y| {
-            cols.insert((x, z), (kind, y));
-        })
-    };
+    let set = crate::percept::build(&view, bot_pos, &mut *ids);
     ids.prune(256);
     drop(ids);
     let set = Arc::new(set);
-    shared.prune_seen_columns(bot_pos);
     // Spatial memory: everything that passed the LOS gate is worth
     // remembering — a player doesn't forget the forest when he climbs into
     // a hole (feeds `known_places`).

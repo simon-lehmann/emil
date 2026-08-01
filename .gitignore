@@ -31,3 +31,5 @@ server/stage-b-data/
 # refuses a train.jsonl that doesn't match it.
 train/data/train.jsonl
 train/data/val.jsonl
+server/stage-c-data/
+server/stage-d-data/

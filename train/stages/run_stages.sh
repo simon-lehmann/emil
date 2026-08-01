@@ -11,13 +11,22 @@
 # while rollout N runs on one side, the next fresh world generates on the
 # other, and the old world is torn down behind the bot's back.
 #
-# Same safety contract as bench.sh, extended: touches ONLY mc-stage-a (:25567)
-# and mc-stage-b (:25568). Never the live server (:25565 / 'minecraft'),
-# never the bench (:25566 / 'mc-training'), never a GPU container, and the
-# bench's scenario file is never read — stages and bench never share content.
+# Same safety contract as bench.sh, extended: touches ONLY the stage sides it
+# was given (--sides, default a,b → mc-stage-a :25567 / mc-stage-b :25568;
+# c :25569 / d :25571 exist for parallel lanes). Never the live server
+# (:25565 / 'minecraft'), never the bench (:25566 / 'mc-training'), never a
+# GPU container, and the bench's scenario file is never read — stages and
+# bench never share content.
+#
+# One invocation is one LANE: it owns its sides exclusively. For two lanes at
+# once use run_parallel.sh, which partitions the sides and passes each lane a
+# disjoint --sides plus a --run-tag/--rollout-start so run ids, seeds and
+# rollout numbers can never collide across lanes.
 #
 #   ./train/stages/run_stages.sh --stage shelter_nightfall --rollouts 8
 #   STAGE_KEEP_WORLDS=1 ./train/stages/run_stages.sh --stage build_hut_t1 --rollouts 2
+#   ./train/stages/run_stages.sh --stage combat_zombie_1v1 --rollouts 4 \
+#     --sides c,d --run-tag l2 --rollout-start 5
 set -euo pipefail
 
 MC_USERNAME="${MC_USERNAME:-Emil}"
@@ -49,13 +58,14 @@ COMPOSE="$REPO_DIR/server/compose.yml"
 SERVER_DIR="$REPO_DIR/server"
 REGISTRY="${STAGE_REGISTRY:-$SCRIPT_DIR/stages.json}"
 
-# The two double-buffered sides. These are the ONLY legal targets.
-SIDE_CTR=(mc-stage-a mc-stage-b)
-SIDE_PORT=(25567 25568)
-SIDE_DATA=("$SERVER_DIR/stage-a-data" "$SERVER_DIR/stage-b-data")
-SIDE_PFX=(STAGE_A STAGE_B)
+# Every stage side that exists. --sides picks the subset THIS invocation owns
+# (default a,b — the classic double-buffered pair); the letters here are the
+# ONLY legal targets, and everything else stays a refusal.
+declare -A ALL_CTR=( [a]=mc-stage-a [b]=mc-stage-b [c]=mc-stage-c [d]=mc-stage-d )
+declare -A ALL_PORT=( [a]=25567 [b]=25568 [c]=25569 [d]=25571 )  # 25570 = ViaProxy
+declare -A ALL_PFX=( [a]=STAGE_A [b]=STAGE_B [c]=STAGE_C [d]=STAGE_D )
 
-log() { echo "[stages $(date +%H:%M:%S)] $*"; }
+log() { echo "[stages${RUN_TAG:+ $RUN_TAG} $(date +%H:%M:%S)] $*"; }
 die() { echo "[stages ABORT] $*" >&2; exit 1; }
 rcon() { docker exec "$1" rcon-cli "${@:2}" 2>/dev/null; }
 
@@ -72,22 +82,6 @@ rcon_expect() {
   esac
 }
 
-# ---- hard safety guards ------------------------------------------------------
-# Checked before anything else. The live server and the bench are OFF LIMITS,
-# by port AND by name, and the only legal targets are the two stage sides.
-for p in "${SIDE_PORT[@]}"; do
-  [ "$p" != "25565" ] || die "port 25565 is the LIVE server. Refusing."
-  [ "$p" != "25566" ] || die "port 25566 is the bench (mc-training). Refusing."
-done
-for c in "${SIDE_CTR[@]}"; do
-  [ "$c" != "minecraft" ] || die "container 'minecraft' is the LIVE server. Refusing."
-  [ "$c" != "mc-training" ] || die "container 'mc-training' is the bench. Refusing."
-done
-case "${SIDE_CTR[0]}/${SIDE_CTR[1]}" in
-  mc-stage-a/mc-stage-b) ;;
-  *) die "only mc-stage-a/mc-stage-b are legal stage targets" ;;
-esac
-
 command -v jq >/dev/null || die "jq not found on PATH."
 command -v docker >/dev/null || die "docker not found on PATH."
 [ -f "$COMPOSE" ] || die "compose file missing: $COMPOSE"
@@ -96,18 +90,54 @@ command -v docker >/dev/null || die "docker not found on PATH."
 # ---- CLI ---------------------------------------------------------------------
 STAGE_ID=""
 ROLLOUTS=1
+ROLLOUT_START=1
+SIDES_ARG="${STAGE_SIDES:-a,b}"
+RUN_TAG=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --stage)    STAGE_ID="${2:-}"; shift 2 ;;
-    --rollouts) ROLLOUTS="${2:-}"; shift 2 ;;
+    --stage)         STAGE_ID="${2:-}"; shift 2 ;;
+    --rollouts)      ROLLOUTS="${2:-}"; shift 2 ;;
+    --rollout-start) ROLLOUT_START="${2:-}"; shift 2 ;;
+    --sides)         SIDES_ARG="${2:-}"; shift 2 ;;
+    --run-tag)       RUN_TAG="${2:-}"; shift 2 ;;
     -h|--help)
-      sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0 ;;
-    *) die "unknown argument '$1' (usage: run_stages.sh --stage <id> --rollouts <n>)" ;;
+    *) die "unknown argument '$1' (usage: run_stages.sh --stage <id> --rollouts <n> [--sides a,b] [--run-tag t] [--rollout-start m])" ;;
   esac
 done
 [ -n "$STAGE_ID" ] || die "usage: run_stages.sh --stage <id> --rollouts <n>"
 [[ "$ROLLOUTS" =~ ^[0-9]+$ ]] && [ "$ROLLOUTS" -ge 1 ] || die "--rollouts must be a positive integer"
+[[ "$ROLLOUT_START" =~ ^[0-9]+$ ]] && [ "$ROLLOUT_START" -ge 1 ] || die "--rollout-start must be a positive integer"
+[[ "$RUN_TAG" =~ ^[a-z0-9]*$ ]] || die "--run-tag must be lowercase alphanumeric (it rides in run ids and seeds)"
+
+# ---- side resolution + hard safety guards ------------------------------------
+# The letters in --sides resolve against the fixed tables above; anything not
+# in the tables is a refusal, and the live/bench ports+names stay blacklisted
+# by value as well — defense in depth against a future table edit.
+SIDE_CTR=(); SIDE_PORT=(); SIDE_DATA=(); SIDE_PFX=()
+IFS=',' read -ra SIDE_LETTERS <<<"$SIDES_ARG"
+[ "${#SIDE_LETTERS[@]}" -ge 1 ] || die "--sides must name at least one of: ${!ALL_CTR[*]}"
+declare -A SEEN_SIDE=()
+for sl in "${SIDE_LETTERS[@]}"; do
+  [ -n "${ALL_CTR[$sl]:-}" ] || die "unknown side '$sl' — legal sides: ${!ALL_CTR[*]}"
+  [ -z "${SEEN_SIDE[$sl]:-}" ] || die "side '$sl' listed twice in --sides"
+  SEEN_SIDE[$sl]=1
+  SIDE_CTR+=("${ALL_CTR[$sl]}")
+  SIDE_PORT+=("${ALL_PORT[$sl]}")
+  SIDE_DATA+=("$SERVER_DIR/stage-$sl-data")
+  SIDE_PFX+=("${ALL_PFX[$sl]}")
+done
+for p in "${SIDE_PORT[@]}"; do
+  [ "$p" != "25565" ] || die "port 25565 is the LIVE server. Refusing."
+  [ "$p" != "25566" ] || die "port 25566 is the bench (mc-training). Refusing."
+done
+for c in "${SIDE_CTR[@]}"; do
+  [ "$c" != "minecraft" ] || die "container 'minecraft' is the LIVE server. Refusing."
+  [ "$c" != "mc-training" ] || die "container 'mc-training' is the bench. Refusing."
+  case "$c" in mc-stage-[a-d]) ;; *) die "only mc-stage-a..d are legal stage targets" ;; esac
+done
+N_SIDES="${#SIDE_CTR[@]}"
 
 # ---- stage lookup ------------------------------------------------------------
 STAGE_JSON="$(jq -c --arg id "$STAGE_ID" '.stages[] | select(.id == $id)' "$REGISTRY")"
@@ -146,7 +176,10 @@ PAR_TURNS="$(jq -c '.budgets.par_turns // null' <<<"$STAGE_JSON")"
 # Seeds: "random" mints one emil-stage-* seed per rollout; a list round-robins.
 # The namespace is enforced — a bench seed in this file is content sharing
 # with the measuring stick (P4), and that is a config error, not a choice.
-RUN_STAMP="$(date +%s)"
+# The tag rides in the stamp so two lanes minting seeds for the same stage in
+# the same second still mint DISTINCT seeds (P6: a duplicated seed is a
+# duplicated world layout).
+RUN_STAMP="$(date +%s)${RUN_TAG:+-$RUN_TAG}"
 SEED_LIST=()
 if [ "$(jq -r '.world.seed | if type == "string" then . else "list" end' <<<"$STAGE_JSON")" != "random" ]; then
   mapfile -t SEED_LIST < <(jq -r '.world.seed[]' <<<"$STAGE_JSON")
@@ -199,6 +232,12 @@ while IFS=$'\t' read -r m_idx m_id m_type m_target m_completion m_spec m_desc; d
     stat)
       [ -n "$m_spec" ] || die "$STAGE_ID: milestone '$m_id' has no criteria (bad criteria_set reference?)" ;;
     dawn) ;;  # runner-probed: whole world-days elapsed since go (`time query day`)
+    near)
+      # runner-probed: cumulative 5s polls with Emil within `radius` blocks of
+      # the stage companion. Needs a companion to be within range OF.
+      [[ "$m_spec" =~ ^[0-9]+$ ]] || die "$STAGE_ID: milestone '$m_id' (near) has no integer radius"
+      [ "$(jq 'has("companion")' <<<"$STAGE_JSON")" = "true" ] \
+        || die "$STAGE_ID: milestone '$m_id' is type near but the stage has no companion block" ;;
     *) die "$STAGE_ID: milestone '$m_id' has unknown type '$m_type'" ;;
   esac
   M_ID+=("$m_id"); M_TYPE+=("$m_type"); M_TARGET+=("$m_target")
@@ -211,25 +250,62 @@ done < <(jq -r --argjson sets "$SETS" '
        then (((($m.criteria // [])
                + (if $m.criteria_set then ($sets[$m.criteria_set] // []) else [] end))
               | join(",")) | if . == "" then "-" else . end)
+       elif $m.type == "near" then (($m.radius // 6) | tostring)
        else "-" end),
       ($m.desc // "") ] | @tsv' <<<"$STAGE_JSON")
 N_MS="${#M_ID[@]}"
 [ "$N_MS" -gt 0 ] || die "$STAGE_ID: stage has no milestones"
 [ "$COMPLETION_IDX" -ge 0 ] || die "$STAGE_ID: no milestone marked \"completion\": true"
 
-G_ID=(); G_SPEC=(); G_MAX=()
-while IFS=$'\t' read -r g_id g_spec g_max; do
-  [ "$g_spec" != "-" ] || die "$STAGE_ID: guard '$g_id' has no criteria (bad criteria_set reference?)"
+G_ID=(); G_TYPE=(); G_SPEC=(); G_MAX=()
+while IFS=$'\t' read -r g_id g_type g_spec g_max; do
+  case "$g_type" in
+    stat)
+      [ "$g_spec" != "-" ] || die "$STAGE_ID: guard '$g_id' has no criteria (bad criteria_set reference?)" ;;
+    stall)
+      # runner-probed: CONSECUTIVE 5s polls with Emil's Pos unchanged. The
+      # spec is an exemption radius: standing still within that many blocks
+      # of the companion doesn't count (waiting next to the person you
+      # followed is arrival, not a stall). 0 = no exemption.
+      [[ "$g_spec" =~ ^[0-9]+$ ]] || die "$STAGE_ID: guard '$g_id' (stall) has no integer near_exempt radius" ;;
+    *) die "$STAGE_ID: guard '$g_id' has unknown type '$g_type'" ;;
+  esac
   [[ "$g_max" =~ ^[0-9]+$ ]] || die "$STAGE_ID: guard '$g_id' max is '$g_max', not a non-negative integer"
-  G_ID+=("$g_id"); G_SPEC+=("$g_spec"); G_MAX+=("$g_max")
+  G_ID+=("$g_id"); G_TYPE+=("$g_type"); G_SPEC+=("$g_spec"); G_MAX+=("$g_max")
 done < <(jq -r --argjson sets "$SETS" '
     (.guards // [])[] |
-    [ .id,
-      ((((.criteria // [])
+    [ .id, (.type // "stat"),
+      (if (.type // "stat") == "stall" then ((.near_exempt // 0) | tostring)
+       else ((((.criteria // [])
          + (if .criteria_set then ($sets[.criteria_set] // []) else [] end))
-        | join(",")) | if . == "" then "-" else . end),
+        | join(",")) | if . == "" then "-" else . end) end),
       .max ] | @tsv' <<<"$STAGE_JSON")
 N_G="${#G_ID[@]}"
+
+# ---- companion + injected chat ----------------------------------------------
+# `companion` = a scripted second player (gen_companion.py + eval/mock_llm.py
+# + a second emil-bot process). `chat_script` = pure speech with no body:
+# tellraw arrives at the bot as a genuine `<name> message` chat line
+# (tools/dash/chatctl.py proved the path live). Both are stage content —
+# names, phrasing, placement all live in the registry (P6/P7).
+HAS_COMPANION="$(jq 'has("companion")' <<<"$STAGE_JSON")"
+COMP_PLACE_DIST=0
+if [ "$HAS_COMPANION" = "true" ]; then
+  COMP_PLACE_DIST="$(jq -r '.companion.place_distance // 14' <<<"$STAGE_JSON")"
+  # Same honest-perception minimum as actors: the first observation must not
+  # open with a player inside arm's reach that no play could explain.
+  [ "$COMP_PLACE_DIST" -ge 12 ] \
+    || die "$STAGE_ID: companion place_distance $COMP_PLACE_DIST is under the 12-block honest-perception minimum"
+fi
+HAS_CHAT="$(jq 'has("chat_script")' <<<"$STAGE_JSON")"
+CHAT_AT_TURN=1
+if [ "$HAS_CHAT" = "true" ]; then
+  CHAT_AT_TURN="$(jq -r '.chat_script.at_turn // 1' <<<"$STAGE_JSON")"
+  [ "$(jq '.chat_script.from | length' <<<"$STAGE_JSON")" -ge 1 ] \
+    || die "$STAGE_ID: chat_script has an empty 'from' name pool"
+  [ "$(jq '.chat_script.lines | length' <<<"$STAGE_JSON")" -ge 1 ] \
+    || die "$STAGE_ID: chat_script has no line sets"
+fi
 
 # ---- actors ------------------------------------------------------------------
 N_ACT="$(jq '.actors | length' <<<"$STAGE_JSON")"
@@ -286,8 +362,35 @@ actor_offset() {  # min max -> "dx dz", random angle, uniform distance
            printf "%d %d", int(cos(a) * d), int(sin(a) * d)}'
 }
 
+# Which guard (if any) is the stall guard — its loop-body state is singular.
+STALL_G=-1; STALL_EXEMPT=0
+for g in "${!G_TYPE[@]}"; do
+  if [ "${G_TYPE[$g]}" = "stall" ]; then STALL_G="$g"; STALL_EXEMPT="${G_SPEC[$g]}"; break; fi
+done
+
+send_chat_script() {  # container rollout-n — inject the scripted player's lines
+  # tellraw shaped as vanilla chat: azalea's split_sender_and_content parses
+  # `<name> text` back into a genuine chat message from that player — it
+  # travels the normal chat path (wakes the brain, ranks DirectedChat, lands
+  # in recent_chat) with no client attached (chatctl.py proved this live).
+  # Name and line-set rotate by rollout (P6). The name pool must stay clear
+  # of real players' names: a staged line in a real person's voice would
+  # train a false fact about the world.
+  local ctr="$1" n="$2" nn ns from line payload
+  nn="$(jq '.chat_script.from | length' <<<"$STAGE_JSON")"
+  ns="$(jq '.chat_script.lines | length' <<<"$STAGE_JSON")"
+  from="$(jq -r --argjson i "$(( (n - 1) % nn ))" '.chat_script.from[$i]' <<<"$STAGE_JSON")"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    payload="$(jq -nc --arg t "<$from> $line" '{text: $t}')"
+    rcon "$ctr" "tellraw @a $payload" >/dev/null 2>&1 || true
+    log "r$n: chat injected: <$from> $line"
+    sleep 1
+  done < <(jq -r --argjson i "$(( (n - 1) % ns ))" '.chat_script.lines[$i][]' <<<"$STAGE_JSON")
+}
+
 # ---- preflight ---------------------------------------------------------------
-RUN_ID="stages-$(date +%Y%m%d-%H%M%S)-$STAGE_ID"
+RUN_ID="stages-$(date +%Y%m%d-%H%M%S)-$STAGE_ID${RUN_TAG:+-$RUN_TAG}"
 RESULTS_DIR="$SCRIPT_DIR/results/$RUN_ID"
 RESULTS_JSON="$RESULTS_DIR/results.jsonl"
 
@@ -333,7 +436,7 @@ prepare_server() {  # side seed tag — fresh world, started, ready
       # Delete only what was just moved, and only if the path is provably
       # inside a stage sandbox's backup dir. Anything else is a refusal.
       case "$data/world-backups/$tag" in
-        "$SERVER_DIR"/stage-[ab]-data/world-backups/stages-*)
+        "$SERVER_DIR"/stage-[a-d]-data/world-backups/stages-*)
           rm -rf "${data:?}/world-backups/${tag:?}" ;;
         *) die "refusing to delete '$data/world-backups/$tag' — not a stage sandbox backup" ;;
       esac
@@ -356,13 +459,16 @@ prepare_server() {  # side seed tag — fresh world, started, ready
 
 # Bot pids are found the way bench.sh finds them — by the MC_PORT baked into
 # the process environment — so a stray bot on the OTHER stage side (or the
-# live server) is never in the blast radius.
+# live server) is never in the blast radius. The optional username narrows to
+# ONE of the (up to two) bots on a port: with a companion online, "any bot
+# still alive on this port" stopped meaning "Emil is still alive".
 stage_bot_pids() {
-  local port="$1" pid
+  local port="$1" name="${2:-}" pid env
   for pid in $(pgrep -x emil-bot 2>/dev/null); do
-    if tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx "MC_PORT=$port"; then
-      echo "$pid"
-    fi
+    env="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null || true)"
+    grep -qx "MC_PORT=$port" <<<"$env" || continue
+    [ -z "$name" ] || grep -qx "MC_USERNAME=$name" <<<"$env" || continue
+    echo "$pid"
   done
 }
 
@@ -377,9 +483,13 @@ stop_bot() {  # launcher-pid port — fresh session per rollout means a real sto
 
 cleanup() {
   stop_bot "${BOT_PID:-0}" "${CUR_PORT:-0}" 2>/dev/null || true
+  [ -n "${LEADER_PID:-}" ] && kill -TERM "-${LEADER_PID}" 2>/dev/null || true
+  [ -n "${MOCK_PID:-}" ] && kill "$MOCK_PID" 2>/dev/null || true
   [ -n "${PREP_PID:-}" ] && kill "$PREP_PID" 2>/dev/null || true
-  # Drill sandboxes don't idle next to a live server and a GPU serve.
-  docker compose -f "$COMPOSE" stop mc-stage-a mc-stage-b >/dev/null 2>&1 || true
+  # Drill sandboxes don't idle next to a live server and a GPU serve. Stop
+  # ONLY the sides this lane owns — another lane may still be mid-rollout on
+  # its own pair.
+  docker compose -f "$COMPOSE" stop "${SIDE_CTR[@]}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -484,6 +594,11 @@ ms_value() {
       # function runs in a $(...) subshell, where mutated state would vanish.
       total=$DAYS_ELAPSED
       ;;
+    near)
+      # Maintained by the poll loop (cumulative within-radius polls), for the
+      # same subshell reason as dawn.
+      total=${NEAR_COUNT[$idx]:-0}
+      ;;
   esac
   echo "$total"
 }
@@ -491,6 +606,13 @@ ms_value() {
 guard_value() {
   local ctr="$1" idx="$2"
   local total=0 out n j crits
+  case "${G_TYPE[$idx]}" in
+    stall)
+      # Maintained by the poll loop (consecutive still polls) — subshell rule.
+      echo "${STILL_RUN:-0}"
+      return
+      ;;
+  esac
   IFS=',' read -ra crits <<<"${G_SPEC[$idx]}"
   for j in "${!crits[@]}"; do
     out="$(rcon "$ctr" "scoreboard players get $MC_USERNAME sg_${idx}_${j}")" || out=""
@@ -498,6 +620,16 @@ guard_value() {
     total=$(( total + ${n:-0} ))
   done
   echo "$total"
+}
+
+# Is Emil within $2 blocks of player $1 right now? `execute at <companion> if
+# entity` positions the test at the companion, so one rcon answers the
+# distance question with world truth (the reply wording is checked in the
+# smoke: a passing test answers "Test passed", a failing one "Test failed").
+near_probe() {  # container companion radius -> 0/1 on stdout
+  local out
+  out="$(rcon "$1" "execute at $2 if entity @a[name=$MC_USERNAME,distance=..$3]")" || out=""
+  case "$out" in *"Test passed"*|*"passed"*) echo 1 ;; *) echo 0 ;; esac
 }
 
 # Turn counting — the number training sees. An episode is JSONL; the bot
@@ -528,7 +660,7 @@ run_rollout() {
   rm -f "$GO_FILE"
   local trace="$R_DIR/trace.jsonl" bot_log="$R_DIR/bot.log"
   : > "$trace"
-  log "=== rollout $n/$ROLLOUTS on $ctr (:$port) — seed '$seed', variant $vi"
+  log "=== rollout $n (${ROLLOUT_START}..${ROLLOUT_END}) on $ctr (:$port) — seed '$seed', variant $vi"
 
   # World-level scaffolding BEFORE the bot ever joins. The gamerules go first:
   # sendCommandFeedback/logAdminCommands off means no ops chatter can reach
@@ -564,6 +696,7 @@ run_rollout() {
     EMIL_HOLD_BRAIN=1 \
     EMIL_STAGE_GO_FILE="$GO_FILE" \
     EMIL_STAGE_META="$meta" \
+    EMIL_EPISODE_TAG="$RUN_TAG" \
     setsid bash "$REPO_DIR/run/npc.sh" >"$bot_log" 2>&1 &
   BOT_PID=$!
   CUR_PORT="$port"
@@ -621,6 +754,7 @@ run_rollout() {
     done
   done
   for g in $(seq 0 $((N_G - 1))); do
+    [ "${G_TYPE[$g]}" = "stat" ] || continue  # stall guards are runner-probed, no objective
     IFS=',' read -ra CRITS <<<"${G_SPEC[$g]}"
     for c in "${!CRITS[@]}"; do
       rcon "$ctr" "scoreboard objectives remove sg_${g}_${c}" >/dev/null 2>&1 || true
@@ -651,12 +785,64 @@ run_rollout() {
       "r$n: bot never settled before go (OnGround/Pos still changing): ${grounded:-<no reply>}"
   done
 
+  # Companion (social family): a scripted second player — a real survival-mode
+  # body on this server, driven by a per-rollout generated script through
+  # eval/mock_llm.py. Everything happens while Emil's brain is held (P1): by
+  # his first observation the player was simply already there, standing in
+  # front of him like anyone might. Both brains release on the SAME go file.
+  COMP_NAME=""; MOCK_PID=""; LEADER_PID=""
+  if [ "$HAS_COMPANION" = "true" ]; then
+    local ex ey ez comp_meta mock_port ljoined
+    read -r ex ey ez <<<"$(grep -oE '\-?[0-9]+\.?[0-9]*d' <<<"$pos_b" | tr -d 'd' | head -3 | tr '\n' ' ')" || true
+    [ -n "${ez:-}" ] || die "r$n: could not parse Emil's position from '$pos_b'"
+    comp_meta="$(python3 "$SCRIPT_DIR/gen_companion.py" --registry "$REGISTRY" \
+      --stage "$STAGE_ID" --rollout "$n" --pos "$ex $ey $ez" \
+      --stamp "$RUN_STAMP" --out "$R_DIR/leader/script.json")" \
+      || die "r$n: companion script generation failed"
+    COMP_NAME="$(jq -r '.name' <<<"$comp_meta")"
+    mock_port=$(( port - 17400 ))   # 25567->8167 … unique per side, clear of :8000
+    python3 "$REPO_DIR/eval/mock_llm.py" --script "$R_DIR/leader/script.json" \
+      --port "$mock_port" --trace "$R_DIR/leader/mock-trace.jsonl" \
+      >"$R_DIR/leader/mock.log" 2>&1 &
+    MOCK_PID=$!
+    # A second emil-bot process: same body, mock brain, own dirs under the
+    # rollout (never $R_DIR/episodes — count_turns reads that — and never
+    # data/sandbox — these episodes are not data and carry no stage stamp).
+    env \
+      MC_HOST="$MC_HOST" MC_PORT="$port" MC_AUTH="$MC_AUTH" MC_USERNAME="$COMP_NAME" \
+      LLM_BASE_URL="http://127.0.0.1:$mock_port/v1" LLM_MODEL="mock-oracle" \
+      EPISODE_DIR="$R_DIR/leader/episodes" \
+      SESSION_DIR="$R_DIR/leader/session" \
+      EMIL_DIARY_DIR="$R_DIR/leader/diary" \
+      EMIL_OBS_V2="$EMIL_OBS_V2" \
+      EMIL_HOLD_BRAIN=1 \
+      EMIL_STAGE_GO_FILE="$GO_FILE" \
+      setsid bash "$REPO_DIR/run/npc.sh" >"$R_DIR/leader/bot.log" 2>&1 &
+    LEADER_PID=$!
+    ljoined=0
+    for _ in $(seq 1 60); do
+      rcon "$ctr" list | grep -q "$COMP_NAME" && { ljoined=1; break; }
+      kill -0 "$LEADER_PID" 2>/dev/null || die "r$n: companion exited before joining — see $R_DIR/leader/bot.log"
+      sleep 2
+    done
+    [ "$ljoined" = 1 ] || die "r$n: companion did not join — see $R_DIR/leader/bot.log"
+    # Front placement inside the honest view cone — the same caret frame the
+    # actors use, and the same >=12 minimum (validated at load).
+    rcon_expect "$ctr" "execute at $MC_USERNAME run tp $COMP_NAME ^ ^1 ^$COMP_PLACE_DIST" \
+      "Teleported" "r$n: could not place companion '$COMP_NAME'"
+    sleep 2   # let the tp land and the entity settle before go
+    log "r$n: companion '$COMP_NAME' placed ${COMP_PLACE_DIST}m front (mock :$mock_port)"
+  fi
+
   # Everything verified. Release the brain.
   local start pass=0 died=0 tripped="" over_turns=0 turns=0 now tick gtick v gv
   local actors_out=1
   [ "$ACTORS_WHEN" = "after_first_turn" ] && actors_out=0
   local ms_done=() ms_at=()
   for m in $(seq 0 $((N_MS - 1))); do ms_done+=(0); ms_at+=(-1); done
+  # Loop-body probe state (bare, not local-scoped by accident of subshell
+  # reads — same discipline as DAYS_ELAPSED): near counts, stall run, chat.
+  NEAR_COUNT=(); STILL_RUN=0; LAST_EPOS=""; CHAT_SENT=0
   start="$(date +%s)"
   touch "$GO_FILE"
   log "r$n: GO — brain released (timeout ${TIMEOUT_S}s, max_turns $MAX_TURNS)"
@@ -672,6 +858,32 @@ run_rollout() {
       DAYS_ELAPSED=$(( DAYS_ELAPSED + 1 ))
     fi
     LAST_DAYTICK="$cur_daytick"
+    # Companion-relative probes — maintained here so the state survives the
+    # ms_value/guard_value subshells (the DAYS_ELAPSED rule).
+    if [ -n "$COMP_NAME" ]; then
+      for m in $(seq 0 $((N_MS - 1))); do
+        [ "${M_TYPE[$m]}" = "near" ] || continue
+        if [ "$(near_probe "$ctr" "$COMP_NAME" "${M_SPEC[$m]}")" = "1" ]; then
+          NEAR_COUNT[$m]=$(( ${NEAR_COUNT[$m]:-0} + 1 ))
+        fi
+      done
+    fi
+    if [ "$STALL_G" -ge 0 ]; then
+      # Two identical Pos replies 5s apart = a still poll. Consecutive still
+      # polls while NOT standing with the companion (the exemption radius)
+      # accumulate; any movement resets the run.
+      epos="$(rcon "$ctr" "data get entity $MC_USERNAME Pos")" || epos=""
+      if [ -n "$epos" ] && [ "$epos" = "$LAST_EPOS" ]; then
+        exempt=0
+        if [ "$STALL_EXEMPT" -gt 0 ] && [ -n "$COMP_NAME" ]; then
+          exempt="$(near_probe "$ctr" "$COMP_NAME" "$STALL_EXEMPT")"
+        fi
+        if [ "$exempt" = "1" ]; then STILL_RUN=0; else STILL_RUN=$(( STILL_RUN + 1 )); fi
+      else
+        STILL_RUN=0
+      fi
+      LAST_EPOS="$epos"
+    fi
     tick=""
     for m in $(seq 0 $((N_MS - 1))); do
       # Latched, like bench: the first sighting is the measurement.
@@ -710,6 +922,14 @@ run_rollout() {
       log "r$n: actors summoned warm at ${now}s (first turn done)"
     fi
 
+    # Injected chat (chat_script): fires once the configured turn count has
+    # landed — the warm-start rule for speech (a t=0 line resolves inside the
+    # cold first turn exactly like a t=0 mob).
+    if [ "$HAS_CHAT" = "true" ] && [ "$CHAT_SENT" = 0 ] && [ "$turns" -ge "$CHAT_AT_TURN" ]; then
+      send_chat_script "$ctr" "$n"
+      CHAT_SENT=1
+    fi
+
     if [ -n "$tripped" ]; then
       log "r$n: guard '$tripped' tripped at ${now}s — rollout disqualified"
       break
@@ -720,7 +940,7 @@ run_rollout() {
       log "r$n: over turn budget ($turns > $MAX_TURNS) at ${now}s — stopping"
       break
     fi
-    if ! kill -0 "$BOT_PID" 2>/dev/null && [ -z "$(stage_bot_pids "$port")" ]; then
+    if ! kill -0 "$BOT_PID" 2>/dev/null && [ -z "$(stage_bot_pids "$port" "$MC_USERNAME")" ]; then
       log "r$n: bot died mid-rollout — see $bot_log"
       died=1
       break
@@ -740,7 +960,15 @@ run_rollout() {
   local guards_ok=true
   [ -z "$tripped" ] || guards_ok=false
 
-  stop_bot "$BOT_PID" "$port"
+  stop_bot "$BOT_PID" "$port"   # port-scoped: takes the companion down too
+  if [ -n "${LEADER_PID:-}" ]; then
+    kill -TERM "-$LEADER_PID" 2>/dev/null || true
+    LEADER_PID=""
+  fi
+  if [ -n "${MOCK_PID:-}" ]; then
+    kill "$MOCK_PID" 2>/dev/null || true
+    MOCK_PID=""
+  fi
   turns="$(count_turns)"
 
   local episode
@@ -787,25 +1015,31 @@ run_rollout() {
 }
 
 # ---- rollout loop, double-buffered -------------------------------------------
-# While rollout N runs on one side, the other side tears down its old world
+# While rollout N runs on one side, the next side tears down its old world
 # and generates rollout N+1's fresh one in the background. prepare_server is
 # self-contained (container + world dir + readiness), so `&` + wait is the
-# whole trick — correctness over cleverness.
+# whole trick — correctness over cleverness. With a single owned side there is
+# nothing to overlap: each world prepares inline before its rollout.
 PREP_PID=""
-prepare_server 0 "$(seed_for 1)" "$RUN_ID-r1"
+ROLLOUT_END=$(( ROLLOUT_START + ROLLOUTS - 1 ))
+prepare_server 0 "$(seed_for "$ROLLOUT_START")" "$RUN_ID-r$ROLLOUT_START"
 
-for N in $(seq 1 "$ROLLOUTS"); do
-  SIDE=$(( (N - 1) % 2 ))
-  OTHER=$(( N % 2 ))
-  if [ "$N" -lt "$ROLLOUTS" ]; then
-    prepare_server "$OTHER" "$(seed_for $((N + 1)))" "$RUN_ID-r$((N + 1))" \
+for N in $(seq "$ROLLOUT_START" "$ROLLOUT_END"); do
+  SIDE=$(( (N - ROLLOUT_START) % N_SIDES ))
+  NEXT_SIDE=$(( (N - ROLLOUT_START + 1) % N_SIDES ))
+  if [ "$N" -lt "$ROLLOUT_END" ] && [ "$N_SIDES" -gt 1 ]; then
+    prepare_server "$NEXT_SIDE" "$(seed_for $((N + 1)))" "$RUN_ID-r$((N + 1))" \
       >>"$RESULTS_DIR/prepare.log" 2>&1 &
     PREP_PID=$!
   fi
   run_rollout "$N" "$SIDE" "$(seed_for "$N")"
-  if [ "$N" -lt "$ROLLOUTS" ]; then
-    wait "$PREP_PID" || die "background prepare for rollout $((N + 1)) failed — see $RESULTS_DIR/prepare.log"
-    PREP_PID=""
+  if [ "$N" -lt "$ROLLOUT_END" ]; then
+    if [ "$N_SIDES" -gt 1 ]; then
+      wait "$PREP_PID" || die "background prepare for rollout $((N + 1)) failed — see $RESULTS_DIR/prepare.log"
+      PREP_PID=""
+    else
+      prepare_server 0 "$(seed_for $((N + 1)))" "$RUN_ID-r$((N + 1))"
+    fi
   fi
 done
 

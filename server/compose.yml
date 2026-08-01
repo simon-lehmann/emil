@@ -95,3 +95,59 @@ services:
     stdin_open: true
     tty: true
     restart: "no"
+
+  # Sides c/d exist for parallel lanes (train/stages/run_parallel.sh): two
+  # rollouts genuinely at once, each lane owning a disjoint side pair. Same
+  # contract as a/b. Port note: :25570 is skipped on purpose — the speccam
+  # ViaProxy claims it (tools/dash/camctl.sh).
+  mc-stage-c:
+    image: itzg/minecraft-server
+    container_name: mc-stage-c
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches live server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_C_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_C_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_C_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_C_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_C_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_C_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25569:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-c-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  mc-stage-d:
+    image: itzg/minecraft-server
+    container_name: mc-stage-d
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches live server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_D_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_D_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_D_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_D_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_D_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_D_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25571:25565" # localhost only, not forwarded (:25570 = ViaProxy)
+    volumes:
+      - ./stage-d-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"

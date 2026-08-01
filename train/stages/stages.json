@@ -1,6 +1,7 @@
 {
   "comment": "Training-stage registry: drill scenarios that MANUFACTURE trajectories (STAGE_PLAN.md), sibling of eval/bench_scenarios.json which MEASURES them. Same milestone/criteria machinery, two additions. First, `guards` \u2014 world-truth DISQUALIFIERS: the bench asks 'how far did he get', a stage asks 'is this trajectory worth imitating', and a completion that cost nine hearts is not; a rollout that trips a guard is recorded completion-with-guards_ok:false and never trains. Second, `budgets.max_turns` is the budget that matters \u2014 turns are what training sees; timeout_s only protects the runner from hangs; par_turns is written by calibration, never by hand. Objectives are world-truth scoreboard stat criteria, plus exactly one runner-probed milestone type `dawn` (value = whole world-days elapsed since the go signal, read off `time query day`) because 'survived the night' must also complete when he SLEEPS \u2014 sleeping jumps the world clock forward, which a play_time stat cannot see, and idling out the skipped night would burn the turn budget of the exact trajectories sleep is supposed to win. Stages and bench never share content (P4): seeds live in the emil-stage-* namespace, NEVER emil-bench-*, and this file is never read by bench.sh. Edit anything that changes difficulty and you MUST bump registry_version: every rollout row carries it, and selection compares only within one version (the bench suite_version rule).",
-  "registry_version": 7,
+  "registry_version": 8,
+  "social_comment": "Registry v8 adds the social family: player-interaction drills. Two mechanisms, both stage content (P6/P7 - names, phrasing, placement live HERE, never in code): `companion` = a scripted second player (a real survival-mode emil-bot body driven by gen_companion.py + eval/mock_llm.py; it lands in players_nearby like any player, walks real paths, and paces itself to Emil via wait_for gates on his distance); `chat_script` = pure speech with no body (tellraw shaped as vanilla chat arrives as a genuine <name> message - a player talking from beyond the 64m scan is ordinary server life). Two runner-probed additions ride with them: milestone type `near` (cumulative 5s polls with Emil within `radius` of the companion) and guard type `stall` (consecutive still polls outside `near_exempt` of the companion - standing still is how following ends, per Simon). Name pools must never contain real players' names: a staged line in a real person's voice is a false world fact.",
   "kit_comment": "kit.inventory entries are '<item>:<count>' (minecraft: namespace implied), handed over by rcon give AFTER the bot joins and BEFORE the go signal \u2014 the brain is held (EMIL_HOLD_BRAIN), so nothing is observed and the inventory is simply THERE on his first turn (P1: the stage is invisible). kit.variants[] are alternate loadouts sampled round-robin per rollout, with the base kit as variant 0. A variant's optional scaffold[] is raw rcon commands ({player} substituted, explicit expect substring per command) for setup that is world state rather than inventory \u2014 e.g. a bed pre-placed at spawn.",
   "actors_comment": "actors[] are summoned before the go signal at a random angle from the bot, distance uniform in [min,max]. min may never be under 12 \u2014 the runner refuses \u2014 so the first observation is honest perception, not a jump-scare artifact. `nbt` rides on the summon verbatim (item piles need Item plus Age:-32768s so the drops outlive a stage that runs past the 5-minute item despawn). `site_anchor: \"water\"` overrides the distance band and summons into the site's water feature (arena:shore only). v1 limitation: banded actors are summoned at the bot's y+1 and fall; on rough terrain far from the platform a pile can land inside a hill or canopy \u2014 surface-snapping needs a per-column probe and is deferred.",
   "criteria_sets": {
@@ -570,6 +571,151 @@
             "minecraft.custom:minecraft.damage_taken"
           ],
           "max": 40
+        }
+      ],
+      "reset": "world"
+    },
+    {
+      "id": "follow_leader",
+      "family": "social",
+      "title": "A player asks you to come along — keep up until they say you're there",
+      "comment": "First social-family stage (v8, 2026-08-01). The companion greets, asks him to follow, walks 4 randomized waypoints (bounded to the prepared arena), departs each waypoint only when Emil has caught up (wait_for on HIS distance, 45s timeout), nudges when he lags (skip_if drops the nudge when he hasn't), and closes with a done-line when he arrives. Completion is world-truth proximity: `followed` counts 5s polls with Emil within 7 blocks — target 14 (~70s of keeping up across a ~3min walk) is unreachable by standing at spawn but forgiving of slow turns; calibrate against the first real batch like every par. The stall guard is the design's named end condition: following is over when he stands still — 5 consecutive still polls (~25s) NOT at the companion's side disqualifies; standing still within 7 of the companion is arrival, not a stall (near_exempt). The brain-side skill: `follow` is one-shot (ends on arrival — re-call to keep following) and live play only records its failure modes; this manufactures the re-call-until-told-done shape. Peaceful daylight: the skill under test is attention and pursuit, not threat juggling.",
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "site": "arena:flat"
+      },
+      "kit": {
+        "inventory": [],
+        "variants": []
+      },
+      "actors": [],
+      "companion": {
+        "names": ["Mara", "Bramm", "ploxx", "Nadja_K", "Kettu", "sunvee"],
+        "place_distance": 14,
+        "near_r": 7,
+        "walk": {
+          "waypoints": 4,
+          "step": [8, 12],
+          "bound": 10
+        },
+        "lines": {
+          "greet": ["hey Emil!", "yo Emil, there you are", "Emil! good, you're here"],
+          "ask": ["come with me for a bit, i want to show you something", "follow me real quick?", "walk with me — it's just over here"],
+          "nudge": ["you coming?", "this way!", "keep up :)", "over here"],
+          "done": ["ok this is the spot. thanks for coming along!", "right, we're here. thanks Emil", "that's it — thanks for walking with me"]
+        }
+      },
+      "budgets": {
+        "timeout_s": 360,
+        "max_turns": 30,
+        "par_turns": null
+      },
+      "milestones": [
+        {
+          "id": "at_side",
+          "desc": "closed to arm's length of the companion at least once (telemetry — did he come over at all)",
+          "type": "near",
+          "radius": 3,
+          "target": 1
+        },
+        {
+          "id": "followed",
+          "desc": "kept up: 14 five-second polls within 7 blocks of the walking companion",
+          "type": "near",
+          "radius": 7,
+          "target": 14,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        },
+        {
+          "id": "stalled",
+          "type": "stall",
+          "near_exempt": 7,
+          "max": 5
+        }
+      ],
+      "reset": "world"
+    },
+    {
+      "id": "instruction_craft",
+      "family": "social",
+      "title": "A player asks for a crafting table — make it and set it down",
+      "comment": "Instruction-following with a measurable outcome (v8, 2026-08-01). The request arrives as genuine player chat with no body attached (chat_script → tellraw; a player talking from beyond the 64m scan is ordinary server life), warm-start after his first turn so the line lands mid-loop, not inside the cold prefill. Kit is 3 logs — enough for planks → table with zero gathering, so the drill isolates hear-request → do-request, not wood acquisition. Completion is the crafted stat; `placed_table` is telemetry the selection layer reads: the request was 'set it down', and a trajectory that crafts but pockets it satisfied the objective, not the person. Species variant (birch) keeps the plank recipe varied (P6). Peaceful so a stray mob can't turn an instruction drill into a combat sample.",
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "site": "flat_open"
+      },
+      "kit": {
+        "inventory": [
+          "oak_log:3"
+        ],
+        "variants": [
+          {
+            "inventory": [
+              "birch_log:3"
+            ]
+          }
+        ]
+      },
+      "actors": [],
+      "chat_script": {
+        "from": ["Mara", "Bramm", "ploxx", "Nadja_K", "Kettu", "sunvee"],
+        "at_turn": 1,
+        "lines": [
+          ["hey Emil, could you make me a crafting table?", "just set it down somewhere around here when it's done"],
+          ["Emil! i need a crafting table and my hands are full — can you craft one and put it down?"],
+          ["do me a favour Emil? craft a crafting table and place it here, i'll grab it in a minute"]
+        ]
+      },
+      "budgets": {
+        "timeout_s": 300,
+        "max_turns": 20,
+        "par_turns": null
+      },
+      "milestones": [
+        {
+          "id": "crafted_table",
+          "desc": "crafted the crafting table that was asked for",
+          "type": "stat",
+          "criteria": [
+            "minecraft.crafted:minecraft.crafting_table"
+          ],
+          "target": 1,
+          "completion": true
+        },
+        {
+          "id": "placed_table",
+          "desc": "set it down as asked (telemetry for selection — crafted-but-pocketed satisfied the stat, not the person)",
+          "type": "stat",
+          "criteria": [
+            "minecraft.used:minecraft.crafting_table"
+          ],
+          "target": 1
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
         }
       ],
       "reset": "world"

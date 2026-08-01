@@ -58,6 +58,12 @@ DGX Spark                                Cloudflare edge          you
      the row or the rating is refused (409). The note is free text: capped,
      stored as a JSON string in `data/review/obs_audit.jsonl`, never
      interpreted.
+   * `POST /api/dojo/comment|uncomment`, `/api/dojo/idea[/status|/delete]` —
+     dojo review stores. The stage id is validated against the registry the
+     server itself reads, idea status against a fixed set, and delete/status
+     only reference server-issued ids; title and note are free text, capped,
+     stored as JSON strings in `data/review/dojo_{comments,ideas}.jsonl`,
+     never interpreted. Append-only with tombstones, like dataset flags.
    * `POST /api/chat/send` — the one genuinely free-form string in this
      service. It is stripped of control characters and `§` codes, collapsed to
      one line, capped at 256 chars, and written as a JSON *string* into the
@@ -194,6 +200,17 @@ the server's `PAGES` allowlist.
 * **`/memory` memory** — the two stores the RAG recalls from: his diary
   (searchable, newest first) and the knowledge corpus with per-document chunk
   counts and a viewer that marks the heading boundaries the retriever chunks on.
+
+* **`/dojo` dojo** — the drill registry (`train/stages/stages.json`) grouped by
+  family, one card per family, one row per stage: world/kit/actors, completion
+  milestone vs telemetry, guards, budgets, and what actually happened — rollout
+  tallies folded from `train/stages/results/` and the current MANIFEST's drill
+  selection block. The registry's own `comment` (the evidence log) is behind a
+  toggle. Two operator stores ride along, both append-only JSONL under
+  `data/review/` in the dataset-flags discipline: per-stage comments
+  (`dojo_comments.jsonl`) and a scenario-idea scratchpad (`dojo_ideas.jsonl`,
+  ideas cycle open → built/dropped). The page never writes the registry —
+  stage design changes happen in git, where they bump `registry_version`.
 
 Paging a 33 MB jsonl is O(1): line offsets are indexed once per file and
 invalidated on (size, mtime). Search is a substring scan of the whole file,

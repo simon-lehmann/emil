@@ -42,7 +42,7 @@ impl EpisodeLog {
         mc_port: u16,
         config: Value,
     ) -> std::io::Result<Self> {
-        Self::create_with_stage(dir, npc, model, system_prompt, sandboxed, mc_port, config, None)
+        Self::create_with_stage(dir, npc, model, system_prompt, sandboxed, mc_port, config, None, None)
     }
 
     /// `create` plus the drill-provenance stamp (STAGE_PLAN.md §6): `stage` is
@@ -52,6 +52,12 @@ impl EpisodeLog {
     /// narrow drill admission keys on it, and it must never render into a
     /// training row. `None` writes no field at all — absent, not null — so
     /// presence alone separates a drill from a bench/smoke episode.
+    ///
+    /// `episode_tag` (Config::episode_tag, `EMIL_EPISODE_TAG`) disambiguates
+    /// the FILENAME only: `ep-<ts>-<npc>_<tag>.jsonl`. Episode ids have 1s
+    /// resolution, so parallel drill lanes starting in the same second would
+    /// otherwise mint the same id — a hard error in build_dataset's drill
+    /// join. The header `npc` stays the plain username.
     #[allow(clippy::too_many_arguments)]
     pub fn create_with_stage(
         dir: &str,
@@ -62,9 +68,14 @@ impl EpisodeLog {
         mc_port: u16,
         config: Value,
         stage: Option<Value>,
+        episode_tag: Option<&str>,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let path = PathBuf::from(dir).join(format!("ep-{}-{}.jsonl", now_ts(), npc));
+        let file_name = match episode_tag {
+            Some(tag) => format!("ep-{}-{}_{}.jsonl", now_ts(), npc, tag),
+            None => format!("ep-{}-{}.jsonl", now_ts(), npc),
+        };
+        let path = PathBuf::from(dir).join(file_name);
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let log = Self { file: Mutex::new(file), path };
         // sandboxed episodes (eval/smoke/training runs) must never train:
@@ -392,7 +403,7 @@ mod tests {
             "spec_hash": "ab12cd", "rollout": 3,
         });
         let log = EpisodeLog::create_with_stage(
-            &temp_dir(), "Test", "m", "sys", true, 25567, json!({}), Some(stage.clone()),
+            &temp_dir(), "Test", "m", "sys", true, 25567, json!({}), Some(stage.clone()), None,
         )
         .unwrap();
         log.turn("obs");
@@ -406,6 +417,28 @@ mod tests {
         // no stage → no key (create delegates with None)
         let plain = temp_log();
         assert!(rows(&plain)[0].get("stage").is_none(), "absent, not null");
+    }
+
+    /// Parallel-lane filename tag (A9): the tag lands in the FILENAME's name
+    /// component only — `ep-<ts>-<npc>_<tag>.jsonl` — while the header `npc`
+    /// stays the plain username. No tag → the classic name, unchanged.
+    #[test]
+    fn episode_tag_disambiguates_the_filename_but_never_the_header() {
+        let tagged = EpisodeLog::create_with_stage(
+            &temp_dir(), "Emil", "m", "sys", true, 25567, json!({}), None, Some("l2"),
+        )
+        .unwrap();
+        let name = tagged.path.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("ep-"), "unexpected filename {name}");
+        assert!(name.ends_with("-Emil_l2.jsonl"), "tag must suffix the name component: {name}");
+        assert_eq!(rows(&tagged)[0]["npc"], "Emil", "the header npc must stay untagged");
+
+        let plain = EpisodeLog::create_with_stage(
+            &temp_dir(), "Emil", "m", "sys", true, 25567, json!({}), None, None,
+        )
+        .unwrap();
+        let name = plain.path.file_name().unwrap().to_str().unwrap();
+        assert!(name.ends_with("-Emil.jsonl"), "no tag must mean the classic name: {name}");
     }
 
     /// A10 round-trip: the raw fragment written is the raw fragment read back,

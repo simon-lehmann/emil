@@ -679,7 +679,7 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
                         })
                     })
                     .collect();
-                render_layers(map, shared, &snap.visible, &heard);
+                render_layers(map, &snap.visible, &heard);
                 render_focus(map, &snap);
             } else {
                 map.insert("nearby_blocks".to_string(), json!(blocks));
@@ -795,43 +795,21 @@ pub fn observation(shared: &Shared, events: &[String], log: &EpisodeLog) -> Valu
     obs
 }
 
-/// The four-layer egocentric observation (OBSERVATION_OVERHAUL.md §4), replacing
-/// the flat `nearby_blocks` noun list when `EMIL_OBS_V2=1`.
+/// The egocentric perception layers (OBSERVATION_OVERHAUL.md §4), replacing
+/// the flat `nearby_blocks` noun list when `EMIL_OBS_V2=1`: `objects` (what is
+/// in sight, with identity) and `sounds` (what is heard, direction + loudness).
 ///
-/// ```text
-/// surface    15×15 top-down, material glyph + relative height
-/// objects    #3 SpruceTree (-44,72,-31) 7m S — 5 visible, 5 tall
-/// ```
+/// The passive `surface` map (15×15 top-down glyph grid) rendered here until
+/// 2026-08-01. It was cut: live it consistently misdirected the model, it was
+/// the single largest key in every observation (~22%), and LOOKING is an act —
+/// `ping` sweeps on demand with more range and the same surface-honesty.
 ///
-/// Why layers and not a voxel dump: a 16³ cube is 4,096 voxels ≈ 6,000+ tokens
-/// against a 20,480 window, ~90% of it air — and OmniVLN measured the flat dump
-/// as not merely dearer but *worse* (16% vs 80% navigation success). Resolution
-/// varies with distance instead.
-///
-/// Every layer is line-of-sight gated. `?` cells are the honest answer for
-/// terrain the eye cannot reach, and they are the only thing in the whole
-/// observation that has ever made exploring a rational action.
+/// Every layer is line-of-sight gated.
 fn render_layers(
     map: &mut serde_json::Map<String, Value>,
-    shared: &Shared,
     vis: &crate::percept::VisibleSet,
     heard: &[String],
 ) {
-    let origin = vis.surface.origin;
-    let rows = vis.surface.rows(|dx, dz| shared.remembered_column(origin.x + dx, origin.z + dz));
-    map.insert(
-        "surface".into(),
-        json!({
-            "note": format!(
-                "{}×{} top-down map, north up, west left, you at the centre",
-                2 * vis.surface.half + 1,
-                2 * vis.surface.half + 1
-            ),
-            "legend": crate::percept::SURFACE_LEGEND,
-            "rows": rows,
-        }),
-    );
-
     // Objects carry identity: `hit{target:"#3"}` acts on one of these.
     // A component qualifies only because ≥1 of its blocks passed the sight
     // gate, and `count` is what is VISIBLE — the far side of a trunk is not
@@ -1169,12 +1147,7 @@ mod tests {
 
     fn snapshot_for(shared: &Shared, world: &crate::percept::fake::FakeWorld, feet: Vec3) -> crate::types::Snapshot {
         let mut ids = shared.object_ids.lock();
-        let visible = {
-            let mut cols = shared.seen_columns.lock();
-            crate::percept::build(world, feet, &mut *ids, |x, z, kind, y| {
-                cols.insert((x, z), (kind, y));
-            })
-        };
+        let visible = crate::percept::build(world, feet, &mut *ids);
         drop(ids);
         let nearby_blocks = visible
             .blocks
@@ -1225,9 +1198,11 @@ mod tests {
 
         // v2 is the layers, and nothing writes the call for him any more.
         assert!(new.get("nearby_blocks").is_none(), "the flat list is gone");
-        for layer in ["surface", "objects", "distant", "focus"] {
+        for layer in ["objects", "distant", "focus"] {
             assert!(new.get(layer).is_some(), "missing layer {layer}: {new}");
         }
+        // The passive map is dead (2026-08-01): looking is `ping`.
+        assert!(new.get("surface").is_none(), "the surface map was cut: {new}");
         let prog = new["progression"].as_str().unwrap();
         assert!(!prog.contains("hit{"), "P4: no pre-written call: {prog}");
         assert!(!prog.contains("RIGHT NOW"), "P4: no imperative: {prog}");
@@ -1435,7 +1410,7 @@ mod tests {
         *shared.snapshot.lock() = snap;
         let obs = observation(&shared, &[], &scratch_log());
         assert!(obs.get("nearby_blocks").is_none(), "v1 key under v2: {obs}");
-        for stale in ["surface", "objects", "objects_more", "sounds", "known_places", "distant"] {
+        for stale in ["objects", "objects_more", "sounds", "known_places", "distant"] {
             assert!(obs.get(stale).is_none(), "stale-cache layer {stale} rendered: {obs}");
         }
         assert!(
