@@ -53,7 +53,8 @@ def test_live_surface_constraints_pinned_by_hand():
     assert sorted(bd.TOOL_NAMES) == [
         "chat", "craft", "drop", "end_turn", "equip", "follow", "goto", "hit",
         "hunt", "ping", "plan_step_done", "remember", "set_plan", "smelt",
-        "transfer", "use", "wait"]
+        "sneak", "transfer", "use", "wait"]
+    assert bd.TOOL_SCHEMAS["sneak"]["required"] == ["on"]
     assert bd.TOOL_SCHEMAS["hit"]["required"] == ["target"]
     assert bd.TOOL_SCHEMAS["hit"]["ranges"]["count"] == (1, 16)
     assert bd.TOOL_SCHEMAS["use"]["required"] == ["intent"]
