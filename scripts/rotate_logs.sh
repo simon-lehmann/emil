@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# rotate_logs.sh — disk hygiene for the continuous live run. Invoked once per
+# rotate_logs.sh — disk hygiene for the continuous run. Invoked once per
 # iteration from run/live.sh's restart loop; cheap and idempotent, so it costs
 # ~nothing when there's nothing to do.
 #

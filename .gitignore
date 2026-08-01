@@ -33,3 +33,11 @@ train/data/train.jsonl
 train/data/val.jsonl
 server/stage-c-data/
 server/stage-d-data/
+
+# never re-track: built splits, episode-derived data, Mojang jar extracts
+train/data/
+data/review/
+data/ingest/factory/runs/
+data/mc/recipes.json
+data/mc/loot_tables.json
+data/mc/block_tags.json

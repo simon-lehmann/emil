@@ -3341,7 +3341,7 @@ mod tests {
     /// `place_block{item: Dirt, under_self: true, count: N}` was "the tool call"
     /// for climbing out of a hole. `place_block` was deleted in the 2026-07-26
     /// controls overhaul; the sheet was recalled into 3318 of 6287 turns of the
-    /// 2026-07-28 live run — including the hours he spent sealed in a shaft
+    /// 2026-07-28 real-server run — including the hours he spent sealed in a shaft
     /// trying to climb out (see bot/TOOLS.md §Amendment 2026-07-29).
     ///
     /// So the rule is total rather than a denylist of names already dead: a

@@ -13,7 +13,7 @@
 #
 # Same safety contract as bench.sh, extended: touches ONLY the stage sides it
 # was given (--sides, default a,b → mc-stage-a :25567 / mc-stage-b :25568;
-# c :25569 / d :25571 exist for parallel lanes). Never the live server
+# c :25569 / d :25571 exist for parallel lanes). Never the real server
 # (:25565 / 'minecraft'), never the bench (:25566 / 'mc-training'), never a
 # GPU container, and the bench's scenario file is never read — stages and
 # bench never share content.
@@ -149,11 +149,11 @@ for sl in "${SIDE_LETTERS[@]}"; do
   SIDE_PFX+=("${ALL_PFX[$sl]}")
 done
 for p in "${SIDE_PORT[@]}"; do
-  [ "$p" != "25565" ] || die "port 25565 is the LIVE server. Refusing."
+  [ "$p" != "25565" ] || die "port 25565 is the REAL server. Refusing."
   [ "$p" != "25566" ] || die "port 25566 is the bench (mc-training). Refusing."
 done
 for c in "${SIDE_CTR[@]}"; do
-  [ "$c" != "minecraft" ] || die "container 'minecraft' is the LIVE server. Refusing."
+  [ "$c" != "minecraft" ] || die "container 'minecraft' is the REAL server. Refusing."
   [ "$c" != "mc-training" ] || die "container 'mc-training' is the bench. Refusing."
   case "$c" in mc-stage-[a-d]) ;; *) die "only mc-stage-a..d are legal stage targets" ;; esac
 done
@@ -561,7 +561,7 @@ prepare_server() {  # side seed tag — fresh world, started, ready
 
 # Bot pids are found the way bench.sh finds them — by the MC_PORT baked into
 # the process environment — so a stray bot on the OTHER stage side (or the
-# live server) is never in the blast radius. The optional username narrows to
+# real server) is never in the blast radius. The optional username narrows to
 # ONE of the (up to two) bots on a port: with a companion online, "any bot
 # still alive on this port" stopped meaning "Emil is still alive".
 stage_bot_pids() {
@@ -600,7 +600,7 @@ cleanup() {
   if [ "${PREP_PID:-0}" -gt 0 ] 2>/dev/null; then
     kill -TERM "-$PREP_PID" 2>/dev/null || true
   fi
-  # Drill sandboxes don't idle next to a live server and a GPU serve. Stop
+  # Drill sandboxes don't idle next to a real server and a GPU serve. Stop
   # ONLY the sides this lane owns — another lane may still be mid-rollout on
   # its own pair.
   docker compose -f "$COMPOSE" stop "${SIDE_CTR[@]}" >/dev/null 2>&1 || true

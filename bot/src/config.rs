@@ -45,7 +45,7 @@ pub struct Config {
     pub mc_host: String,
     pub mc_port: u16,
     pub mc_username: String,
-    /// "offline" (training server) | "microsoft" (live server)
+    /// "offline" (local server) | "microsoft" (online-mode server)
     pub mc_auth: String,
     pub llm_base_url: String,
     pub llm_model: String,
@@ -97,7 +97,7 @@ pub struct Config {
     /// the world for a context window that already overruns.
     pub memory_index_max: usize,
     pub memory_index_chars: usize,
-    /// True only on the live server (MC_PORT 25565). Non-live episodes are
+    /// True only on the real server (MC_PORT 25565). Non-live episodes are
     /// stamped sandboxed in their header so build_dataset.py can drop them.
     pub live: bool,
     /// Dispatch tool calls while the model response is still streaming (default
@@ -189,7 +189,7 @@ pub struct Config {
     /// the world (clear/kit/tp/time/summon), so Emil's first observation is a
     /// settled world and an inventory he simply *has* (P1: the stage must be
     /// invisible to him — nothing about the hold may reach chat, observations,
-    /// or tool results). Requires `stage_go_file`, and refuses the live server:
+    /// or tool results). Requires `stage_go_file`, and refuses the real server:
     /// stage machinery may never touch the live world.
     pub hold_brain: bool,
     /// The go signal for `hold_brain`: the stage runner touches this file when
@@ -224,7 +224,7 @@ pub struct Config {
 ///   loss dressed as a run;
 /// - `EMIL_HOLD_BRAIN=1` without a go file → the brain holds forever with
 ///   nothing to release it, a run that looks alive and never turns;
-/// - `EMIL_HOLD_BRAIN=1` on the live server → stage machinery may never
+/// - `EMIL_HOLD_BRAIN=1` on the real server → stage machinery may never
 ///   touch the live world (STAGE_PLAN.md §10).
 fn stage_from_env(
     hold_raw: Option<&str>,
@@ -256,7 +256,7 @@ fn stage_from_env(
     };
     if hold_brain && live {
         return Err(
-            "EMIL_HOLD_BRAIN=1 on the live server (MC_PORT 25565) — stage machinery may never \
+            "EMIL_HOLD_BRAIN=1 on the real server (MC_PORT 25565) — stage machinery may never \
              touch the live world (STAGE_PLAN.md §10); refusing to start"
                 .into(),
         );
@@ -322,8 +322,8 @@ impl Config {
         // Persistent memory (session + diary) follows the NPC across restarts,
         // so anything a test run plants in it surfaces in the live NPC forever
         // (a tellraw'd fake fact once sent live Emil drowning toward a
-        // nonexistent base). 25565 is the live server, everything else is a
-        // training/eval/smoke run: non-live runs get sandboxed memory dirs
+        // nonexistent base). 25565 is the real server, everything else is a
+        // training/eval/smoke run: non-real-server runs get sandboxed memory dirs
         // unless explicitly overridden.
         let live = mc_port == 25565;
         // Stage handshake — fatal on violation, never warn-and-default (see

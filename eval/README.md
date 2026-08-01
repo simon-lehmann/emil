@@ -26,13 +26,13 @@ Eval runs write their episodes into `results/<run>/episodes/` — never into the
 shared training pool — and the bot additionally stamps them `sandboxed` so
 `build_dataset.py` drops them even if one ever strays.
 
-## Eval run vs live run — where metrics come from
+## Eval run vs real-server run — where metrics come from
 
 **All checkpoint metrics and comparisons come from these controlled eval runs,
-never from the continuous live run** (`run/live.sh` on :25565). An eval holds
+never from the continuous run** (the real-server bot on :25565). An eval holds
 the conditions fixed — fresh world, known seed, fixed wall-clock window, fresh
 session, no other players — so scoreboards are comparable across checkpoints.
-The live run has none of that (persistent world, real players interfering with
+The real-server run has none of that (persistent world, real players interfering with
 advancements/combat stats, supervisor restarts splitting episodes), so its
 episodes are **training data for the flywheel only**; never score them or quote
 them as model performance.
@@ -83,7 +83,7 @@ starts, stops, or restarts a GPU container.
 | `SPAWN_MONSTERS` / `SPAWN_ANIMALS` / `GENERATE_STRUCTURES` | `true` | fresh-world mob/structure toggles (default off in `compose.yml`) |
 
 The bot always connects to `127.0.0.1:25566` offline-mode — the harness
-**refuses** to run if that port is ever the live server's `25565`.
+**refuses** to run if that port is ever the real server's `25565`.
 
 `server/compose.yml` reads `LEVEL_TYPE`, `SEED`, `DIFFICULTY`, `SPAWN_MONSTERS`,
 `SPAWN_ANIMALS`, `GENERATE_STRUCTURES` from the environment, each defaulting to

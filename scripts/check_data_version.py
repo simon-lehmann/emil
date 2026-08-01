@@ -16,7 +16,7 @@ data/ingest/fetch_minecraft_data.py:
 
 Wired into run/live.sh's startup preflight (2026-07-21): a failure there prints a loud
 warning but does NOT block the run (stale recipe data degrades crafting knowledge, it
-doesn't make the live run useless). This script alone is safe to run any time.
+doesn't make the real-server run useless). This script alone is safe to run any time.
 """
 import pathlib
 import re

@@ -5,7 +5,7 @@ services:
     environment:
       EULA: "TRUE"
       TYPE: PAPER
-      VERSION: "26.2"          # matches live server + mineflayer support
+      VERSION: "26.2"          # matches real server + mineflayer support
       ONLINE_MODE: "FALSE"      # training world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -32,7 +32,7 @@ services:
     stdin_open: true
     tty: true
     # Harness-managed like the stage sides below: nothing resurrects a
-    # sandbox at boot next to the live server (unified memory — a stray 2G
+    # sandbox at boot next to the real server (unified memory — a stray 2G
     # JVM is real pressure on this box).
     restart: "no"
 
@@ -44,16 +44,16 @@ services:
   # runner can start one side with its own seed while the other side is
   # mid-rollout; normal-world defaults (drills happen in real terrain, not the
   # PvP arena); and restart "no" — a drill sandbox is runner-managed, and
-  # nothing should resurrect one at boot next to the live server. Each side has
+  # nothing should resurrect one at boot next to the real server. Each side has
   # its OWN data dir: the sides never share world state with each other, with
-  # the bench (:25566), or with the live server (:25565).
+  # the bench (:25566), or with the real server (:25565).
   mc-stage-a:
     image: itzg/minecraft-server
     container_name: mc-stage-a
     environment:
       EULA: "TRUE"
       TYPE: PAPER
-      VERSION: "26.2"          # matches live server + mineflayer support
+      VERSION: "26.2"          # matches real server + mineflayer support
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -79,7 +79,7 @@ services:
     environment:
       EULA: "TRUE"
       TYPE: PAPER
-      VERSION: "26.2"          # matches live server + mineflayer support
+      VERSION: "26.2"          # matches real server + mineflayer support
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -109,7 +109,7 @@ services:
     environment:
       EULA: "TRUE"
       TYPE: PAPER
-      VERSION: "26.2"          # matches live server + mineflayer support
+      VERSION: "26.2"          # matches real server + mineflayer support
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -135,7 +135,7 @@ services:
     environment:
       EULA: "TRUE"
       TYPE: PAPER
-      VERSION: "26.2"          # matches live server + mineflayer support
+      VERSION: "26.2"          # matches real server + mineflayer support
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival

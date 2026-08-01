@@ -1,4 +1,5 @@
 [package]
+license.workspace = true
 name = "lc-agent"
 edition.workspace = true
 version.workspace = true

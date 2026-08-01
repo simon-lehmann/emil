@@ -1,6 +1,6 @@
 # emil-dash — the live dashboard, behind a Cloudflare tunnel
 
-A read-only view of the live run — Emil's state, the box, the serve, the bench
+A read-only view of the real-server run — Emil's state, the box, the serve, the bench
 ladder, and the raw transcript streaming at ~2s lag — served on loopback and
 reached from anywhere through a Cloudflare tunnel with an Access policy in
 front. **No inbound port is opened and no router rule changes.**
@@ -303,7 +303,7 @@ the single most expensive thing this service does.
 ## The camera
 
 Same chain the bench recordings use (`tools/speccam/`): mineflayer speaks
-1.21.4 → ViaProxy on loopback :25570 translates to 26.2 → the live server.
+1.21.4 → ViaProxy on loopback :25570 translates to 26.2 → the real server.
 prismarine-viewer renders SpecCam's view, headless Chromium (SwiftShader)
 screenshots it. Instead of `speccam.js`'s webm, `livecam.js` writes a rolling
 `frame.jpg` into `$XDG_RUNTIME_DIR/emil-cam/` (tmpfs — no disk churn) and the
@@ -441,7 +441,7 @@ systemctl --user start emil-chat        # drain the outbox by hand
 journalctl --user -u emil-chat -n 20
 ```
 
-## Coupled to the live run
+## Coupled to the real-server run
 
 You never start these by hand. `run/live.sh` calls `ensure_dash` on start and
 again on every restart-loop iteration, so the dashboard and the tunnel come up

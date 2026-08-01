@@ -3,7 +3,7 @@
 // because filming costs a headless Chromium and a proxy container and you only
 // want it when you actually want to watch.
 //
-// Chain: mineflayer (1.21.4) -> ViaProxy -> live server. prismarine-viewer
+// Chain: mineflayer (1.21.4) -> ViaProxy -> real server. prismarine-viewer
 // renders SpecCam's first-person view; headless Chromium (SwiftShader WebGL)
 // screenshots the canvas on an interval. The cam shadows the target with rcon
 // teleports, picking line-of-sight positions (same logic as speccam.js).

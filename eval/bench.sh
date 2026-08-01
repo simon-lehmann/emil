@@ -11,7 +11,7 @@
 # the seed and suite_version match.
 #
 # Same safety contract as run_eval.sh: touches ONLY mc-training (:25566),
-# never the live server, never a GPU container, never deletes a world.
+# never the real server, never a GPU container, never deletes a world.
 #
 #   ./eval/bench.sh                       # full ladder, fresh world
 #   BENCH_ONLY=s2_wooden_pickaxe ./eval/bench.sh   # one scenario (plumbing check)
@@ -89,7 +89,7 @@ rcon_expect() {
 }
 
 # ---- hard safety guards ------------------------------------------------------
-[ "$MC_PORT" = "25565" ] && die "MC_PORT is 25565 (the LIVE server). Refusing."
+[ "$MC_PORT" = "25565" ] && die "MC_PORT is 25565 (the REAL server). Refusing."
 [ "$CONTAINER" = "minecraft" ] && die "Refusing to touch the live 'minecraft' container."
 [ -f "$SCENARIOS" ] || die "scenario file missing: $SCENARIOS"
 command -v jq >/dev/null || die "jq not found on PATH."

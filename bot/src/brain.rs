@@ -148,7 +148,7 @@ impl Brain {
         // Sustained-outage watchdog: counts consecutive transport-level
         // failures (connection refused/reset, 5xx, timeout) across turns.
         // Ordinary model-output errors (bad JSON, malformed tool args, 4xx)
-        // never touch this counter, so a chatty-but-alive server can't trip it.
+        // never touch this counter, so a chatty-but-areal server can't trip it.
         //
         // A HUNG server (accepts TCP then goes silent, or stalls mid-stream —
         // the realistic vLLM/GPU-wedge mode on this box) never returns Err on

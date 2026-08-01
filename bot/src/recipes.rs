@@ -388,7 +388,7 @@ mod tests {
 
     #[test]
     fn real_server_dump_loads_with_full_coverage() {
-        // The committed dump extracted from the live server jar. If this fails
+        // The dump extracted from the server jar. If this fails
         // after a server upgrade, re-run scripts/extract_mc_data.py.
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../data/mc/recipes.json");
         let raw = std::fs::read_to_string(path).expect("data/mc/recipes.json missing");

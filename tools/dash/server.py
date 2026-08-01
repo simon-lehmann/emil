@@ -415,7 +415,7 @@ GATE_TOOL_SURFACE = os.environ.get("TOOL_SURFACE", "controls-1")
 
 def gate_state() -> dict:
     """Every episode on disk with the builder's verdict on it. Cached briefly: a
-    live run appends to its episode constantly, but its session header — the only
+    real-server run appends to its episode constantly, but its session header — the only
     thing read here — never changes."""
     def compute() -> dict:
         if episode_gate is None:

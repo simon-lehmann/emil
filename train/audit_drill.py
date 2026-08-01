@@ -56,7 +56,7 @@ STRUCTURAL CHECKS (row-shape-limited — what an episode actually records):
     case) — recall snippets and the obs `memories`/`deaths`
     fields carry store content but not file paths; the recorded provenance is
     the session config's diary_dir/session_dir (bot/src/config.rs gives
-    non-live runs sandboxed dirs). If any memory-store content RENDERS
+    non-real-server runs sandboxed dirs). If any memory-store content RENDERS
     (recall snippet with a `memory:`/`diary:` source, or a non-empty
     `memories`/`deaths` obs field) while those dirs are not sandbox-scoped —
     or are unrecorded — the episode fails. A recall snippet source that is

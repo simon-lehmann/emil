@@ -1,9 +1,9 @@
 # speccam — headless spectator cam for Emil
 
-Records video of Emil on the live server, entirely headless on the Spark.
+Records video of Emil on the real server, entirely headless on the Spark.
 
 Chain: mineflayer (speaks 1.21.4) → ViaProxy on :25570 (translates to MC 26.2)
-→ live server :25565. prismarine-viewer renders SpecCam's first-person view on
+→ real server :25565. prismarine-viewer renders SpecCam's first-person view on
 :3007; headless Chromium (Playwright, SwiftShader WebGL) records the page to
 webm. The cam shadows Emil via rcon teleports; rotation is client-side
 `bot.lookAt` (mineflayer ignores tp rotation for its own entity).

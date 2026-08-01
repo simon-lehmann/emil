@@ -34,7 +34,7 @@ here, mine that, say this); reflexes stay a spinal cord. Everything above
 that — what to do, when, why — must come from the model. If the bot can't
 beat the game, we train the model until it can; we don't write the plan into
 Rust. (The retired warm-up milestone — a scripted PvP hunter — proved the
-body on a live server, then was deleted; see `FINDINGS.md`.)
+body end to end, then was deleted.)
 
 ## Three-layer control stack (why an LLM can drive a real-time game)
 
@@ -59,8 +59,7 @@ A turn is not a blind spot: events that arrive while tools run are **injected
 mid-turn** — drained between tool rounds and appended to the last tool result
 as `[meanwhile]` lines (`Agent::set_midturn_injector`, TOOLS.md amendment
 2026-07-19 #3). Reaction latency is per tool round, not per turn; only
-preempting an in-flight round remains future work (interruptible turns,
-`PERCEPTION_ATTENTION.md` Phase 6).
+preempting an in-flight round remains future work (interruptible turns).
 
 ### Concurrency model (learned the hard way)
 azalea is Bevy-ECS. Querying the ECS from the brain/skill tasks while the client
@@ -89,17 +88,17 @@ No x-ray, no through-wall targeting; what walls hide, Emil doesn't know
   `ornith.sh` (previous eras, kept for reproducing old checkpoints),
   `gemma.sh` (evaluated alternate).
 - `run/` — `npc.sh` (launch one NPC; env-driven), `live.sh` (supervised
-  continuous live run — the data-collection mode).
+  continuous run — the data-collection mode).
 - `eval/` — the measuring stick: `bench.sh` (the 5-stage world-truth capability
   ladder, suite-versioned) + controlled runs on :25566 + `scoreboard.py`;
   `bench_tps.py` (serve-side decode + tool-call gate for model candidates),
   `audit_episodes.py` (memory-leak audit for the training pool).
-  **All checkpoint metrics come from here, never from the live run.**
+  **All checkpoint metrics come from here, never from the real-server run.**
 - `train/` — the flywheel: `build_dataset.py` (episodes + drills + scenarios +
   QA + converted sources), `sft_lora.py` (LoRA), `merge_lora.py` (merge with
   expert-exact + tensor-parity verification), `quantize_nvfp4.py`, `Dockerfile`
   (the `emil-train` image with compiled Mamba kernels).
-- `train/stages/` — the **drill factory** (`STAGE_PLAN.md`, `DOJO_PLAN.md`):
+- `train/stages/` — the **drill factory** (see `train/stages/README.md`):
   scripted sandbox worlds on the stage sides that manufacture targeted
   trajectories (shelter, recovery, social follow/instruction drills) for the
   dataset; selection is turns-to-outcome, and stage references never enter
@@ -116,6 +115,12 @@ No x-ray, no through-wall targeting; what walls hide, Emil doesn't know
 
 ## Running an NPC
 
+One-time data setup: `data/mc/` holds game data (recipes, loot tables, block
+tags) extracted from the Minecraft server jar. It is not shipped in the repo —
+run `scripts/extract_mc_data.py` against your server jar once, then
+`scripts/check_data_version.py` to confirm the extract matches the server
+version. The dump-dependent unit tests need the same extract in place.
+
 ```bash
 ./serve/qwen.sh                                  # vLLM on :8000 (see dgx-spark runbook)
 docker compose -f server/compose.yml up -d       # training server on :25566
@@ -125,10 +130,10 @@ run/npc.sh                                       # joins as Emil, model-driven
 Everything is an env var (`run/npc.sh` header lists them): `MC_USERNAME`,
 `MC_HOST`/`MC_PORT`, `MC_AUTH` (`offline` | `microsoft`), `LLM_BASE_URL`,
 `LLM_MODEL`, `LLM_CONTEXT_WINDOW`. Any OpenAI-compatible endpoint works as the
-brain. Joining the live server (`MC_PORT=25565`) needs the name whitelisted —
-an admin action that stays Simon's (Emil is whitelisted since 2026-07-19).
+brain. Joining a real server (`MC_PORT=25565`) needs the bot's name
+whitelisted — an admin action on the server, never the bot's.
 
-For a continuous live presence use `run/live.sh` (start/stop/status): a
+For a continuous presence use `run/live.sh` (start/stop/status): a
 supervisor that preflights the model + server, restarts the bot on crash with
 backoff, and logs to `run/logs/live/`. This is the flywheel's data-collection
 mode — episodes accumulate in `data/episodes/` for the next
@@ -139,7 +144,7 @@ numbers incomparable across checkpoints.
 
 ## Research roadmap
 
-1. **Harness + body** ✅ — three-layer stack, live-server deployment, episode
+1. **Harness + body** ✅ — three-layer stack, real-server deployment, episode
    logging, multi-bot concurrency (scripted-hunter phase; see `FINDINGS.md`).
 2. **LLM brain online** ✅ — the lc-agent loop drives the skills; the NPC
    interacts, remembers across restarts, logs every turn (first live session
@@ -157,7 +162,7 @@ numbers incomparable across checkpoints.
    (`-Fast` NVFP4 build; ~1.7× Nemotron's decode like-for-like, MTP draft head
    validated for tool calls). The full LoRA → merge → NVFP4 → serve cycle was
    verified end-to-end on the Nemotron era; the first Qwen cycle (npc-v11,
-   `train/README.md`) is in progress. Continuous live-server data collection
+   `train/README.md`) is in progress. Continuous real-server data collection
    via `run/live.sh`.
 5. **Beat the game** — dragon down, measured by the advancement log; then the
    NPC retires to its real job: living on the server with people.

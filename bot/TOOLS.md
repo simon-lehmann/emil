@@ -726,7 +726,7 @@ feed/tame an animal). Surveyed azalea rev c35b57eb for what's actually wired:
   worth storing across threads). Buying a trade is then implemented exactly like `craft`'s grid
   fill: `ServerboundSelectTrade{item: index}` + `move_stack_into` the cost item(s) into the
   Merchant menu's payment slots 0/1, wait for the result slot (2), shift-click it out, diff the
-  inventory. **Not verified against a live server** — reasoned from the packet/menu shapes and
+  inventory. **Not verified against a real server** — reasoned from the packet/menu shapes and
   the same click primitives `craft`/`use_chest` already exercise; smoke-test before relying on it.
 - **Mounting boats/minecarts — the interact half works; ride-state is not exposed.** A
   right-click via `entity_interact` mounts (vanilla server behavior), and `ClientboundSetPassengers`
@@ -1158,7 +1158,7 @@ he was not stuck on, and it reintroduces exactly the abstraction being removed.
 > As Emil, this is the tool call: `place_block{item: Dirt, under_self: true, count: N}`
 
 `place_block` was deleted in the 2026-07-26 controls overhaul. The sheet was
-retrieved into **3318 of 6287 recalls (53%)** of the 2026-07-28 live run —
+retrieved into **3318 of 6287 recalls (53%)** of the 2026-07-28 real-server run —
 including the hours he spent sealed in a shaft trying to climb out. It also
 contradicted itself: "*Descending a pillar: mine the block you stand on
 repeatedly — safe because you fall exactly 1 block per mined block*" three

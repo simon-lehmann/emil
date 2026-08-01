@@ -200,7 +200,7 @@ fn candidate_tokens(window: &str) -> Vec<(String, bool)> {
             // here, and `window[..i]` cannot panic. Computing this one line
             // earlier, before the check, panicked on any window containing a
             // multibyte char: an em dash killed the brain task and froze the
-            // live run for eight hours (2026-07-27).
+            // real-server run for eight hours (2026-07-27).
             let word_internal =
                 window[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
             if !word_internal {
@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn multibyte_chars_do_not_panic() {
         // The em dash is 3 bytes, and the scanner walks bytes. Slicing at a
-        // byte offset inside it panicked the brain task and froze the live run
+        // byte offset inside it panicked the brain task and froze the real-server run
         // (2026-07-27). Emil writes em dashes constantly; so does the harness.
         for text in [
             "I'm trapped — no pickaxe — and I should craft a WoodenPickaxe",

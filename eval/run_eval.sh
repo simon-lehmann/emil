@@ -7,7 +7,7 @@
 # timestamped id; nothing is ever deleted — old worlds are MOVED aside).
 #
 # SAFETY: this script only ever touches the 'mc-training' container. It refuses
-# to run if the bot port is the live server's (25565), never starts any GPU
+# to run if the bot port is the real server's (25565), never starts any GPU
 # container, and never deletes world data.
 #
 #   EVAL_MINUTES=30 EVAL_SEED=emil-baseline-1 ./eval/run_eval.sh
@@ -59,7 +59,7 @@ log() { echo "[eval $(date +%H:%M:%S)] $*"; }
 die() { echo "[eval ABORT] $*" >&2; exit 1; }
 
 # ---- hard safety guards ------------------------------------------------------
-[ "$MC_PORT" = "25565" ] && die "MC_PORT is 25565 (the LIVE server). Refusing. The eval only ever uses 25566."
+[ "$MC_PORT" = "25565" ] && die "MC_PORT is 25565 (the REAL server). Refusing. The eval only ever uses 25566."
 [ "$CONTAINER" = "minecraft" ] && die "Refusing: eval must never touch the live 'minecraft' container."
 
 # ---- (a) preflight -----------------------------------------------------------
@@ -203,8 +203,8 @@ END_EPOCH="$(date +%s)"
 
 # ---- (e) stop the bot cleanly ------------------------------------------------
 log "stopping bot"
-# Only ever kill emil-bot processes that target the TRAINING server: a live
-# bot (run/live.sh) runs with MC_PORT=25565 and must survive eval teardown.
+# Only ever kill emil-bot processes that target the TRAINING server: a
+# real-server bot runs with MC_PORT=25565 and must survive eval teardown.
 # (Group-scoped pkill is not enough — setsid may fork, orphaning $BOT_PID.)
 eval_bot_pids() {
   local pid

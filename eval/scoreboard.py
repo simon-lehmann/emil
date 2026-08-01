@@ -14,7 +14,7 @@ compact human scoreboard.md:
      runner snapshots before launch, if provided).
 
 Player data lives under the offline (cracked) UUID, derived exactly as
-server/migrate-offline.py does. stdlib only.
+the server tooling does. stdlib only.
 
 Usage:
   scoreboard.py --run-dir eval/results/<id> --world-dir server/data/world \
@@ -33,7 +33,7 @@ import uuid
 from pathlib import Path
 
 
-# ---- offline UUID (identical to server/migrate-offline.py) -------------------
+# ---- offline UUID (Minecraft offline-mode derivation) ------------------------
 def offline_uuid(name: str) -> str:
     h = bytearray(hashlib.md5(("OfflinePlayer:" + name).encode("utf-8")).digest())
     h[6] = (h[6] & 0x0F) | 0x30  # version 3

@@ -8,7 +8,7 @@
 #
 # Real server: MC_PORT=25565 MC_USERNAME=<name> run/npc.sh
 #
-# Memory isolation: unless MC_PORT is 25565 (the live server), session + diary
+# Memory isolation: unless MC_PORT is 25565 (the real server), session + diary
 # default to data/sandbox/ — test/eval runs can never plant memories in the
 # live NPC (see bot/src/config.rs).
 set -euo pipefail
