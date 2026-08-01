@@ -104,6 +104,17 @@ def main():
                     continue
                 text = text.strip()
                 if len(text) < args.min_chars:
+                    # Already-brief reasoning IS the short think — pass it
+                    # through verbatim. Skipping it handed those turns to the
+                    # action-restatement fallback ("Next: hit."), which threw
+                    # away the model's own recorded decision (704/853 drill
+                    # thinks were fallback in ds-ddc37584a816).
+                    if text:
+                        out_f.write(json.dumps(
+                            {"ep_id": ep_id, "turn": turn_idx,
+                             "think": text}) + "\n")
+                        out_f.flush()
+                        n_new += 1
                     continue
                 try:
                     think = llm(args.base, args.model, text)

@@ -466,6 +466,59 @@ def test_end_to_end_build_writes_drill_provenance_into_the_manifest():
         assert sorted(m["drill_turns"] for m in drill_metas) == [3, 5]
 
 
+def test_drills_always_land_in_train_never_val():
+    # The val split measures held-out ORGANIC play; drills are selection-gated
+    # and evaluated by bench + the next rollout batch. With a handful of drill
+    # ids the id-hash split can strand most of a family in val (ds-ddc37584a816
+    # put 3 of 4 recovery completions there). val_frac 0.99 shoves every
+    # organic id into val — the drills must still train.
+    bd.set_tool_surface("controls-1")
+    with tempfile.TemporaryDirectory() as root:
+        epdir = os.path.join(root, "episodes"); os.makedirs(epdir)
+        rundir = os.path.join(root, "run"); os.makedirs(rundir)
+        outdir = os.path.join(root, "out")
+        empty = {n: os.path.join(root, n) for n in
+                 ("scenarios", "qa", "conv", "replays")}
+        for p in empty.values():
+            os.makedirs(p)
+        for i in range(3):
+            write_episode(epdir, [
+                session_row("controls-1"),
+                {"kind": "turn", "ts": 0, "obs": _obs(f"live-{i}")},
+                {"kind": "action", "ts": 0, "name": "craft",
+                 "arguments": {"item": "OakPlanks", "count": 4 + i}},
+                {"kind": "result", "ts": 0, "name": "craft",
+                 "content": '{"ok":true}', "is_error": False},
+            ], name=f"ep-{FIXTURE_EPOCH + 10 + i}-Emil.jsonl")
+        ep1 = write_drill(rundir, FIXTURE_EPOCH + 1, [CRAFT])
+        ep2 = write_drill(rundir, FIXTURE_EPOCH + 2, [HIT])
+        results = write_results(rundir, [
+            result_row(ep1, 1, turns=3),
+            result_row(ep2, 2, turns=5),
+        ])
+        argv = ["build_dataset.py", "--episodes-dir", epdir,
+                "--scenarios-dir", empty["scenarios"], "--qa-dir", empty["qa"],
+                "--conv-dir", empty["conv"], "--replays-dir", empty["replays"],
+                "--out-dir", outdir, "--real-floor", "0",
+                "--val-frac", "0.99"]
+        old_argv = sys.argv
+        try:
+            sys.argv = argv
+            with drill_env(DRILL_EPISODES="1", DRILL_RESULTS=results,
+                           DRILL_MAX_FRAC="0.9"):
+                rc = bd.main()
+        finally:
+            sys.argv = old_argv
+        assert rc == 0
+        with open(os.path.join(outdir, "MANIFEST.json"), encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        mix = manifest["mix"]
+        assert mix["val"].get("drills", 0) == 0, mix
+        assert mix["train"].get("drills", 0) == 2, mix
+        assert mix["val"].get("episodes", 0) > 0, \
+            f"val_frac 0.99 must actually shove organic play into val ({mix})"
+
+
 def test_combat_rows_require_an_engine_engagement():
     """A combat-family completion without the engine's `engaging` ack is an
     incidental kill (2026-07-30 smoke: the defensive-swing reflex killed the

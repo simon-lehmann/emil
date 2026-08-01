@@ -93,6 +93,25 @@ def test_review_sample_spreads_turns_across_the_id_not_the_head():
     assert "RESULTMARK-0" in short and "RESULTMARK-1" in short
 
 
+def test_review_sample_keeps_the_assistant_visible_under_obs_v2_bulk():
+    # One obs_v2-sized observation (~3 KB) exceeds the whole per-pick budget
+    # (6000/5). Head-truncating the serialized pick fed the reviewer nothing
+    # but that observation — a real shelter completion (ep-1785532092) was
+    # dropped as "no assistant tool calls visible". The pick must clip the
+    # observation and keep the tool call.
+    fat_obs = json.dumps({"surface": ["SpruceLeaves at (%d,80,%d)" % (x, z)
+                                      for x in range(12) for z in range(12)]})
+    exs = []
+    for i in range(12):
+        ex = _turn_ex(i, 12)
+        ex.messages[1]["content"] = fat_obs
+        exs.append(ex)
+    sample = bd.review_sample(exs, budget=6000, max_turns=5)
+    assert sample.count('"craft"') == 5, \
+        "every pick shows its assistant tool call despite the fat observation"
+    assert "…[+" in sample, "the observation bulk is clipped, not the assistant"
+
+
 # ----------------------------------------------------------------------------------
 # conflicting verdicts raise
 # ----------------------------------------------------------------------------------

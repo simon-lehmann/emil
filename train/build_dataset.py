@@ -2138,9 +2138,16 @@ def _shingle_hashes(messages: list) -> list[int]:
     """Deterministic 64-bit hashes of the example's word shingles, over the
     same normalized content the exact-dedup key uses (synthesized call ids
     normalized away). Bottom-k capped: the smallest `_NEARDUP_MAX_SHINGLES`
-    survive, a min-wise sample that keeps Jaccard estimable."""
-    raw = json.dumps(_normalize_messages(messages), sort_keys=True,
-                     ensure_ascii=False)
+    survive, a min-wise sample that keeps Jaccard estimable.
+
+    System messages are EXCLUDED: the persona prompt is identical by
+    construction across every example, so it can only inflate Jaccard, never
+    distinguish. With it included, a 26-id all-episode build chained into 2
+    clusters (measured 18/325 cross-id pairs >= 0.7 vs 1/325 without) — the
+    split degenerated to 2 keys and val came out empty."""
+    raw = json.dumps(_normalize_messages(
+        [m for m in messages if m.get("role") != "system"]),
+        sort_keys=True, ensure_ascii=False)
     tokens = re.findall(r"[A-Za-z0-9_#-]+", raw)
     if not tokens:
         return []
@@ -2391,11 +2398,36 @@ def review_sample(exs: list[Example], budget: int = 6000,
                        for i in range(max_turns)})
         picks = [(i, exs[i]) for i in idxs]
     per = max(1, budget // len(picks))
+
+    def _clip(text: str, cap: int) -> str:
+        if len(text) <= cap:
+            return text
+        return text[:cap] + f"…[+{len(text) - cap} chars]"
+
     parts = []
     for i, ex in picks:
         msgs = [m for m in ex.messages if m.get("role") != "system"]
+        # The assistant rows are the object under review — they must survive the
+        # budget whole. Head-truncating the serialized pick fed the reviewer
+        # nothing but the leading observation once obs_v2 pushed a single user
+        # message past `per` (~2.8 KB/obs vs 1.2 KB/pick): a real completion was
+        # dropped as "no assistant tool calls visible". Clip the non-assistant
+        # bulk instead; assistant content gets a loose cap only so a chat wall
+        # can't blow the sample.
+        assistants = [m for m in msgs if m.get("role") == "assistant"]
+        others = max(len(msgs) - len(assistants), 1)
+        a_len = len(json.dumps(assistants, ensure_ascii=False, default=str))
+        cap = max(120, (per - min(a_len, per // 2)) // others)
+        rendered = []
+        for m in msgs:
+            m2 = dict(m)
+            c = m2.get("content")
+            if isinstance(c, str):
+                m2["content"] = _clip(c, 1500 if m.get("role") == "assistant"
+                                      else cap)
+            rendered.append(m2)
         parts.append(f"[turn {i + 1}/{len(exs)}] "
-                     + json.dumps(msgs, ensure_ascii=False, default=str)[:per])
+                     + json.dumps(rendered, ensure_ascii=False, default=str))
     return "\n".join(parts)
 
 
@@ -2975,8 +3007,16 @@ def main() -> int:
           f"{near_stats['ids_in_clusters']} id(s) sharing split buckets, "
           f"largest {near_stats['largest_cluster']}")
 
-    train, val = split_examples(all_examples, args.val_frac, args.split_seed,
+    # DRILLS ALWAYS TRAIN: the val split measures held-out ORGANIC play; drill
+    # trajectories are already selection-gated (select_drills) and their real
+    # eval is bench v5 + the next rollout batch, not val loss. With ~6 drill
+    # ids an id-hash split can strand most of a family in val — ds-ddc37584a816
+    # put 3 of 4 recovery completions there, leaving 5 recovery rows to train.
+    organic = [ex for ex in all_examples if ex.source != "drills"]
+    drill_exs = [ex for ex in all_examples if ex.source == "drills"]
+    train, val = split_examples(organic, args.val_frac, args.split_seed,
                                 key_map=key_map)
+    train += drill_exs
     # REAL-DATA FLOOR: train-side only, after the deterministic split (which is
     # untouched); val never sees a repeated copy.
     train, floor_stats = apply_real_floor(train, args.real_floor)

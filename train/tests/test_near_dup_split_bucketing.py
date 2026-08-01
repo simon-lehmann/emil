@@ -63,6 +63,27 @@ def _side(train, val, ex_id):
     return "val"
 
 
+def test_identical_system_prompt_does_not_make_unrelated_content_cluster():
+    # The persona prompt is identical by construction on EVERY example — with
+    # it in the shingle signature a 26-id all-episode build chained into 2
+    # clusters and val came out empty. A fat shared system message plus
+    # unrelated conversations must not cluster.
+    boiler = " ".join(f"PERSONA-{i} rule shared prompt line" for i in range(400))
+    def ex(eid, body):
+        return bd.Example(
+            ex_id=eid, source="episodes", score=1.0,
+            messages=[{"role": "system", "content": boiler},
+                      {"role": "user", "content": body},
+                      {"role": "assistant", "content": "",
+                       "tool_calls": [{"id": "c1", "name": "wait",
+                                       "arguments": {"seconds": 5}}]}])
+    a = ex("ep-1-Emil", " ".join(f"oak stand east ridge {i}" for i in range(60)))
+    b = ex("ep-2-Emil", " ".join(f"lava cave bats depth {i}" for i in range(60)))
+    key_map, stats = bd.near_dup_clusters([a, b])
+    assert key_map == {} and stats["clusters"] == 0, \
+        "shared system boilerplate alone must never union two ids"
+
+
 def test_one_coordinate_apart_variants_cluster_and_unrelated_content_does_not():
     examples = _build_pair()
     key_map, stats = bd.near_dup_clusters(examples)
