@@ -120,7 +120,12 @@ def build_ignore(config):
     without the fused-tensor unfusing Gemma needs.
     """
     ignore = ["lm_head", "re:.*visual.*", "re:.*vision_tower.*", "re:.*vision_model.*",
-              "re:.*router.*"]
+              "re:.*router.*",
+              # MTP speculative-decode draft head (Qwen3.6 ships one; 1.55x of
+              # the -Fast serving speed). It stays BF16: vLLM's mtp draft path
+              # does not run quantized weights on this box, and unsloth's -Fast
+              # NVFP4 build keeps it unquantized too. No-op for Nemotron.
+              "re:mtp\\..*"]
     pattern = getattr(config, "hybrid_override_pattern", None) or ""
     keep = set()
     for i, ch in enumerate(pattern):

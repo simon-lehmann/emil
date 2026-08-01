@@ -174,6 +174,41 @@ class _OkTokenizer:
         return "rendered:" + json.dumps(msgs)
 
 
+def _index(dir_, names):
+    os.makedirs(dir_, exist_ok=True)
+    with open(os.path.join(dir_, "model.safetensors.index.json"), "w",
+              encoding="utf-8") as fh:
+        json.dump({"weight_map": {n: "model-00001.safetensors" for n in names}}, fh)
+
+
+def test_tensor_parity_catches_a_dropped_mtp_head():
+    # The Qwen3.6 base ships an MTP draft head (mtp.* tensors, 1.55x of -Fast's
+    # serving speed). A loader whose model class skips the module loses those
+    # tensors at save_pretrained behind a warning — the parity check must turn
+    # that into a hard abort before quantize/serve.
+    with tempfile.TemporaryDirectory() as root:
+        base, out = os.path.join(root, "base"), os.path.join(root, "out")
+        _index(base, ["model.layers.0.w", "mtp.fc.weight", "lm_head.weight"])
+        _index(out, ["model.layers.0.w", "lm_head.weight"])  # mtp dropped
+        try:
+            merge_lora.verify_tensor_parity(base, out)
+        except RuntimeError as exc:
+            assert "mtp.fc.weight" in str(exc)
+        else:
+            raise AssertionError("dropped mtp tensor must abort the merge")
+        _index(out, ["model.layers.0.w", "mtp.fc.weight", "lm_head.weight"])
+        merge_lora.verify_tensor_parity(base, out)  # parity -> no raise
+
+
+def test_quantize_default_ignore_keeps_the_mtp_head_bf16():
+    import quantize_nvfp4 as qn
+    class _Cfg:  # no hybrid_override_pattern: the non-Nemotron default path
+        pass
+    ignore = qn.build_ignore(_Cfg())
+    assert "re:mtp\\..*" in ignore, \
+        "the MTP draft head must stay BF16 (vLLM's mtp path serves it unquantized)"
+
+
 def test_w4a4_calibration_hard_fails_on_template_exception():
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "train.jsonl")

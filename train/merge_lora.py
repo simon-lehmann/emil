@@ -132,6 +132,54 @@ def adapter_lineage(adapter_path: str) -> dict:
             "dataset_manifest": manifest}
 
 
+def base_tensor_names(base: str):
+    """Tensor names from the base checkpoint's safetensors index — read off the
+    FILES, not the loaded model, because load-time dropping is exactly the
+    failure this guards: AutoModelForCausalLM materializes only the modules its
+    class knows, and any base tensor it skipped (the Qwen3.6 `mtp.*` draft head
+    is the live concern — 1.55x of serving speed) silently vanishes from
+    save_pretrained's output behind a warning nobody reads. None = no local
+    index found (checked and skipped loudly by the caller)."""
+    idx = None
+    if os.path.isdir(base):
+        cand = os.path.join(base, "model.safetensors.index.json")
+        idx = cand if os.path.isfile(cand) else None
+    else:
+        try:
+            from huggingface_hub import snapshot_download
+            d = snapshot_download(base, allow_patterns=["*.safetensors.index.json"],
+                                  local_files_only=True)
+            cand = os.path.join(d, "model.safetensors.index.json")
+            idx = cand if os.path.isfile(cand) else None
+        except Exception:
+            idx = None
+    if idx is None:
+        return None
+    with open(idx, encoding="utf-8") as fh:
+        return set(json.load(fh)["weight_map"])
+
+
+def verify_tensor_parity(base: str, out_dir: str):
+    """Every tensor in the base checkpoint must exist in the merged output."""
+    base_names = base_tensor_names(base)
+    if base_names is None:
+        print("WARN: no local safetensors index for the base — tensor-parity "
+              "check SKIPPED; verify mtp.* tensors survived by hand before "
+              "quantizing", flush=True)
+        return
+    out_idx = os.path.join(out_dir, "model.safetensors.index.json")
+    with open(out_idx, encoding="utf-8") as fh:
+        out_names = set(json.load(fh)["weight_map"])
+    missing = sorted(base_names - out_names)
+    if missing:
+        raise RuntimeError(
+            f"MERGE DROPPED {len(missing)} base tensor(s) — the loader's model "
+            f"class did not materialize them and save_pretrained lost them "
+            f"(first: {missing[:5]}). Do NOT quantize/serve this output.")
+    print(f"tensor parity OK: all {len(base_names)} base tensors present "
+          f"in the merged output", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True)
@@ -168,6 +216,7 @@ def main():
     gc.collect()
     model.save_pretrained(args.out, safe_serialization=True, max_shard_size="4GB")
     AutoTokenizer.from_pretrained(args.base, trust_remote_code=True).save_pretrained(args.out)
+    verify_tensor_parity(args.base, args.out)
     # remote-code py files must travel with the merged weights or vLLM/quantizers
     # can't load the arch. Resolve the real snapshot dir via hf_hub_download —
     # config._name_or_path can be a hub id, not a local path (bit us: the first
