@@ -1,9 +1,97 @@
 # emil training — the flywheel
 
-Turn emil's own play into a better emil. Real episodes + curated scenarios become SFT
-data; we LoRA-tune **Nemotron 3 Nano 30B-A3B** on this DGX Spark, **merge** the adapter
-into the base, **NVFP4-quantize** the merged weights, serve them, and re-run the eval to
-see if the scoreboard moved. Then repeat.
+Turn emil's own play into a better emil. Real episodes + drill trajectories become SFT
+data; we LoRA-tune the base on this DGX Spark, **merge** the adapter into the base,
+**NVFP4-quantize** the merged weights, serve them, and re-run the bench to see if the
+scoreboard moved. Then repeat.
+
+**Base (2026-08-01): Qwen3.6-35B-A3B.** Nemotron 3 Nano is retired (Simon: buggy, less
+capable — decided by fiat, no bench A/B; npc-v10 and earlier are Nemotron-lineage).
+Commands below that name Nemotron are the proven Nemotron-era shapes; the current
+cycle's exact sequence is **§ npc-v11 runbook** right below.
+
+## npc-v11 runbook — first Qwen cycle (written 2026-08-01, pre-training)
+
+Decisions already made, with dates — do not relitigate silently:
+
+- **2026-08-01 base = `Qwen/Qwen3.6-35B-A3B` (BF16) by Simon's call.** First-ever
+  Qwen-lineage SFT: the LoRA→merge→NVFP4→serve flywheel is proven end-to-end on
+  Nemotron ONLY, so the spike run is mandatory, not optional.
+- **2026-08-01 dataset = `ds-5c08fff6f048`** (train 24 822 / val 1 079): first
+  drill-inclusive build. Drill env:
+  `DRILL_EPISODES=1 DRILL_MAX_FRAC=0.2 DRILL_RESULTS=<recovery 195338>:<shelter 212538>`
+  (the v6 shelter run `202601` minted free-dawn completions and must NEVER enter
+  DRILL_RESULTS). Stage par stays null this cycle → all completions admitted
+  `uncalibrated`; per-variant par (bed sleep = 1 turn vs no-bed outlast = 14 means
+  ONE par per stage cannot band both) is deferred until there is data to calibrate.
+- **2026-08-01 drills always land in TRAIN** (never val): val measures held-out
+  organic play; drills are selection-gated and their real eval is bench v5 + the
+  next rollout batch. Same build fixed the near-dup signature (system prompt out —
+  it had collapsed 26 ids into 2 split keys, val was EMPTY) and the review sampler
+  (assistant calls now always visible to the haiku reviewer; obs_v2 walls had got
+  shelter r8 dropped as "no assistant tool calls visible").
+- **2026-08-01 HOLD: do not train on this dataset yet.** Drills are 247 rows ≈ 1%
+  of the mix — a null attribution result would be unreadable ("drills useless" vs
+  "dose too small"). Farm more dojo batches first (EXISTING stages only — the
+  LOOP_PLAN standing rule), target ~15–20 trajectories (~3–5% mix), rebuild, then
+  train. Rollouts need the serving container, training needs it gone — so farming
+  costs no training time, it only delays the teardown.
+- **2026-08-01 the MTP draft head ships in the BF16 base** (19 `mtp.*` tensors,
+  identical to unsloth's `-Fast`; 1.55x of measured serve speed — serve/qwen.sh:
+  110.9 vs 71.6 tok/s). It must SURVIVE the pipeline: merge_lora now hard-fails on
+  tensor parity vs the base index, quantize keeps `mtp.*` BF16. Serve with `MTP=3`.
+- **Serving format stays NVFP4A16 + BF16 MTP head** — structurally what `-Fast`
+  runs. Expect the finetune to serve at or below `-Fast`'s 108 tok/s (their build
+  may carry extra tricks); measure on the spike, don't assume.
+
+The sequence (steps 3+ require the GPU — teardown kills live Emil AND stage bots,
+they share the endpoint):
+
+1. **Farm** (GPU stays serving): `train/stages/run_stages.sh` batches of
+   respawn_recovery + shelter_nightfall; after each batch run the standing-condition
+   audit (`eval/audit_obs.py --glob '<new run>/rollout-*/episodes/*.jsonl' --write`)
+   — a finding IN selected drill data reopens OBS_V2_MEMO leg 1.
+2. **Rebuild**: distill drill thinks first (symlink the new rollouts' episode files
+   into one flat dir, `python3 train/distill_thinks.py --episodes-dir <dir>` —
+   episode_paths does NOT recurse), then `./train/prepare_data.sh` with the DRILL_*
+   env (extend DRILL_RESULTS with the new results.jsonl paths). New dataset_id;
+   verify the manifest drill block (selected counts, drop reasons, frac cap).
+3. **Baseline check**: the untuned-base bench sweeps that will anchor the compare
+   were stamped dirty-tree — re-earn them clean (bench_sweep.sh, tree is committed
+   now) BEFORE teardown; bench_ci refuses dirty-tree capability numbers.
+4. **Teardown** (your call, live goes dark): stop the live.sh supervisor task, then
+   `docker rm -f qwen-npc`.
+5. **Spike** — container/tokenizer/arch shakeout on 200 rows:
+   `MODEL=Qwen/Qwen3.6-35B-A3B RUN_NAME=npc-v11-spike EPOCHS=2 \`
+   `TRAIN_FILE=/workspace/emil/train/data/train-spike200.jsonl TRAIN_IMAGE=emil-train \`
+   `LOAD_BEST=0 ./train/sft_lora.sh`
+   Spike checklist: (a) container transformers knows `Qwen3_5MoeForConditionalGeneration`
+   (mamba kernels are Nemotron baggage, harmless); (b) FORMAT-VERIFY — render one
+   training example vs a captured Qwen serve exchange (last verified for Nemotron
+   2026-07-20, INVALID for Qwen until redone); (c) LoRA target discovery must NOT
+   attach adapters to `mtp.*` or router Linears — print the target list; (d) loss
+   curve sane, checkpoints written.
+6. **Full run**: `MODEL=Qwen/Qwen3.6-35B-A3B RUN_NAME=npc-v11 TRAIN_IMAGE=emil-train \`
+   `LOAD_BEST=0 ./train/sft_lora.sh` — grad checkpointing likely NON-optional (70 GB
+   BF16 weights on the 121 GB unified pool; Nemotron-30B left ~15 GB headroom).
+   EPOCHS: the 3-epoch default is calibrated for nothing — the pool is 26 long
+   episodes; start at 2 with the default LR and let val decide. `RESUME=1` needs
+   `EXTRA_PIP peft==0.18.1` (0.19.1 + tf 5.6.0 WeightConverter crash).
+7. **Merge**: as § 4 below but `--base Qwen/Qwen3.6-35B-A3B` — tensor-parity check
+   must print `all N base tensors present` (the mtp head guard).
+8. **Quantize**: as § 5 (`QUANT_SCHEME=NVFP4A16`, `OUT_NAME=npc-v11-nvfp4`) —
+   `[quant]` log must show `mtp.*` in the ignore list; output well over the 30B-era
+   19 GB sanity number (35B ≈ 20–24 GB with the BF16 keep-list).
+9. **Serve + gate**: `MODEL=/root/.cache/huggingface/npc-v11-nvfp4 ./serve/qwen.sh`,
+   then in order: `eval/bench_tps.py` (decode + tool wire), MTP A/B (`MTP=0` vs
+   `MTP=3` — the draft head stayed FROZEN while SFT moved the target, so acceptance
+   and tool-call validity must be re-measured, 10/10 like the -Fast validation),
+   bench v5 sweep + `bench_ci.py --compare` vs the step-3 baseline (same seed/suite),
+   `eval/attribution.py` for the P4 exit question: did shelter/recovery move without
+   regressing s2.
+10. **If the gate passes**: serve npc-v11 for live, restart the live supervisor, and
+    note the era in the diary of record (LOOP_PLAN/memory) — the next drill batches
+    then self-distill from npc-v11.
 
 Merged-then-quantized (not runtime LoRA hot-swap): ~3× decode on this bandwidth-bound
 box, no per-token adapter overhead, and the quantizer operates on the weights actually
@@ -248,10 +336,11 @@ levers, not repetition).
 
 Training and serving share the **128 GB unified memory pool** — running both risks an
 OOM-killer box crash. `sft_lora.sh` refuses to start while any GPU container/process is
-up. Free the GPU yourself:
+up. Free the GPU yourself (stop the live.sh supervisor FIRST or it respawns the
+container; teardown also kills any stage rollouts — they share the endpoint):
 
 ```bash
-docker rm -f nemotron-npc
+docker rm -f qwen-npc        # nemotron-npc in the Nemotron era
 ```
 
 ### 3. Train

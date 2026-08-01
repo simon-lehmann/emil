@@ -180,6 +180,22 @@ CI-backed non-regression verdict on bench v4 and a positive attribution on
 its target family. Only after that: raise the frac, add stages, combat
 family, seed expansion.
 
+*Status 2026-08-01 — dataset built, training HELD for more dojo data.*
+P2 was closed the same day by Simon's fiat (Qwen3.6-35B-A3B stays, Nemotron
+retired — no bench A/B; the latency-composition measurement survives as an
+optional item). First drill-inclusive build = **ds-5c08fff6f048**: 6
+trajectories (recovery 4/8 from run 195338, shelter v7 2/8 from 212538; the
+v6 free-dawn run 202601 is poison, never admit it), par null → all
+admitted `uncalibrated`, per-variant par deferred. The build surfaced and
+fixed three data-path defects (review-sample truncation that dropped a real
+completion, system-prompt shingles that emptied val, drills stranded in
+val — drills now always train). Decision: 247 drill rows ≈ 1% of the mix is
+too thin a dose for a readable attribution verdict — farm more batches of
+the SAME two stages first (~15–20 trajectories), rebuild, then run the
+cycle. The full step sequence, spike checklist, and MTP-head survival
+guards live in **train/README.md § npc-v11 runbook** — that section is the
+execution document for this P4.
+
 ## P5 — debt that now affects data quality (parallel, non-blocking)
 
 1. Tick-thread sim harness: extend the FakeWorld pattern
