@@ -26,3 +26,8 @@ tools/speccam/viaproxy*/
 tools/speccam/*.webm
 server/stage-a-data/
 server/stage-b-data/
+# Built dataset splits: 500MB+ derived artifacts rendered from gitignored
+# episode pools — MANIFEST.json (tracked) pins their sha256; sft_lora.sh
+# refuses a train.jsonl that doesn't match it.
+train/data/train.jsonl
+train/data/val.jsonl
