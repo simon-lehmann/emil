@@ -246,6 +246,15 @@ pub struct Shared {
     /// Distance-scaled `goto` timeout ceiling, in seconds (EMIL_GOTO_TIMEOUT_CAP_S).
     /// Set once at startup; 0 until then.
     pub goto_cap_s: Arc<AtomicU64>,
+    /// Monotonic count of chat lines seen — bumped by `send` for every
+    /// `GameEvent::Chat`, whoever sent it. `wait{until:"chat"}` compares this
+    /// against its enqueue-time snapshot instead of consuming events: the
+    /// event buffer belongs to the brain, and a body-side drain would eat
+    /// lines the next turn was owed.
+    pub chat_epoch: Arc<AtomicU64>,
+    /// Wall-clock hang net for `wait`, in seconds (EMIL_WAIT_CAP_S). 0 (the
+    /// test `Default`) reads as the config default — see `wait_cap_s()`.
+    pub wait_cap_s: Arc<AtomicU64>,
     /// Throttle for the `nearby_blocks` world sweep — a block scan is far more
     /// expensive than the entity/inventory reads `build_snapshot` otherwise
     /// does, so it runs at most a few times a second and the last result is
@@ -1181,7 +1190,37 @@ pub enum EquipPhase {
     Settle,
 }
 
+/// What a body-side `wait` is waiting FOR. The vocabulary is deliberately
+/// tiny and mechanical — observable world facts only. "Morning" is the
+/// day-clock entering [0, 12000); "chat" is any chat line arriving (whether
+/// it answers him is his judgement to make on the wake turn, not the
+/// harness's); seconds are GAME seconds, measured off the day clock so a
+/// fast-ticking server compresses the wait instead of desyncing it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum WaitUntil {
+    Morning,
+    Chat,
+    GameSeconds(u64),
+}
+
 pub enum Activity {
+    /// Body-side pause (the `goto` pattern applied to time): hold the slot
+    /// doing nothing until the condition holds, the wall cap passes, or a
+    /// reflex takes the body. State lives here, not in `ActivityRun`, so a
+    /// pause/resume (`install_with` pushing the run back onto the queue)
+    /// keeps the accumulated game time and the ABSOLUTE cap — a wait must
+    /// never stretch because something briefly interleaved with it.
+    Wait {
+        until: WaitUntil,
+        /// `Shared::chat_epoch` at enqueue; a bump since means a line arrived.
+        chat_epoch_start: u64,
+        /// Day-clock reading at the previous step, for wrap-aware deltas.
+        last_day_time: Option<u64>,
+        /// Game ticks accumulated across steps (survives pause/resume).
+        ticks_elapsed: u64,
+        /// Absolute wall-clock hang net, set at enqueue (EMIL_WAIT_CAP_S).
+        cap_at: Instant,
+    },
     Hunt {
         target: String,
         last_seen: Instant,
@@ -1541,6 +1580,11 @@ impl Activity {
     pub fn doing_phrase(&self) -> String {
         let at = |p: &BlockPos| format!("({},{},{})", p.x, p.y, p.z);
         match self {
+            Activity::Wait { until, .. } => match until {
+                WaitUntil::Morning => "waiting for morning".to_string(),
+                WaitUntil::Chat => "waiting for a reply".to_string(),
+                WaitUntil::GameSeconds(n) => format!("waiting (~{n}s)"),
+            },
             Activity::Hunt { target, .. } => format!("hunting {target}"),
             Activity::HuntMob { kind_display, .. } => format!("fighting a {kind_display}"),
             Activity::Goto { pos, .. } => {
@@ -1718,6 +1762,11 @@ impl Shared {
     }
 
     pub fn send(&self, ev: GameEvent) {
+        // Counted before the tx guard so a chat line is never invisible to a
+        // pending `wait{until:"chat"}` just because no brain is wired (tests).
+        if matches!(ev, GameEvent::Chat { .. }) {
+            self.chat_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         if let Some(tx) = self.tx.lock().as_ref() {
             {
                 // Epoch bumped under the buffer lock (A9): a drain holding the
@@ -1742,8 +1791,10 @@ impl Shared {
         drained
     }
 
-    /// True while events are queued that no drain has consumed yet — cuts
-    /// `wait` short on epoch change instead of a clearable flag (A9).
+    /// True while events are queued that no drain has consumed yet (the A9
+    /// epoch pair; its race test pins the invariant). No production caller
+    /// since `wait` moved body-side — kept as the pair's one honest probe.
+    #[allow(dead_code)]
     pub fn events_pending(&self) -> bool {
         self.event_epoch.load(Ordering::SeqCst) != self.event_drained_epoch.load(Ordering::SeqCst)
     }
@@ -1759,6 +1810,19 @@ impl Shared {
     /// per-activity timeouts derived from `goto_cap_s` are the body's bound.)
     pub fn set_move_config(&self, goto_cap_s: u64) {
         self.goto_cap_s.store(goto_cap_s, Ordering::Relaxed);
+    }
+
+    /// The `wait` hang net (seconds). The all-zero test `Default` reads as
+    /// the config default rather than "give up instantly".
+    pub fn wait_cap_s(&self) -> u64 {
+        match self.wait_cap_s.load(Ordering::Relaxed) {
+            0 => 720,
+            v => v,
+        }
+    }
+
+    pub fn set_wait_cap(&self, secs: u64) {
+        self.wait_cap_s.store(secs, Ordering::Relaxed);
     }
 
     pub fn goto_cap_s(&self) -> u64 {

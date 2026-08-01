@@ -34,9 +34,11 @@ observation and all block targeting.
   action that would work. Errors are returned via `ToolResult::err`; the model repeats failed
   calls, so never emit a bare "failed".
 - **Two budgets:**
-  - **Movement budget** (`EMIL_TURN_MOVE_BUDGET_S`, 90s/turn, existing): charged for any tool
-    that pathfinds. Enforced once, in `SkillCx::run_activity` → `BUDGET_SPENT` fail-fast.
-    Tools: `goto`, `follow_player`, `hunt_player`, `mine_block`, `place_block`.
+  - **Movement budget** — *SUPERSEDED (Phase 6, 2026-07-25): `EMIL_TURN_MOVE_BUDGET_S` is
+    deleted. Movement yields the turn instead of being budget-gated; the body's bound is the
+    per-activity timeout derived from `EMIL_GOTO_TIMEOUT_CAP_S` (see `types.rs
+    set_move_config`).* Original text: charged for any tool that pathfinds, enforced in
+    `SkillCx::run_activity` → `BUDGET_SPENT` fail-fast.
   - **No separate action-time budget.** Non-walking body ops (`eat`, `craft`, `equip`) are
     **not** gated by nor charged against the movement budget. They need a new install path
     that skips the budget check — `run_action` / `install_action` with `is_movement:false` on
@@ -1420,3 +1422,37 @@ Pinned by `the_sneak_key_and_its_release_are_described` (prompt) and the T0/T5
 dump tests. Repeating `sneak{on:true}` while already held is `no_effect`, not
 `ok:true` (the 2026-07-30 rule: a call that changed nothing may not claim it
 did), so the identical-call breaker sees repeats for what they are.
+
+## Amendment 2026-08-01 — `wait` v2: a body-side yield with fact-conditions, IMPLEMENTED
+
+The §2 line "`wait` `{seconds:int 1..60}` — idle, wake early on any event. Instant, no
+budget" is superseded. v1 was brain-side and blocking: it held the LLM turn open in a 200ms
+poll, capped at 60 wall-seconds, and woke on *any* pending event however trivial — a night
+is ~10 real minutes, so it could not express "wait out the night", and it was as unused as
+`remember`. Design + scenario protocol: `DOJO_PLAN.md`.
+
+- **Shape**: `{until:"morning"|"chat"}` OR `{seconds:int 1..600}` — exactly one, enforced
+  in the tool (`bad_call` otherwise; a schema `oneOf` would leave grammar-land). Nothing is
+  `required` at the schema level. v1 calls (`{seconds:N}`) stay valid: strict superset, so
+  `tool_surface` remains `controls-1` — no era cut.
+- **Dispatch**: always queued (the `goto` pattern applied to time). The ack is the standard
+  queue ack; the body owns the wait (`Activity::Wait`); `body.doing` shows
+  `waiting for morning` / `waiting for a reply` / `waiting (~Ns)`. Idle wakes (~45s) still
+  fire — those reconsideration turns are the skill under training, and ending the turn
+  again continues the wait.
+- **Conditions are facts**: morning = day clock enters [0,12000) (already morning →
+  immediate ok, nothing queued); chat = any chat line after enqueue (`Shared::chat_epoch`,
+  bumped in `send` — whether it *answers* him is his call on the wake turn); `seconds` are
+  GAME seconds, measured wrap-aware off `day_time_now` so a fast-ticking server compresses
+  the wait (frozen clock falls back to one tick per body tick).
+- **Every end names its wake reason**: `woke: morning|chat|done|gave_up` + `waited_s`, all
+  `ok:true`; a reflex cut renders the standard `cause:"interrupted", by:<holder>` (breaker-
+  exempt at `types.rs` note_call_outcome). `gave_up` is the `EMIL_WAIT_CAP_S` hang net
+  (default 720 wall-s, absolute from enqueue — pause/resume via `install_with` cannot
+  stretch it) with the unmet condition stated (`still night` / `no one spoke`).
+- **Breaker**: wake results are successes and clear streaks; the exact-args repeat breaker
+  still guards spam-waiting. State rides in the `Activity` variant, so a paused wait
+  resumes with its accumulated game time intact.
+- Prompt line rewritten (`prompt.rs` `{focus}` block); dump regenerated; pins:
+  `test_tool_table_lockstep.py` (`seconds (1,600)`, `until ["morning","chat"]`,
+  `required []`).

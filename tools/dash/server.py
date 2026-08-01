@@ -44,6 +44,12 @@ Endpoints:
                                  /queue = the machine auditor's findings
                                  (eval/audit_obs.py) joined with rated state;
                                  POST /api/obsaudit/rate|unrate {episode,i,sha1,verdict,note,src}
+    GET /api/dojo                the drill registry (train/stages/stages.json)
+                                 with per-stage rollout tallies + dataset
+                                 selection, operator comments, scenario ideas;
+                                 POST /api/dojo/comment|uncomment {stage,note|id},
+                                 /api/dojo/idea {title,note},
+                                 /api/dojo/idea/status|delete {id[,status]}
     GET /api/memory/knowledge    the RAG corpus;  /api/memory/doc, /api/memory/diary
     GET /api/tail?pos=<byte>     new records from the live episode since <byte>
     GET /api/episode/<id>?pos=   the same, for a specific (possibly cold) episode
@@ -828,6 +834,159 @@ def api_obs_current() -> dict:
     return {"live": live, "n_turns": len(turns), **obs_payload(path, turns[-1]["i"])}
 
 
+# ------------------------------------------------- dojo (training drills)
+# The drill registry (train/stages/stages.json — the scenarios that MANUFACTURE
+# training trajectories) rendered for review, joined with what actually
+# happened: rollout tallies folded from train/stages/results/ and the selection
+# block of the current dataset MANIFEST. Two operator stores ride along, in the
+# same append-only discipline as dataset flags: per-stage comments and a
+# free-standing scenario-idea list. Both live under data/review/ — the one repo
+# directory this service may write (emil-dash.service ReadWritePaths).
+
+STAGES_FILE = ROOT / "train" / "stages" / "stages.json"
+STAGE_RESULTS_DIR = ROOT / "train" / "stages" / "results"
+TRAIN_MANIFEST = ROOT / "train" / "data" / "MANIFEST.json"
+DOJO_COMMENTS_FILE = ROOT / "data" / "review" / "dojo_comments.jsonl"
+DOJO_IDEAS_FILE = ROOT / "data" / "review" / "dojo_ideas.jsonl"
+IDEA_STATUSES = {"open", "built", "dropped"}
+MAX_TITLE = 200
+
+
+def stage_registry() -> dict:
+    def load():
+        try:
+            return json.loads(STAGES_FILE.read_text())
+        except (OSError, ValueError):
+            return {}
+    return cached("dojo:registry", 5, load)
+
+
+def stage_ids() -> set:
+    return {s["id"] for s in stage_registry().get("stages", []) if s.get("id")}
+
+
+def stage_results() -> dict:
+    """Per-stage rollout tallies folded from every results.jsonl on disk. The
+    rows carry the truth (stage_id, completion, guards_ok, registry_version);
+    the run directory name only dates the run."""
+    def load():
+        out: dict[str, dict] = {}
+        if not STAGE_RESULTS_DIR.is_dir():
+            return out
+        for rf in sorted(STAGE_RESULTS_DIR.glob("stages-*/results.jsonl")):
+            run = rf.parent.name
+            for line in rf.read_text(errors="replace").splitlines():
+                rec = safe_json(line)
+                if not rec or "stage_id" not in rec:
+                    continue
+                s = out.setdefault(rec["stage_id"], {
+                    "runs": set(), "rollouts": 0, "completions": 0,
+                    "clean": 0, "guard_trips": 0, "last_run": "",
+                    "last_version": 0})
+                s["runs"].add(run)
+                s["rollouts"] += 1
+                if rec.get("completion"):
+                    s["completions"] += 1
+                    if rec.get("guards_ok"):
+                        # completion with guards intact — the only kind of
+                        # rollout selection may admit
+                        s["clean"] += 1
+                if not rec.get("guards_ok", True):
+                    s["guard_trips"] += 1
+                s["last_run"] = max(s["last_run"], run)
+                s["last_version"] = max(s["last_version"],
+                                        rec.get("registry_version") or 0)
+        for s in out.values():
+            s["runs"] = len(s["runs"])
+        return out
+    return cached("dojo:results", 10, load)
+
+
+def manifest_drills() -> dict:
+    """The drills block of the current dataset MANIFEST: which stages fed the
+    built dataset and how selection treated their rollouts."""
+    def load():
+        try:
+            m = json.loads(TRAIN_MANIFEST.read_text())
+        except (OSError, ValueError):
+            return {}
+        d = m.get("drills") or {}
+        return {"dataset_id": m.get("dataset_id"),
+                "stages": {s["stage_id"]: s for s in d.get("stages", [])
+                           if isinstance(s, dict) and s.get("stage_id")}}
+    return cached("dojo:manifest", 10, load)
+
+
+def dojo_append(path: Path, rec: dict) -> dict:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    return rec
+
+
+def read_dojo_comments() -> dict:
+    """Fold the append-only comment log into per-stage lists. A comment's
+    identity is its server-issued id (epoch ms); a delete is a tombstone, so
+    the file stays a history rather than a state blob."""
+    by_stage: dict[str, list] = {}
+    if not DOJO_COMMENTS_FILE.is_file():
+        return by_stage
+    for line in DOJO_COMMENTS_FILE.read_text(errors="replace").splitlines():
+        rec = safe_json(line)
+        if not rec or "stage" not in rec or "id" not in rec:
+            continue
+        lst = by_stage.setdefault(rec["stage"], [])
+        if rec.get("action") == "delete":
+            by_stage[rec["stage"]] = [c for c in lst if c["id"] != rec["id"]]
+        else:
+            lst.append({"id": rec["id"], "ts": rec.get("ts"),
+                        "note": rec.get("note", "")})
+    return by_stage
+
+
+def read_dojo_ideas() -> list:
+    """Fold the idea log: add, status change, delete — newest first."""
+    ideas: dict[int, dict] = {}
+    if DOJO_IDEAS_FILE.is_file():
+        for line in DOJO_IDEAS_FILE.read_text(errors="replace").splitlines():
+            rec = safe_json(line)
+            if not rec or "id" not in rec:
+                continue
+            action = rec.get("action")
+            if action == "idea":
+                ideas[rec["id"]] = {"id": rec["id"], "ts": rec.get("ts"),
+                                    "title": rec.get("title", ""),
+                                    "note": rec.get("note", ""),
+                                    "status": "open"}
+            elif action == "status" and rec["id"] in ideas:
+                ideas[rec["id"]]["status"] = rec.get("status", "open")
+            elif action == "delete":
+                ideas.pop(rec["id"], None)
+    return sorted(ideas.values(), key=lambda r: -r["id"])
+
+
+def api_dojo() -> dict:
+    reg = stage_registry()
+    results = stage_results()
+    man = manifest_drills()
+    comments = read_dojo_comments()
+    stages = [{**s,
+               "results": results.get(s.get("id")),
+               "dataset": man.get("stages", {}).get(s.get("id")),
+               "comments": comments.get(s.get("id"), [])}
+              for s in reg.get("stages", [])]
+    return {
+        "registry_version": reg.get("registry_version"),
+        "registry_path": str(STAGES_FILE.relative_to(ROOT)),
+        "stages": stages,
+        "dataset_id": man.get("dataset_id"),
+        "ideas": read_dojo_ideas(),
+        "idea_statuses": sorted(IDEA_STATUSES),
+        "comments_path": str(DOJO_COMMENTS_FILE.relative_to(ROOT)),
+        "ideas_path": str(DOJO_IDEAS_FILE.relative_to(ROOT)),
+    }
+
+
 def api_memory_knowledge() -> dict:
     # Deliberately non-recursive, mirroring lc_rag::KnowledgeStore::open, which
     # walks the directory with a flat read_dir and skips anything that is not a
@@ -1405,8 +1564,9 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length).decode("utf-8", "replace")
 
     def do_POST(self):
-        """The camera toggle, the camera view, dataset review flags, and
-        observation-audit ratings — the only non-GETs on this service.
+        """The camera toggle, the camera view, dataset review flags,
+        observation-audit ratings, and dojo comments/ideas — the only non-GETs
+        on this service.
 
         Literal paths; no parameter reaches any command line. Bodies are read
         for exactly two of them, and both validate every field against something
@@ -1477,6 +1637,66 @@ class Handler(BaseHTTPRequestHandler):
                            "unrate" if unrating else "rate")
             return self.send_json({"ok": True, "record": rec, **api_obs_audit()})
 
+        if u.path in ("/api/dojo/comment", "/api/dojo/uncomment"):
+            # Same discipline as dataset flags: the stage id is validated
+            # against the registry this server itself reads, the note is the
+            # sole free text (length-capped, stored as a JSON string, never
+            # interpreted), and a delete only tombstones a server-issued id.
+            body = safe_json(self.read_body(16 * 1024)) or {}
+            stage = str(body.get("stage", ""))
+            if stage not in stage_ids():
+                return self.send_json({"error": "unknown stage"}, 404)
+            if u.path.endswith("uncomment"):
+                try:
+                    cid = int(body.get("id"))
+                except (TypeError, ValueError):
+                    return self.send_json({"error": "id must be an integer"}, 400)
+                dojo_append(DOJO_COMMENTS_FILE,
+                            {"ts": int(time.time()), "action": "delete",
+                             "stage": stage, "id": cid})
+            else:
+                note = str(body.get("note", "")).strip()
+                if not note:
+                    return self.send_json({"error": "empty comment"}, 400)
+                dojo_append(DOJO_COMMENTS_FILE,
+                            {"ts": int(time.time()), "action": "comment",
+                             "stage": stage, "id": int(time.time() * 1000),
+                             "note": note[:MAX_NOTE]})
+            return self.send_json({"ok": True, **api_dojo()})
+
+        if u.path in ("/api/dojo/idea", "/api/dojo/idea/status", "/api/dojo/idea/delete"):
+            # Scenario ideas are free-standing (they describe stages that do
+            # not exist yet, so there is nothing to validate them against);
+            # title and note are length-capped and never interpreted, status
+            # comes from a fixed set, and ids are server-issued.
+            body = safe_json(self.read_body(16 * 1024)) or {}
+            if u.path.endswith("/idea"):
+                title = str(body.get("title", "")).strip()
+                if not title:
+                    return self.send_json({"error": "empty title"}, 400)
+                dojo_append(DOJO_IDEAS_FILE,
+                            {"ts": int(time.time()), "action": "idea",
+                             "id": int(time.time() * 1000),
+                             "title": title[:MAX_TITLE],
+                             "note": str(body.get("note", "")).strip()[:MAX_NOTE]})
+            else:
+                try:
+                    iid = int(body.get("id"))
+                except (TypeError, ValueError):
+                    return self.send_json({"error": "id must be an integer"}, 400)
+                if u.path.endswith("delete"):
+                    dojo_append(DOJO_IDEAS_FILE,
+                                {"ts": int(time.time()), "action": "delete", "id": iid})
+                else:
+                    status = str(body.get("status", ""))
+                    if status not in IDEA_STATUSES:
+                        return self.send_json(
+                            {"error": f"status must be one of {sorted(IDEA_STATUSES)}"}, 400)
+                    dojo_append(DOJO_IDEAS_FILE,
+                                {"ts": int(time.time()), "action": "status",
+                                 "id": iid, "status": status})
+            return self.send_json({"ok": True, **api_dojo()})
+
         if u.path == "/api/chat/send":
             body = safe_json(self.read_body(8 * 1024)) or {}
             text = clean_chat(str(body.get("text", "")))
@@ -1520,9 +1740,9 @@ class Handler(BaseHTTPRequestHandler):
             # against these literals and never joined onto STATIC.
             PAGES = {"/": "index.html", "/index.html": "index.html",
                      "/training": "training.html", "/memory": "memory.html",
-                     "/obsaudit": "obsaudit.html"}
+                     "/obsaudit": "obsaudit.html", "/dojo": "dojo.html"}
             ASSETS = {"/app.js", "/style.css", "/training.js", "/memory.js", "/nav.js",
-                      "/obsaudit.js"}
+                      "/obsaudit.js", "/dojo.js"}
             if u.path in PAGES:
                 return self.send_file(STATIC / PAGES[u.path])
             if u.path in ASSETS:
@@ -1591,6 +1811,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not path:
                     return self.send_json({"error": "unknown file"}, 404)
                 return self.send_json(train_stats(path))
+            if u.path == "/api/dojo":
+                return self.send_json(api_dojo())
             if u.path == "/api/memory/knowledge":
                 return self.send_json(api_memory_knowledge())
             if u.path == "/api/memory/doc":

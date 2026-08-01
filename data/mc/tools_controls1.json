@@ -467,19 +467,23 @@
   },
   {
     "function": {
-      "description": "Do nothing for up to N seconds (you wake early on any event). Use when there is nothing to do.",
+      "description": "Deliberately do nothing until something is worth reacting to: until:\"morning\" (day breaks), until:\"chat\" (someone says something), or seconds:N of game time — give exactly one. The wait runs in your body like a walk does: the ack is not the wake, the result says why it ended, and anything that happens to you still wakes you early.",
       "name": "wait",
       "parameters": {
         "properties": {
           "seconds": {
-            "maximum": 60,
+            "maximum": 600,
             "minimum": 1,
             "type": "integer"
+          },
+          "until": {
+            "enum": [
+              "morning",
+              "chat"
+            ],
+            "type": "string"
           }
         },
-        "required": [
-          "seconds"
-        ],
         "type": "object"
       }
     },

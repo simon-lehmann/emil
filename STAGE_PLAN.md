@@ -462,6 +462,44 @@ gamerules, "tick(s)" replies, `time query day` answers cumulative ticks
   play; combat_retreat is the frame that scores it. Enable it next; treat
   pack completions as a stretch goal, not the harvest.
 
+- **A8 — Social family: player interaction (2026-08-01, Simon).** Two new
+  stage mechanisms, both stage *content* (names, phrasing, placement live in
+  the registry, never in code). A **companion** is a scripted second player —
+  a real survival-mode emil-bot body on the rollout's server, driven through
+  eval/mock_llm.py by a per-rollout generated script
+  (train/stages/gen_companion.py): it lands in `players_nearby` like any
+  player, walks real paths with the same body Emil has, and paces itself to
+  the follower via `wait_for` gates on Emil's distance in its OWN observation
+  (mock_llm reads `players_nearby` — closed-loop, no new perception channel).
+  Placed ≥12m front pre-go under the same honest-perception rule as actors;
+  released by the same go file. A **chat_script** is speech with no body:
+  tellraw shaped as vanilla chat arrives as a genuine `<name> message`
+  (chatctl.py's production path) — a player talking from beyond the 64m scan
+  is ordinary server life. Two runner-probed types ride along: milestone
+  `near` (cumulative 5s polls within `radius` of the companion — proximity is
+  world truth, P2) and guard `stall` (consecutive still polls outside
+  `near_exempt` of the companion — *standing still is how a follow ends*, per
+  Simon's design; standing still AT the companion's side is arrival).
+  Companion/injected names must never be real players' names — a staged line
+  in a real person's voice is a false world fact (episode-sanitization rule).
+  First stages: `follow_leader`, `instruction_craft` (registry v8).
+- **A9 — Parallel lanes (2026-08-01, Simon: "use concurrency").** Rollouts
+  were strictly sequential (the a/b double-buffer only overlapped world
+  GENERATION). Now: sides c (:25569) / d (:25571) exist, run_stages.sh takes
+  `--sides/--run-tag/--rollout-start` so one invocation = one lane owning a
+  disjoint side pair, and train/stages/run_parallel.sh partitions sides and
+  rollout ranges across two lanes (same stage split, or different stages via
+  `--plan`). vLLM batches the concurrent bots (`--max-num-seqs 4`) — no serve
+  change — but per-stream tok/s drops under batching, so lane count stays at
+  2 on this box (bandwidth-bound; see CLAUDE.md). Collision-proofing:
+  episode ids gained an opt-in filename tag (`EMIL_EPISODE_TAG` →
+  `ep-<ts>-Emil_<tag>.jsonl`) because two lanes starting bots in the same
+  second would mint identical ids — which build_dataset's drill join
+  correctly treats as a hard error; run ids and seeds carry the lane tag for
+  the same reason. `stage_bot_pids` gained a username filter so "a bot is
+  alive on this port" and "Emil is alive" stay distinguishable with a
+  companion online.
+
 **Standing open items:** par calibration + floor scripts (§9),
 check_criteria.py port, combat_retreat/combat_drowned enablement, the
 Threat-rendering check (A5), obs_v2 representation judgment (drills record

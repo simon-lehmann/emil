@@ -1444,8 +1444,8 @@ def build_from_converted(conv_dir: str,
 # runner's jq template, this constant, and a golden captured row to each other.
 DRILL_RESULT_FIELDS = frozenset({
     "stage_id", "family", "registry_version", "spec_hash", "rollout", "seed",
-    "variant", "completion", "guards_ok", "turns", "par_turns", "wall_s",
-    "episode",
+    "variant", "seed_level", "completion", "guards_ok", "turns", "par_turns",
+    "wall_s", "episode",
 })
 # DRILL_RESULTS (colon-separated paths and/or globs of results.jsonl) names those
 # rows; it is honored only while DRILL_EPISODES=1 also opens the admission path, and
@@ -1815,8 +1815,12 @@ def select_drills(rows: list[dict], gate: GateConfig,
                 reasons["dedup"] += 1
                 continue
             seen_seqs.add(seq)
+            # seed_level rides along (registry v9 seed ladder, DOJO_PLAN.md §5)
+            # so a later cut by scaffold strength needs no re-run; rows from
+            # pre-v9 runners carry no field and read as level 0 (unseeded).
             selected_as[os.path.abspath(r["episode"])] = \
-                {"class": klass, "setbacks": marks}
+                {"class": klass, "setbacks": marks,
+                 "seed_level": r.get("seed_level", 0)}
             kept.append(r)
 
         # -- per-stage cap, round-robin across variants --------------------------

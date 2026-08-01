@@ -64,6 +64,9 @@ pub struct Config {
     pub session_dir: String,
     /// Ceiling for the distance-scaled `goto` timeout, in seconds.
     pub goto_timeout_cap_s: u64,
+    /// Wall-clock hang net for a body-side `wait`, in seconds. A conditioned
+    /// wait (morning / chat) ends honestly at the cap with `woke: gave_up`.
+    pub wait_cap_s: u64,
     /// Per-turn tool-round cap — after this many model rounds the turn ends
     /// gracefully (pending chat still goes out). Bounds turn latency, since a
     /// tool round costs ~20s of inference on the 9B.
@@ -201,6 +204,15 @@ pub struct Config {
     /// episode_gate.py's narrow drill admission keys on it, and it never
     /// renders into an observation or training row.
     pub stage_meta: Option<serde_json::Value>,
+    /// Episode-filename disambiguator (`EMIL_EPISODE_TAG`): appended to the
+    /// filename's name component as `ep-<ts>-<npc>_<tag>.jsonl`. Episode ids
+    /// are `ep-<epoch-seconds>-<npc>` and epoch has 1s resolution, so two
+    /// parallel drill lanes whose bots start in the same second would mint the
+    /// SAME id — which build_dataset's drill join treats as a hard error ("a
+    /// bug, not data"). The tag makes ids distinct by construction. Filename
+    /// only: the header `npc`, chat name, and everything the model sees stay
+    /// `MC_USERNAME`. Unset everywhere except parallel stage lanes.
+    pub episode_tag: Option<String>,
 }
 
 /// Stage-handshake env parse (the pure half, testable without process env).
@@ -259,6 +271,27 @@ fn stage_from_env(
     Ok((hold_brain, stage_go_file, stage_meta))
 }
 
+/// `EMIL_EPISODE_TAG` parse. Fatal on violation like the stage handshake: the
+/// tag exists to prevent episode-id collisions between parallel lanes, and a
+/// silently-dropped tag would reintroduce exactly the collision it guards
+/// against. Constraints: 1-8 chars, ASCII alphanumeric — the filename's name
+/// component (`<npc>_<tag>`) must stay inside the `[A-Za-z0-9_]{1,16}` shape
+/// every episode-id consumer (dash EPISODE_RE, gate epoch regex) matches.
+fn episode_tag_from_env(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some("") => Ok(None),
+        Some(t) if t.len() <= 8 && t.chars().all(|c| c.is_ascii_alphanumeric()) => {
+            Ok(Some(t.to_string()))
+        }
+        Some(t) => Err(format!(
+            "EMIL_EPISODE_TAG={t:?} must be 1-8 ASCII alphanumeric chars — it rides in the \
+             episode filename's name component, and dropping it silently would reintroduce \
+             the parallel-lane episode-id collision it exists to prevent; refusing to start"
+        )),
+    }
+}
+
 /// The one process-wide Config (A12 residue): `main()` and `start_brain()`
 /// each ran `Config::from_env()`, so the env was parsed twice — benign while
 /// both reads happened at startup, but two constructions means two chances for
@@ -295,6 +328,12 @@ impl Config {
             eprintln!("{e}");
             std::process::exit(2);
         });
+        let episode_tag = episode_tag_from_env(std::env::var("EMIL_EPISODE_TAG").ok().as_deref())
+            .unwrap_or_else(|e| {
+                tracing::error!("{e}");
+                eprintln!("{e}");
+                std::process::exit(2);
+            });
         Self {
             mc_host: env_or("MC_HOST", "127.0.0.1"),
             mc_port,
@@ -322,6 +361,7 @@ impl Config {
                 if live { "../data/sessions" } else { "../data/sandbox/sessions" },
             ),
             goto_timeout_cap_s: parse_env("EMIL_GOTO_TIMEOUT_CAP_S", 120),
+            wait_cap_s: parse_env("EMIL_WAIT_CAP_S", 720),
             turn_round_cap: parse_env("EMIL_TURN_ROUND_CAP", 6),
             mc_data_path: env_or("EMIL_MC_DATA", "../data/mc/recipes.json"),
             mc_drops_path: env_or("EMIL_MC_DROPS", "../data/mc/loot_tables.json"),
@@ -360,6 +400,7 @@ impl Config {
             hold_brain,
             stage_go_file,
             stage_meta,
+            episode_tag,
         }
     }
 
@@ -421,7 +462,7 @@ mod tests {
             "episode_dir", "session_dir", "mc_data_path", "mc_drops_path",
             "mc_block_tags_path", "knowledge_dir", "diary_dir",
             // behavior knobs
-            "goto_timeout_cap_s", "turn_round_cap", "memory_top_k", "memory_recall_budget",
+            "goto_timeout_cap_s", "wait_cap_s", "turn_round_cap", "memory_top_k", "memory_recall_budget",
             "memory_index_max", "memory_index_chars", "live", "stream_dispatch", "speculate",
             "abort_on_error", "transport_fail_threshold", "two_speed", "act_max_tokens",
             "plan_every", "tool_choice", "obs_v2", "progression_imperatives",
