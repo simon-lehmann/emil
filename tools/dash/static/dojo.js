@@ -28,6 +28,7 @@ const FAMILIES = {
   combat: ["combat", "Engage/disengage posture — the reflex engine owns the micro (EMIL_COMBAT_ENGINE=1); the brain's skill is when to press, back off, use cover, or leave. Selection additionally requires the engine's engaging ack."],
   build: ["build", "Full builds against a stats oracle: walls, door, light, dawn. The sealed-room flood-fill oracle arrives with t2/t3 once t1 shows the loop works."],
   social: ["social", "Player interaction: a scripted companion (a real second player body, mock brain) or bodiless injected chat. Follow-until-told-done scored by world-truth proximity polls; instructions scored by the stat they asked for. Standing still ends a follow (stall guard)."],
+  focus: ["focus", "Attention control: pausing, condition-holding, noise-declining — paired with the body-side wait rewrite (DOJO_PLAN.md). Seed ladder scaffolds the conclusion at the easy levels (a plan he 'wrote last session'); L0 completions are the generalization evidence. Red batches (pre-change bot_rev) prove the gap and never train."],
 };
 
 let DATA = null;
@@ -131,6 +132,7 @@ function stageCard(s) {
     <dl class="kv">
       <dt>kit</dt><dd>${esc(kitLine(s.kit))}</dd>
       <dt>actors</dt><dd>${esc(actorLine(s))}</dd>
+      ${s.seeds ? `<dt>seeds</dt><dd>${esc(s.seeds.map((x) => `L${x.level}${x.plan ? "" : " (bare)"}`).join(" · "))} — round-robin by rollout</dd>` : ""}
       <dt>budget</dt><dd>${esc(s.budgets?.max_turns)} turns · ${esc(s.budgets?.timeout_s)}s timeout</dd>
       <dt>completion</dt><dd>${ms.completion}</dd>
       <dt>telemetry</dt><dd>${ms.telemetry}</dd>

@@ -44,7 +44,7 @@ use crate::skills::{fold_name, fuel_matches, recipes_for, Ingredient, Recipe, FU
 use crate::types::{
     Activity, ActivityRun, AnimalSnap, BlockSnap, ChestPhase, CraftPhase, EatPhase, EntityScan,
     EquipPhase, GameEvent, InteractPhase, ItemSnap, MinePhase, MonsterSnap, PlacePhase, PlayerIntent,
-    PlayerSnap, Shared, Snapshot, Station, TradeOfferSnap, UseItemPhase, UsePhase,
+    PlayerSnap, Shared, Snapshot, Station, TradeOfferSnap, UseItemPhase, UsePhase, WaitUntil,
 };
 
 /// How close (blocks) to a target block counts as "in reach" once pathfinding
@@ -491,6 +491,64 @@ pub fn tick(bot: &Client, shared: &Shared) {
 /// One tick of the active activity. Returns Some((message, is_error)) when done.
 fn step(bot: &Client, shared: &Shared, snap: &Snapshot, run: &mut ActivityRun) -> Option<(String, bool)> {
     match &mut run.kind {
+        Activity::Wait { until, chat_epoch_start, last_day_time, ticks_elapsed, cap_at } => {
+            // Game-time accounting off the day clock, wrap-aware, so a
+            // fast-ticking server compresses the wait instead of desyncing
+            // it. A frozen clock (rate 0 / no packet yet) credits one game
+            // tick per body tick — the 20 tps wall fallback.
+            let now_dt = shared.day_time_now();
+            let ticked = match (*last_day_time, now_dt) {
+                (Some(prev), Some(now)) if now != prev => {
+                    if now >= prev { now - prev } else { now + 24000 - prev }
+                }
+                (Some(_), Some(_)) => 0,
+                _ => 1,
+            };
+            *ticks_elapsed += ticked;
+            *last_day_time = now_dt;
+            let waited_s = (*ticks_elapsed / 20) as i64;
+            let woke = |reason: &str| {
+                Some(
+                    controls::Outcome::ok()
+                        .fact("woke", reason)
+                        .fact("waited_s", waited_s)
+                        .render(),
+                )
+            };
+            match until {
+                WaitUntil::Morning if matches!(now_dt, Some(t) if t < 12000) => {
+                    return woke("morning");
+                }
+                WaitUntil::Chat
+                    if shared.chat_epoch.load(std::sync::atomic::Ordering::SeqCst)
+                        != *chat_epoch_start =>
+                {
+                    return woke("chat");
+                }
+                WaitUntil::GameSeconds(n) if *ticks_elapsed >= *n * 20 => {
+                    return woke("done");
+                }
+                _ => {}
+            }
+            // The hang net. Absolute (set at enqueue), so an interleaved
+            // awaited action pausing/resuming this wait never stretches it.
+            // Honest and ok:true — the condition did NOT hold; "woke" says so.
+            if Instant::now() >= *cap_at {
+                let unmet = match until {
+                    WaitUntil::Morning => "still night",
+                    WaitUntil::Chat => "no one spoke",
+                    WaitUntil::GameSeconds(_) => "the day clock stalled",
+                };
+                return Some(
+                    controls::Outcome::ok()
+                        .fact("woke", "gave_up")
+                        .fact("waited_s", waited_s)
+                        .note(unmet)
+                        .render(),
+                );
+            }
+            None
+        }
         Activity::Hunt { target, last_seen, last_goto, swings } => {
             if run.started.elapsed() > MAX_HUNT {
                 bot.stop_pathfinding();

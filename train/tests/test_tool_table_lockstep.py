@@ -66,7 +66,13 @@ def test_live_surface_constraints_pinned_by_hand():
     # lockstep — it is here so the argument cannot quietly come back.
     assert "count" not in bd.TOOL_SCHEMAS["use"].get("ranges", {})
     assert "count" not in bd.TOOL_SCHEMAS["use"]["types"]
-    assert bd.TOOL_SCHEMAS["wait"]["ranges"]["seconds"] == (1, 60)
+    # wait v2 (DOJO_PLAN.md §2): body-side, conditioned. `seconds` is GAME
+    # seconds up to 600; `until` is the tiny closed condition vocabulary.
+    # NOTHING is required at the schema level — "exactly one of until/seconds"
+    # is enforced in the tool (a oneOf would leave grammar-land).
+    assert bd.TOOL_SCHEMAS["wait"]["ranges"]["seconds"] == (1, 600)
+    assert bd.TOOL_SCHEMAS["wait"]["enums"]["until"] == ["morning", "chat"]
+    assert bd.TOOL_SCHEMAS["wait"]["required"] == []
     assert bd.TOOL_SCHEMAS["ping"]["ranges"]["radius"] == (1, 100)
     assert bd.TOOL_SCHEMAS["remember"]["enums"]["op"] == ["save", "replace", "forget"]
     assert bd.TOOL_SCHEMAS["end_turn"] == {"required": [], "optional": [],

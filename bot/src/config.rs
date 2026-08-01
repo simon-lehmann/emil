@@ -64,6 +64,9 @@ pub struct Config {
     pub session_dir: String,
     /// Ceiling for the distance-scaled `goto` timeout, in seconds.
     pub goto_timeout_cap_s: u64,
+    /// Wall-clock hang net for a body-side `wait`, in seconds. A conditioned
+    /// wait (morning / chat) ends honestly at the cap with `woke: gave_up`.
+    pub wait_cap_s: u64,
     /// Per-turn tool-round cap — after this many model rounds the turn ends
     /// gracefully (pending chat still goes out). Bounds turn latency, since a
     /// tool round costs ~20s of inference on the 9B.
@@ -358,6 +361,7 @@ impl Config {
                 if live { "../data/sessions" } else { "../data/sandbox/sessions" },
             ),
             goto_timeout_cap_s: parse_env("EMIL_GOTO_TIMEOUT_CAP_S", 120),
+            wait_cap_s: parse_env("EMIL_WAIT_CAP_S", 720),
             turn_round_cap: parse_env("EMIL_TURN_ROUND_CAP", 6),
             mc_data_path: env_or("EMIL_MC_DATA", "../data/mc/recipes.json"),
             mc_drops_path: env_or("EMIL_MC_DROPS", "../data/mc/loot_tables.json"),
@@ -458,7 +462,7 @@ mod tests {
             "episode_dir", "session_dir", "mc_data_path", "mc_drops_path",
             "mc_block_tags_path", "knowledge_dir", "diary_dir",
             // behavior knobs
-            "goto_timeout_cap_s", "turn_round_cap", "memory_top_k", "memory_recall_budget",
+            "goto_timeout_cap_s", "wait_cap_s", "turn_round_cap", "memory_top_k", "memory_recall_budget",
             "memory_index_max", "memory_index_chars", "live", "stream_dispatch", "speculate",
             "abort_on_error", "transport_fail_threshold", "two_speed", "act_max_tokens",
             "plan_every", "tool_choice", "obs_v2", "progression_imperatives",

@@ -35,6 +35,13 @@ MC_HOST="127.0.0.1"
 LLM_BASE_URL="${LLM_BASE_URL:-http://localhost:8000/v1}"
 LLM_MODEL="${LLM_MODEL:-emil-base}"
 
+# Model-facing budgets from the single owner, like live.sh and bench.sh.
+# Before this line drills ran the config.rs defaults (2048 output / 20480
+# window) while bench and live ran 6144/36000 — exactly the divergence
+# model_env.sh exists to kill, still present on the drill path until now.
+# Every knob in there is ${VAR:-default}, so a deliberate A/B still overrides.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../run/model_env.sh"
+
 # Drills generate data for the CURRENT era, so the observation shape defaults
 # to what the live bot runs (obs v2), not to the bench's frozen-baseline
 # default. Override only if you know why.
@@ -51,6 +58,16 @@ STAGE_SPAWN_ANIMALS="${STAGE_SPAWN_ANIMALS:-true}"
 # rollouts would otherwise hoard n worlds of disk. Set 1 to keep them for
 # forensics.
 STAGE_KEEP_WORLDS="${STAGE_KEEP_WORLDS:-0}"
+
+# Compress body-side waits by speeding the server clock (DOJO_PLAN.md §6):
+# 0/1 = off; N>1 raises `tick rate` to 20×N while the newest turn shows
+# `body.doing: waiting …`, restored the poll after it stops. Runner
+# scaffolding only — the bot never sees the command (feedback gamerules are
+# off) and all its wait accounting reads the day clock, which the boost
+# legitimately advances. focus-family stages only: furnaces, item despawn
+# and combat still run on wall-clock constants. Probe the client at the
+# chosen rate first: train/stages/probe_tick.sh.
+STAGE_TICK_BOOST="${STAGE_TICK_BOOST:-0}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -160,6 +177,12 @@ SPEC_HASH="$(jq -cS --arg id "$STAGE_ID" '.stages[] | select(.id == $id)' "$REGI
 STAGE_FAMILY="$(jq -r '.family' <<<"$STAGE_JSON")"
 COMBAT_ENGINE=0; [ "$STAGE_FAMILY" = "combat" ] && COMBAT_ENGINE=1
 
+if [ "$STAGE_TICK_BOOST" -gt 1 ]; then
+  [ "$STAGE_FAMILY" = "focus" ] \
+    || die "STAGE_TICK_BOOST is focus-family only — '$STAGE_FAMILY' stages touch wall-clock subsystems that desync at speed (DOJO_PLAN.md §6)"
+  [ "$STAGE_TICK_BOOST" -le 20 ] || die "STAGE_TICK_BOOST $STAGE_TICK_BOOST is past the tested ceiling (20)"
+fi
+
 # pre_go (default) or after_first_turn — see the summon-site comment in the
 # rollout body for why warm-start summoning exists.
 ACTORS_WHEN="$(jq -r '.actors_when // "pre_go"' <<<"$STAGE_JSON")"
@@ -212,6 +235,38 @@ variant_json() {
     jq -c --argjson vi "$vi" \
       '.kit.variants[$vi - 1] | {idx: $vi, inventory: (.inventory // []), scaffold: (.scaffold // [])}' \
       <<<"$STAGE_JSON"
+  fi
+}
+
+# Seed ladder (DOJO_PLAN.md §5): seeds[] round-robins by rollout like kit
+# variants. A level-0 entry carries no plan; any other level's `plan` text is
+# written as a legacy PLAIN-TEXT plan file into the rollout's fresh diary
+# before launch — load_plan takes raw text verbatim and stamps
+# from_previous_session on every disk load, so the seed renders as HIS OWN
+# standing plan from before this session, at unknown age (set_at_epoch 0),
+# with no fabricated provenance. Preflight: a seed states a conclusion in his
+# voice — never call syntax, never runner vocabulary. The seed text is inside
+# the stage object, so spec_hash already covers it.
+N_SEEDS="$(jq '.seeds // [] | length' <<<"$STAGE_JSON")"
+if [ "$N_SEEDS" -gt 0 ]; then
+  while IFS= read -r s_line; do
+    [ -n "$s_line" ] || continue
+    if grep -qE '`|[a-z_]+\{' <<<"$s_line"; then
+      die "$STAGE_ID: seed plan line looks like call syntax (backtick or 'name{'): $s_line"
+    fi
+    s_lower="$(tr '[:upper:]' '[:lower:]' <<<"$s_line")"
+    for w in stage rollout drill bench registry scaffold; do
+      grep -qw "$w" <<<"$s_lower" \
+        && die "$STAGE_ID: seed plan speaks runner vocabulary ('$w'): $s_line"
+    done
+  done < <(jq -r '.seeds[].plan // empty' <<<"$STAGE_JSON")
+fi
+seed_json_for() {
+  local n="$1"
+  if [ "$N_SEEDS" -eq 0 ]; then
+    echo '{"level": 0}'
+  else
+    jq -c --argjson i "$(( (n - 1) % N_SEEDS ))" '.seeds[$i]' <<<"$STAGE_JSON"
   fi
 }
 
@@ -416,11 +471,12 @@ jq -n \
   --arg harness_rev "$HARNESS_REV" \
   --argjson obs_v2 "$([ "$EMIL_OBS_V2" = "0" ] && echo false || echo true)" \
   --arg tool_choice "${EMIL_TOOL_CHOICE:-required}" \
+  --argjson tick_boost "$STAGE_TICK_BOOST" \
   '{run_id: $run_id, stage_id: $stage_id, registry_version: $registry_version,
     spec_hash: $spec_hash, rollouts: $rollouts, seed_mode: $seed_mode,
     model: $model, base_url: $base_url,
     bot_rev: $bot_rev, bot_dirty: $bot_dirty, harness_rev: $harness_rev,
-    obs_v2: $obs_v2, tool_choice: $tool_choice}' \
+    obs_v2: $obs_v2, tool_choice: $tool_choice, tick_boost: $tick_boost}' \
   > "$RESULTS_DIR/meta.json"
 
 # ---- server plumbing ---------------------------------------------------------
@@ -645,6 +701,29 @@ count_turns() {
   jq -Rn '[inputs | fromjson? | select(.kind == "turn")] | length' < "$ep"
 }
 
+# Is the body in a `wait` right now? Read off the newest turn row's
+# `obs.body.doing` — it shows "waiting …" from the ack's next turn until the
+# wake turn. Engage lag is at most one idle wake (~45s) + a poll; that is
+# fine, because what the boost compresses is the long tail of the wait, and
+# the restore lands one (2s) poll after any turn whose doing is not a wait.
+wait_active() {
+  local ep
+  ep="$(ls -t "$R_DIR/episodes"/ep-*.jsonl 2>/dev/null | head -1 || true)"
+  [ -n "$ep" ] || { echo 0; return; }
+  if tail -n 300 "$ep" | jq -Rrn '
+        [inputs | fromjson? | select(.kind == "turn" and ((.nudge // false) | not))]
+        | last | (.obs // "") | (try fromjson catch {}) | (.body.doing // "")' 2>/dev/null \
+      | grep -q '^waiting'; then
+    echo 1
+  else
+    echo 0
+  fi
+}
+
+tick_rate() {  # container rate — best-effort; probe_tick.sh pins the reply shape
+  rcon "$1" "tick rate $2" >/dev/null 2>&1 || true
+}
+
 # ---- one rollout -------------------------------------------------------------
 run_rollout() {
   local n="$1" side="$2" seed="$3"
@@ -660,7 +739,21 @@ run_rollout() {
   rm -f "$GO_FILE"
   local trace="$R_DIR/trace.jsonl" bot_log="$R_DIR/bot.log"
   : > "$trace"
-  log "=== rollout $n (${ROLLOUT_START}..${ROLLOUT_END}) on $ctr (:$port) — seed '$seed', variant $vi"
+
+  # Seed ladder: write the seed's plan into the fresh diary BEFORE launch, so
+  # the bot's startup load_plan finds it like any surviving plan file (A6:
+  # inside data/sandbox/, no memory-bleed trip).
+  local seed_json seed_level seed_plan diary_dir
+  seed_json="$(seed_json_for "$n")"
+  seed_level="$(jq -r '.level // 0' <<<"$seed_json")"
+  seed_plan="$(jq -r '.plan // empty' <<<"$seed_json")"
+  diary_dir="$REPO_DIR/data/sandbox/stage-diaries/$RUN_ID-r$n"
+  mkdir -p "$diary_dir"
+  if [ -n "$seed_plan" ]; then
+    printf '%s\n' "$seed_plan" > "$diary_dir/$MC_USERNAME.plan.txt"
+  fi
+
+  log "=== rollout $n (${ROLLOUT_START}..${ROLLOUT_END}) on $ctr (:$port) — seed '$seed', variant $vi, seed level $seed_level"
 
   # World-level scaffolding BEFORE the bot ever joins. The gamerules go first:
   # sendCommandFeedback/logAdminCommands off means no ops chatter can reach
@@ -842,13 +935,15 @@ run_rollout() {
   for m in $(seq 0 $((N_MS - 1))); do ms_done+=(0); ms_at+=(-1); done
   # Loop-body probe state (bare, not local-scoped by accident of subshell
   # reads — same discipline as DAYS_ELAPSED): near counts, stall run, chat.
-  NEAR_COUNT=(); STILL_RUN=0; LAST_EPOS=""; CHAT_SENT=0
+  NEAR_COUNT=(); STILL_RUN=0; LAST_EPOS=""; CHAT_SENT=0; TICK_BOOSTED=0
   start="$(date +%s)"
   touch "$GO_FILE"
   log "r$n: GO — brain released (timeout ${TIMEOUT_S}s, max_turns $MAX_TURNS)"
 
   while [ $(( $(date +%s) - start )) -lt "$TIMEOUT_S" ]; do
-    sleep 5
+    # Poll tightens while boosted: a boosted game-day passes in ~2 wall-
+    # minutes, and the restore should land within one poll of the wake turn.
+    sleep "$([ "$TICK_BOOSTED" = 1 ] && echo 2 || echo 5)"
     now=$(( $(date +%s) - start ))
     # Day counting by wrap detection (see day_tick): a decrease between two
     # polls is a day rolling over — by outlasting the night or by sleeping.
@@ -912,6 +1007,23 @@ run_rollout() {
     turns="$(count_turns)"
     echo "{\"t\":$now${tick}${gtick},\"turns\":$turns}" >> "$trace"
 
+    # Tick boost (DOJO_PLAN.md §6): speed the clock only while the body is
+    # in a wait, restore the moment it is not. Best-effort on both edges —
+    # the rate also resets with the container on the next world cycle.
+    if [ "$STAGE_TICK_BOOST" -gt 1 ]; then
+      if [ "$(wait_active)" = "1" ]; then
+        if [ "$TICK_BOOSTED" = 0 ]; then
+          tick_rate "$ctr" $(( 20 * STAGE_TICK_BOOST ))
+          TICK_BOOSTED=1
+          log "r$n: tick rate ×$STAGE_TICK_BOOST at ${now}s (body is waiting)"
+        fi
+      elif [ "$TICK_BOOSTED" = 1 ]; then
+        tick_rate "$ctr" 20
+        TICK_BOOSTED=0
+        log "r$n: tick rate restored at ${now}s"
+      fi
+    fi
+
     # Warm-start actors: the world stays calm through his first turn (cold
     # prefill + plan lane), then the threat appears while he is mid-loop —
     # the live-realistic condition, and the only one where a decision can
@@ -947,6 +1059,10 @@ run_rollout() {
     fi
   done
   local wall_s=$(( $(date +%s) - start ))
+  if [ "$TICK_BOOSTED" = 1 ]; then
+    tick_rate "$ctr" 20
+    TICK_BOOSTED=0
+  fi
 
   # Final guard read (values can move inside the last poll gap), then stop.
   # Scoreboard scores survive the player leaving, but reading before the
@@ -1004,8 +1120,10 @@ run_rollout() {
     --argjson guards_ok "$guards_ok" \
     --argjson turns "$turns" --argjson par_turns "$PAR_TURNS" \
     --argjson wall_s "$wall_s" --arg episode "${episode:-}" \
+    --argjson seed_level "$seed_level" \
     '{stage_id: $stage_id, family: $family, registry_version: $registry_version,
       spec_hash: $spec_hash, rollout: $rollout, seed: $seed, variant: $variant,
+      seed_level: $seed_level,
       completion: $completion, guards_ok: $guards_ok, turns: $turns,
       par_turns: $par_turns, wall_s: $wall_s,
       episode: (if $episode == "" then null else $episode end)}' \

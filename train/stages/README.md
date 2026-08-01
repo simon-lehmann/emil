@@ -118,6 +118,29 @@ Perfect biome matching is explicitly not a v1 goal.
   too — the reflex holds the line, it never silently resolves fights, and
   reflex kills never train.
 
+## Focus family: seeds + tick boost (registry v9, DOJO_PLAN.md)
+
+The `focus` family drills attention control against the body-side `wait` (v2).
+Three additions ride with it, all runner-side:
+
+- **`seeds`** (per-stage, optional): a ladder of prior-conclusion scaffolds,
+  round-robin by rollout like kit variants. A seed's `plan` is written as a
+  legacy plain-text plan file into the rollout's fresh diary before launch —
+  `load_plan` stamps `from_previous_session`, so it renders as his own
+  standing plan from a previous session at honest unknown age. Preflight
+  refuses call syntax (backticks, `name{`) and runner vocabulary in seed
+  text; `seed_level` rides in every results row and through `selected_as`.
+- **`STAGE_TICK_BOOST=N`** (env, default off): raises `tick rate` to 20×N
+  while the newest turn's `body.doing` shows `waiting …`, restores otherwise
+  (2s polls while boosted). focus-family only, ceiling 20; run
+  `./train/stages/probe_tick.sh` once per server generation before first use
+  and note the result in the boosting stage's registry comment. `tick_boost`
+  is recorded in the run's meta.json.
+- **Red/green protocol**: a red batch (pre-change bot_rev) proves the gap and
+  never feeds `DRILL_RESULTS`; only green batches (post-change, seeded) are
+  selection input. The runner now sources `run/model_env.sh`, so drills run
+  the same model-facing budgets as bench and live.
+
 ## Not here yet
 
 Calibration/par (`par_turns` stays null until a mock-oracle run writes it),

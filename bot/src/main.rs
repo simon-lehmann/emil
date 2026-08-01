@@ -379,6 +379,7 @@ fn start_brain(bot: Client, shared: Shared) {
     // The SAME Config main() built — never a second from_env() (A12 residue).
     let cfg = Config::global();
     shared.set_move_config(cfg.goto_timeout_cap_s);
+    shared.set_wait_cap(cfg.wait_cap_s);
     shared.set_observation_config(cfg.obs_v2, cfg.progression_imperatives);
     shared.set_craft_chain(cfg.craft_chain);
     shared.set_swim_reflex(cfg.swim_reflex);

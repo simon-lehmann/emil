@@ -17,10 +17,10 @@ use crate::activity;
 use crate::controls;
 use crate::types::{
     Activity, ChestPhase, CraftPhase, DoneWhen, EatPhase, EquipPhase, InteractPhase, MinePhase,
-    PlacePhase, Shared, Station, UseItemPhase, UsePhase,
+    PlacePhase, Shared, Station, UseItemPhase, UsePhase, WaitUntil,
 };
 
-/// Everything a skill needs to act on the world. Instant skills (chat, wait)
+/// Everything a skill needs to act on the world. Instant skills (chat)
 /// run inline; anything that touches the world installs a tick-driven Activity
 /// and awaits its outcome — the brain task never touches the ECS (cross-task
 /// ECS locking deadlocks the client).
@@ -1836,21 +1836,55 @@ impl Tool for Wait {
     fn spec(&self) -> ToolSpec {
         spec(
             "wait",
-            "Do nothing for up to N seconds (you wake early on any event). Use when there is nothing to do.",
-            json!({"type":"object","properties":{"seconds":{"type":"integer","minimum":1,"maximum":60}},"required":["seconds"]}),
+            "Deliberately do nothing until something is worth reacting to: until:\"morning\" (day breaks), until:\"chat\" (someone says something), or seconds:N of game time — give exactly one. The wait runs in your body like a walk does: the ack is not the wake, the result says why it ended, and anything that happens to you still wakes you early.",
+            json!({"type":"object","properties":{
+                "until":{"type":"string","enum":["morning","chat"]},
+                "seconds":{"type":"integer","minimum":1,"maximum":600}}}),
         )
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let secs = input["seconds"].as_u64().unwrap_or(10).min(60);
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(secs) {
-            if self.0.shared.interrupt.load(Ordering::Relaxed) || self.0.shared.events_pending() {
-                return ToolResult::ok("wait cut short by an event");
+        let until = input["until"].as_str();
+        let secs = input["seconds"].as_u64();
+        let (until, label) = match (until, secs) {
+            (Some(_), Some(_)) | (None, None) => {
+                let (json, _) = controls::Outcome::fail_phrased(controls::Cause::BadCall)
+                    .note("give exactly one of until / seconds")
+                    .render();
+                return ToolResult::err(json);
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        ToolResult::ok("waited")
+            (Some("morning"), None) => {
+                // Already morning: nothing to wait out, and a queued wait that
+                // resolves on its first step would still burn a wake on it.
+                if matches!(self.0.shared.day_time_now(), Some(t) if t < 12000) {
+                    let (json, _) =
+                        controls::Outcome::ok().note("it's already morning").render();
+                    return ToolResult::ok(json);
+                }
+                (WaitUntil::Morning, "waiting for morning".to_string())
+            }
+            (Some("chat"), None) => (WaitUntil::Chat, "waiting for a reply".to_string()),
+            (Some(other), None) => {
+                let (json, _) = controls::Outcome::fail_phrased(controls::Cause::BadCall)
+                    .fact("until", other)
+                    .note("until is \"morning\" or \"chat\"")
+                    .render();
+                return ToolResult::err(json);
+            }
+            (None, Some(n)) => {
+                let n = n.clamp(1, 600);
+                (WaitUntil::GameSeconds(n), format!("waiting (~{n}s)"))
+            }
+        };
+        let kind = Activity::Wait {
+            until,
+            chat_epoch_start: self.0.shared.chat_epoch.load(Ordering::SeqCst),
+            last_day_time: self.0.shared.day_time_now(),
+            ticks_elapsed: 0,
+            // Absolute, set here: a pause/resume mid-wait must not extend it.
+            cap_at: Instant::now() + Duration::from_secs(self.0.shared.wait_cap_s()),
+        };
+        self.0.enqueue_body(kind, "wait", label, &input)
     }
 }
 
