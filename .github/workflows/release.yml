@@ -1,0 +1,40 @@
+# Prebuilt `emil-bot` binaries on every v* tag: Linux x86_64 and aarch64.
+# The Python tooling (train/, eval/, scripts/) ships as source; only the Rust
+# bot needs a nightly toolchain to build, which is what this spares testers.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  bot:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml pins nightly (azalea needs it); rustup honours it.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p emil-bot
+      - name: package
+        run: |
+          set -e
+          name="emil-bot-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
+          mkdir -p "dist/$name"
+          cp target/release/emil-bot LICENSE README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
