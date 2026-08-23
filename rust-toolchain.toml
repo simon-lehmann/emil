@@ -1,3 +1,4 @@
 [toolchain]
-# azalea requires nightly
-channel = "nightly"
+# azalea requires nightly. Pinned by date: an unpinned nightly broke the
+# azalea rev we depend on (E0284, 2026-08-23 CI); bump together with azalea.
+channel = "nightly-2026-07-16"
