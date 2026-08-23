@@ -31,8 +31,11 @@ server/stage-b-data/
 # refuses a train.jsonl that doesn't match it.
 train/data/train.jsonl
 train/data/val.jsonl
-server/stage-c-data/
-server/stage-d-data/
+server/stage-*-data/
+
+# Data-generator work dir (scripts/extract_mc_data.py --reports): the jar
+# reports plus ~80MB of downloaded generator libraries, all derived.
+/build/
 
 # never re-track: built splits, episode-derived data, Mojang jar extracts
 train/data/
@@ -41,3 +44,7 @@ data/ingest/factory/runs/
 data/mc/recipes.json
 data/mc/loot_tables.json
 data/mc/block_tags.json
+data/mc/advancements.json
+data/mc/registries.json
+data/mc/stats.json
+data/mc/tags.json

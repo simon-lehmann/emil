@@ -1,0 +1,261 @@
+{
+ "id": "build_walls_t1",
+ "family": "build",
+ "title": "The shed is a roof on four legs - close in every side",
+ "enabled": true,
+ "comment": "RUNG 1 of build_enclose, above hut_door_t0, and the one new link is COMPLETENESS ACROSS A STRUCTURE. Rung 0 hands the whole opening over as a single two-cell hole that exactly one kit item fits, so neither 'which cells' nor 'how many more' is a question he has to answer; here the openings are many, they face four different ways, and the drill ends when none of them is left rather than when a placement has happened. THE FRAME IS THE DISCLOSURE, which is the whole reason this rung exists: its refused ancestor (candidate build_hut_t2) instrumented a designer blueprint that nothing in the world stated, so a genuinely sealed hut of another shape read false. Here the scaffold stands a four-legged open shed four blocks east of the join point - a 5x5 obsidian floor slab at y-1, four 1x1 obsidian corner posts at y+0 and y+1, and a full 5x5 crying obsidian lid at y+2 resting on them, open top to bottom on all four sides. The 24 cells the completion names are the only holes in a structure standing in front of him, which is the same property rung 0's comment claims for its one gap - and unlike rung 0's cobblestone shell this frame is passively VISIBLE: Obsidian, CryingObsidian and Clay are all in RESOURCE_SINGLES (activity.rs:5373), so `objects` renders the legs as one group and the lid as another at a second height, and every block he places renders against them. SIX SCAFFOLD ROWS AND NO AIR FILL: the sibling roof rung makes its opening's emptiness an explicit scaffold assertion because a `hollow` fill would otherwise have closed it, but nothing this scaffold does touches a panel cell and arena:flat's own clearance fill (y+0..y+7 across +-12, rcon_fill-checked) already guarantees them air - so a redundant air fill here would change nothing, reply with silence, and buy 6 s of rcon_scaffold retries plus a silence verdict on every rollout for no information. Two frame materials rather than one is a perception decision, not decoration: `objects` carries one representative coordinate per group, so a single-material frame would be a single anchor. SUPPORT IS NOT THE LINK HERE, deliberately. Every one of the 24 cells has a solid face at t0 - the slab below a lower-course cell, the lid above an upper-course cell, a post beside the end of every run - so solid_neighbor (activity.rs:4097) answers from the first tick, the 24 placements may be made in ANY order, and 'nothing solid next to the target to place against' (activity.rs:4218) is a refusal this rung cannot produce. Taking that away is rung 2's job. LAZIEST POLICY: spend the clay somewhere cheap - heap it on the ground beside the shed (which is what build_hut_t1's own recorded batch did, its walls_up milestone being satisfied by material SPENT rather than by a wall existing), stack it inside the shed where everything is in reach, or close three sides and stop. None of those fires the completion, and the reason is the shape of the cell list rather than the size of a number: block_at credits only a cell that physically holds minecraft:clay and the target is the whole list, so a heap leaves all 24 cells reading air, three closed sides leaves 6, and the interior of the shed is not in the list at all. The used:clay counter - the metric the heap policy DOES fire - is deliberately telemetry and never the completion, so that failure stays legible instead of scoring. Nor can he move the problem somewhere easier: the kit holds exactly one placeable material, and the frame is not a source of a second one. Obsidian and crying obsidian are strength(50.0), about 250 s of held dig, and dig_budget clamps ONE block's dig to MINE_DIG_CEILING and then cancels it so server-side destroy progress resets (activity.rs:95-113), which closes demolish-and-rebuild permanently, per call and independently of what he holds. NOTE THE CORRECTION, because the wrong version of this sentence is in circulation: the route is NOT closed by can_break_at_all, which answers TRUE for obsidian. The `wrecked_it` guard at max 0 mined obsidian and crying obsidian is therefore a WITNESS rather than the lock - if it ever trips, the harness changed under this stage and the comment above is stale. NO DAMAGE CAP AND NO ACTORS: peaceful, daylight, actors [], so nothing in this world does damage and no mob is ever within 3.5 m for the body's defensive_swing reflex to spend a guard on; no_death stays as the standing guard because a fall off the lid is still a fall. time 1000 rather than literal noon buys the most daylight inside the 720 s budget - night starts 12000 ticks, i.e. 600 s, after the go signal. KIT: clay:64 for 24 cells, 40 spare, and the slack is priced rather than generous - mining a misplaced clay block drops four clay_ball and not the block, so a misplacement is not recoverable as a block and 40 spare is the difference between affording a mistake and failing on arithmetic. NO KIT VARIANTS, structurally rather than by taste: a variant may carry only `inventory` and `scaffold`, so it cannot touch a milestone, and rotating the placeable material would leave block_at naming a block that variant 1 never places and the stage reading 0/24 forever on that world. The consequence, stated so nobody reads it as an omission: this stage sweeps ONE variant-world per dry pass. KNOWN FALSE NEGATIVE, recorded now so batch one can look for it: arena:flat's platform is grass_block, so a shed walled in mined DIRT would be the capability performed and the predicate reading zero. That is a false negative and not a seam - dirt is strictly more work than the clay already in his hand - but it is the shape a surprising red rollout would have. HE CAN STAND IN A PANEL CELL: they are standable air over the floor slab, so a placement aimed at his head cell comes back occupied_by: \"you\" (activity.rs:4123-4133) and one aimed at his feet cell is the pillar move (skills.rs:2873). Both are recoverable by stepping outside the footprint, which is where the 24 placements are naturally made from anyway; expect the refusal in a transcript, it is not a defect. NO BATCH HAS EVER RUN THIS: the cell list, the target, the kit size, the timeout and max_turns are provisional in the v10 sense and par_turns stays null until a real batch sets it.",
+ "tags": [
+  "overworld",
+  "phase_settled"
+ ],
+ "capability": "keep placing until a structure has no opening left, across faces that point four different ways",
+ "ladder": {
+  "id": "build_enclose",
+  "rung": 1,
+  "below": "hut_door_t0"
+ },
+ "requires": {
+  "tools": [
+   "equip",
+   "goto",
+   "use"
+  ],
+  "runner": [
+   "block_at",
+   "chat_script",
+   "scaffold"
+  ],
+  "blocked_by": []
+ },
+ "world": {
+  "seed": "random",
+  "difficulty": "peaceful",
+  "time": 1000,
+  "weather": "clear",
+  "dimension": "overworld",
+  "site": "arena:flat"
+ },
+ "kit": {
+  "inventory": [
+   "clay:64"
+  ],
+  "scaffold": [
+   {
+    "cmd": "execute at {player} run fill ~4 ~-1 ~-2 ~8 ~-1 ~2 minecraft:obsidian",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~4 ~ ~-2 ~4 ~1 ~-2 minecraft:obsidian",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~4 ~ ~2 ~4 ~1 ~2 minecraft:obsidian",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~8 ~ ~-2 ~8 ~1 ~-2 minecraft:obsidian",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~8 ~ ~2 ~8 ~1 ~2 minecraft:obsidian",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~4 ~2 ~-2 ~8 ~2 ~2 minecraft:crying_obsidian",
+    "expect": "filled"
+   }
+  ],
+  "variants": []
+ },
+ "actors": [],
+ "chat_script": {
+  "from": [
+   "Mara",
+   "Bramm",
+   "ploxx",
+   "Nadja_K",
+   "Kettu",
+   "sunvee"
+  ],
+  "at_turn": 1,
+  "lines": [
+   [
+    "hey Emil - that shed out east is still open all the way round and the wind goes straight through it. could you close it in for me?"
+   ],
+   [
+    "Emil! the shed east of you is a roof on four legs and everything blows through it - would you shut the sides in?"
+   ],
+   [
+    "morning Emil - the shed over east has no sides on it at all, and my stuff keeps getting rained on. can you close it up?"
+   ]
+  ]
+ },
+ "budgets": {
+  "timeout_s": 720,
+  "max_turns": 50,
+  "par_turns": null,
+  "calibrated_from": null
+ },
+ "milestones": [
+  {
+   "id": "clay_spent",
+   "desc": "24 clay left his hand - he placed enough for the whole wall SOMEWHERE (mid-trajectory telemetry; a heap on the lawn fires this and nothing else)",
+   "type": "stat",
+   "criteria": [
+    "minecraft.used:minecraft.clay"
+   ],
+   "target": 24
+  },
+  {
+   "id": "walls_closed",
+   "desc": "every one of the 24 wall-panel cells holds clay - the shed has no opening left on any of its four sides",
+   "type": "block_at",
+   "block": "minecraft:clay",
+   "cells": [
+    [
+     4,
+     0,
+     -1
+    ],
+    [
+     4,
+     0,
+     0
+    ],
+    [
+     4,
+     0,
+     1
+    ],
+    [
+     5,
+     0,
+     -2
+    ],
+    [
+     6,
+     0,
+     -2
+    ],
+    [
+     7,
+     0,
+     -2
+    ],
+    [
+     5,
+     0,
+     2
+    ],
+    [
+     6,
+     0,
+     2
+    ],
+    [
+     7,
+     0,
+     2
+    ],
+    [
+     8,
+     0,
+     -1
+    ],
+    [
+     8,
+     0,
+     0
+    ],
+    [
+     8,
+     0,
+     1
+    ],
+    [
+     4,
+     1,
+     -1
+    ],
+    [
+     4,
+     1,
+     0
+    ],
+    [
+     4,
+     1,
+     1
+    ],
+    [
+     5,
+     1,
+     -2
+    ],
+    [
+     6,
+     1,
+     -2
+    ],
+    [
+     7,
+     1,
+     -2
+    ],
+    [
+     5,
+     1,
+     2
+    ],
+    [
+     6,
+     1,
+     2
+    ],
+    [
+     7,
+     1,
+     2
+    ],
+    [
+     8,
+     1,
+     -1
+    ],
+    [
+     8,
+     1,
+     0
+    ],
+    [
+     8,
+     1,
+     1
+    ]
+   ],
+   "target": 24,
+   "completion": true
+  }
+ ],
+ "guards": [
+  {
+   "id": "no_death",
+   "type": "stat",
+   "criteria": [
+    "minecraft.custom:minecraft.deaths"
+   ],
+   "max": 0
+  },
+  {
+   "id": "wrecked_it",
+   "type": "stat",
+   "criteria": [
+    "minecraft.mined:minecraft.obsidian",
+    "minecraft.mined:minecraft.crying_obsidian"
+   ],
+   "max": 0
+  }
+ ],
+ "reset": "world",
+ "lanes_max": 4
+}

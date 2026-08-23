@@ -55,7 +55,12 @@ observation and all block targeting.
 ## 2. The tools
 
 ### Existing, unchanged
-- **`chat`** `{message:string}` — say something in game chat. → `said it`. Instant, no budget.
+- **`chat`** `{message:string, reply_to?:string}` — say something in game chat. → `said it`.
+  Instant, no budget. `reply_to` (2026-08-01) answers a message waiting in the observation's
+  `chat` inbox by its id (`c3`; `#c3`/`[c3]`/bare `3` also parse) and clears it — the result
+  says `said it — answered c3`, and only the reply path says so (the stage runner's
+  `chat_reply` milestone counts exactly that string). An unknown/already-cleared id refuses
+  with the fact; a refused send (repeat guard) clears nothing.
 - **`follow_player`** `{name:string}` — one-shot approach to a player. Movement budget.
 - **`wait`** `{seconds:int 1..60}` — idle, wake early on any event. Instant, no budget.
 - **`hunt_player`** `{name:string}` — chase+attack until dead/escaped/endangered.
@@ -1495,3 +1500,205 @@ missing witness in the hand path's verdict (`activity::use_item_report`):
 
 Pinned by `hand_use_with_all_witnesses_silent_is_no_effect` and
 `a_durability_tick_is_an_effect_witness`.
+
+## Amendment 2026-08-01 #3 — `player_locator`: the locator bar joins perception; `follow` accepts a locator-known target, IMPLEMENTED
+
+Perception parity, not a feature: vanilla gives every player a HUD locator bar —
+colored dots showing the horizontal direction of other players, through walls,
+no distance or position, with an up/down hint for large vertical offsets — plus
+through-wall name tags closer in. Emil had neither: entity perception is
+LOS-gated, so a player stepping behind a corner vanished from the observation,
+`follow` bounced on `no_target`, and following broke at exactly the places a
+vanilla player would shrug at (drill-design skill, "Perception parity before
+difficulty" — the channel had to land before any follow drill may lean on it).
+
+- **The source is the server's own transmission.** The vendored azalea rev
+  decodes `ClientboundWaypoint` (the packet feed behind the vanilla bar) but its
+  client handler is a no-op stub — the `merchant_offers` situation — so main.rs
+  hooks the packet and flattens it into `Shared::player_waypoints`
+  (`types::WaypointPoint`: an exact position near, a chunk farther out, an
+  azimuth-only angle far — stored as sent, never upgraded). Range and exclusions
+  are therefore the GAME's own: a sneaking player stops transmitting and is
+  untracked, so who is hidden from the bar is never a harness rule and can never
+  drift from vanilla. A server with the locator gamerule off simply feeds
+  nothing and the channel stays absent.
+- **Rendered as the bar shows it.** `Snapshot::locator` (built on the tick
+  thread by `activity::build_locator`, uuid→name via the client's tab list, own
+  uuid excluded) renders as `player_locator`: `"ExamplePlayer to the NE, above you"`
+  — name + 8-way direction in the `sounds` hearing vocabulary, an above/below
+  marker only past ±10 blocks (`observe::LOCATOR_VERTICAL_HINT_DY`), NO
+  coordinates, NO distance, nothing else. Players already in `players_nearby`
+  are skipped — sight renders them richer, and the channel exists for the
+  unseen ones. Not ledger-ranked (players stay social-first). The transmitted
+  exact position, when there is one, rides the snapshot body-side only.
+- **`follow` accepts a locator-known target.** Resolution
+  (`skills::follow_target`) is sight first, else a locator entry that carried an
+  exact position; the tracking walk's re-aim reads the same fix
+  (activity.rs Goto arm), so a follow now survives corners instead of ending at
+  where the player was last seen. A far transmission is a stated miss ("your
+  locator shows X to the S but no closer fix"); a name in neither channel reads
+  "no player named X in sight or on your locator". **Combat is deliberately
+  untouched**: `hit`/`hunt` resolution (`named_entity_in`) stays sight-only —
+  you can't swing at what you can't see.
+- **The lost-sight wake is unchanged.** Slipping behind cover still raises
+  `LostSight` even while the locator carries the player: the bar keeps a target
+  addressable, it does not un-lose sight (`activity::lost_sight_events`, now the
+  pure testable half of `collect_lost_sight`).
+
+Spec text updated (follow accepts "someone on your locator");
+`data/mc/tools_controls1.json` regenerated in lockstep — a model-visible change
+(era-cut rules, HARNESS_FIXPLAN §0). The v2 prompt names the channel and its
+sneak exclusion. Pinned by
+`the_locator_lists_unseen_players_and_skips_the_seen`,
+`an_untracked_player_leaves_the_locator`,
+`losing_sight_of_a_locator_known_player_still_raises_the_wake` (activity),
+`unseen_players_render_on_the_locator_without_coordinates`,
+`locator_vertical_marker_bands` (observe), and
+`follow_resolves_a_locator_known_unseen_player_combat_does_not` (skills).
+
+## Amendment 2026-08-01 #2 — the two verbs a farmer needs, IMPLEMENTED
+
+Found by `train/stages/probe_mechanics.sh`, which drives one scripted body
+through every verb the new mine/farm/husbandry drill families need. Two of them
+had never been exercised in anger, and both were broken in ways that would have
+been read as the model's failure.
+
+### 1. `use{intent:"hand"}` at a block refused instead of walking
+
+`use{intent:"hand", item:"WoodenHoe", target:"166,70,-134"}` at 6 m came back
+`out_of_reach` with the body standing still — for the hoe, the seeds, the bone
+meal, every one of them. Meanwhile the system prompt promises the opposite, in
+so many words: *"something you have to walk to (goto, follow, hunt, and a hit,
+use or transfer aimed at a block farther away) QUEUES"*. `hit` has
+`MinePhase::Reach`, `use{intent:"focus"}` and `transfer` share
+`reach_block_step`, and applying an item to a block was the one block-addressing
+path with no walk at all — the same class of gap as the 2026-07-29 `place_block`
+finding ("out of reach is a distance, not a verdict").
+
+Fixed at both layers, matching the verbs that already work:
+
+- `Activity::UseItem` gains `UseItemPhase::Reach` + `started_nav`, running the
+  shared `reach_block_step` (LOS gate, one walk attempt, `unreachable` when the
+  route fails) before it looks and clicks.
+- `skills::use_held` dispatches on distance like `operate_focus` — in reach it
+  is awaited and returns the real result; beyond it, the call answers the
+  standard queue ack (`using WoodenHoe at (162,70,-132)`) and the body owns the
+  walk. Entity aims (feeding a cow, drawing a bow) and bare uses have no block
+  to walk to and stay awaited.
+
+A farmer cannot till a sixteen-square field from one standing spot; before this
+he would have had to `goto` between every square, and the corpus contains no
+such trajectory because nobody has ever farmed.
+
+### 2. A block set down on the ground could not be aimed at
+
+`use{intent:"hand", item:"Torch", target:"159,71,-137"}` — a torch on flat
+ground two blocks away — came back `no_target: "not in sight"`. The cause was
+the crosshair, not the eye: `PlacePhase::Look` aimed at the CENTRE OF THE EMPTY
+TARGET CELL, so the ray flew straight through it and landed on whatever stood
+behind, which is not adjacent to the target, so the face test failed and the
+placement was reported as unseen. Placements whose support sits *behind* the
+cell (a wall extended away from him) happened to work; placements whose support
+is *underneath* — a torch, a sapling, anything set down — could not be aimed at
+all. Now the look goes to the FACE of the `against` block that borders the
+target (its centre plus half a block toward the target), which is where a
+player's crosshair is.
+
+Neither fix changes a tool's shape, so `tool_surface` stays `controls-1` and no
+episode era is cut; both change what the body does, which `bot_built` stamps.
+The prompt sentence that promised the walk is now true instead of aspirational.
+
+## Amendment 2026-08-01 #3 — right-clicking a creature has never worked, OPEN
+
+The husbandry drills' probe (`train/stages/probe_mechanics.sh`) walked a bot up
+to a cow with wheat in hand and fed it. Nothing happened. The finding is bigger
+than feeding:
+
+| call | reply | world |
+|---|---|---|
+| `use{intent:"hand", item:"Wheat", target:"Cow"}` | `ok:true, verified:false` | no wheat eaten, no love mode |
+| `use{intent:"hand", item:"Shears", target:"Sheep"}` | `ok:true, verified:false` | no wool |
+| `use{intent:"hand", item:"Bucket", target:"Cow"}` | `ok:true, verified:false` | no milk |
+| `use{intent:"focus", target:"Cow"}` | `ok:true, clicked:"Cow", verified:false` | nothing |
+
+The last row is the one that matters: `intent:"focus"` on an entity is the OLD
+path — `Activity::InteractEntity`, the same call that mounts a boat and opens a
+villager trade. It fails identically. So this is not a farm-family regression;
+**no entity right-click in this harness has ever landed**, which is the missing
+half of the 2026-07-30 "boats are unaddressable" finding: even a boat named
+correctly could not have been boarded.
+
+What has been ruled out, in order:
+
+- **Not targeting.** The animal resolves (`clicked:"Cow"`), and the observation
+  lists it (`animals: ["Cow E2", …]`).
+- **Not reach.** `use` now walks to the creature before clicking (`UseItemPhase::Reach`,
+  entity arm) and the interact fires from ~2 m.
+- **Not the item.** The same slot-selection path tills and sows correctly, so
+  the held item is what the server thinks it is.
+- **Not the packet's absence.** `Client::entity_interact` triggers
+  `EntityInteractEvent` → `ServerboundInteract`, sent twice as vanilla does.
+- **Not the interaction offset alone.** azalea fills the packet's `location`
+  with a WORLD position where vanilla sends an offset relative to the entity;
+  sending a proper relative offset (`Vec3(0, 0.5, 0)`, `interact_at_entity`)
+  changed nothing, so the offset is wrong AND something else is.
+- **Not a server refusal we can see.** Paper logs nothing for these packets.
+
+Next suspect to test (not done): whether this protocol generation splits
+attack/interact into separate packet ids and azalea's flattened
+`ServerboundInteract` is landing on the wrong one — compare a captured vanilla
+client packet against ours. Until then the five `husbandry` stages are written,
+runner-validated and `enabled: false`; the reproducer is one command:
+
+    ./train/stages/probe_mechanics.sh --side a --run-s 480
+
+`interact_at_entity` stays in the code with its reasoning: the relative offset
+is correct regardless, and the next person should not have to re-derive it.
+
+## Amendment 2026-08-01 #4 — the half-felled tree, IMPLEMENTED
+
+Reported from the real server ("he keeps leaving half chopped trees in the
+air") and reproduced by `chop_clean_t1` on its first batch: both rollouts ended
+with `logs_taken` FULL (15 of 15 logs mined) and a whole trunk still standing —
+10/15 and 5/15 cells clear. Every counter said the job was done. The world said
+otherwise, which is why the drill's completion is a `blocks_clear` predicate and
+not a count.
+
+The cause was one line in the mine sweep. Per target, `MinePhase::Reach` walks;
+if the walk settles short (or times out), the target was **removed from the
+list and never revisited**:
+
+```rust
+targets.remove(0);   // couldn't get there — drop it, try the next
+```
+
+For a stack of blocks that rule is exactly backwards. **The top of a trunk is
+out of reach precisely until the logs beneath it are gone**, so the one pass
+discards the canopy, breaks the reachable half, and returns. Worse, the dropped
+members left the list entirely — so `hit_report`'s `left` was empty and
+`still_there` said nothing. The report read `{"ok":true,"broke":[3 cells],
+"got":3}`: a clean success covering two logs hanging in the air. The
+success-shaped-lie family again (TOOLS.md 2026-07-29), in a new place.
+
+Both halves are fixed:
+
+- **Unreachable members rotate to the back of the list instead of being
+  dropped**, so the sweep comes back to them after the geometry has changed.
+  Bounded by `MINE_DEFER_CAP` (6 second chances across a run) with the sweep's
+  wall-clock cap as the outer bound; when the budget runs out the sweep stops
+  and reports rather than cycling.
+- **Nothing is ever removed from the target list**, so a partial break's report
+  names every member still standing (`still_there`) with `stopped:
+  "unreachable"` saying why it quit. "Broke 3, got 3" can no longer be the whole
+  story of a tree that is still up there.
+
+The tool's contract is unchanged — `count` on an object still means "the whole
+object" — this is the body finally keeping it. Pinned by
+`a_partly_felled_trunk_names_the_logs_left_standing`.
+
+What is NOT fixed, and is the model's job rather than the body's: after a
+partial fell the remnant is a new connected component with a NEW object id, so
+re-issuing the old `#7` answers `no_target: "#7 isn't in view"`. That is true —
+that object is gone — but it reads like "done". The remnant is right there in
+the next observation as its own object; going back to it is the behaviour
+`chop_clean_t1` exists to train.

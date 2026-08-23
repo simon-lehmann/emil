@@ -57,7 +57,7 @@ def patch_peft_weight_conversion():
     # (peft from-imports this symbol INSIDE the calling function, so patching the
     # module attribute takes effect on every subsequent load)
     _twc.convert_peft_adapter_state_dict_for_transformers = (
-        lambda model, peft_config, adapter_state_dict, adapter_name: adapter_state_dict)
+        lambda _model, _peft_config, adapter_state_dict, _adapter_name: adapter_state_dict)
 
 
 def find_lora_modules(model) -> list:
@@ -260,7 +260,7 @@ def main():
         if isinstance(getattr(m, "_tied_weights_keys", None), list):
             m._tied_weights_keys = None
     os.makedirs(args.out, exist_ok=True)
-    # Unified-memory OOM guard (npc-v9, 2026-07-25): this box shares 121 GB across
+    # Unified-memory OOM guard: this box shares 121 GB across
     # CPU+GPU, and save_pretrained's default (a few huge shards) spiked the
     # safetensors serialization buffer past earlyoom's 10%-avail SIGTERM limit and
     # killed the save mid-write (only config.json landed). Drop the pre-merge

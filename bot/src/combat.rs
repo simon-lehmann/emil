@@ -1,5 +1,5 @@
 //! The body-level combat engine — a brain-directed engagement, sustained at
-//! reflex timescale (STAGE_PLAN.md §2 P8, §11 decision 5).
+//! reflex timescale.
 //!
 //! Division of labour, and it is strict: **the brain owns target and posture —
 //! engage, disengage, hold ground, reposition. The body owns the fight.** The
@@ -38,7 +38,7 @@
 //! observable and is never claimed. "Down" is claimed only by the same
 //! disambiguation rule the hunt uses: the target left the world at melee
 //! range while its last spot was in plain sight. Drops are an inventory
-//! diff, baselined at first engagement range (C7), never asserted.
+//! diff, baselined at first engagement range, never asserted.
 //!
 //! Everything decision-shaped in here is pure — no `Client`, no ECS — so the
 //! spacing table, the flinch trigger and the end conditions are unit-testable
@@ -97,15 +97,15 @@ pub const CREEPER_CLEAR: f64 = 8.5;
 /// could be ordered and never tracked.
 pub const ENGAGE_MAX_START: f64 = 20.0;
 /// How far away a target may be for a `hunt`-ordered engagement to START.
-/// DECISION (2026-07-30, hunt routing): `hunt` is the chase-it-down verb — by
-/// its contract, any hostile he can NAME is a legitimate start — and naming
-/// one requires it to be in the monster snapshot, which is hard-capped at 24
-/// blocks (the per-tick monster scan in activity.rs). So the bound IS the
-/// snapshot radius: wider would order targets the engine cannot track, and
-/// narrower would introduce an `out_of_reach` refusal `hunt` has never given
-/// (its observable refusals are no_target / timeout / interrupted — preserved;
-/// with this value the range check can never fire on the hunt path, and it
-/// survives only as a belt against the snapshot radius drifting).
+/// `hunt` is the chase-it-down verb — by its contract, any hostile he can
+/// NAME is a legitimate start — and naming one requires it to be in the
+/// monster snapshot, which is hard-capped at 24 blocks (the per-tick monster
+/// scan in activity.rs). So the bound IS the snapshot radius: wider would
+/// order targets the engine cannot track, and narrower would introduce an
+/// `out_of_reach` refusal `hunt` has never given (its observable refusals
+/// are no_target / timeout / interrupted — preserved; with this value the
+/// range check can never fire on the hunt path, and it survives only as a
+/// belt against the snapshot radius drifting).
 pub const HUNT_ENGAGE_MAX_START: f64 = 24.0;
 /// A target that leaves the world inside this range, with its last spot in
 /// plain sight, is down — the same cutoff and the same visible-vs-covered
@@ -234,9 +234,9 @@ pub fn flinch_trigger(monsters: &[MonsterSnap]) -> Option<&MonsterSnap> {
 }
 
 /// What a target's absence from the snapshot means, pure. Same disambiguation
-/// as the hunt (amendment 2026-07-19 #2): last spot visible and empty at melee
-/// range ⇒ he watched it drop; ray blocked ⇒ it slipped behind cover, wait;
-/// anything else waits out the lost window.
+/// as the hunt: last spot visible and empty at melee range ⇒ he watched it
+/// drop; ray blocked ⇒ it slipped behind cover, wait; anything else waits out
+/// the lost window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LostVerdict {
     /// Keep the engagement — it may re-emerge.
@@ -300,7 +300,7 @@ pub struct CombatRun {
     pub flinch_from: Option<Vec3>,
     /// Set when the target is judged down; the report waits `DROP_SETTLE`.
     pub down_at: Option<Instant>,
-    /// Inventory at first engagement range, for the drop diff (C7).
+    /// Inventory at first engagement range, for the drop diff.
     pub inv_before: Option<Vec<(String, i32)>>,
 }
 
@@ -350,9 +350,10 @@ pub struct EngageOrder {
     pub args: serde_json::Value,
 }
 
-static ENGAGE_REQ: parking_lot::Mutex<
-    Option<(EngageOrder, tokio::sync::oneshot::Sender<(String, bool)>)>,
-> = parking_lot::Mutex::new(None);
+type ResultSender = tokio::sync::oneshot::Sender<(String, bool)>;
+
+static ENGAGE_REQ: parking_lot::Mutex<Option<(EngageOrder, ResultSender)>> =
+    parking_lot::Mutex::new(None);
 
 /// Ask the tick thread to start an engagement; the receiver resolves with the
 /// ack (or refusal) once the tick has verified the target. Called from the
@@ -443,17 +444,15 @@ pub fn tick(bot: &Client, shared: &Shared, snap: &Snapshot) {
 /// is sent.
 fn begin(bot: &Client, shared: &Shared, snap: &Snapshot, order: EngageOrder) -> (String, bool) {
     // Re-issuing `hit` at the target already being fought is not a new order:
-    // acknowledge without restarting (the enqueue dedupe rule, C11).
+    // acknowledge without restarting.
     {
         let slot = shared.combat.lock();
-        if let Some(run) = slot.as_ref() {
-            if run.target == order.target {
-                return controls::Outcome::ok()
-                    .fact("already_engaging", run.display.clone())
+        if let Some(run) = slot.as_ref()
+            && run.target == order.target {
+                return controls::Outcome::ack("already_engaging", run.display.clone())
                     .fact("seconds_in", run.started.elapsed().as_secs())
                     .render();
             }
-        }
     }
     let Some(m) = snap.monsters.iter().find(|m| m.entity == order.target) else {
         // Between the brain's snapshot and this tick the target left sight (or
@@ -481,8 +480,7 @@ fn begin(bot: &Client, shared: &Shared, snap: &Snapshot, order: EngageOrder) -> 
     let mut slot = shared.combat.lock();
     let display = order.display.clone();
     *slot = Some(CombatRun::new(order.target, m.kind, order.display, order.tool, dist, order.args));
-    controls::Outcome::ok()
-        .fact("engaging", display)
+    controls::Outcome::ack("engaging", display)
         .fact("dist_m", dist.round() as i64)
         .render()
 }
@@ -523,11 +521,10 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot) {
     let Some(my_pos) = snap.pos else { return };
 
     // --- Creeper flinch: target or bystander, the hiss preempts the fight. ---
-    if run.flinch_from.is_none() {
-        if let Some(c) = flinch_trigger(&snap.monsters) {
+    if run.flinch_from.is_none()
+        && let Some(c) = flinch_trigger(&snap.monsters) {
             run.flinch_from = Some(c.pos);
         }
-    }
     if let Some(from) = run.flinch_from {
         let d = my_pos.distance_to(from);
         // Re-locate the creeper if it is still tracked (it walks); fall back
@@ -572,7 +569,7 @@ fn step(bot: &Client, shared: &Shared, snap: &Snapshot) {
             run.down_at = None;
             if m.dist <= STRIKE_RANGE + 1.0 && run.inv_before.is_none() {
                 // Drop-diff baseline at first engagement range, not at order
-                // time — pickups from the approach never inflate `got` (C7).
+                // time — pickups from the approach never inflate `got`.
                 run.inv_before = Some(snap.inventory.clone());
             }
             if m.dist < run.best_dist - STUCK_EPSILON {
@@ -788,16 +785,20 @@ mod tests {
     /// bound inside the 24-block monster snapshot radius.
     #[test]
     fn the_constants_hold_their_ordering() {
-        assert!(STRIKE_RANGE < activity::ENTITY_REACH);
-        assert!(MELEE_HOLD_DIST > STRIKE_RANGE);
-        assert!(CREEPER_CLEAR > CREEPER_FLINCH_RADIUS);
-        assert!(ENGAGE_MAX_START <= 24.0, "monsters beyond 24m never enter the snapshot");
-        assert!(HUNT_ENGAGE_MAX_START <= 24.0, "monsters beyond 24m never enter the snapshot");
-        assert!(
-            HUNT_ENGAGE_MAX_START >= ENGAGE_MAX_START,
-            "hunt is the chase verb — it may never start tighter than hit"
-        );
-        assert!(KILL_RANGE >= STRIKE_RANGE, "a swing-range vanish must be judgeable");
+        const { assert!(STRIKE_RANGE < activity::ENTITY_REACH) };
+        const { assert!(MELEE_HOLD_DIST > STRIKE_RANGE) };
+        const { assert!(CREEPER_CLEAR > CREEPER_FLINCH_RADIUS) };
+        const { assert!(ENGAGE_MAX_START <= 24.0, "monsters beyond 24m never enter the snapshot") };
+        const {
+            assert!(HUNT_ENGAGE_MAX_START <= 24.0, "monsters beyond 24m never enter the snapshot")
+        };
+        const {
+            assert!(
+                HUNT_ENGAGE_MAX_START >= ENGAGE_MAX_START,
+                "hunt is the chase verb — it may never start tighter than hit"
+            )
+        };
+        const { assert!(KILL_RANGE >= STRIKE_RANGE, "a swing-range vanish must be judgeable") };
     }
 
     /// The start bound follows the ordering verb: `hit` is a swing order at
@@ -1007,14 +1008,13 @@ mod tests {
     }
 
     /// HONESTY: the engagement ack is an ACK — the breaker must never read
-    /// `{"ok":true,"engaging":…}` as a completed outcome and clear a failure
-    /// streak (the queued-ack hole, 2026-07-29, closed for queue acks and
-    /// closed here for engage acks).
+    /// `{"ack":"engaging",…}` as a completed outcome and clear a failure
+    /// streak.
     #[test]
     fn the_engagement_ack_is_an_ack_not_an_outcome() {
-        assert!(controls::is_queue_ack(r#"{"ok":true,"engaging":"Zombie","dist_m":4}"#));
+        assert!(controls::is_queue_ack(r#"{"ack":"engaging","task":"Zombie","dist_m":4}"#));
         assert!(controls::is_queue_ack(
-            r#"{"ok":true,"already_engaging":"Zombie","seconds_in":12}"#
+            r#"{"ack":"already_engaging","task":"Zombie","seconds_in":12}"#
         ));
         // A real completion is not an ack.
         assert!(!controls::is_queue_ack(

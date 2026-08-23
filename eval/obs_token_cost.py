@@ -60,7 +60,7 @@ def collect_obs(run_dir: pathlib.Path) -> list[str]:
 def stats(counts: list[int]) -> dict:
     xs = sorted(counts)
     n = len(xs)
-    pct = lambda p: xs[min(n - 1, int(p / 100 * n))]  # noqa: E731
+    pct = lambda p: xs[min(n - 1, int(p / 100 * n))]
     return {"n": n, "mean": round(sum(xs) / n, 1), "p50": pct(50),
             "p90": pct(90), "max": xs[-1]}
 

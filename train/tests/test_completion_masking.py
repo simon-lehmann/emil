@@ -1,4 +1,4 @@
-"""T1 — completion-only masking (HARNESS_FIXPLAN §1, Stage T-1).
+"""T1 — completion-only masking.
 
 Pins the span math of train/collation.py::encode_example against a stub tokenizer
 (train/tests/stub_tokenizer.py) and the builder-side per-target-turn splitting in

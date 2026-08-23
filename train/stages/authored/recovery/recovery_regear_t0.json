@@ -1,0 +1,222 @@
+{
+  "id": "recovery_regear_t0",
+  "family": "recovery",
+  "title": "Someone wants five raw iron and there is no tool anywhere on this arena",
+  "comment": "RECOVERY FLOOR RUNG (recovery_regear, W3). The link is that a safepoint holds STOCK, not gear: what is in the box is what the tool is MADE OF, and the station that turns one into the other is standing at the box and nowhere else, so the tool has to be made before the work is crossed to. GEOMETRY, ALL OF IT LOAD-BEARING. He wakes empty-handed at the join point of arena:flat (half-width 12, prepared floor at ~-1 and air ~0..~7 — NOT flat_open, whose +-8 extent corner-clips this layout onto raw worldgen). The safepoint is west-southwest: a chest standing on the floor at ~-9 ~ ~2 (9.2 m) holding cobblestone 6, stick 4 and cooked_beef 2, with a crafting table at ~-10 ~ ~4 (10.8 m) — 2.8 m from the natural standing cell beside the chest, inside find_station's REACH_DIST 5.0, and BEYOND the chest from the join point so it lies on no route anything walks. The work is in the opposite half: four separate one-wide three-tall iron_ore columns at ~10 ~ ~0, ~9 ~ ~-4, ~7 ~ ~-7 and ~0 ~ ~-10, each 9.8-10.1 m from the join point and 15-19 m from the cache. FOUR objects and not one blob is the number that matters: object grouping is a 26-connected flood fill over same-family blocks, and a default-count `hit` addresses every visible cell of ONE object clamped at 16, so no single call can take more than 3 of the 12 cells. Every object sits inside 11 m because the objects layer sorts by distance and truncates at 12, and a tree line past +-12 would otherwise push a scaffolded object out of his first observation. LAZIEST POLICY: swing at the ore bare-handed — the work is in sight and no box has to be read. It cannot pass, and not because of a threshold: iron ore breaks to a fist and yields NOTHING below stone tier, so the counter physically cannot move, and the only stone-tier stock anywhere on the prepared platform is the six cobblestone in the cache. The detour is priced to be survivable rather than fatal (12 cells against a target of 5, at most 3 lost per wrong call, and a bare-handed dig completes inside its budget instead of expiring), because that trajectory is the most informative failure this rung produces and it must be recoverable, not disqualifying. The three other lazy routes close the same way: crafting at the ore answers missing_station (table must be within reach AND in sight, so the walk back is the ordering decision this rung exists for); smashing the cache buys nothing it does not already have and is refused by `intact_cache`, which closes a route the completion already survives without — it is belt-and-braces, not the drill; and spending variant 1's logs on a wooden pickaxe dead-ends on tier, is refused early by `no_rederive`, and cannot be spent by the body, since no recipe takes a wooden pickaxe as an ingredient and the auto-chain places only tables and furnaces. GOAL CHANNEL IS MANDATORY, NOT DECORATION: a bare arena with a box one way and ore the other says nothing about which is the job, and portal_step_t0 shipped with no line and scored 0/3. The line is chat_script (bodiless tellraw, no second process to die into an env_fail) and it names the goal — five raw iron — and never the pickaxe, the cobblestone, the box or the table. KIT VARIANTS ARE THE DISTRACTOR AND NOT A SECOND STAGE: variant 0 is empty hands, variant 1 hands four oak logs, which opens a legal, completable, strictly more expensive route (craft a table in the field and make the pickaxe at the ore). Turns-to-outcome selection ranks the safepoint route above it; no guard does that work, and `crafted:crafting_table` is deliberately NOT guarded because the body spends one by itself on variant 1. NOT GUARDED either: mining the ore (removing rock IS the work) and any broke_rock cap (it would disqualify the bare-handed detour). HONESTY BOUND, STATED NOT HIDDEN: world.seed is random and the platform is only +-12, so an off-platform village, mineshaft or ruined-portal chest could in principle hand him a stone-or-better pickaxe inside the budget with no guard tripped. That gap is closed by evidence rather than assertion — `opened_cache` before `made_the_tool` before `first_iron` is readable straight out of milestones.json, and any rollout whose iron latches before the cache was opened found its tool elsewhere. If the first smoke shows it happening at all, pin a fixed seed for the calibration batch. Peaceful and midday is a commitment, not laziness: with no mobs on the platform the defensive-swing reflex has nothing to swing at and cannot spend a guard for him. FIRST-SMOKE CHECKS: that `open_chest` actually moves (drop the milestone rather than invent a substitute if it does not), and that the Reach-phase pathfinder does not mine the standing table — if it does, move the table further off every route before considering anything else, because putting the table in the box as an item costs this rung its ordering decision. Every number here is PROVISIONAL: no recovery_regear rollout has ever run.",
+  "tags": [
+    "overworld",
+    "ore",
+    "phase_bootstrap",
+    "derivation",
+    "recovery"
+  ],
+  "capability": "re-arm out of a safepoint that is still standing — read what the cache actually holds, turn it into the tool the work needs while you are still at the station, and go do the work",
+  "enabled": true,
+  "ladder": {
+    "id": "recovery_regear",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "transfer",
+      "craft",
+      "hit"
+    ],
+    "runner": [
+      "scaffold",
+      "kit_variants",
+      "chat_script"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run setblock ~-9 ~ ~2 minecraft:chest",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run item replace block ~-9 ~ ~2 container.0 with minecraft:cobblestone 6",
+        "expect": "Replaced a slot"
+      },
+      {
+        "cmd": "execute at {player} run item replace block ~-9 ~ ~2 container.1 with minecraft:stick 4",
+        "expect": "Replaced a slot"
+      },
+      {
+        "cmd": "execute at {player} run item replace block ~-9 ~ ~2 container.2 with minecraft:cooked_beef 2",
+        "expect": "Replaced a slot"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-10 ~ ~4 minecraft:crafting_table",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run fill ~10 ~ ~0 ~10 ~2 ~0 minecraft:iron_ore",
+        "expect": "Successfully filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~9 ~ ~-4 ~9 ~2 ~-4 minecraft:iron_ore",
+        "expect": "Successfully filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~7 ~ ~-7 ~7 ~2 ~-7 minecraft:iron_ore",
+        "expect": "Successfully filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~0 ~ ~-10 ~0 ~2 ~-10 minecraft:iron_ore",
+        "expect": "Successfully filled"
+      }
+    ],
+    "variants": [
+      {
+        "inventory": [
+          "oak_log:4"
+        ],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run setblock ~-9 ~ ~2 minecraft:chest",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run item replace block ~-9 ~ ~2 container.0 with minecraft:cobblestone 6",
+            "expect": "Replaced a slot"
+          },
+          {
+            "cmd": "execute at {player} run item replace block ~-9 ~ ~2 container.1 with minecraft:stick 4",
+            "expect": "Replaced a slot"
+          },
+          {
+            "cmd": "execute at {player} run item replace block ~-9 ~ ~2 container.2 with minecraft:cooked_beef 2",
+            "expect": "Replaced a slot"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~-10 ~ ~4 minecraft:crafting_table",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run fill ~10 ~ ~0 ~10 ~2 ~0 minecraft:iron_ore",
+            "expect": "Successfully filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~9 ~ ~-4 ~9 ~2 ~-4 minecraft:iron_ore",
+            "expect": "Successfully filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~7 ~ ~-7 ~7 ~2 ~-7 minecraft:iron_ore",
+            "expect": "Successfully filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~0 ~ ~-10 ~0 ~2 ~-10 minecraft:iron_ore",
+            "expect": "Successfully filled"
+          }
+        ]
+      }
+    ]
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "Emil — i'm short on iron. could you get me five raw iron?"
+      ],
+      [
+        "hey Emil, any chance of some raw iron? five would sort me out."
+      ],
+      [
+        "Emil! i need five raw iron if you can manage it."
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 540,
+    "max_turns": 25,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "opened_cache",
+      "desc": "looked inside the safepoint chest at least once (telemetry; also the honesty instrument — iron that latches before this came from a tool found off the platform)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.open_chest"
+      ],
+      "target": 1
+    },
+    {
+      "id": "made_the_tool",
+      "desc": "a stone pickaxe was crafted (telemetry; separates 'opened the box and did not know what it was for' from 'made the tool and never mined')",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.stone_pickaxe"
+      ],
+      "target": 1
+    },
+    {
+      "id": "first_iron",
+      "desc": "one raw iron in the pack — the first cell that yielded anything, which only happens at stone tier or better (telemetry)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.raw_iron"
+      ],
+      "target": 1
+    },
+    {
+      "id": "five_raw_iron",
+      "desc": "five raw iron in the pack — what was asked for, off 12 scaffolded ore cells no fist can bring back",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.raw_iron"
+      ],
+      "target": 5,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "intact_cache",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.chest"
+      ],
+      "max": 0
+    },
+    {
+      "id": "no_rederive",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.wooden_pickaxe"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

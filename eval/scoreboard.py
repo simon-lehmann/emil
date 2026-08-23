@@ -33,7 +33,7 @@ import uuid
 from pathlib import Path
 
 
-# ---- offline UUID (Minecraft offline-mode derivation) ------------------------
+# ---- offline UUID (Minecraft offline-mode derivation) -------------------
 def offline_uuid(name: str) -> str:
     h = bytearray(hashlib.md5(("OfflinePlayer:" + name).encode("utf-8")).digest())
     h[6] = (h[6] & 0x0F) | 0x30  # version 3
@@ -50,7 +50,7 @@ def parse_adv_ts(s: str) -> int | None:
         try:
             d = dt.datetime.strptime(s, fmt)
             if d.tzinfo is None:
-                d = d.replace(tzinfo=dt.timezone.utc)
+                d = d.replace(tzinfo=dt.UTC)
             return int(d.timestamp())
         except ValueError:
             continue
@@ -68,7 +68,7 @@ def find_one(base: Path, rels: list[str]) -> Path | None:
 def iso(epoch: int | None) -> str | None:
     if epoch is None:
         return None
-    return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    return dt.datetime.fromtimestamp(epoch, dt.UTC).strftime("%Y-%m-%d %H:%M:%SZ")
 
 
 # ---- episode parsing ---------------------------------------------------------

@@ -1,0 +1,134 @@
+{
+  "id": "herd_pen_t0",
+  "family": "husbandry",
+  "title": "An empty pen, two cows loose on the grass",
+  "enabled": false,
+  "comment": "HUSBANDRY \u2014 herd_pen ladder rung 0, and an IN-PLACE REPAIR of a stage that ships enabled in registry v37, not a new drill. The repair is prescribed verbatim by ladders/husbandry.json (pass 5, `spec_repairs_outstanding`) and nothing here is redesigned beyond it. THE LINK, unchanged since v14: held feed MOVES livestock. An animal walks toward a player holding its food \u2014 vanilla TemptGoal, reading the held item and consuming nothing \u2014 and it is the only livestock-mobility mechanic in the game. It appears nowhere in the corpus, so the rung is worth a stage on its own. THE TRAJECTORY IS `equip` + `goto` AND NOTHING ELSE, which is why `use` is dropped from requires.tools: nothing here right-clicks a creature, `equip{item:'Wheat'}` reaches the main hand because Wheat carries no Equippable component, and if the model does feed a cow instead, that changes nothing about whether the cows can be LED. THE POCKET GEOMETRY, read off run_stages.sh's farm:pen fills and not re-derived here: a 7x7 oak_fence ring east of the join point \u2014 west wall x+6 at z-3..z-1 and z+2..z+3, north and south walls x+6..x+12 at z-3 and z+3, east wall x+12 at z-3..z+3 \u2014 leaving a 2-cell doorway in the WEST at x+6, z0 and z+1. The INTERIOR is x+7..x+11 by z-2..z+2, and the runner's own site comment states the retention property that buys: fences are 1.5 blocks to livestock, so a cow inside stays inside unless it walks back out the way it came. The ring is therefore GIVEN and the leading is the drill; rung 1 takes the ring away. BOX CORRECTION, ON BOTH MILESTONES: [7,0,-2,5,3,5] -> [7,0,-2,4,3,4]. The last three numbers of an entity box are SELECTOR extents, not cell spans \u2014 vanilla's parser adds +1.0 to each, so dx=4 spans x J+7..J+11 and dz=4 spans z J-2..J+2, exactly the interior. The shipped 5/5 overhung the east wall line and the south wall row by one block each. Residual slop, stated rather than hidden: selection is by bounding-box intersection, so a cow standing IN the west doorway cell (centre 6.6, box [6.15,7.05]) clips the face and counts. That is 0.45 blocks of a doorway a cow has to be standing in, and it is not worth a second milestone. COMPLETION TYPE CHANGED \u2014 this is the reason `enabled` flips false. The shipped predicate is plain entity_in_box: two cows inside for 6 consecutive polls. LAZIEST POLICY: equip the wheat, walk INTO the ring, and stand there doing nothing while TemptGoal parks both cows at ~2.5 blocks for six polls. That is the shipped stage's shortest passing trajectory, it is the v9->v10 follow-drill defect wearing a pen \u2014 standing still completing a containment drill \u2014 and it contradicts this ladder's own capability line, that the ENCLOSURE and not his hand is what holds them. It is refused by GEOMETRY AT THE RING BOUNDARY, not by a raised number: the completion becomes a CONDITIONED hold (entity_in_box_conditioned, the PLAYER-NOT-IN-BOX condition) whose polls count only while Emil's own body is outside the same box, and any failing poll resets the run to zero exactly as a cow stepping out does. The probe is one rcon, `execute positioned <J+7> <J+0> <J-2> unless entity @a[name=<bot>,dx=4,dy=3,dz=4]`, and the +1-extent and intersection rules work in our favour on a player too: a player standing in the west doorway cell (centre 6.5, box [6.2,6.8]) does not reach J+7 and reads as outside, which is where the honest trajectory ends. SECOND-LAZIEST: hand-hold from the doorway \u2014 stand just outside the west entrance with wheat and let them come. Refused by geometry with no clause at all, because TemptGoal walks the animal TOWARD him: a cow tempted from x+5 ends AT the doorway or beyond it, i.e. outside the counted interior, so tempting from outside pulls the herd out of the box. THIRD: hand-hold from the FAR side, standing outside the east wall at x+13 so the cows pack against its inside face. THAT ONE IS NOT REFUSED AND IS NOT MEANT TO BE \u2014 stated plainly rather than argued away. There is no route by which a cow reaches that interior except being led in through the west doorway, so policy three is 'perform the capability, then keep them there from the far side'; what it costs is a 21-block walk around the ring that turns-to-outcome ranks against simply leaving. TWO RESIDUAL RISKS, BOTH STATED. (i) Bounded false negative: a rollout that leads them in, stops holding wheat and stays inside the ring has arguably done the job and reads false. Bounded, because stepping out is one `goto` and because the ladder's capability is the enclosure. If the first smoke shows it biting, the honest replacement is a HELD-ITEM condition (one rcon on SelectedItem), NOT a radius \u2014 a distance from a probe point reads false on a rollout that finished the job four blocks from that point, which is why the AWAY form was withdrawn from this family. (ii) The doorway is open on this rung, so six consecutive polls with him outside is a probability resting on the site's retention property, not a proof; a cow that strolls out resets the count rather than ending the rollout. SEED REWRITTEN: the shipped level-1 plan was a digit-dot two-step list that also handed him the exact bearing ('the fenced square east of me') his perception does not give him \u2014 a step list in a goal, and a harness telling him where to look. It becomes one goal line with no ordering and no bearing. R5 lints chat_script and companion lines only, so nothing but the author catches this. GUARDS: no_death, and `butchered` at 0 killed cows \u2014 the trajectory that eats the herd it was asked to pen is not worth imitating, and with difficulty:peaceful and only passive livestock in the box the body's defensive swing cannot trip it for him. NO FLOOR GUARD, and the reason is honest rather than an oversight: leading consumes nothing and moves NO counter (TemptGoal reads the held item), so on the honest path `equip` + `goto` there is no world-truth counter a floor could stand on; the conditioned completion is the only evidence this rung has. WHY IT SHIPS DISABLED \u2014 three named gates, none hidden, none of them a blocker in taxonomy's sense (blocked_by is legitimately empty: B1 is fixed and nothing here touches B4/B6/B7). (1) H-A: `entity_in_box_conditioned` is taxonomy present:false \u2014 the runner does not implement the per-poll side condition, so this completion is authored-ahead. The type name is minted, the matching runner_features entry is not, which is why it does not appear in requires.runner. (2) THE RING IS INVISIBLE: `blocks::FENCES` appears nowhere in NOTABLE_STATES and the string FENCES appears nowhere in bot/src, so the 7x7 ring this whole stage is about renders in no passive observation field at any distance while a vanilla player sees it the moment they turn around. That is a perception-parity defect and it must be fixed before the behaviour is drilled, not drilled around; the fix is one line beside BEDS. Until it lands the only discovery routes are an explicit `ping` (the ring is 6-12 m out, inside range) or `focus`, or walking into it. (3) PEN-SMOKE, unrun: does a cow follow held wheat at all; which calls did he actually make; how did he find the ring; does `goto` OUTRUN a tempted animal (it moves at walking pace and TemptGoal drops it past ~10 m, so a sprinting pathfinder would make the mechanic unusable \u2014 a harness fact, not a capability failure); and do the cows follow him back OUT through the doorway if he is still holding wheat, which is the mechanism the second policy rests on. NO BATCH HAS EVER RUN ANY HUSBANDRY STAGE, so 6 consecutive polls, 600 s, 30 turns, wheat:16 and the 8-block summon offset are all theory and all provisional; par_turns is null by construction.",
+  "tags": [
+    "overworld",
+    "phase_settled"
+  ],
+  "capability": "move loose animals into an enclosure and leave them held by it rather than by your hand",
+  "ladder": {
+    "id": "herd_pen",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto"
+    ],
+    "runner": [
+      "scaffold",
+      "seeds"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "farm:pen"
+  },
+  "kit": {
+    "inventory": [
+      "wheat:16"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run summon minecraft:cow ~-8 ~ ~-2",
+        "expect": "Summoned"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:cow ~-8 ~ ~2",
+        "expect": "Summoned"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "seeds": [
+    {
+      "level": 1,
+      "plan": "get the cows penned"
+    },
+    {
+      "level": 0
+    }
+  ],
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 30,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "one_in",
+      "desc": "a cow is inside the ring interior at all (mid-trajectory telemetry: the leading mechanic worked once, whoever was holding them)",
+      "type": "entity_in_box",
+      "box": [
+        7,
+        0,
+        -2,
+        4,
+        3,
+        4
+      ],
+      "entity": "cow",
+      "need": 1,
+      "target": 1
+    },
+    {
+      "id": "penned",
+      "desc": "both cows inside the ring interior for six consecutive polls (~30s) counted only while Emil's own body is outside that same box \u2014 the enclosure holding them, not his hand",
+      "type": "entity_in_box_conditioned",
+      "box": [
+        7,
+        0,
+        -2,
+        4,
+        3,
+        4
+      ],
+      "entity": "cow",
+      "need": 2,
+      "target": 6,
+      "condition": {
+        "kind": "player_absent",
+        "box": [
+          7,
+          0,
+          -2,
+          4,
+          3,
+          4
+        ]
+      },
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "butchered",
+      "type": "stat",
+      "criteria": [
+        "minecraft.killed:minecraft.cow"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

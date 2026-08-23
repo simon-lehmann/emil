@@ -15,9 +15,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import run_standalone  # noqa: E402
-
-import build_dataset as bd  # noqa: E402
+import build_dataset as bd
+from _util import run_standalone
 
 SCENARIO = {
     "id": "walk-then-craft-1",
@@ -64,13 +63,12 @@ def test_movement_then_action_renders_one_turn_with_no_fabricated_wake_obs():
     # Movement result is the CONTROLS-1 serve-time ack — the C11 JSON facts
     # exactly as bot/src/skills.rs::ack_outcome renders Ack::Queued (the exact
     # bytes are pinned Rust-side in queue_acks_state_facts_not_restart_claims).
-    # The pre-cut prose ack ("queued: {label} — starting now; ...") was RETIRED
-    # at the controls cut and is pinned dead by bot/src/prompt.rs; this test
-    # used to pin it as "the serve-time ack" (re-review 2026-07-27).
+    # The prose ack ("queued: {label} — starting now; ...") is retired and
+    # pinned dead by bot/src/prompt.rs.
     tool_msgs = [m for m in msgs if m.get("role") == "tool"]
-    assert tool_msgs[0]["content"] == (
-        '{"ok":true,"queued":"walking to (10, 64, -5)","position":0,'
-        '"note":"nothing has happened yet; the result arrives when it finishes"}')
+    # Slim shape: no note, and position only when queued BEHIND something —
+    # pinned Rust-side in queue_acks_state_facts_not_restart_claims.
+    assert tool_msgs[0]["content"] == '{"ack":"queued","task":"walking to (10, 64, -5)"}'
     # The quick action keeps its authored outcome, wrapped exactly as
     # skills.rs::as_result wraps prose ({"ok":…,"note":…}) — every result the
     # controls-1 model reads is JSON, bare prose is a legacy-era shape.
@@ -100,13 +98,11 @@ def test_controls1_movement_verbs_all_get_acks_and_unauthored_results_are_json()
     examples, drops = _build(scenario)
     assert len(examples) == 1
     tool_msgs = [m for m in examples[0].messages if m.get("role") == "tool"]
-    note = '"note":"nothing has happened yet; the result arrives when it finishes"'
-    assert tool_msgs[0]["content"] == (
-        '{"ok":true,"queued":"hunting the Zombie","position":0,' + note + "}")
+    assert tool_msgs[0]["content"] == '{"ack":"queued","task":"hunting the Zombie"}'
     assert tool_msgs[1]["content"] == (
-        '{"ok":true,"queued":"walking to Simon","position":1,' + note + "}")
+        '{"ack":"queued","task":"walking to Simon","position":1}')
     assert tool_msgs[2]["content"] == (
-        '{"ok":true,"queued":"walking to #3","position":2,' + note + "}")
+        '{"ack":"queued","task":"walking to #3","position":2}')
     assert tool_msgs[3]["content"] == '{"ok":true}', \
         "unauthored controls-1 result is Outcome::ok()'s bytes"
     assert drops["scenario_ack_rewrites"] == 3

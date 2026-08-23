@@ -407,7 +407,7 @@ def load_validator():
     to the local transcription if the import breaks."""
     try:
         sys.path.insert(0, str(REPO_ROOT / "train"))
-        import build_dataset  # noqa: F401
+        import build_dataset
         return ("build_dataset", build_dataset.validate_tool_call,
                 build_dataset._normalize_args, build_dataset.ValidationError)
     except Exception as e:  # pragma: no cover — parachute path

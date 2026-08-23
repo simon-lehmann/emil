@@ -168,7 +168,7 @@ def main() -> int:
 
             # Per-stage scores when the run was scored; the pass/fail form
             # only for unscored runs.
-            def _stage(s):
+            def _stage(s, run=run):
                 sid = s.get("id", "?")
                 v = run["stage_scores"].get(sid)
                 if v is not None:
@@ -179,8 +179,8 @@ def main() -> int:
             detail = " ".join(_stage(s) for s in stages) or "(no results)"
             rev = m.get("bot_rev", "?") + ("*" if m.get("bot_dirty") else "")
             print(f"    {m.get('run_id', '?'):<22} {score:>6} {passed}/{len(stages):<3} "
-                  f"{str(m.get('train_run') or '-'):<14} "
-                  f"{str(m.get('dataset_id') or '-'):<16} {rev:<9} {detail}")
+                  f"{m.get('train_run') or '-'!s:<14} "
+                  f"{m.get('dataset_id') or '-'!s:<16} {rev:<9} {detail}")
     print()
     unattr = sum(1 for r in runs if not r["meta"].get("dataset_id"))
     if unattr:

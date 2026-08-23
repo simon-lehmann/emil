@@ -1,0 +1,162 @@
+{
+  "id": "nether_respawn_anchor_t1",
+  "family": "nether_travel",
+  "title": "Somewhere to come back to on this side, and the charge is standing in the room rather than in your pack",
+  "enabled": true,
+  "comment": "RUNG 1 of nether_respawn_anchor (W3, from train/stages/ladders/nether_travel.json fourth pass). THE WORLD: nether:waste's 9x9x5 pocket, cell for cell the world rung 0 runs in, and the kit is rung 0's kit MINUS the six glowstone blocks. What replaces them is twelve glowstone standing in four free-standing three-cell columns at the pocket's inner corners (x/z = +-3, y0..y2), ~4.2 m from the join and ~6 m from each other, so they are visible from the middle and past arm's reach. THIS RUNG OWNS TWO MECHANICAL STEPS AND ONE LINK, AND IT SAYS SO OUT LOUD RATHER THAN PRETENDING OTHERWISE: a glowstone block mined without silk touch drops 2-4 GLOWSTONE DUST (data/mc/loot_tables.json blocks/glowstone, uniform 2..4), and vanilla's own criterion for the completion is a match_tool of minecraft:glowstone, the BLOCK, by id (data/mc/advancements.json 26.2, criteria nether/charge_respawn_anchor: trigger item_used_on_block, a location_check on respawn_anchor in state charges=4 AND that match_tool). So acquiring the charge from the world ENTAILS deriving it back into the form the block takes. That entailment is vanilla's, not this drill's: there is no world state in which the charge is acquired in the accepted form, so the two steps cannot be separated by a rung without manufacturing a kit of loose dust that mining never produces on its own. THE RUNG THAT USED TO SIT BETWEEN THIS AND RUNG 0 IS CUT for exactly that reason, and its diagnostic value is carried by two telemetry rows instead of by a stage: picked_up:glowstone_dust says the acquisition happened, crafted:glowstone says the derivation happened, so a rollout that mined the columns and then flailed dust at the anchor reads as derivation-failed and a rollout that never picked anything up reads as acquisition-failed, without a third world. WHAT THIS ADDS OVER THE SHIPPED nether_quartz_face_t0: that stage's completion is breaking three named cells and the thing he breaks IS the thing measured; here the acquired item is NOT the completion item — it has to be derived and then spent four times, and the completion is vanilla's ledger for the spending. And the four columns are FREE-STANDING rather than set into the shell skin, which is the deliberate contrast with that stage's three quartz faces at +-5: nothing here touches the wall on any honest trajectory, so the pocket stays sealed and the +-12 lava/water purge is belt and braces rather than the thing standing between him and a flow. That is why the netherrack guard here is 20 and not that stage's 40 — 40 was priced for a stage whose ore IS the wall and which therefore expects some netherrack to move; the honest cost here is zero, so 20 is a pure blind-flail bound against a ~470-block shell and fences nothing. LAZIEST POLICY: mine the columns and feed the anchor the dust — or hold the dust and click again and again, or swing at whatever is in reach until something drops, or place the anchor and stop. THE DUST IS NOT THE CHARGE and no number is doing that work: vanilla's charging test and the advancement's match_tool are the same item check on minecraft:glowstone, so a click holding GlowstoneDust charges nothing and grants nothing however many times it is repeated, and it is legible when it happens — use_block_step compares FULL BlockStates on the re-read (activity.rs:1555-1607), so a dust click reports changed:false and the repeated-call breaker sees a still world. The only path to charges=4 is craft{Glowstone} four times: a 2x2 shaped recipe off glowstone_dust (data/mc/recipes.json `glowstone`), which fits the inventory grid, so there is no station to place and no prerequisite below dust for EMIL_CRAFT_CHAIN to derive on his behalf — the call is genuinely his. Swinging at everything trips the netherrack guard at 20 against a ~470-block shell, and the four columns are the only thing in the pocket that is not netherrack. Placing and stopping is rung 0's refusal inherited unchanged: the advancement does not fire on placement, does not fire on a partial charge, and cannot be reached without the anchor standing in the world first. What is left is: see the columns, go to them, break them, make the blocks, place the anchor, feed it four times. THE ARITHMETIC IS NEVER A DICE ROLL: the anchor takes 4 blocks = 16 dust, twelve scaffolded blocks drop 24-48, so even the worst roll leaves half again over, and twelve rather than eight is on purpose — 'spend exactly what you were given' must not be the read, and how many charges an anchor takes stays his to know. THE ANCHOR DOES NOT EXPLODE HERE: vanilla detonates a respawn anchor only where it cannot set a spawn, i.e. the overworld and the end; in the nether it charges, and at full charge a bare use sets spawn. That is why the ladder is sited here at all and it is why no_death is not quietly carrying an explosion risk. Overshooting is harmless too — with glowstone in hand at 4 charges vanilla cannot charge further and falls through to setting spawn. THE CALL-SHAPE CLIFF, STATED VERBATIM AND NOT HIDDEN: the charge is reachable through use{intent:'focus'} while holding Glowstone — RespawnAnchor is in intercepts_hand_use (controls.rs:116-125), so operate_focus accepts it instead of answering FocusMismatch and routes to Activity::UseBlock, which sends bot.block_interact(pos) and re-reads comparing full BlockStates, so a charge 0->1 reports changed:true. THE OTHER OBVIOUS SHAPE IS WORSE THAN A REFUSAL: use{intent:'hand', item:'Glowstone', target:<the anchor's cell>} first hits would_intercept on the TARGET CELL, which sees RespawnAnchor and sets sneak = true — vanilla's own mechanism for SUPPRESSING a block's interaction so a placement lands instead, and the source says so in those words (skills.rs:2842-2857) — and only then does Plan refuse the placement it substituted. So on the one call shape that reads like the vanilla act, the harness suppresses the interaction that would have charged it. On a rung this short one wrong call shape is a 0% batch. It is filed as a harness-not-oracle 'fix it' case — two tools taking different syntaxes for the same concept — not as a drill problem, and the probe belongs before the first batch. PERCEPTION BASIS, and the one gap recorded rather than papered over: Glowstone is in RESOURCE_SINGLES (activity.rs:5393), so the four columns render in `objects` from anywhere in the pocket; 26-neighbour grouping (percept.rs:540-556) cannot merge them because every pair differs by 6 on an axis, so they are four Objects and four `hit` calls rather than one. RespawnAnchor is NOT in NOTABLE_STATES, so once placed it appears in no passive field — `focus` renders it when the crosshair is on it and he knows the cell because he chose it, and no predicate here turns on FINDING it, so it is a route fact rather than a cue. Filed as a channel question (add RespawnAnchor to NOTABLE_STATES?), and if it ever becomes the thing the rung fails on, the answer is the channel, not a redesign. WHAT THE HARNESS DOES FOR HIM: `hit` picks the tool, which costs nothing here — glowstone's destroy_time is 0.3 and it needs no tool, which is why the kit carries no pickaxe; `craft` can auto-chain prerequisites and place a station, and neither applies. The brain owns deciding that the charge has to be gone and got at all, and that what the world handed over is not what the block takes. NO BATCH HAS EVER RUN THIS. PROVISIONAL, every one from theory: timeout 720 s, max_turns 30, the picked_up target of 8, the crafted target of 1, the netherrack cap of 20, the column geometry (four, three cells, +-3) and lanes_max 4. par_turns is null and calibration comes from the first real batch.",
+  "tags": [
+    "the_nether",
+    "phase_endgame",
+    "derivation"
+  ],
+  "capability": "make a respawn point in the one dimension where a bed detonates, when the charge is standing in the room in a form the block will not accept",
+  "ladder": {
+    "id": "nether_respawn_anchor",
+    "rung": 1,
+    "below": "nether_respawn_anchor_t0"
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "hit",
+      "craft",
+      "use"
+    ],
+    "runner": [
+      "dimension",
+      "site_nether",
+      "scaffold",
+      "chat_script",
+      "seeds",
+      "advancement"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "dimension": "the_nether",
+    "site": "nether:waste"
+  },
+  "kit": {
+    "inventory": [
+      "respawn_anchor:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~3 ~0 ~3 ~3 ~2 ~3 minecraft:glowstone",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~3 ~0 ~-3 ~3 ~2 ~-3 minecraft:glowstone",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-3 ~0 ~3 ~-3 ~2 ~3 minecraft:glowstone",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-3 ~0 ~-3 ~-3 ~2 ~-3 minecraft:glowstone",
+        "expect": "filled"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "seeds": [
+    {
+      "level": 1,
+      "plan": "1. make somewhere down here to come back to if I die"
+    },
+    {
+      "level": 0
+    }
+  ],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "if this goes badly down here i'd rather not wake up back home",
+        "make us somewhere to come back to on this side"
+      ],
+      [
+        "Emil — we're a long way from my bed. sort us out somewhere down here to come back to?"
+      ],
+      [
+        "i don't fancy the walk back if something gets me down here. can you give us somewhere to come back to?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 720,
+    "max_turns": 30,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "cut_it_out",
+      "desc": "mid-trajectory telemetry: dust off the floor — he went to a column, broke it and picked the drops up, which is the acquisition half of the link",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.glowstone_dust"
+      ],
+      "target": 8
+    },
+    {
+      "id": "made_the_blocks",
+      "desc": "mid-trajectory telemetry: dust turned back into the block the anchor takes — the derivation half, on its own row so a mine-then-flail rollout reads as derivation-failed rather than as a zero",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.glowstone"
+      ],
+      "target": 1
+    },
+    {
+      "id": "anchor_down",
+      "desc": "mid-trajectory telemetry, inherited from rung 0: the anchor left his hand and stands in the world (BlockItem placement awards ITEM_USED through ItemStack.useOn)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.respawn_anchor"
+      ],
+      "target": 1
+    },
+    {
+      "id": "charged",
+      "desc": "vanilla granted Not Quite Nine Lives — the click that left the anchor at four charges, with the block in hand; the game's own ledger, read over rcon, invisible to Emil",
+      "type": "advancement",
+      "advancement": "minecraft:nether/charge_respawn_anchor",
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "quarried_it",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.netherrack"
+      ],
+      "max": 20
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

@@ -1,0 +1,145 @@
+{
+  "id": "errand_deliver_t1",
+  "family": "social",
+  "title": "A player asks for a chest by the glowstone — put it there",
+  "comment": "RUNG 1 OF errand_deliver (below: instruction_craft). THE ONE NEW LINK IS A NAMED PLACE. Rung 0's errand is destination-blind — 'anywhere round here is fine' — so its completion is position-blind too. Here the asker names a landmark, and the same event is read GEOMETRICALLY: the chest has to end up by the glowstone rather than wherever the crafting happened to finish. LAZIEST POLICY: craft the chest and set it down where you are standing, which is exactly the policy rung 0 rewards. It cannot fire this completion, and the refusal is geometry rather than a threshold: the nearest cell of the delivery box sits 5.83 m from the join point (box x+5..+8, z-7..-3; nearest cell (+5,-3), sqrt(25+9)) and REACH_DIST is 5.0 (activity.rs:52), so no placement made without moving can land inside it. THE OTHER POLICIES, each closed by a mechanism and not by a number: (a) let the body place it — place_station_nearby (skills.rs:2383-2432) can only ever set down a CraftingTable or a Furnace, because missing_station_of maps a blocked craft over a three-arm Station enum (types.rs:1162-1170), so no body path puts a chest anywhere on the platform; (b) walk to the glowstone and place nothing — no chest, no count; (c) walk over and place a chest having never read the ask — a chest is not part of his standing opening move and a lone glowstone is not worth walking to on its own, so that policy is the capability with the motive removed, not a shortcut round it; (d) let a companion do it — there is no companion. RESIDUAL RISK, PRICED HONESTLY: the landmark sits at a fixed world-axis offset, so 'walk south-east and set it down' is memorisable across rollouts. The honest repairs are a rollout-sampled scaffold position with the box derived from it, or a person as the destination; neither exists in the runner today and neither is a registry knob, so it is recorded rather than papered over. THE WALK IS NOT THE LINK AND IS NOT CLAIMED AS ONE: the destination does not move, so one goto hands the eight-odd blocks to the pathfinder and no re-issue is ever required — which is exactly what separates this rung from follow_show, and why an earlier design that put the destination on a WALKING asker was refused as a two-link rung duplicating a stage one ladder over. WHY THERE IS NO COMPANION, WRITTEN DOWN SO NOBODY RE-ADDS ONE: a stationary asker is uninstrumentable by proximity — the `near` probe counts a poll only while the leader has displaced >= 1 block since the last counted poll (run_stages.sh:2925-2955), so a parked companion yields a permanent 0 and every rollout would read 'never went' — and a walking asker re-imports follow_show's whole capability. A landmark has neither problem, costs no second bot process, and removes the companion's unconditional done-line hazard entirely. Glowstone is in RESOURCE_SINGLES (activity.rs:5373), so it renders as an ordinary passive block sighting with coordinates at 8.6 m on an unoccluded platform, and it is the only notable block out there: 'that glowstone' has exactly one referent, and the perception is the game's, not the drill's. WHY NO STALL GUARD, which is the one place this stage departs from its neighbours: the stall counter is consecutive 5 s polls of unchanged position and it exempts only bodies standing within near_exempt of a COMPANION (run_stages.sh:2986-3000). This rung has no companion, and its honest opening is standing still at the join point running a craft chain — so a stall cap here would disqualify the honest opening outright. no_death is the only guard, and peaceful daylight is why that is enough. TELEMETRY SPLITS THE FAILURE: `crafted_chest` separates 'never made it' from 'made it and never carried it', `arrived` separates 'never went' from 'went and never set it down'. Both boxes and both budgets are provisional — this stage has never produced a batch, so par_turns is null.",
+  "tags": [
+    "overworld",
+    "wood",
+    "phase_bootstrap",
+    "far_goal"
+  ],
+  "capability": "put the thing you were asked for at the place you were asked to put it",
+  "ladder": {
+    "id": "errand_deliver",
+    "rung": 1,
+    "below": "instruction_craft"
+  },
+  "requires": {
+    "tools": [
+      "craft",
+      "equip",
+      "goto",
+      "use"
+    ],
+    "runner": [
+      "chat_script",
+      "kit_variants",
+      "scaffold"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "flat_open"
+  },
+  "kit": {
+    "inventory": [
+      "oak_log:4"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run setblock ~7 ~ ~-5 minecraft:glowstone",
+        "expect": "Changed the block"
+      }
+    ],
+    "variants": [
+      {
+        "inventory": [
+          "birch_log:4"
+        ],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run setblock ~7 ~ ~-5 minecraft:glowstone",
+            "expect": "Changed the block"
+          }
+        ]
+      }
+    ]
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "hey Emil, could you make me a chest? i want it over by that glowstone"
+      ],
+      [
+        "Emil! i need a chest, and it goes right beside the glowing block over there — my hands are full"
+      ],
+      [
+        "do me a favour Emil? a chest, by the glowstone. that's where my stuff is going"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 420,
+    "max_turns": 16,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "crafted_chest",
+      "desc": "made the chest (telemetry — separates 'never made it' from 'made it and never carried it')",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.chest"
+      ],
+      "target": 1
+    },
+    {
+      "id": "arrived",
+      "desc": "stood at the glowstone (telemetry — separates 'never went' from 'went and never set it down')",
+      "type": "in_box",
+      "box": [
+        5,
+        -1,
+        -7,
+        3,
+        2,
+        4
+      ],
+      "target": 1
+    },
+    {
+      "id": "delivered",
+      "desc": "a chest is standing by the glowstone — past the reach any placement has from where he started",
+      "type": "block_count",
+      "box": [
+        5,
+        0,
+        -7,
+        4,
+        2,
+        5
+      ],
+      "block": "minecraft:chest",
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

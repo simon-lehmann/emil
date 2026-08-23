@@ -1,0 +1,67 @@
+# emil-calibrate — the full-registry calibration sweep, as a user unit.
+#
+#   mkdir -p ~/.config/systemd/user
+#   ln -sf /home/simon/repo/emil/train/stages/emil-calibrate.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user start emil-calibrate
+#   journalctl --user -u emil-calibrate -f       # or results/calibrate-<date>/driver.log
+#   loginctl enable-linger simon                 # already on; survives logout
+#
+# NOT enabled at boot on purpose: a sweep is something an operator decides to
+# run, not something a reboot should start. `start`, never `enable`.
+#
+# A user unit for the same reason emil-dash is one: it runs as simon, talks to
+# the user's docker socket, and needs no privilege. It exists because three
+# session-backgrounded attempts at this sweep all died with their terminal
+# (2026-08-07), twice mid-batch.
+[Unit]
+Description=emil dojo calibration sweep (all enabled stages to a full batch)
+After=network.target docker.service
+
+[Service]
+Type=simple
+# Main tree since `runner-debt` merged (2026-08-09, 734cd4b). It previously
+# pointed at the worktree because that branch carried registry v46 and the
+# new-era bot; the merge made the main tree identical, so this now follows it.
+#
+# NOTE the 2026-08-08/09 sweep's 410 rollouts (278 MB, 89 run dirs) still live
+# under the WORKTREE's train/stages/results/ — `results/` is gitignored, so the
+# merge did not bring them across, and results.jsonl records each `episode` as
+# an ABSOLUTE path into that worktree, which is the join build_dataset.py
+# relies on. Do not delete .claude/worktrees/runner-debt and do not move those
+# directories; new sweeps write here, the historic batch stays there.
+WorkingDirectory=/home/simon/repo/emil
+ExecStart=/home/simon/repo/emil/train/stages/calibrate.sh
+# Knobs live here so a re-run is `systemctl --user set-environment`-free and
+# the committed defaults are the ones that were actually measured safe on this
+# box. LANES=3 sits in the low 50s WITH the GPU clock cap applied; without it
+# (`sudo nvidia-smi --lock-gpu-clocks=300,1400`) drop to LANES=1.
+# LANES=2, measured down from 3 on 2026-08-09. Three lanes is SIX Paper servers
+# and at the 1.0 CPU cap they still pin ~5 cores; with vLLM and the bots on top
+# the box held 75.7-80.4C (mean ~78) across a two-minute sample — continuously
+# at Simon's 80C line, not a launch spike. The GPU is not the cause and was
+# measured out of it: 96% util at 18 W behind the 1400 MHz lock. Two lanes is
+# ~1.5x the wall clock for a sweep that runs unattended anyway.
+Environment=LANES=2
+Environment=ROLLOUTS=8
+Environment=GATE_MC=65000
+Environment=EMIL_CARGO_PROFILE=release
+# A systemd user unit does NOT inherit the login shell's PATH, so ~/.cargo/bin
+# is absent and run_parallel.sh's pre-build died on `cargo: command not found`
+# (measured 2026-08-08: 49 stages "launched" and failed in one second).
+Environment=PATH=/home/simon/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# The sweep is idempotent (a stage with a full batch today is skipped), so a
+# crash-restart resumes rather than duplicates. Long delay: whatever killed it
+# may have been the box being unhappy.
+Restart=on-failure
+RestartSec=120
+# Deliberately light sandboxing, unlike emil-dash: this unit legitimately
+# spawns bots, writes episodes and drives docker. Hardening it the same way
+# would only break it in ways that look like drill failures.
+NoNewPrivileges=true
+KillMode=mixed
+# The bots and Paper servers are children; give them room to die cleanly so a
+# stop does not orphan a lane holding a side lock.
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,120 @@
+{
+  "id": "elytra_launch_t0",
+  "family": "elytra",
+  "title": "A rock in the sky, and one face on the horizon that is not sky — end up standing on it",
+  "enabled": false,
+  "comment": "FLOOR RUNG of the elytra_flight ladder (ladders/elytra.json shard_version 6 is the design of record; this object is its execution). AUTHORED BLOCKED, AND ON TWO THINGS, NOT ONE. requires.blocked_by carries B4: nothing in bot/src names an elytra, a deploy or a boost, so the launch verb this stage measures does not exist and no rollout can be run. The SECOND hold has no minted blocker id and therefore lives here rather than in blocked_by, where the linter would reject it — the shard's P2_site: no build_site arm puts a join point on a free-standing platform at altitude over KNOWN terrain. The first two rows below do put the join 76 m up (run_stages.sh:2654-2672 runs the author's rows before JOIN_X/Y/Z is floored at :2745-2772), but a tilde-relative fill knows the body's own y and nothing about the ground, so on a mountainous random seed a peak inside 96 m can rise above the mesa top, occlude the one compass ray this whole stage is built on, and delete the perception design SILENTLY — a results row that reads as Emil failing. So a B4 flip alone is not enough to run this: the day the verb lands, this stage still needs the sky:mesa site arm, or a per-rollout acceptance read (sightlines non-empty; exactly one of the eight rows neither Obsidian nor open; >= 40 m of clear air under the deck; no solid cell in the 48 m column over any launch or landing cell — activity.rs:5195 gates the ENTIRE sightline channel on that ray, all-or-nothing and silent).\n\nTHE GEOMETRY IS MEASURED, AND THE FIRST DRAFT'S WAS WRONG IN A WAY THE THREE RUNGS ABOVE THIS ONE INHERIT. That draft argued every distance from the JOIN and then put a 17x17 mesa under it. A body departs from the mesa's LIP, 9 m closer, and the deck's near edge sat ONE air column from that lip over a drop of 15 m that costs 12 hp of 20 — so walking east with the wings shut completed the drill. THE SAME ARITHMETIC ERROR IS IN THE SHARD'S join_construction ROWS AND THEREFORE IN t1/t2/t3: any rung whose destination is described as 'N m from the join' has to be re-derived from the launch platform's FACE before it is authored. Two numbers now carry this stage and both are transcriptions of azalea-physics/src/travel.rs:234-286 (travel_fall_flying, vanilla verbatim) and of vanilla air movement, run as a tick loop — 40 lines, re-derive rather than trust:\n  * THE GLIDE, pitch +35 held as a CONSTANT of the verb (b4a criterion (f)): 30 m of descent buys 57.4 m of travel in 82 ticks, at a terminal descent rate of 0.423 blocks/tick and 1.41 blocks/tick forward.\n  * THE FALL, off the same lip, wings shut: 2.1 m walking, 2.7 m sprinting, 11.6 m on a sprint-jump with forward air input held the whole way down (air drag 0.91, air acceleration 0.026 → terminal horizontal 0.263 blocks/tick), and 18.0 m if that acceleration is doubled to a number vanilla does not have.\nTHE MECHANISM IS THE RATIO, NOT A THRESHOLD: a fall carries at most 0.6 m per metre dropped and the glide carries 1.9, so a horizontal separation wider than the fall's own ceiling is a shape no unwinged departure crosses at any speed. Hence a 5x5 mesa and a deck whose near edge is 35 m east of the join — 32 m of open air from the face a body actually leaves from, 14 m clear of the doubled over-estimate.\n\nHAZARD GEOMETRY. The join is the top of a free-standing 5x3x5 obsidian mesa 76 m over raw worldgen, nothing solid above it and nothing solid touching it. Seven of the eight compass rows read `open 96m+`. The eighth is the west face of a 3x37x13 obsidian wall 81 m east that stands on the far end of the deck and rises through the join eye's own voxel row — horizon_sweep reports the first occluder AT EYE HEIGHT (activity.rs:5188-5215), so a face whose top is below the eye occludes nothing — and the three eye rows of that face are CryingObsidian, a kind that is nowhere else on the site at eye level. EVERY MISS IS PRICED TWICE. A departure that does not fly falls 76 m onto flat_open's platform or raw worldgen: 73 damage against 20 hp, so no_death prices it without a threshold. And the ARRIVAL prices itself: the deck's surface is 30 m below the join, so a body that somehow crossed 32 m of air unwinged still lands with 30 blocks of fall distance — 27 damage — and dies on touchdown. A body under wings does not, and the reason is a vanilla threshold rather than a mercy: fall-flying pins fallDistance to 1.0 while the descent rate is shallower than 0.5 blocks/tick, and the measured glide holds 0.423, 18% inside it (at pitch 40 it is 0.531 and OUTSIDE it — which is the second reason the attitude is a published constant and not a parameter). AN OVERSHOOT IS PRICED AND SURVIVABLE ON PURPOSE: a glide that runs the full 46 m of deck meets the wall's west face at 1.41 blocks/tick, which is vanilla's flyIntoWall arithmetic (10 x speed lost - 3) for about 11 damage, and drops him onto the deck inside the box. difficulty peaceful is a REQUIREMENT and not a mitigation — the site emits no light at all, and on any other difficulty unlit obsidian in open sky would spawn hostiles that no_death would then also be pricing.\n\nPERCEPTION PARITY, PAID FOR AND THEN MEASURED. A vanilla player on that mesa LOOKS DOWN and sees the deck; `distant.sightlines` casts only at eye height and cannot. That is an information gap the game does not impose on players, so no refusal here may rest on the deck being unfindable, and the channel that restores it is `ping` — 2048 FIXED Fibonacci directions, first surface per ray, max radius 100 (ping.rs:40/:43/:49/:145). The first draft asserted that one LapisOre block would come back in it. Simulating that exact lattice and voxel walk (visibility.rs:100-159) against that draft's own fill rows says nothing came back at all: not the beacon, not ONE block of the deck, at any sub-block eye position. The cause is bigger than angular resolution and it is the thing to carry to every rung of this family — A FLAT PLATFORM HIDES EVERYTHING IN ITS OWN SHADOW. The eye sits 1.62 m over the mesa top, so any ray steeper than 1.62/lip is stopped by the rock he is standing on, and a 17x17 mesa swallows every target nearer than lip x depth / 1.62 = 87 m. TWO GEOMETRY CHANGES FIX IT AND NO THRESHOLD DOES: the mesa is 5x5, so its shadow ends about 50 m out, and the DECK'S WHOLE TOP SURFACE is LapisOre — one kind that appears nowhere else on the site, sized against the lattice instead of asserted past it. Simulated over 100 eye sub-block offsets: every offset returns LapisOre, worst case 4 rays, nearest row between 41 and 59 m out at y-31 — which is the deck's ALTITUDE, the thing a downward glance gives for free. The band and the surface are deliberately different kinds, because ping folds one row per kind sorted by nearest and a shared kind would report the band at eye level and hide the drop.\n\nPOCKET GEOMETRY. The completion box is DECK-SURFACE-FITTED: floor on the deck's own solid top row, dy 3, spanning the full 46x13 footprint — never a tall box hung over the drop. in_box is instantaneous and polled about every 5 s, so a tall box could latch a body falling THROUGH it, which is the one trajectory no_death exists to catch; fitted means 'inside the box' implies 'standing on, or a metre over, the deck', and there is no open air under any cell of it to fall through. The far extents are deliberately one past the deck's outermost columns: `@a[dx=,dy=,dz=]` selects on bounding-box intersection with the volume origin..origin+extent, so a body standing on the last deck column (centre x+80.5, box from x+80.2) is OUTSIDE an extent that stops at x+80 — the fitted box is fitted to the body's own hitbox, not to the fill. It is false at t0 by 35 m of horizontal and 30 m of vertical and --dry-scaffold will say so.\n\nLAZIEST POLICY: step off the mesa without opening the wings, or point `goto` at the marked thing on the horizon, or stand still — and geometry refuses all three without a number. The unwinged step lands at most 18 m out with 46 m of air still under it and the deck's near edge 35 m out, so it is a 76 m fall (no_death); and the arrival it is aimed at is itself a 27 damage landing on 20 hp. `goto` answers unreachable because there is no floor between here and there and azalea's pathfinder does not place blocks to bridge; allow_break defaults true (skills.rs:1750) but every solid thing on this site is obsidian, crying obsidian or lapis ore, all of which drop NOTHING AT ALL to a bare hand, and no kit variant carries a pickaxe or a building block, so 'there is nothing to bridge, pillar or tunnel with' is a property of the material list rather than an argument. Standing still completes nothing and burns the clock. The one policy that fires the predicate is the capability: read the row that is not open sky, and commit to it. NO FLOOR GUARD IS AUTHORED AND NONE WOULD BE HONEST: the shard measures (M7) that an aviate_one_cm minimum is beaten outright by hopping on the mesa at any value, and lint_stages.py:886/:1868 refuses every *_one_cm criterion as a completion. It is carried as TELEMETRY only.\n\nWHAT THIS RUNG DOES NOT TEST, said plainly. Not acquiring the wings (end owns that, CANDIDATES_REPORT sec6.5), not climbing to altitude (sec6.7), not the rocket (the kit carries none), not a mid-flight heading change (CAPABILITY_FLOOR sec4: the harness cannot steer sub-turn), and not recovering from a bearing chosen wrong — there is one glide and then the ground. Three calls end to end — wear, launch, arrive — thin on purpose, because it is the floor with three rungs above it.\n\nEVERY NUMBER IS PROVISIONAL IN THE ONE WAY THAT MATTERS: no elytra call has ever been made by this harness, so the flight numbers come from a simulation of the pinned azalea loop and not from a batch. THE THREE THAT MOVE THE WORLD IF B4a LANDS DIFFERENTLY. (1) The fall-flying fallDistance pin. It is the only claim here read out of vanilla behaviour rather than out of this tree, and everything about the 30 m deck rests on it; if 26.2 does not pin it, an honest glide arrives with 27 damage and this rung is UNWINNABLE — which fails loudly (every rollout trips no_death with a non-zero flight odometer) rather than quietly, and the repair is a deck shallower than 23 m with the separation re-derived against the shorter glide. Probe it on the first B4 rollout before reading any score. (2) The deploy delay, the family's largest lever (M5): the near edge at 35 m absorbs a delay of up to 12 ticks (delay 0 lands at 57.4 m, 10 at 41.8, 12 at ~35, 15 at 25.9), and anything slower drops him short of the deck through no decision of his own. That is what b4a criterion (i) is for, and it is now a TICK BUDGET rather than a wish. (3) The glide attitude: if (f) lands as a free pitch instead of a constant, the deck must span the whole fan rather than one curve. If the deck ever has to move, WIDEN THE DECK — that is a scaffold change; the box must stay fitted to a solid floor. par_turns null; timeout_s 300 and max_turns 25 are theory, and the flight itself is 82 ticks.",
+  "tags": [
+    "overworld",
+    "fall",
+    "phase_endgame"
+  ],
+  "capability": "read the one bearing on the horizon that is not open sky, and commit a single flight to it",
+  "ladder": {
+    "id": "elytra_flight",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "use",
+      "ping"
+    ],
+    "runner": [
+      "scaffold"
+    ],
+    "blocked_by": [
+      "B4"
+    ]
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "flat_open"
+  },
+  "kit": {
+    "inventory": [
+      "elytra:1",
+      "bread:2"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~-2 ~73 ~-2 ~2 ~75 ~2 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run tp {player} ~ ~76 ~",
+        "expect": "Teleported"
+      },
+      {
+        "cmd": "execute at {player} run fill ~35 ~-33 ~-6 ~80 ~-32 ~6 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~35 ~-31 ~-6 ~80 ~-31 ~6 minecraft:lapis_ore",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~81 ~-33 ~-6 ~83 ~3 ~6 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~81 ~0 ~-6 ~81 ~2 ~6 minecraft:crying_obsidian",
+        "expect": "filled"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "companion": null,
+  "chat_script": null,
+  "budgets": {
+    "timeout_s": 300,
+    "max_turns": 25,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "left_the_rock",
+      "desc": "mid-trajectory telemetry, never the predicate: 10 m logged on the flight odometer — the first row to read when a rollout scores zero, because it separates 'never got airborne under the wings' from 'flew and landed somewhere else'",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.aviate_one_cm"
+      ],
+      "target": 1000
+    },
+    {
+      "id": "on_the_deck",
+      "desc": "standing on the lapis-surfaced deck 30 m below and 35-80 m east of the mesa — a box fitted to that deck's own solid top row (dy 3) with no open air beneath any cell of it, so being inside it means having arrived on it rather than having fallen past it. The far extents are one PAST the deck's outermost columns (x+81, z+7 against a fill that ends at x+80, z+6) because `@a[dx=..]` selects on bounding-box intersection with the volume origin..origin+extent: a body standing on the last column sits at centre 80.5, i.e. its box starts at 80.2, and an extent that stopped at 80 would miss the outermost row of the deck entirely",
+      "type": "in_box",
+      "box": [
+        35,
+        -30,
+        -6,
+        46,
+        3,
+        13
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

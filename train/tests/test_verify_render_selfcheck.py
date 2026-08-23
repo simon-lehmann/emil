@@ -15,17 +15,15 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import run_standalone  # noqa: E402
-
-import verify_render as vr  # noqa: E402
+import verify_render as vr
+from _util import run_standalone
 
 
 def _write_fixture(d: str):
     rows, expected = vr._fixture()
     ep = os.path.join(d, "ep-1784800000-Emil.jsonl")
     with open(ep, "w", encoding="utf-8") as fh:
-        for r in rows:
-            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        fh.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
     return ep, expected
 
 

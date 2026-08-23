@@ -8,8 +8,8 @@ mod drops;
 mod episode;
 mod memory_log;
 mod observe;
+mod pano;
 mod percept;
-mod ping;
 mod prompt;
 mod recipes;
 mod reflexes;
@@ -33,7 +33,7 @@ use lc_provider::{FireworksModel, ProviderConfig};
 use tokio::sync::mpsc;
 
 use crate::config::Config;
-use crate::types::{GameEvent, Shared, TradeOfferSnap};
+use crate::types::{GameEvent, Shared, TradeOfferSnap, WaypointPoint};
 
 #[derive(Default, Clone, Component)]
 pub struct State {
@@ -81,10 +81,10 @@ async fn main() -> AppExit {
         ),
     }
     // Block tag families from the same dump: which blocks a right-click can
-    // open/activate/till/fertilize (CONTROLS_OVERHAUL.md §6). Tool TIERS do not
-    // come from here — those are read from the item rules azalea already
-    // carries (controls::yields_drops), so a missing dump costs affordances
-    // only, never the mine pre-check.
+    // open/activate/till/fertilize. Tool TIERS do not come from here — those
+    // are read from the item rules azalea already carries
+    // (controls::yields_drops), so a missing dump costs affordances only,
+    // never the mine pre-check.
     match block_tags::init(&cfg.mc_block_tags_path) {
         Ok(s) => tracing::info!(
             "block tags: {} families from server {} dump ({} unknown members dropped)",
@@ -117,12 +117,12 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
             if !state.shared.brain_started.swap(true, Ordering::SeqCst) {
                 let cfg = Config::global();
                 match cfg.stage_go_file.clone() {
-                    // Stage hold (STAGE_PLAN.md §5.2): joined and in-world, body
-                    // idling under reflexes, brain unstarted — no LLM call, no
-                    // episode file. The runner scaffolds the world in this
-                    // window; nothing about the hold may reach Emil (P1), so
-                    // the only output here is tracing. Config construction
-                    // already refused hold-on-live and hold-without-go-file.
+                    // Stage hold: joined and in-world, body idling under
+                    // reflexes, brain unstarted — no LLM call, no episode
+                    // file. The runner scaffolds the world in this window;
+                    // nothing about the hold may reach Emil (P1), so the only
+                    // output here is tracing. Config construction already
+                    // refused hold-on-live and hold-without-go-file.
                     Some(go) if cfg.hold_brain => {
                         let bot = bot.clone();
                         let shared = state.shared.clone();
@@ -146,32 +146,36 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
                 (Some(sender), content) => {
                     // Our own line stays in recent_chat (the model should
                     // remember what it already said) but labeled as self:
-                    // rendered as `<Emil> ...` it reads as an incoming question
-                    // and Emil politely answers himself, forever (live
-                    // self-chat loop, 2026-07-21). And never wake the brain
+                    // rendered as `<Emil> ...` it reads as an incoming
+                    // question and Emil answers himself. Never wake the brain
                     // for our own messages.
                     if sender == bot.username() {
                         state.shared.push_chat(format!("<you ({sender})> {content}"));
                     } else {
                         state.shared.push_chat(format!("<{sender}> {content}"));
-                        state.shared.send(GameEvent::Chat { sender, content });
+                        // Into the inbox: the id assigned here is the one the
+                        // event line and the observation's `chat` list render,
+                        // and the one `chat{reply_to}` answers.
+                        let id = state.shared.push_inbox(&sender, &content);
+                        state.shared.send(GameEvent::Chat { sender, content, id });
                     }
                 }
                 (None, content) => {
                     // System line — e.g. death messages ("Prey was slain by Emil").
-                    // Pushed raw, it was the one line in `recent_chat` that did
-                    // not say whose it was, and a vanilla death message reads
-                    // the same either way: "Emil was slain by ExamplePlayer" and
-                    // "ExamplePlayer was slain by Emil" differ only by word order.
-                    // Live 2026-07-29: with "ExamplePlayer was slain by Emil" the
-                    // only death-shaped line in context and no death of his own
-                    // that leg, he announced "ok I just died and lost
-                    // everything again". So the channel is marked and the
-                    // subject named; the server's own sentence follows verbatim.
+                    // A vanilla death message reads the same either way:
+                    // "Emil was slain by ExamplePlayer" and "ExamplePlayer was slain by
+                    // Emil" differ only by word order. So the channel is
+                    // marked and the subject named; the server's own sentence
+                    // follows verbatim.
                     let victim = parse_death(&content);
-                    state
-                        .shared
-                        .push_chat(label_system_line(&content, victim.as_deref(), &bot.username()));
+                    let labeled = label_system_line(&content, victim.as_deref(), &bot.username());
+                    state.shared.push_chat(labeled.clone());
+                    // Broadcasts are news, not conversation: since
+                    // `recent_chat` stopped rendering them, `events` is
+                    // where the model reads them — once, on the next turn
+                    // something else wakes (quiet: the server addressing
+                    // everyone is not worth a turn of its own).
+                    state.shared.send_quiet(GameEvent::Server { line: labeled });
                     if let Some(victim) = victim {
                         if victim == bot.username() {
                             // Our own death: stash the message as the cause for
@@ -256,7 +260,7 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
                         _ => {}
                     }
                 }
-                // Time of day (H-6): azalea's `set_time` handler is the same
+                // Time of day: azalea's `set_time` handler is the same
                 // kind of no-op stub as `merchant_offers`, so the day-time
                 // tick is read here. 26.2 sends named world clocks; the
                 // overworld clock's `total_ticks` is the classic 0..24000
@@ -283,6 +287,37 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
                             rate: clock_state.rate,
                             at: std::time::Instant::now(),
                         });
+                    }
+                }
+                // The locator bar (perception parity): the server's own
+                // waypoint feed — the packets behind the vanilla HUD bar.
+                // azalea's `waypoint` handler is a no-op stub like
+                // `merchant_offers`, so the transmissions are flattened to
+                // plain owned data here. Only uuid-identified waypoints are
+                // players (the string form is custom/datapack waypoints).
+                // Untrack removes the entry — and vanilla untracks a player
+                // who sneaks or leaves transmit range, so who is hidden from
+                // the bar is the game's decision, never the harness's.
+                ClientboundGamePacket::Waypoint(p) => {
+                    use azalea::protocol::packets::game::c_waypoint::{
+                        WaypointData, WaypointIdentifier, WaypointOperation,
+                    };
+                    if let WaypointIdentifier::Uuid(u) = &p.waypoint.identifier {
+                        let point = match (p.operation, &p.waypoint.data) {
+                            (WaypointOperation::Untrack, _) => None,
+                            // An empty payload states nothing worth keeping.
+                            (_, WaypointData::Empty) => None,
+                            (_, WaypointData::Vec3i(v)) => Some(WaypointPoint::Pos(
+                                azalea::Vec3::new(v.x as f64, v.y as f64, v.z as f64),
+                            )),
+                            (_, &WaypointData::Chunk { x, z }) => {
+                                Some(WaypointPoint::Chunk { x, z })
+                            }
+                            (_, &WaypointData::Azimuth { angle }) => {
+                                Some(WaypointPoint::Azimuth(angle))
+                            }
+                        };
+                        state.shared.apply_waypoint(u.as_u128(), point);
                     }
                 }
                 _ => {}
@@ -350,7 +385,7 @@ fn parse_death(line: &str) -> Option<String> {
     None
 }
 
-/// Stage-handshake hold (STAGE_PLAN.md §5.2, §11.1): poll until the runner's
+/// Stage-handshake hold: poll until the runner's
 /// go file exists. Existence is the entire protocol — the bot never creates,
 /// writes, or deletes the file. It is the runner's: a bot that consumed it
 /// would re-hold forever on a crash-rejoin while the runner believes go was
@@ -380,9 +415,6 @@ fn start_brain(bot: Client, shared: Shared) {
     let cfg = Config::global();
     shared.set_move_config(cfg.goto_timeout_cap_s);
     shared.set_wait_cap(cfg.wait_cap_s);
-    shared.set_observation_config(cfg.obs_v2, cfg.progression_imperatives);
-    shared.set_craft_chain(cfg.craft_chain);
-    shared.set_swim_reflex(cfg.swim_reflex);
     shared.set_combat_engine(cfg.combat_engine);
     // Standing plan: reload across restarts (same live/sandbox split as the
     // diary it lives beside) so a supervisor bounce doesn't wipe the day-plan.
@@ -393,10 +425,9 @@ fn start_brain(bot: Client, shared: Shared) {
     }
     // Disconnect handoff: a SIGTERM (supervisor restart / dev-loop rebuild)
     // kills queued body work silently — nothing ever told the model its jobs
-    // died, so it re-queued them forever (live 2026-07-22: ~110 queued mines,
-    // 4 reported completions). On TERM, write what was in flight; on the next
-    // login, surface it as an event and delete the note. (The TERM handler
-    // itself is spawned below, once the episode log exists — A14.)
+    // died, so it re-queued them forever. On TERM, write what was in flight;
+    // on the next login, surface it as an event and delete the note. (The
+    // TERM handler itself is spawned below, once the episode log exists — A14.)
     let handoff = PathBuf::from(&cfg.diary_dir).join(format!("{}.handoff.txt", cfg.mc_username));
     let spatial = PathBuf::from(&cfg.diary_dir).join(format!("{}.spatial.json", cfg.mc_username));
     {
@@ -404,7 +435,7 @@ fn start_brain(bot: Client, shared: Shared) {
         // reset "explored" to "nowhere yet" while stale plans survive.
         shared.load_spatial(&spatial);
         // The death ledger, same rule: what killed him is worth more than the
-        // exploration map, and it used to survive exactly one turn.
+        // exploration map.
         shared.open_death_log(
             PathBuf::from(&cfg.diary_dir).join(format!("{}.deaths.jsonl", cfg.mc_username)),
         );
@@ -416,7 +447,7 @@ fn start_brain(bot: Client, shared: Shared) {
             }
         }
     }
-    let system = prompt::system_prompt(&cfg.mc_username, cfg.obs_v2);
+    let system = prompt::system_prompt(&cfg.mc_username);
 
     let model = Box::new(FireworksModel::new(ProviderConfig {
         base_url: cfg.llm_base_url.clone(),
@@ -427,8 +458,8 @@ fn start_brain(bot: Client, shared: Shared) {
         branch: String::new(),
     }));
 
-    // bot_built = the running binary's mtime: a stale-binary episode (quarantine
-    // MANIFEST, 07-20) is identifiable from the header alone.
+    // bot_built = the running binary's mtime, so a stale-binary episode is
+    // identifiable from the header alone.
     let bot_built = std::env::current_exe()
         .and_then(|p| p.metadata())
         .ok()
@@ -447,12 +478,11 @@ fn start_brain(bot: Client, shared: Shared) {
             // The FULL Config plus the era stamps (`tool_surface`,
             // `result_shape`, `bot_built`) — see Config::header for why every
             // knob must ride here (A12). Episodes become SFT data;
-            // `build_dataset.py` filters on `obs_v2`/`tool_surface`
-            // (OBSERVATION_OVERHAUL.md §7, CONTROLS_OVERHAUL.md §7: mixed
+            // `build_dataset.py` filters on `obs_v2`/`tool_surface` (mixed
             // shapes/eras are indistinguishable after the fact without them).
             cfg.header(bot_built),
-            // Drill provenance (STAGE_PLAN.md §6): the runner's stage object,
-            // verbatim, header-only. None on every non-drill session.
+            // Drill provenance: the runner's stage object, verbatim,
+            // header-only. None on every non-drill session.
             cfg.stage_meta.clone(),
             // Parallel-lane filename disambiguator; None everywhere else.
             cfg.episode_tag.as_deref(),
@@ -502,30 +532,26 @@ fn start_brain(bot: Client, shared: Shared) {
     let session_path = PathBuf::from(&cfg.session_dir).join(format!("{}.jsonl", cfg.mc_username));
     tracing::info!("session: {}", session_path.display());
 
-    // Memory: a read-only combined recall over the curated knowledge corpus and
-    // the NPC's own diary, plus the diary's write side wired into the `remember`
-    // tool (one diary file per NPC username). Both stores are cheap Clone handles.
-    let knowledge = lc_rag::KnowledgeStore::open(&cfg.knowledge_dir, cfg.memory_top_k, cfg.memory_recall_budget);
+    // Memory: recall is the NPC's own diary ONLY, plus the diary's write side
+    // wired into the `remember` tool (one diary file per NPC username).
+    // The curated knowledge corpus was CHOPPED from recall (Simon,
+    // 2026-08-10): the step-by-step sheets outranked his own judgment and he
+    // looped their instructions without progressing — the game knowledge is
+    // in his weights; what recall owes him is what HE has lived and written.
     let diary = lc_rag::DiaryStore::open(
         PathBuf::from(&cfg.diary_dir).join(format!("{}.jsonl", cfg.mc_username)),
         cfg.memory_top_k,
         cfg.memory_recall_budget,
     );
-    tracing::info!("knowledge: {} · diary: {}/{}.jsonl", cfg.knowledge_dir, cfg.diary_dir, cfg.mc_username);
-    // Table of contents for his own diary, rendered into every observation.
-    // Without it he writes memories blind — recall only ever returns snippets a
-    // query matched, so he cannot tell that a memory already exists and simply
-    // writes it again (263 entries under 100 titles in the live diary).
-    shared.set_memory_index(diary.clone(), cfg.memory_index_max, cfg.memory_index_chars);
-    // Wrap the combined store in a logging shim so each recall emits a stable
+    tracing::info!("diary: {}/{}.jsonl (knowledge corpus not wired)", cfg.diary_dir, cfg.mc_username);
+    // Wrap the store in a logging shim so each recall emits a stable
     // `rag_recall:` line (query preview, hit count, sources, size) — proof in
-    // bot.log that the knowledge corpus and diary actually reach the model.
+    // bot.log that the diary actually reaches the model.
     // Pure observability: the snippets handed to the agent are unchanged.
     // FocusedQuery outermost so the logging shim sees (and logs) the focused
-    // query the stores actually score, not the raw observation JSON.
+    // query the store actually scores, not the raw observation JSON.
     let memory: Box<dyn Memory> = Box::new(memory_log::FocusedQuery(
-        memory_log::LoggingMemory::new(lc_rag::CombinedMemory::new(knowledge, diary.clone()))
-            .with_episode_log(log.clone()),
+        memory_log::LoggingMemory::new(diary.clone()).with_episode_log(log.clone()),
     ));
     let writer: Arc<dyn MemoryWriter> = Arc::new(diary.clone());
 
@@ -539,46 +565,73 @@ fn start_brain(bot: Client, shared: Shared) {
         Some(session_path),
     );
     agent.set_max_rounds(Some(cfg.turn_round_cap));
-    agent.set_stream_dispatch(cfg.stream_dispatch);
+    // Emil's turn shape: ONE executed call per turn. The first call that
+    // runs ends the turn; later calls in the same response are cancelled
+    // with a paired "not executed" result. The batch-as-plan failure mode
+    // disappears wholesale — no call is ever written blind against an
+    // assumed result of an earlier one — at the price of one full model
+    // turn per action. Wakes stay free: a mid-execution wake takes a turn
+    // like any other, constrained only by this one-call rule.
+    // (`set_single_call` stays a library option in lc-agent; for Emil it is
+    // not a choice.)
+    agent.set_single_call(true);
     // Synchronous feedback: the first failed call in a response cancels the rest
     // of it. The model writes a whole batch before seeing any result, so every
-    // later call assumes the earlier ones worked — running them anyway turned one
-    // bad step into 13 errors and a body walking back and forth between dead
-    // waypoints (live 2026-07-26).
-    agent.set_abort_round_on_error(cfg.abort_on_error);
-    // TWO-SPEED, THINKING-NATIVE (Simon, 2026-07-24: "let a man think"):
-    // plan turns request thinking EXPLICITLY — never `None`, which inherits
-    // the server default and is how NO_THINK=1 serving silently flattened
-    // two-speed into one-speed for three cycles (v6/v7/v8). Act turns stay
-    // no-think by design: that's the fast lane, and its latency is the point.
-    // Plan-turn latency is managed by the harness (one-think-per-turn in
-    // lc-agent, think-overrun retry, turn fuse), never by disabling thinking.
-    // The two lanes get DIFFERENT sampling profiles, because the base publishes
-    // different ones for thinking and non-thinking and our lanes are exactly that
-    // split. Qwen3.6 recommends temp 0.6 / top_p 0.95 / top_k 20 while thinking,
-    // and temp 0.7 / top_p 0.80 / top_k 20 while not.
+    // later call assumes the earlier ones worked — running them anyway compounds
+    // one bad step into many.
+    agent.set_abort_round_on_error(true);
+    // TWO-SPEED, THINKING-NATIVE: plan turns request thinking EXPLICITLY —
+    // never `None`, which inherits the server default and can silently
+    // flatten two-speed into one-speed. Act turns stay no-think by design:
+    // that's the fast lane, and its latency is the point. Plan-turn latency
+    // is managed by the harness (one-think-per-turn in lc-agent, think-overrun
+    // retry, turn fuse), never by disabling thinking. The two lanes get
+    // DIFFERENT sampling profiles, because the base publishes different ones
+    // for thinking and non-thinking and our lanes are exactly that split.
+    // Qwen3.8 thinking mode requires temp 1.0 / top_p 0.95 / top_k 20 (model
+    // card Best Practices). Sub-recommended temperature is the documented
+    // endless-repetition regime, and it reproduced on live content 2026-08-16:
+    // at temp 0.6 the same replayed context nondeterministically spiraled into
+    // 25 identical tool calls until the token cap. (The old temp 0.6 was
+    // Qwen3.6's PRECISE-CODING profile; its general-task thinking profile is
+    // also temp 1.0, with presence_penalty 1.5 — not sent, see SamplingParams.)
     //
-    // top_p/top_k are sent EXPLICITLY rather than left off. Omitting them does not
-    // leave sampling "at the default" — vLLM falls back to the checkpoint's
+    // reasoning_effort is Qwen3.8's own depth control (template-level, default
+    // xhigh — calibrated for ~262k-token thinks that never conclude inside an
+    // act cap). Two lanes, two depths: plan turns get "medium", act turns
+    // "low" (measured on live context 2026-08-16: low concludes in ~100-200
+    // reasoning tokens and a valid call). Qwen3.6-line templates have no such
+    // variable and ignore the field.
+    //
+    // top_p/top_k are sent EXPLICITLY rather than left off. Omitting them does
+    // not leave sampling "at the default" — vLLM falls back to the checkpoint's
     // generation_config.json, so the profile changes under us whenever the base
-    // changes. That is how the plan lane ended up running the base's 0.95 top_p
-    // with our 0.7 temperature after the Nemotron -> Qwen swap: one profile that
-    // matched neither of the vendor's.
+    // changes.
     let plan_params = SamplingParams {
-        temperature: 0.6,
+        temperature: 1.0,
         top_p: Some(0.95),
         top_k: Some(20),
         max_tokens: cfg.llm_max_tokens,
         stop: None,
         seed: None,
         thinking: Some(true),
-        tool_choice: cfg.tool_choice.clone(),
+        reasoning_effort: Some("medium".to_string()),
+        tool_choice: Some("required".to_string()),
     };
+    // Act turns THINK now (2026-08-12). The fast lane was blind by design, and
+    // the design assumed the standing plan carried the through-line so a
+    // no-think turn only had to execute the next step. Live it did the
+    // opposite: with no thinking and no memory of its own intent, an act turn
+    // re-derived the same call from an unchanged observation ~60 times, and
+    // never got a chance to notice that the answer contradicted the step. The
+    // sampling profile stays the base's thinking profile (temp 0.6/top_p 0.95),
+    // because that is the lane it is now in; `act_max_tokens` still bounds it,
+    // so the lane is short-think rather than no-think, and the fuse + the
+    // think-overrun retry bound the latency.
     let act_params = SamplingParams {
-        temperature: 0.7,
-        top_p: Some(0.80),
         max_tokens: cfg.act_max_tokens,
-        thinking: Some(false),
+        thinking: Some(true),
+        reasoning_effort: Some("low".to_string()),
         ..plan_params.clone()
     };
     // end_turn is the model's explicit stop. Mandatory under tool_choice
@@ -603,10 +656,8 @@ fn start_brain(bot: Client, shared: Shared) {
         shared,
         agent,
         log,
-        speculate: cfg.speculate,
         llm_base_url: cfg.llm_base_url.clone(),
         transport_fail_threshold: cfg.transport_fail_threshold,
-        two_speed: cfg.two_speed,
         plan_every: cfg.plan_every,
         act_params,
         plan_params,
@@ -617,8 +668,8 @@ fn start_brain(bot: Client, shared: Shared) {
     // process still logged into the server, still holding the username, still
     // passing `kill -0`, and no longer taking a single turn. That is strictly
     // worse than a crash, because nothing upstream can tell it apart from a
-    // healthy run (live 2026-07-27, eight hours). Exit and let run/live.sh do
-    // the one thing that recovers him; the log is flushed under the writer
+    // healthy run. Exit and let run/live.sh do the one thing that recovers
+    // him; the log is flushed under the writer
     // lock first, exactly as the SIGTERM path does, so the episode's last
     // JSONL line is whole.
     tokio::spawn(async move {
@@ -637,9 +688,7 @@ mod tests {
 
     /// A18: table test over the vanilla death-message set (en_us.json
     /// `death.attack.*` / `death.fell.*`, 1.21 family). Every message names
-    /// the victim first; every family must parse — the old 10-phrase list
-    /// missed anvils, stalactites, cramming, fire variants, berry bushes,
-    /// sonic booms, and more, so those deaths never became death events.
+    /// the victim first; every family must parse.
     #[test]
     fn parse_death_covers_the_vanilla_death_message_set() {
         let deaths = [
@@ -737,8 +786,7 @@ mod tests {
         let label = |line: &str| label_system_line(line, parse_death(line).as_deref(), "Emil");
 
         // His own death and another player's are one word order apart. They
-        // must not read alike (live 2026-07-29: he announced his own death on
-        // reading ExamplePlayer's).
+        // must not read alike.
         assert_eq!(
             label("Emil was slain by ExamplePlayer"),
             "[server] you died: Emil was slain by ExamplePlayer"

@@ -16,7 +16,6 @@ Stdlib only. The API driver (generate.py) consumes prompts.jsonl.
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent

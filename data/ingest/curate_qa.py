@@ -121,11 +121,11 @@ CMD_TOKEN_FRACTION = 0.25
 
 _EDITION_RE = re.compile(
     r"\b(?:bedrock|education|pocket|windows 10|legacy console)\s+edition\b"
-    r"|\bmcpe\b|\bminecraft:?\s+education\b", re.I)
+    r"|\bmcpe\b|\bminecraft:?\s+education\b", re.IGNORECASE)
 _SLASH_CMD_RE = re.compile(
     r"(?:^|[\s`(\[])/(?:give|summon|setblock|fill|tp|teleport|effect|enchant|gamerule"
     r"|execute|scoreboard|data|clone|kill|locate|time|weather|clear|title|tellraw"
-    r"|playsound|particle|function|loot|spawnpoint|difficulty|gamemode)\b", re.I)
+    r"|playsound|particle|function|loot|spawnpoint|difficulty|gamemode)\b", re.IGNORECASE)
 _NORM_RE = re.compile(r"[^a-z0-9\s]+")
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
@@ -211,7 +211,7 @@ def iter_json_array(path: str, chunk_chars: int = 1 << 20):
             except ValueError:
                 more = f.read(chunk_chars)
                 if not more:
-                    raise ValueError(f"{path}: truncated/malformed JSON near EOF")
+                    raise ValueError(f"{path}: truncated/malformed JSON near EOF") from None
                 buf = buf[pos:] + more  # compact once per refill
                 pos = 0
                 continue

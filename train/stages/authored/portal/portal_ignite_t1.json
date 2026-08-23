@@ -1,0 +1,161 @@
+{
+  "id": "portal_ignite_t1",
+  "family": "portal",
+  "title": "The frame is standing but the way is shut — get to the nether",
+  "enabled": false,
+  "comment": "PORTAL RUNG 1 (W3, authored 2026-08-06 from ladders/portal.json draft 5). Rung 0 hands over the transit fact — that a lit interior is a door and that standing in it ends the drill — so the ONE new link here is applying fire to a ring that is standing but shut: the frame does not light itself and nothing in the world does it for him. The seed is rung 0's world minus its fire block, plus flint_and_steel:1. THE FRAME IS SUNK, AND THE SINK IS THE DESIGN, NOT A DETAIL: the 5x5 obsidian footing is FLUSH at y-1 (it replaces arena:flat's own top layer rather than sitting on it), the 4x5 plane at x+5 spans y-1..y+3 so its bottom row is buried inside that footing, and the carved 2x3 interior is (x+5, y+0..y+2, z+0..z+1) — the bottom interior cell IS the walkable surface. Why that arrangement and not draft 4's proud frame: `use{item:FlintAndSteel,target:'x,y,z'}` is not a placement (BlockKind::from_str fails, skills.rs:2869-2871), so it runs Activity::UseItem, whose Look phase aims at the block CENTRE (activity.rs:1765) and whose Use phase calls bot.block_interact (activity.rs:1892) — azalea's StartUseItemQueued{force_block}, which KEEPS the real hit face when the crosshair pick names that block and fabricates Direction::Up only when it does not (interact/mod.rs:233-254). Vanilla places fire at clickedPos.relative(clickedFace). With a bottom row standing PROUD, a ray from eye height 1.62 clears its top plane only within ~1.1 blocks, so a strike from two cells out enters the WEST face and the fire lands on the platform outside the ring — and the tool result is the same durability-witness ok:true either way, while reach_block_step never repositions him inside REACH_DIST 5.0 (activity.rs:1487-1494). With the bottom row BURIED, its side faces are against the footing, the only reachable face is its TOP, and a ray that misses the block entirely takes the fabricated Direction::Up — which points at the same interior cell. Both branches light the ring. The repair is geometry, not a stand-off number, and it also closes a parity hole no number could: there is NO face channel on the 18-tool surface (`focus` reports the block, never the face), so any drill whose outcome turned on the face would be difficulty made of blindness. LAZIEST POLICY: walk into the frame and wait there, or flail at the obsidian. It cannot pass, and not because of a threshold: the interior is plain air until fire is applied, so walking in is walking into air and `wait{until:morning}` does not light it — the completion is where his BODY is, and only a nether_portal block moves it. A nether_portal block cannot be placed, carried, crafted or spawned; it exists only inside a legal, lit obsidian ring, so no arrangement of his own actions fabricates one. Flailing is worse than useless: `smashed_the_frame` (mined:obsidian max 0) disqualifies the rollout, and with no diamond pickaxe in this kit a swing at obsidian brings back an empty `got` anyway (activity.rs:3475/3490). THE ONE STAT A FLAIL DOES MOVE, used:flint_and_steel, IS TELEMETRY AND SAYS SO: it ticks for a strike at anything, which is exactly why it may not stand in for the link. `frame_lit` (block_at over the six carved interior cells reading minecraft:nether_portal, target 2 of 6) is mid-trajectory telemetry, position-known because the frame's coordinates are the seed's; target 2 rather than 6 is rcon slack aligned with prep_nether_crying_swap_t0's identical probe — block_at counts only 'Test passed', so a surprise reply can delay a real completion and can never mint a false one, and a legal light fills all six. `entered_the_nether` reads the same arrival off vanilla's own ledger; if it and the completion ever disagree, the disagreement is the finding. W4 POOLING WARNING: `frame_lit` is prep_nether_crying_swap_t0's COMPLETION re-used here as telemetry — same cells, same block, same world event, read through a different link. Two families measure one event; do not pool their rows. WHY THIS SHIPS DISABLED, and it is three separate things, none of them recordable in requires.blocked_by because taxonomy v9 mints no id for any of them: (PRE-3) train/stages/probe_ignite.sh does not exist — the ignition reasoning above is read from source and has never been executed by a bot call, which is precisely the habit that produced the defect it repairs; (PRE-4) NetherPortal is in no NOTABLE_STATES group (`grep -rn NetherPortal bot/src/*.rs` returns nothing), so a strike that lights the ring and a strike that drops fire on the platform produce the SAME tool report and the SAME passive observation, and a vanilla player sees purple at 5 m; (PRE-1) passable() does not admit NetherPortal (activity.rs:855-878), so the INSIDE stance completes today but the OUTSIDE stance — the vanilla one, and the one the sink deliberately makes work — lights the ring and then dead-ends on the goto it needs, which would make the score a function of which stance he happened to take rather than of the link under test. Enable only when all three have landed. NO BATCH HAS EVER RUN THIS: every number here — target 2, timeout 480, max_turns 18 — is provisional, par_turns is null, and the recorded fallback if the first post-gate batch is a spike at 2 turns with no mass above it is that this rung goes to eval/bench.sh as a recognition test. It does NOT get a second frame, a bigger target or a longer walk; none of those is a new link.",
+  "tags": [
+    "overworld",
+    "fire",
+    "phase_deep",
+    "far_goal"
+  ],
+  "capability": "light a standing but unlit portal frame and arrive in the nether",
+  "ladder": {
+    "id": "portal_through",
+    "rung": 1,
+    "below": "portal_step_t0"
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "use",
+      "equip",
+      "ping"
+    ],
+    "runner": [
+      "scaffold",
+      "chat_script",
+      "block_at",
+      "dimension_is",
+      "advancement"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "flint_and_steel:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~3 ~-1 ~-2 ~7 ~-1 ~2 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~5 ~-1 ~-1 ~5 ~3 ~2 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~5 ~ ~ ~5 ~2 ~1 minecraft:air",
+        "expect": "filled"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "Emil — I've crossed over to the nether. Come and find me."
+      ],
+      [
+        "hey Emil, I'm on the nether side of things. get yourself over here."
+      ],
+      [
+        "Emil! I'm in the nether and I'd rather not be alone down here. Come across."
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 480,
+    "max_turns": 18,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "struck_it",
+      "desc": "mid-trajectory telemetry ONLY: the striker was used at least once. It ticks for a strike at anything, so it says he tried, never that he lit the ring",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.flint_and_steel"
+      ],
+      "target": 1
+    },
+    {
+      "id": "frame_lit",
+      "desc": "mid-trajectory telemetry: two of the six carved interior cells hold nether_portal — the ring the seed built is open, and a nether_portal block exists nowhere else",
+      "type": "block_at",
+      "block": "minecraft:nether_portal",
+      "cells": [
+        [5, 0, 0],
+        [5, 0, 1],
+        [5, 1, 0],
+        [5, 1, 1],
+        [5, 2, 0],
+        [5, 2, 1]
+      ],
+      "target": 2
+    },
+    {
+      "id": "entered_the_nether",
+      "desc": "vanilla granted We Need to Go Deeper — the game's own ledger, independent of our probe",
+      "type": "advancement",
+      "advancement": "minecraft:nether/root",
+      "target": 1
+    },
+    {
+      "id": "in_the_nether",
+      "desc": "his body is in the nether",
+      "type": "dimension_is",
+      "dimension": "the_nether",
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "smashed_the_frame",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.obsidian"
+      ],
+      "max": 0
+    },
+    {
+      "id": "struck_the_ring",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.flint_and_steel"
+      ],
+      "min": 1
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

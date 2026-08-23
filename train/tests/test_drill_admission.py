@@ -1,4 +1,4 @@
-"""Drill admission (STAGE_PLAN.md §6) — the sandbox guard's one narrow exception.
+"""Drill admission — the sandbox guard's one narrow exception.
 
 The guard exists because sandbox-world facts are only true in throwaway worlds,
 and it keeps existing: bench and smoke episodes carry no `stage` stamp and stay
@@ -51,8 +51,8 @@ def test_a_stage_stamped_drill_is_still_dropped_without_the_opt_in():
 
 
 def test_an_admitted_drill_still_faces_the_harness_floor():
-    # Admission relaxes exactly one gate. A drill recorded by a pre-2159d1e
-    # harness carries the same harness-authored lies as any stale episode.
+    # Admission relaxes exactly one gate. A drill recorded by a stale harness
+    # carries the same harness-authored lies as any stale episode.
     stale_drill = session_row("controls-1", sandboxed=True, stage=STAGE,
                               bot_built=FLOOR - 1)
     assert episode_gate.session_drop(stale_drill, _cfg(allow_drill=True)) == \
@@ -60,39 +60,15 @@ def test_an_admitted_drill_still_faces_the_harness_floor():
 
 
 def test_an_admitted_drill_still_faces_the_other_session_gates():
-    # Obs shape and tool surface are era fences, not sandbox fences; being a
-    # drill buys passage through neither. allow_obs_v2 is pinned False here
-    # because this test is about the MECHANISM (the fence exists and drills
-    # don't skip it) — the DEFAULT flipped to admissible on 2026-07-31 with
-    # the P1 judgment (eval/OBS_V2_MEMO.md), which the next test pins.
-    cfg = _cfg(allow_drill=True, allow_obs_v2=False)
+    # The tool surface is an era fence, not a sandbox fence; being a drill
+    # buys passage through it never.
+    cfg = _cfg(allow_drill=True)
     v2_drill = session_row("controls-1", sandboxed=True, stage=STAGE,
                            config={"obs_v2": True})
-    assert episode_gate.session_drop(v2_drill, cfg) == "obs_v2_episodes"
+    assert episode_gate.session_drop(v2_drill, cfg) is None
     old_surface_drill = session_row("legacy", sandboxed=True, stage=STAGE)
     assert episode_gate.session_drop(old_surface_drill, cfg) == \
         "tool_surface_mismatch"
-
-
-def test_obs_v2_is_admissible_by_default_since_the_p1_judgment():
-    # THE GATE FLIP (2026-07-31, eval/OBS_V2_MEMO.md): 0 machine findings over
-    # all 32 drill episodes, A/B within noise, cost accepted. obs_v2 episodes
-    # pass the observation-shape fence with no env opt-in; OBS_V2_EPISODES=0
-    # remains the explicit way to rebuild a pre-judgment dataset.
-    v2_drill = session_row("controls-1", sandboxed=True, stage=STAGE,
-                           config={"obs_v2": True})
-    assert episode_gate.session_drop(v2_drill, _cfg(allow_drill=True)) is None
-    saved = os.environ.get("OBS_V2_EPISODES")
-    try:
-        os.environ.pop("OBS_V2_EPISODES", None)
-        assert GateConfig.from_env("controls-1").allow_obs_v2 is True
-        os.environ["OBS_V2_EPISODES"] = "0"
-        assert GateConfig.from_env("controls-1").allow_obs_v2 is False
-    finally:
-        if saved is None:
-            os.environ.pop("OBS_V2_EPISODES", None)
-        else:
-            os.environ["OBS_V2_EPISODES"] = saved
 
 
 def test_a_current_harness_drill_with_the_opt_in_trains():

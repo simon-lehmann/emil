@@ -63,7 +63,7 @@ FALLBACK_VERSION = "1.21.11"
 
 
 def _get_json(url: str):
-    with urllib.request.urlopen(url, timeout=60) as fh:  # noqa: S310 (fixed trusted host)
+    with urllib.request.urlopen(url, timeout=60) as fh:
         return json.loads(fh.read().decode("utf-8"))
 
 
@@ -336,7 +336,7 @@ def _canon_material(name: str) -> str:
 
 
 def _bare_id(s: str) -> str:
-    return s[len("minecraft:"):] if s.startswith("minecraft:") else s
+    return s.removeprefix("minecraft:")
 
 
 def _tag_members(tag: str, tags: dict, seen: set) -> list[str]:

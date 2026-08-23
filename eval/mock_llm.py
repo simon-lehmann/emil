@@ -83,9 +83,8 @@ def load_script(path: str) -> list[dict]:
     script paced to the world instead of to the request rate. Body work —
     walking, mining, smelting — runs asynchronously, and the agent is woken by
     the events it produces, so a purely step-per-request script drains itself
-    in about a second: seven turns fired inside 0.1s in the first calibration
-    attempt, burning every species fallback while the body was still walking to
-    the first tree. Worse, re-issuing a queued action *restarts it from
+    in about a second, burning every fallback before the body has done any of
+    the work. Worse, re-issuing a queued action *restarts it from
     scratch* ("Queue it ONCE" — the tool says so itself), so a fast script
     actively prevents the work from finishing.
 
@@ -95,14 +94,15 @@ def load_script(path: str) -> list[dict]:
 
     Two optional per-step gates exist for scripts that play a SECOND body
     against the model under test (the stage runner's scripted companion,
-    STAGE_PLAN.md social family) — both read only the newest observation of
+    the social drill family) — both read only the newest observation of
     the bot THIS server drives, the same eyes `$object:` uses:
 
-      `"wait_for": {"player_within": ["Emil", 7]}, "wait_timeout_s": 45`
+      `"wait_for": {"player_within": ["Emil", 7]}`
           — the step is not issued until the named player is within N blocks
-          of this bot (per `players_nearby`), or until the timeout passes,
-          whichever is first. This is how a walking leader paces itself to a
-          follower instead of to a clock.
+          of this bot (per `players_nearby`). The gate never expires
+          (COMPANION-GATE): a leader paces itself to its follower,
+          never to a clock — the rollout's own timeout is the deadlock bound.
+          `wait_timeout_s` in old scripts is accepted and ignored.
       `"skip_if": {"player_within": ["Emil", 8]}`
           — the step is dropped entirely if the condition already holds when
           its turn comes: a "you coming?" nudge that would fire at someone
@@ -111,11 +111,11 @@ def load_script(path: str) -> list[dict]:
     raw = json.loads(pathlib.Path(path).read_text())
     default_hold = float(raw.get("default_hold_s", 30))
     # Every step is a tool call (there are no other step kinds), so every
-    # step's name is checked against the live surface at load. A stale script
-    # naming a deleted tool used to load fine and fail only at runtime, as
-    # harness tool errors — which is to say, it silently corrupted what the
-    # calibration run was measuring. `end_turn` is allowed unconditionally:
-    # it is the yield call this server answers with on its own.
+    # step's name is checked against the live surface at load — a stale
+    # script naming a deleted tool must fail here, not silently at runtime as
+    # a harness tool error that corrupts what the calibration run measures.
+    # `end_turn` is allowed unconditionally: it is the yield call this server
+    # answers with on its own.
     tools = known_tools()
     steps: list[dict] = []
     for i, step in enumerate(raw.get("steps", [])):
@@ -175,7 +175,7 @@ def condition_met(cond, body: dict) -> bool:
     return False
 
 
-# --- object references (OBSERVATION_OVERHAUL.md P3) --------------------------
+# --- object references --------------------------------------------------
 #
 # With EMIL_OBS_V2=1 the observation numbers what it can see:
 #
@@ -194,7 +194,7 @@ OBJECT_PLACEHOLDER = "$object:"
 # `$rel:dx,dy,dz` — a coordinate target computed off the newest observation's
 # own position (`you.pos`), e.g. `"target": "$rel:0,-1,0"` for the block under
 # the feet. It exists because `underfoot` was deleted from the target surface
-# (TOOLS.md amendment 2026-07-29b): the model digs down by reading its own
+# (TOOLS.md amendment): the model digs down by reading its own
 # coordinates and hitting `x,y-1,z`, and a scripted stand-in needs the same
 # eyes to express the same move. Like `$object:`, this is a reference, not a
 # policy — the script still decides what to do with the cell, and the binding
@@ -298,10 +298,9 @@ def sse(obj) -> bytes:
 # is idle and the next step should go out now.
 #
 # Waiting out a hold the world has already resolved is not a competent
-# agent's behaviour, and it is expensive in both directions: on the first
-# reference-form calibration run the oracle got TWO actions into a 360 s
-# stage because each one sat out its full 180 s deadlock guard after the
-# body had already reported back.
+# agent's behaviour, and it is expensive in both directions: a deadlock guard
+# long enough to be safe is also long enough to burn most of a stage's
+# timeout sitting idle after the body has already reported back.
 SETTLED_RX = re.compile(r"\b[a-z_]+ (?:failed|done):")
 
 
@@ -394,27 +393,27 @@ def next_step(state: ScriptState, body: dict, now: float | None = None) -> dict:
             # A settled outcome is the primary advance trigger; the hold is
             # only a deadlock guard. It has to be this way round. Advancing on
             # a timer interrupts work that is going fine — re-issuing a queued
-            # action restarts it — and calibration measured the cost: the
-            # oracle mined one of three logs, then a 60s hold expired and the
-            # next species fallback fired, wiping the partial progress. Keep
-            # holds generously long.
+            # action restarts it, wiping partial progress. Keep holds
+            # generously long.
             if held < state.last_hold_s and not settled:
                 return yield_turn
         step = state.steps[state.cursor]
         # `wait_for`: hold position (keep yielding) until the condition is met
-        # in this bot's own newest observation, or the gate's timeout passes.
-        # Timing out proceeds rather than aborts — a leader that walks on
-        # without its follower records an honest failure-to-follow; the
-        # runner's proximity milestone, not this script, is the judge.
+        # in this bot's own newest observation. THE GATE NEVER EXPIRES
+        # (COMPANION-GATE): a proceed-on-expiry gate lets a leader walk its
+        # whole route unaccompanied, scoring a following drill nobody
+        # followed. A leader that advances only when the gate is MET cannot
+        # do that, and a slow follower who arrives late still resumes the
+        # route (an expiry-abort would score honest slow pursuit as a fail).
+        # The rollout's own timeout_s is the deadlock bound; `wait_timeout_s`
+        # in old scripts is accepted and ignored.
         if "wait_for" in step:
             if condition_met(step["wait_for"], body):
                 state.wait_started_at = None
             else:
                 if state.wait_started_at is None:
                     state.wait_started_at = now
-                if now - state.wait_started_at < float(step.get("wait_timeout_s", 60)):
-                    return yield_turn
-                state.wait_started_at = None  # timed out — proceed anyway
+                return yield_turn
         state.cursor += 1
         state.last_step_at = now
         state.issued_at_settled = state.settled_seen
@@ -493,9 +492,8 @@ class Handler(BaseHTTPRequestHandler):
             "messages": len(msgs),
             "last_tool_result": (str(last_result)[:300] if last_result else None),
         }
-        with state.lock:
-            with open(state.trace_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(row) + "\n")
+        with state.lock, open(state.trace_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
 
     def _json(self, obj, code: int = 200) -> None:
         payload = json.dumps(obj).encode()

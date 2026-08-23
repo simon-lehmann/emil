@@ -103,7 +103,7 @@ def _http(url: str, dest: str, sha256: str | None = None, size: int | None = Non
     print(f"  GET {url}\n   -> {dest}", file=sys.stderr)
     part = dest + ".part"
     try:
-        urllib.request.urlretrieve(url, part)  # noqa: S310 (fixed trusted hosts)
+        urllib.request.urlretrieve(url, part)
     except BaseException:
         if os.path.exists(part):
             os.remove(part)

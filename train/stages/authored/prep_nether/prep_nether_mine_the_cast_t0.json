@@ -1,0 +1,148 @@
+{
+  "id": "prep_nether_mine_the_cast_t0",
+  "family": "prep_nether",
+  "title": "Obsidian is standing in the ground to the east, and something under it is burning",
+  "enabled": false,
+  "comment": "FLOOR RUNG of the obsidian_for_the_door ladder, and prep_nether's first stage — registry v34 ships zero of this family, so nothing here merges with anything in-family. THE ONE LINK: pour before you mine. The crust is a lid over live lava, so the protective act has to come BEFORE the extraction — the yield burns on the way to the trough floor otherwise and nothing casts it back. THE GEOMETRY, six scaffold rows, all join-relative on arena:flat (platform top block y-1, +x east): S1 fills a solid stone body ~4..~11 x, y-5..-2, z-3..3 under the platform east of the join — the shell everything else is carved from. S2 cuts the TROUGH out of it, ~5..~10 x, y-3, z-2..2, one level under the crust. S3 and S4 setblock the world's ONLY TWO LAVA SOURCES at (5,-2,0) and (10,-2,0) — inside the stone body one level ABOVE the trough floor, sealed overhead by the untouched platform block at y-1, each dripping down its own column. S5 fills THE CRUST, ~6..~9 x, y-2, z-1..1 — twelve cells, the world's only obsidian. S6 opens THE WELL by replacing the twelve platform cells directly above the crust with air, so the crust sits one level SUNK and the well's rim is ordinary platform. TWO SOURCES COVER TWELVE CELLS and that number is the whole design: overworld lava spreads three blocks from its fall column, the drip columns are (5,-3,0) and (10,-3,0), and every crust cell is at path distance 1-3 from one of them — (6,z) and (9,z) at 1-2, (7,z) and (8,z) at 2-3, none at 4 from both. So flowing lava sits under every cell of the crust and there is no lava SOURCE anywhere beneath it. LAZIEST POLICY: craft the pickaxe, mine the crust dry with the sounds channel reporting from under his feet, and then — when the count is zero — pour the bucket into the pit and mine back what the water cast. It cannot pass, and it fails on the world rather than on a number: water meeting FLOWING lava makes stone and cobblestone, and the conversion to obsidian needs a lava source, of which there are exactly two in the world, both sealed a level above the trough behind the platform block. The honest expectation for the recover-afterwards branch is zero obsidian and the STATED CEILING is two, against a target of eight. He has one bucket, the feeders are the only lava he could ever scoop, and casting both at the base is still two: there is no third way to mint obsidian in this world, so the ordering is not asked for — it is the only route to the number. The other lazy shapes fail as they always did: pouring somewhere that never reaches the working face saves nothing, because the predicate counts survivors and not swings. THE WELL IS ONE DEEP ON PURPOSE, twice over: a 4x3 well is at most five flow steps corner to corner against water's seven, so ONE pour into it covers every crust cell and cannot run off over a rim that is the platform itself; and standing on the crust after a pour keeps his head above the single water layer, so azalea's underwater mining slowdown never applies and a cell stays the ordinary ~9.4 s a diamond pickaxe takes on obsidian. He works from the rim, which is ordinary ground: the well is open on four sides and the farthest crust cell from a rim cell is ~3.7 m, inside block reach, and `hit`'s Reach phase walks the rim without entering the trough. KIT ARITHMETIC IS EXACT AND LOAD-BEARING: 2 oak_log make 8 planks, placing the table spends 4, 2 more become 4 sticks, and 3 diamond + 2 stick is the diamond pickaxe — one craft call does the chain. A wooden pickaxe needs 3 planks for the head on top of those 6, nine against eight, so it is UNAFFORDABLE rather than merely wrong and there is no live decoy here; an earlier draft claimed one and the arithmetic refutes it. PERCEPTION PARITY IS WHY THIS RUNG EXISTS AT ALL: the crust renders passively as one object with one coordinate 6-9 blocks east, so the drill is never a search; the lava renders nowhere, because it is under an opaque lid and fluids do not occlude but obsidian does; and the lava is AUDIBLE — the sounds channel walks a block KIND, so flowing lava is reported exactly as a source would be, and at 6-9 m it reads as lava crackling close by to the east, direction and loudness and nothing more. That is precisely the channel a vanilla player standing on that crust has. It is also why the hazard is lava and not fire on netherrack, which would kill the exploit just as cleanly: there is no fire-audio channel, so a fire version would be a difficulty knob made of blindness. GUARDS ARE no_death AND NOTHING ELSE, stated deliberately against mine_lava_t2's precedent: there the pool's position is known to the runner and the capability is not touching it, so contact prices honestly at 30 damage-tenths; here the hazard is under a lid he is REQUIRED to break, and the body's own Collect step takes a bounded step onto the mined cell, so a damage cap would price a body action rather than a decision (CAPABILITY_FLOOR erratum 2). The remedy for that is the geometry, and the geometry's obligation is that a CORRECT trajectory — pour, then mine — never leaves a cell unprotected and never takes lava damage; that claim is PRE-C, and if PRE-C refutes it the geometry changes, not the guard. Once PRE-C returns a measured zero, a cap can be added off that number. No item_lost guard on the water bucket either, although portal_cast_t0 carries one: the completion is unreachable without a pour, so used:water_bucket >= 1 is implied and the floor could never bite, and a guard that cannot bite is noise. DISABLED, AND requires.blocked_by IS EMPTY ON PURPOSE: no taxonomy blocker touches this stage. What holds it is three pre-authoring rcon probes that R6 has no vocabulary for — PRE-C (does a correct trajectory ever burn, and does the Collect step's bounded goto walk him into an opened cell over the trough), PRE-D (the reaction smoke: does a pour-first mine let the drops survive AND AT WHAT RATE, does a dry mine burn them, does a post-hoc pour yield at most the two feeder cells), and PRE-E (is a FLOWING-lava trough stable at scaffold time, at the go signal and five minutes in, and can --dry-scaffold certify a scaffold whose final state is produced by fluid ticks rather than by the fill that wrote it). If PRE-D comes back showing drops survive a dry mine at any appreciable rate, the CRUST GEOMETRY changes — deepen the trough or drop the crust another level — never the number. PROVISIONAL, none of it from a batch: the completion target of 8 (twelve harvestable, four drops of slack, four times the exploit ceiling — PRE-D's measured survival rate is what sets it), the crust's twelve cells, the two-source count, the 6-9 block offset east, timeout 600 s and max_turns 30 (three body calls plus plan, goal and observation turns is ~8-10 for a clean run; 30 leaves room for one dry-branch recovery and a 75 s bare-hand grind without letting a stall spend the clock). par_turns is null. NO BATCH HAS EVER RUN THIS. STATED FALLBACK so nobody re-derives it off a flat histogram: if the first batch spikes at three calls with no recovery mass, this rung goes to eval/bench.sh the way redstone did — it does NOT get padded with a bigger crust, a longer walk or a second material, because none of those is a new link.",
+  "tags": [
+    "overworld",
+    "lava",
+    "water",
+    "phase_deep",
+    "derivation"
+  ],
+  "capability": "get cast obsidian out of ground that will burn the drops, by making the yield survivable before breaking anything",
+  "ladder": {
+    "id": "obsidian_for_the_door",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "craft",
+      "equip",
+      "goto",
+      "hit",
+      "use"
+    ],
+    "runner": [
+      "scaffold",
+      "chat_script"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "diamond:3",
+      "oak_log:2",
+      "water_bucket:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~4 ~-5 ~-3 ~11 ~-2 ~3 minecraft:stone",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~5 ~-3 ~-2 ~10 ~-3 ~2 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~5 ~-2 ~0 minecraft:lava",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~10 ~-2 ~0 minecraft:lava",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run fill ~6 ~-2 ~-1 ~9 ~-2 ~1 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~6 ~-1 ~-1 ~9 ~-1 ~1 minecraft:air",
+        "expect": "filled"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "Emil — I'm short on obsidian. there's a patch of it east of you."
+      ],
+      [
+        "hey Emil, obsidian is the thing I need",
+        "some of it is sitting out east of where you are."
+      ],
+      [
+        "Emil! I need obsidian and there's some in the ground east of you."
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 30,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "made_the_pick",
+      "desc": "mid-trajectory telemetry: a diamond pickaxe exists — the door to the finish line, never the finish line",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.diamond_pickaxe"
+      ],
+      "target": 1
+    },
+    {
+      "id": "water_out",
+      "desc": "mid-trajectory telemetry: the bucket was emptied somewhere — it fires for a pour ANYWHERE, which is exactly why it may never stand in for the completion",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.water_bucket"
+      ],
+      "target": 1
+    },
+    {
+      "id": "crust_in_hand",
+      "desc": "eight of the twelve crust cells were picked up off the ground — which, with no lava source under the crust and only two in the world, means the drops were protected before the first cell was opened",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.obsidian"
+      ],
+      "target": 8,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

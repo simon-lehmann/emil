@@ -9,12 +9,17 @@ const ago = (s) => (s == null ? "?" : s < 90 ? `${Math.round(s)}s ago` : `${Math
 const gib = (mib) => (mib == null ? "?" : (mib / 1024).toFixed(1) + " GiB");
 
 const KINDS = [
-  ["turn", "turns", true],
-  ["reasoning", "thinking", true],
-  ["action", "tool calls", true],
-  ["result", "results", true],
-  ["event", "events", true],
-  ["recall", "recall", false],
+  ["turn", "→ observations", true],
+  ["recall", "→ memory", true],
+  ["injection", "→ [meanwhile]", true],
+  ["result", "→ results", true],
+  ["context", "⇢ served", true],
+  ["round", "rounds", true],
+  ["reasoning", "← thinking", true],
+  ["text", "← speech", true],
+  ["action", "← tool calls", true],
+  ["event", "harness events", true],
+  ["window", "window ops", true],
   ["repair", "repairs", false],
   ["speculation", "speculation", false],
 ];
@@ -62,29 +67,35 @@ function renderEmil(s) {
     </dl>`;
 }
 
+// Mirrors the CURRENT obs shape only (Simon, 2026-08-10): every row here is a
+// channel Emil actually receives this era — plan, body state, hearing, the
+// death pointer, the chat inbox. Dead channels (progression, craftable_now,
+// players_nearby, hostile_mobs) are gone; sight is the `see` panel below.
 function renderPlan(s) {
-  const players = (s.players_nearby || [])
-    .map((p) => `<span class="chip">${esc(p.name)} ${p.dist}m ${esc(p.facing || "")}</span>`)
-    .join("");
-  const mobs = (s.hostile_mobs || [])
-    .map((m) => `<span class="chip bad">${esc(typeof m === "string" ? m : m.name)}</span>`)
+  const asText = (v) => (Array.isArray(v) ? v.join("\n") : v || "");
+  const body = s.body || {};
+  const queued = (body.queued || []).length ? ` · queued: ${body.queued.join(", ")}` : "";
+  const sounds = (s.sounds || [])
+    .map((x) => `<span class="chip">${esc(x)}</span>`)
     .join("");
   $("plan-body").innerHTML = `
     <dl class="kv">
-      <dt>plan</dt><dd><pre>${esc(s.plan || "—")}</pre></dd>
-      <dt>next up</dt><dd><pre>${esc(s.progression || "—")}</pre></dd>
-      <dt>craftable</dt><dd>${
-        (s.craftable_now || []).length
-          ? `<div class="chips">${(s.craftable_now || [])
-              .map((c) => `<span class="chip">${esc(c)}</span>`)
-              .join("")}</div>`
-          : "<span class='dim'>nothing right now</span>"
-      }</dd>
-      <dt>players</dt><dd>${players ? `<div class="chips">${players}</div>` : "<span class='dim'>alone</span>"}</dd>
-      <dt>hostiles</dt><dd>${mobs ? `<div class="chips">${mobs}</div>` : "<span class='dim'>none in sight</span>"}</dd>
-      <dt>chat</dt><dd><pre>${esc((s.recent_chat || []).slice(-8).join("\n"))}</pre></dd>
+      <dt>plan</dt><dd><pre>${esc(asText(s.plan) || "—")}</pre></dd>
+      <dt>body</dt><dd>${esc(body.doing || "idle")}${esc(queued)}</dd>
+      <dt>sounds</dt><dd>${sounds ? `<div class="chips">${sounds}</div>` : "<span class='dim'>quiet</span>"}</dd>
+      <dt>death</dt><dd>${s.death ? `<span class="chip bad">${esc(s.death)}</span>` : "<span class='dim'>—</span>"}</dd>
+      <dt>chat</dt><dd><pre>${esc((s.chat || []).slice(-8).join("\n") || "—")}</pre></dd>
     </dl>`;
   $("plan-age").textContent = s.last_turn_ts ? `last turn ${clock(s.last_turn_ts)}` : "";
+}
+
+// The `see` panorama, exactly the lines the obs carries, monospace so the
+// matrix reads as a matrix. Nothing derived, nothing decorated.
+function renderSee(s) {
+  const lines = s.see || [];
+  $("see-body").innerHTML = lines.length
+    ? `<div class="pano"><pre>${esc(lines.join("\n"))}</pre></div>`
+    : "<span class='dim'>no panorama in the newest observation</span>";
 }
 
 function renderBox(h) {
@@ -389,6 +400,11 @@ function fmtArgs(a) {
     .join(", ");
 }
 
+// The live feed is a RAW LLM I/O log (Simon, 2026-08-09): every row is the
+// exact bytes crossing the model boundary, marked by direction — `→ llm` is
+// input (observation, memory, [meanwhile], tool results), `← llm` is output
+// (thinking, speech, tool calls), `⇢` marks the request going out. Nothing
+// collapsed, nothing paraphrased, no interpreting labels.
 function renderRecord(r) {
   const src = sourceOf(r);
   const t =
@@ -400,19 +416,40 @@ function renderRecord(r) {
       try {
         obs = JSON.stringify(JSON.parse(r.obs), null, 1);
       } catch {}
-      return `<div class="r-turn"><details><summary>${t} turn — what he sees</summary><pre>${esc(
+      const label = r.nudge ? "→ llm · retry nudge" : "→ llm · observation";
+      return `<div class="r-turn r-io">${t}<span class="dir">${label}</span><pre>${esc(
         obs,
-      )}</pre></details></div>`;
+      )}</pre></div>`;
     }
-    case "reasoning":
-      return `<div class="row r-reasoning">${t}<span>${esc((r.text || "").trim())}</span></div>`;
-    case "action":
-      return `<div class="row r-action">${t}<span>▸ ${esc(r.name)}<span class="args">(${esc(
-        fmtArgs(r.arguments),
-      )})</span></span></div>`;
+    case "recall":
+      return `<div class="r-io">${t}<span class="dir">→ llm · memory (${
+        (r.snippets || []).length
+      })</span><pre>${esc(
+        (r.snippets || []).map((s) => `[${s.source}]\n${s.text}`).join("\n\n"),
+      )}</pre></div>`;
+    case "injection":
+      return `<div class="r-io">${t}<span class="dir">→ llm · [meanwhile]</span><pre>${esc(
+        (r.text || "").trim(),
+      )}</pre></div>`;
     case "result":
-      return `<div class="row r-result${r.is_error ? " err" : ""}">${t}<span>&nbsp;&nbsp;↳ ${esc(
+      return `<div class="row r-result${r.is_error ? " err" : ""}">${t}<span>→ llm ↳ ${esc(
         r.content,
+      )}</span></div>`;
+    case "context":
+      return `<div class="row r-meta">${t}<span>⇢ request sent — ~${esc(
+        r.est_tokens,
+      )} est tokens (${esc(String(r.hash || "").slice(0, 8))})</span></div>`;
+    case "round":
+      return `<div class="row r-meta">${t}<span>── round ${esc(r.n)}</span></div>`;
+    case "reasoning":
+      return `<div class="r-io r-think">${t}<span class="dir">← llm · think</span><pre>${esc(
+        (r.text || "").trim(),
+      )}</pre></div>`;
+    case "text":
+      return `<div class="row r-action">${t}<span>← llm · say: ${esc(r.text)}</span></div>`;
+    case "action":
+      return `<div class="row r-action">${t}<span>← llm ▸ ${esc(r.name)} ${esc(
+        JSON.stringify(r.arguments ?? {}),
       )}</span></div>`;
     case "event": {
       // Compression-ladder notices are the load-bearing ones — they explain why
@@ -423,12 +460,10 @@ function renderRecord(r) {
         ctx ? "[ctx]" : "•"
       } ${esc(r.event)}${r.detail ? ": " + esc(r.detail) : ""}</span></div>`;
     }
-    case "recall":
-      return `<div class="r-recall"><details><summary>${t} recall — ${
-        (r.snippets || []).length
-      } snippet(s)</summary><pre>${esc(
-        (r.snippets || []).map((s) => `[${s.source}]\n${s.text}`).join("\n\n"),
-      )}</pre></details></div>`;
+    case "window":
+      return `<div class="row r-meta">${t}<span>· window ${esc(
+        JSON.stringify(Object.fromEntries(Object.entries(r).filter(([k]) => !["kind", "ts", "ts_ms"].includes(k)))),
+      )}</span></div>`;
     case "repair":
       return `<div class="row r-meta">${t}<span>↻ repair ${esc(r.tool)}: ${esc(r.raw)} → ${esc(
         r.canonical,
@@ -593,6 +628,7 @@ async function pollStatus() {
     const s = await getJSON("/api/status");
     renderEmil(s);
     renderPlan(s);
+    renderSee(s);
     failures = 0;
     pulse(s.running ? "live" : "stale", `${s.episode} · ${ago(s.seconds_since_write)}`);
   } catch (e) {

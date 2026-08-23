@@ -45,7 +45,7 @@ impl EpisodeLog {
         Self::create_with_stage(dir, npc, model, system_prompt, sandboxed, mc_port, config, None, None)
     }
 
-    /// `create` plus the drill-provenance stamp (STAGE_PLAN.md §6): `stage` is
+    /// `create` plus the drill-provenance stamp: `stage` is
     /// the stage runner's `{id, registry_version, spec_hash, rollout}` object
     /// (Config::stage_meta), written VERBATIM as a top-level `stage` field
     /// beside `sandboxed`. Header-only by design (P1): episode_gate.py's
@@ -247,8 +247,7 @@ impl EpisodeLog {
     /// Caveat when reading `headstart_ms`: mentions survive discarded
     /// (reasoning-only) rounds and can match a call issued minutes later, so
     /// values spanning retries measure mention→dispatch across the whole turn,
-    /// retry delays included (387s/679s observed live 2026-07-22) — not the
-    /// single-response saving.
+    /// retry delays included — not the single-response saving.
     pub fn speculation(
         &self,
         tool: &str,
@@ -267,7 +266,7 @@ impl EpisodeLog {
 
     /// A memory recall that fed snippets into the current turn's context.
     /// Recorded so build_dataset can rebuild the turn exactly as it was
-    /// served (D-recall, HARNESS_FIXPLAN T9): the retrieval block goes INTO
+    /// served (D-recall): the retrieval block goes INTO
     /// the rebuilt example verbatim — same framing bytes as lc-agent's
     /// injection — and completion-only masking keeps it out of the loss.
     /// Recall turns are not dropped from SFT.
@@ -392,7 +391,7 @@ mod tests {
         assert_eq!(rows[8]["raw"], "{\"item\":\"Stic", "the raw fragment survives verbatim");
     }
 
-    /// STAGE_PLAN.md §6: the drill-provenance stamp is a top-level `stage`
+    /// The drill-provenance stamp is a top-level `stage`
     /// field in the SESSION HEADER ONLY, written verbatim; a session without
     /// one has no `stage` key at all (absent, not null) — episode_gate.py's
     /// drill admission keys on presence.

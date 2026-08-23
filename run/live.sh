@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Continuous continuous run: Emil on the real server (:25565), restarted on crash.
+# Continuous real-server run: Emil on the real server (:25565), restarted on crash.
 #
 # This is the data-collection mode of the flywheel. Episodes append to
 # data/episodes/ep-<epoch>-<name>.jsonl exactly like eval runs, and the
@@ -52,7 +52,7 @@ export LLM_BASE_URL="${LLM_BASE_URL:-http://127.0.0.1:8000/v1}"
 # before; the defaults and their full rationale moved there verbatim.
 . "$ROOT/run/model_env.sh"
 
-# The dashboard travels with the continuous run: emil.example.com is only
+# The dashboard travels with the real-server run: emil.example.com is only
 # interesting while there is a run to watch, and having to remember two
 # commands is how you end up staring at a dead page. Both are user systemd
 # units (tools/dash/README.md), so this is idempotent and costs nothing when
@@ -190,7 +190,8 @@ fi
 ensure_dash
 
 # Build up front so crash-restarts are instant (npc.sh's build becomes a no-op).
-(cd bot && cargo build)
+# Same profile default as npc.sh, or the prebuild warms the wrong target dir.
+(cd bot && cargo build --profile "${EMIL_CARGO_PROFILE:-release}")
 
 echo $$ > "$PIDFILE"
 trap 'rm -f "$PIDFILE"' EXIT

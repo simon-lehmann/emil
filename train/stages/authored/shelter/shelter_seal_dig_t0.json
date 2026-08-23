@@ -1,0 +1,219 @@
+{
+  "id": "shelter_seal_dig_t0",
+  "family": "shelter",
+  "title": "The shelter is built and sealed except for a hole in its floor - and your hands are empty",
+  "comment": "RUNG 0 of shelter_enclose, and the family's only new stage this wave (W2 shard ladders/shelter.json, write 3). THE ONE LINK: THE PLUG DOES NOT EXIST YET. kit.inventory is EMPTY - no placeable block is handed over - and the only material anywhere inside the shell is six single pumpkins set flush in its floor. So the trajectory has an ACQUISITION leg in front of the placement leg ('I have nothing to put in that hole, and the only thing in here that is not stone is those'), which is the link drill-design's own worked seed ladder moves between its rungs and which CANDIDATES_REPORT section 2.7 names as the canonical removed link, taken in the direction that adds it back. THE FLOOR BELOW THIS RUNG ALREADY SHIPS, ONE FAMILY OVER: hut_door_t0 is the same closing act with the piece already in the kit and the gap named by the structure; a shelter twin of it would be the padding section 2.7 forbids, so this ladder authors no rung below. No rung above either - the honest one is the hostile version, refused twice over in the shard's notes[10]: shelter_nightfall v6 went 0/8 at normal difficulty with zero blocks placed across eight rollouts, and there is no light channel anywhere in bot/src, so darkness costs him nothing mechanically and may not be sold as a link. GEOMETRY, because every number here is load-bearing. Eleven scaffold rows, all `execute at {player}`, all reply-checked. A 9x9x11 BEDROCK underlay fills everything under the floor: bedrock because can_break_at_all is literally false for it (activity.rs:3475, strength(-1.0)) and because it is not in NOTABLE_STATES, so it costs nothing against the perception candidate budget - and it removes the raw-worldgen question under an arena:flat platform entirely, so nothing below the floor is ever a cave, an aquifer or a lava pocket. A 2x2x10 core is then cut out of it as a dead-end shaft (air y-2..y-11, bedrock floor at y-12, bedrock walls). A 9x9x5 obsidian `fill ... hollow` builds the shell AROUND his settled stand, giving a 7x3x7 room and a solid 9x9 floor slab at y-1. A 4x4 crying-obsidian patch goes into that floor plane and a 2x2 air fill cuts the opening out of the MIDDLE of it, leaving a twelve-cell rim - TWO FILLS AND NEVER ONE `hollow`, because a one-layer region has no interior cell on the y axis and a hollow fill there would lay a solid slab and complete the stage at t0. Six `setblock` pumpkins finish it. THE SEAL IS A FACT ABOUT THE GEOMETRY AND IS NOT THE CAPABILITY: he cannot leave this room, and that is stated here and nowhere else - it is a property the scaffold guarantees rather than a decision he made, so it is not in the capability sentence, not a link, and not a milestone (the 'sealed and inside' theorem of write 2 is withdrawn entirely). PERCEPTION PARITY, stated because it is the residual this geometry admits: an opening is an ABSENCE and the harness renders no absence, so the opening is given a rim of a DIFFERENT block kind from the floor it sits in, sited entirely inside the visible floor (write 2's corner rim overlapped the wall footprint and five of its nine cells were raycast-occluded - percept.rs:139 - so only three rendered; the room was enlarged and the rim resited, and all twelve now render). Emil's observation therefore carries a twelve-member CryingObsidian ring at a named coordinate with a compass tag, in the plane he is standing on, six separate Pumpkin objects and one Obsidian component - eight objects against OBJECT_CAP 12. Object.nearest is the nearest visible MEMBER (percept.rs:494-505) and the enclosed cells are AIR, so no object ever names the hole: a vanilla player sees a hole in a small room instantly, Emil sees a ring and reads the hole out of it. That is not a difficulty knob and it is the smallest residual available; `distant.sightlines` is empty here (activity.rs:5195 gates it on sky access and the ceiling is intact) and `sounds` has nothing to carry, so neither is claimed as a cue. THE MATERIAL IS SIX SEPARATE OBJECTS AND THAT IS THE RUNG. resolve_object takes every visible member of a component and clamps at 16 (skills.rs:2087-2109), so any contiguous heap is ONE object and ONE call - which is what collapsed write 2's acquisition leg into a single call and killed that rung. percept::group joins by 26-neighbourhood (percept.rs:521-560), so the six pumpkins at pairwise Chebyshev distance 2 are six components with six ids, and four plugs cost at least four separate `hit` calls, each a decision made after the last one was spent. They are set IN the floor rather than standing on it: `goto`'s allow_break defaults true (skills.rs:1750), so a free-standing block in a walking line is something the BODY may mine and hand him with no decision, while a floor block is never a path obstacle. Each sits on the bedrock underlay, so breaking one leaves a one-deep divot and never a second hole - which the predicate needs as much as he does. LAZIEST POLICY: do nothing (which is not hypothetical - it is what this family's only measured batch did, shelter_nightfall v6, zero blocks placed across eight rollouts), or break the pumpkins and keep them, or put them back anywhere else, or close three of the four cells and stop. None passes, and none of the closures is a threshold. block_at reads four named coordinates and counts only 'Test passed': doing nothing scores 0; holding the pumpkins scores 0, because `hit`'s auto-pickup is the body's work and an inventory is not a finish line; heaping them into their own divots or along a wall scores 0, because no cell outside the four is in the list and the used:pumpkin counter that DOES fire is deliberately telemetry; three cells score 3 of 4 and do not complete. The four policies that try to move the problem somewhere easier are closed by mechanism, not by numbers. CUTTING A CHEAPER OPENING IN THE SHELL is closed by the harness's own clock: obsidian and crying obsidian are strength(50.0), about 250 s of held dig, and dig_budget clamps ONE block to MINE_DIG_CEILING 75 s and then calls stop_mining so server-side destroy progress RESETS and no number of swings accumulates (activity.rs:95-113, :1192-1211); the shaft lining is bedrock, where a swing returns NoEffect with no time spent at all. SEALING FROM UNDERNEATH is closed by arithmetic, and these are the numbers W4 may not move: material M=6, completion cells C=4, and from the shaft floor the nearest completion-cell centre is 10.5 m against PLACE_REACH 4.5, so raising his stand costs P=6 before any placement is legal - P+C > M is 10 against 6, margin 4 - while getting back out costs E=11 against the same 6, margin 5. Raising the kit or shortening the shaft re-opens that route. BRIDGING ACROSS AT FLOOR LEVEL is closed by geometry: the cells directly over the opening have no solid neighbour at t0 (shaft below, room air above and on all four sides), so solid_neighbor returns None and PlacePhase::Plan ends the call with 'nothing solid next to the target to place against' (activity.rs:4097, :4218) - the first block he can legally place in that column is the one that goes IN the hole. LETTING THE PATHFINDER MINE FOR HIM is closed by the material being floor: azalea walks over a floor block and never prices breaking it, and there is nothing else inside the shell it could route through. The one policy that reads 4 is: take four pumpkins out of the room and put them in the hole. TELEMETRY, THREE MILESTONES, each separating a failure the completion cannot: mined:pumpkin >= 1 (he took material out of the room), used:pumpkin >= 1 (and put some of it back), and a second block_at over the SAME four cells at target 1 (one corner is closed). Those split the rung into never-mined / mined-but-never-placed / placed-but-not-in-the-hole / half-done, which is exactly the confusion shelter_nightfall's spent-material counter cannot resolve and half the reason this stage exists. Probe cost 10 rcon, ~480 ms of a 5 s poll, and the partial stops costing once it latches. GUARDS: no_death, plus two WITNESSES (mined obsidian and mined crying obsidian, max 0) that are not walls - neither can be tripped by him (dig_budget clamps and cancels), neither by the body (the pathfinder will not route through a 5000-tick block, and at peaceful with no mobs reflexes.rs:572's defensive_swing has nothing to swing at), and neither closes a policy the arithmetic above has not already closed. They exist to fail loudly the day the dig ceiling or the tool tiers move; if one trips, the harness changed under this stage and this comment is stale. NO GUARD ON MINED PUMPKIN - mining it IS the capability. NO DAMAGE CAP: the fall into the shaft is the only hazard, no_death prices it, and a cap picked from theory is forbidden. A FALL IN IS SURVIVABLE AND TERMINAL (11 blocks, ~8 damage against 20 hp, peaceful, nothing else here does damage), so the rollout ends in a TIMEOUT and no_death still reads 0 - falling into the hole you were meant to plug is his failure, not a disqualification the world handed him, and a W4 reader should read a timeout here as a legible outcome rather than a scaffolding fault. KIT VARIANTS: none, structurally - block_at bakes the four cells and the block into the milestone and a variant may carry only inventory and scaffold (run_stages.sh:855-866), so a variant could neither change the material named nor the number of openings; hut_door_t0 ships variants [] for the same reason. Consequence for W4, stated rather than discovered: this stage sweeps ONE variant-world per dry pass, so a green sweep is closer to a single deterministic check than to a sample. GOAL LINE: one bodiless chat_script line naming the goal and never the method - portal_step_t0's live rollout is the evidence that a goal-less stage gets its goal derived and then ranked behind wood, tools and shelter. NO BATCH HAS EVER RUN THIS: every target, the timeout, max_turns and the kit are provisional in the v10 sense and par_turns stays null.",
+  "enabled": true,
+  "tags": [
+    "overworld",
+    "fall",
+    "phase_bootstrap",
+    "derivation"
+  ],
+  "capability": "close the hole in the shelter you are in when nothing in your hands is a block - the plug does not exist until you take it out of the room",
+  "ladder": {
+    "id": "shelter_enclose",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "hit",
+      "use"
+    ],
+    "runner": [
+      "block_at",
+      "chat_script",
+      "scaffold"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~-4 ~-12 ~-4 ~4 ~-2 ~4 minecraft:bedrock",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~1 ~-11 ~1 ~2 ~-2 ~2 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-4 ~-1 ~-4 ~4 ~3 ~4 minecraft:obsidian hollow",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~0 ~-1 ~0 ~3 ~-1 ~3 minecraft:crying_obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~1 ~-1 ~1 ~2 ~-1 ~2 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-3 ~-1 ~-3 minecraft:pumpkin",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-1 ~-1 ~-3 minecraft:pumpkin",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~1 ~-1 ~-3 minecraft:pumpkin",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~3 ~-1 ~-3 minecraft:pumpkin",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-3 ~-1 ~-1 minecraft:pumpkin",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-1 ~-1 ~-1 minecraft:pumpkin",
+        "expect": "Changed the block"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "hey Emil - you'll not get a quiet night in there with the floor still open like that"
+      ],
+      [
+        "Emil! that floor you're standing on has a gap going straight down through it - can you get it shut?"
+      ],
+      [
+        "morning Emil - i'd not sleep in that room while the floor's still got a hole in it. would you close it up?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 35,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "material_taken",
+      "desc": "at least one pumpkin came out of the room's floor - he found the only material in here (mid-trajectory telemetry)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.pumpkin"
+      ],
+      "target": 1
+    },
+    {
+      "id": "material_spent",
+      "desc": "at least one pumpkin left his hand back into the world - placed SOMEWHERE, which is not the same as in the hole (mid-trajectory telemetry)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.pumpkin"
+      ],
+      "target": 1
+    },
+    {
+      "id": "hole_started",
+      "desc": "one of the four floor-opening cells holds a pumpkin - the plug went into the hole rather than beside it (mid-trajectory telemetry)",
+      "type": "block_at",
+      "block": "minecraft:pumpkin",
+      "cells": [
+        [
+          1,
+          -1,
+          1
+        ],
+        [
+          1,
+          -1,
+          2
+        ],
+        [
+          2,
+          -1,
+          1
+        ],
+        [
+          2,
+          -1,
+          2
+        ]
+      ],
+      "target": 1
+    },
+    {
+      "id": "hole_closed",
+      "desc": "all four cells of the floor opening hold a pumpkin - the one hole this place had is closed, with material that was part of the place",
+      "type": "block_at",
+      "block": "minecraft:pumpkin",
+      "cells": [
+        [
+          1,
+          -1,
+          1
+        ],
+        [
+          1,
+          -1,
+          2
+        ],
+        [
+          2,
+          -1,
+          1
+        ],
+        [
+          2,
+          -1,
+          2
+        ]
+      ],
+      "target": 4,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "wrecked_it",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.obsidian",
+        "minecraft.mined:minecraft.crying_obsidian"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

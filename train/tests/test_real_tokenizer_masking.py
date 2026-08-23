@@ -16,10 +16,9 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import run_standalone, skip  # noqa: E402
-
-import collation  # noqa: E402
-from fixtures import CONTEXT_MARKS, three_round_example  # noqa: E402
+import collation
+from _util import run_standalone, skip
+from fixtures import CONTEXT_MARKS, three_round_example
 
 _DEFAULT_MODEL = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
 

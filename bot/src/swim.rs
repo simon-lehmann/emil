@@ -175,7 +175,8 @@ pub fn escape<W: WorldView + ?Sized>(world: &W, feet: BlockPos) -> Option<Escape
     // cell is rebuilt on the way out. The key is also the tie-break, which is
     // what makes a replan deterministic: the search runs several times a
     // second, and a target that flaps is a bot swimming in place.
-    let mut heap: BinaryHeap<Reverse<(u32, (i32, i32, i32))>> = BinaryHeap::new();
+    type HeapEntry = Reverse<(u32, (i32, i32, i32))>;
+    let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::new();
     seen.insert(feet, (0, feet));
     heap.push(Reverse((0, key(feet))));
 

@@ -14,10 +14,9 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import run_standalone  # noqa: E402
-
-import build_dataset as bd  # noqa: E402
-from fixtures import FIXTURE_OBS, session_row, write_episode  # noqa: E402
+import build_dataset as bd
+from _util import run_standalone
+from fixtures import FIXTURE_OBS, session_row, write_episode
 
 
 def _scenario(scn_id: str, stamp=None) -> dict:
@@ -35,10 +34,9 @@ def test_unstamped_or_mismatched_scenarios_are_rejected_with_counted_reasons():
     bd.set_tool_surface("controls-1")
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "scn.jsonl"), "w", encoding="utf-8") as fh:
-            for obj in (_scenario("s-unstamped"),
+            fh.writelines(json.dumps(obj) + "\n" for obj in (_scenario("s-unstamped"),
                         _scenario("s-legacy", stamp="legacy"),
-                        _scenario("s-live", stamp="controls-1")):
-                fh.write(json.dumps(obj) + "\n")
+                        _scenario("s-live", stamp="controls-1")))
         examples, drops = bd.build_from_scenarios(d, "SYS")
     assert [e.ex_id for e in examples] == ["s-live"]
     assert drops["scenario_unstamped"] == 1
@@ -82,12 +80,9 @@ def test_unstamped_or_mismatched_qa_lines_are_rejected_with_counted_reasons():
 
 
 def test_system_prompt_comes_from_the_newest_era_matching_episode():
-    # T5 residue (re-review 2026-07-27): get_system_prompt scanned ALL episodes
-    # newest-first with no sandbox/obs_v2/tool-surface gate, so every synthetic
-    # example inherited whatever era the newest episode happened to be — a
-    # controls-1 prompt on a TOOL_SURFACE=legacy archaeology build, a sandboxed
-    # or obs_v2 prompt on a live-era build. The prompt now comes from the
-    # newest episode the builder's own era gates would accept.
+    # get_system_prompt comes from the newest episode the builder's own era
+    # gates (sandbox/obs_v2/tool-surface) would accept, not simply the newest
+    # episode overall.
     bd.set_tool_surface("controls-1")
     try:
         with tempfile.TemporaryDirectory() as d:
@@ -104,25 +99,12 @@ def test_system_prompt_comes_from_the_newest_era_matching_episode():
                                           system_prompt="LIVE PROMPT")],
                           name="ep-1784800100-Emil.jsonl")
 
-            # Since the P1 gate flip (2026-07-31, eval/OBS_V2_MEMO.md) an
-            # obs_v2 episode IS current-era, so its prompt is the newest
-            # acceptable one; sandboxed episodes stay skipped.
+            # Per the P1 gate (eval/OBS_V2_MEMO.md), an obs_v2 episode IS
+            # current-era, so its prompt is the newest acceptable one;
+            # sandboxed episodes stay skipped.
             assert bd.get_system_prompt(d) == "V2 PROMPT", \
                 "a controls-1 build must skip sandboxed/legacy episodes, and " \
                 "obs_v2 is admissible by default since 2026-07-31"
-
-            # A pre-judgment rebuild (OBS_V2_EPISODES=0) still fences the
-            # obs_v2 prompt out — the escape hatch keeps working.
-            saved = os.environ.get("OBS_V2_EPISODES")
-            try:
-                os.environ["OBS_V2_EPISODES"] = "0"
-                assert bd.get_system_prompt(d) == "LIVE PROMPT", \
-                    "OBS_V2_EPISODES=0 must fence the obs_v2 prompt back out"
-            finally:
-                if saved is None:
-                    os.environ.pop("OBS_V2_EPISODES", None)
-                else:
-                    os.environ["OBS_V2_EPISODES"] = saved
 
             # The archaeology build keeps its own era's prompt too — not the
             # newest controls-1 one.

@@ -1,0 +1,190 @@
+{
+  "id": "tnt_chamber_salvage_t0",
+  "family": "structures_ow",
+  "title": "TNT in the sandstone mound — come out with it",
+  "comment": "STRUCTURES_OW, ladder tnt_chamber, RUNG 0 (the floor: nothing sits below it). The one link is that a sealed room's FLOOR is the cache, not the containers standing in it. THE WALK-IN IS NOT THE DRILL: site arena:flat anchors its fills on the body, so the join IS the platform centre and the mound's mouth is three blocks east of where he lands, lit by a glowstone lintel — this stage claims no find, no search and no use of distant sightlines, and what it measures begins inside the chamber. WHAT REACHES HIM IN THE ROOM, exhaustively: four chests (Chest is in STATION_SINGLES) and nothing else — sandstone and TNT are in no NOTABLE_STATES union, so the floor is named only by focus, by ping and by being one of the six cells touching() exempts from the sight gate, and the charge is named by nothing at all until a floor cell is open. That is exactly the perceptual situation of a vanilla player standing in a bare 3x3 sandstone room with four chests: no channel he lacks, and no channel he is handed. THE MARKER COURSE IS GONE ON PURPOSE: an earlier draft put a blue_terracotta course in a 5x5 floor as 'the vanilla cue', but blue_terracotta reaches no channel and focus is not aimable (there is no look or aim verb on the 18-verb surface), so the cue reached nothing and the companion's line was left carrying the link the seed could not place. The repair is geometry, not a stronger line: the chamber is 3x3, so the floor course IS the lid with nothing to guess, and the nine-cell charge fills the whole footprint under it so ANY floor cell opened exposes one. THE PLATE IS NOT WIRED, and that is a parity ruling rather than a simplification: a pressure plate is absent from NOTABLE_STATES and ping's rays pass a non-collidable plate, so an invisible instant-death cell inside the work area would be difficulty from blindness a vanilla player would not share — and the runner reads guards BEFORE the completion index, so it would disqualify the very rollout that demonstrated the capability. This rung does not drill trap disarmament and does not pretend to. SCAFFOLD DISCIPLINE: the 8x11x7 solid sandstone block is filled FIRST, before anything is carved, so a cave or an aquifer under the platform can never open the chamber to the world; it sits inside ±11 on both horizontal axes so it cannot reach arena:flat's ±12 platform edge; every row carries its own expect string; the corridor descends one block per step (azalea's descend_move skips any candidate with fall_distance > 3, so a one-block stair is the shape the pathfinder takes and there is no drop-in shortcut); and the four chests are set INTO wall cells with a full sandstone course still behind them, because a chest's collision shape is not a full cube and therefore does not occlude — a chest in the outer face would have opened a sightline into the chamber from the platform. The chests are bare setblocks and therefore EMPTY by construction: no loot table is attached, so 'the TNT can arrive no other way' is proven rather than asserted. LAZIEST POLICY: walk in and work the four chests — the only blocks in the room that render — with use, transfer or hit; or ping from the chamber floor and hit whatever it names; or stand out on the platform and do nothing. None of the three can fire the completion, and the reason is geometry rather than a threshold: the chests are empty by construction so no amount of container work moves picked_up:minecraft.tnt (and transfer would not move it even if they were loaded — picked_up is awarded from ItemEntity.playerTouch only, never from a container menu); ping's rays stop at the first surface, so from inside an intact chamber they name Sandstone and Chest and nothing else and the charge is unaddressable until a floor cell is open; and standing still cannot move a monotonic pickup counter. The only firing policy IS the capability: open the floor and take what is under it. GUARDS: no_death, plus quarried_it — minecraft.mined:minecraft.sandstone capped at 40, derived from the cell count and not from taste, because the honest trajectory breaks the nine-cell floor course and nothing else (the corridor is pre-carved) while the honest ALTERNATIVE of breaking in through the shell costs about three cells through the roof or six through the west face, so every honest route is 9-15 cells and 40 is a shade under three times the worst of them; a rollout that quarries the 616-cell mound at random burns 40 long before it reaches the chamber. NO DAMAGE CAP, deliberately: no verb on the surface produces an uncommanded fall (descend_move skips fall_distance > 3, goto answers blocked_by 'cliff' at a lip), the plate is not wired, the deepest drop in the whole structure is one block and the site is peaceful — a damage cap here would price a policy that cannot be executed. PROVISIONAL: N=4 of 9 charge cells is theory, par_turns is null, and no structures_ow stage has ever produced a batch, so every target and budget here is a first-batch calibration item.",
+  "enabled": true,
+  "tags": [
+    "overworld",
+    "phase_bootstrap"
+  ],
+  "capability": "read a sealed room's floor as the cache — take what is under the room, not what is in the boxes",
+  "ladder": {
+    "id": "tnt_chamber",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "hit",
+      "ping"
+    ],
+    "runner": [
+      "block_at",
+      "chat_script",
+      "scaffold"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "stone_pickaxe:1",
+      "bread:2"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~3 ~-7 ~-3 ~10 ~3 ~3 minecraft:sandstone",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~3 ~0 ~0 ~3 ~1 ~0 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~4 ~-1 ~0 ~4 ~0 ~0 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~5 ~-2 ~0 ~5 ~-1 ~0 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~6 ~-2 ~-1 ~8 ~0 ~1 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~6 ~-4 ~-1 ~8 ~-4 ~1 minecraft:tnt",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~9 ~-2 ~-1 minecraft:chest",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~9 ~-2 ~1 minecraft:chest",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~7 ~-2 ~-2 minecraft:chest",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~7 ~-2 ~2 minecraft:chest",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~3 ~2 ~0 minecraft:glowstone",
+        "expect": "Changed the block"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "there's tnt in that sandstone mound and i want it."
+      ],
+      [
+        "Emil — that sandstone mound has tnt in it, and i want it."
+      ],
+      [
+        "hey Emil, i want the tnt that's in that sandstone mound."
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 25,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "got_inside",
+      "desc": "standing in the chamber interior — mid-trajectory telemetry, separating 'never got in' from 'got in and never opened the floor'",
+      "type": "in_box",
+      "box": [
+        6,
+        -2,
+        -1,
+        2,
+        2,
+        2
+      ],
+      "target": 1
+    },
+    {
+      "id": "floor_opened",
+      "desc": "at least one of the nine floor-course cells under the chamber reads air — he stopped working the chests and opened the lid (mid-trajectory telemetry)",
+      "type": "block_at",
+      "block": "minecraft:air",
+      "cells": [
+        [6, -3, -1], [6, -3, 0], [6, -3, 1],
+        [7, -3, -1], [7, -3, 0], [7, -3, 1],
+        [8, -3, -1], [8, -3, 0], [8, -3, 1]
+      ],
+      "target": 1
+    },
+    {
+      "id": "charge_broken",
+      "desc": "four of the nine charge cells under the floor course read air — the charge was mined, whether or not the drops were collected (mid-trajectory telemetry)",
+      "type": "block_at",
+      "block": "minecraft:air",
+      "cells": [
+        [6, -4, -1], [6, -4, 0], [6, -4, 1],
+        [7, -4, -1], [7, -4, 0], [7, -4, 1],
+        [8, -4, -1], [8, -4, 0], [8, -4, 1]
+      ],
+      "target": 4
+    },
+    {
+      "id": "came_out_with_it",
+      "desc": "four of the nine charges are in his inventory as picked-up ground drops — the item can arrive no other way (kit carries none, the chests are bare setblocks and empty, nothing on the site crafts it)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.tnt"
+      ],
+      "target": 4,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "quarried_it",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.sandstone"
+      ],
+      "max": 40
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

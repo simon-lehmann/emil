@@ -42,7 +42,7 @@ succeeded and made progress. Six sources, one function each:
   (d) build_from_knowledge_qa — Q/A knowledge pairs -> tool-call-free in-persona chat
   (e) build_from_converted    — external corpora already converted to the served format
   (f) build_from_drills       — stage-rollout drill episodes, SELECTED against the
-                                runner's world-truth result rows (STAGE_PLAN.md §8)
+                                runner's world-truth result rows
 
 Refuses to emit anything if any assembled tool call fails validation against the tool
 vocabulary GENERATED from the live surface dump (data/mc/tools_controls1.json —
@@ -68,11 +68,11 @@ sys.path.insert(0, os.path.join(_REPO_ROOT, "train"))
 # THE episode segmentation — (ep_id, turn) is defined in episode_turns and
 # nowhere else, so the thinks sidecars (distill/synthesize) key the exact
 # turns build_from_episodes attaches them to (T8).
-import episode_turns  # noqa: E402
 # THE definition of which episodes may train — shared with tools/dash so the
 # dashboard shows the corpus this builder would actually pick up (T9).
-import episode_gate  # noqa: E402
-from episode_gate import GateConfig  # noqa: E402
+import episode_gate
+import episode_turns
+from episode_gate import GateConfig
 
 # --------------------------------------------------------------------------------------
 # Tool vocabulary — GENERATED from the live tool-surface dump (T5).
@@ -133,7 +133,7 @@ def load_tool_schemas_from_dump(path: str = TOOLS_DUMP_PATH) -> dict[str, dict]:
 
 # --------------------------------------------------------------------------------------
 # FROZEN legacy vocabulary — the pre-controls-1 surface (bot/TOOLS.md "Total tools: 21"
-# amendment, 2026-07-23), kept ONLY so `TOOL_SURFACE=legacy` archaeology builds can
+# amendment), kept ONLY so `TOOL_SURFACE=legacy` archaeology builds can
 # still validate their era's calls. Never updated: the live surface is the dump above.
 # --------------------------------------------------------------------------------------
 LEGACY_TOOL_SCHEMAS: dict[str, dict] = {
@@ -167,7 +167,7 @@ LEGACY_TOOL_SCHEMAS: dict[str, dict] = {
                       "ranges": {"count": (1, 64)}},
     "equip":         {"required": [], "optional": ["item"],
                       "types": {"item": str}},
-    # place_block — 2026-07-23 redesign: placement only, all four args required
+    # place_block — placement only, all four args required
     # (under_self/count moved to pillar_up)
     "place_block":   {"required": ["item", "x", "y", "z"], "optional": [],
                       "types": {"item": str, "x": int, "y": int, "z": int}},
@@ -426,7 +426,7 @@ def get_system_prompt(episodes_dir: str) -> str:
 # model to repeat a call the game rejected).
 _HIGH_VALUE = {"goto", "mine_block", "place_block", "craft", "equip",
                "hunt_player", "hunt_mob", "follow_player", "eat", "remember",
-               # controls-1 surface (2026-07-26 overhaul): the world-changing verbs
+               # controls-1 surface: the world-changing verbs
                "hit", "use", "hunt", "follow", "transfer", "smelt"}
 _LOW_VALUE = {"wait", "chat"}
 
@@ -457,8 +457,8 @@ _episode_epoch = episode_gate.episode_epoch
 # --------------------------------------------------------------------------------------
 # Meta-language guard (npc-v1 chat-leak fix)
 # --------------------------------------------------------------------------------------
-# npc-v1 leaked internal SCHEDULER/AGENT notice phrasing straight into game chat, e.g. the
-# degenerate run ep-1784299807 emitted a `chat` call with message:
+# npc-v1 leaked internal SCHEDULER/AGENT notice phrasing straight into game chat, e.g. a
+# degenerate run emitted a `chat` call with message:
 #     "got woken early — no events since last turn, just a long wait"
 # That register is NOT authored chat — it is the internal wording that saturates the
 # TRAINED CONTEXT of every episode turn: it lives in the observation `events` array
@@ -492,7 +492,7 @@ def _is_meta_notice(text) -> bool:
 # --------------------------------------------------------------------------------------
 # Tool-diversity filter (npc-v1 regression fix)
 # --------------------------------------------------------------------------------------
-# Even above the era cutoff, degenerate runs (e.g. ep-1784299807, the bad-adapter episode)
+# Even above the era cutoff, degenerate runs (e.g. a bad-adapter episode)
 # are almost all goto/wait spam plus the occasional notice-parroting chat. Training on
 # those re-teaches "just walk". So a turn is kept ONLY if it carries real skill-body
 # signal: at least one successful action that is neither goto NOR wait NOR chat (craft,
@@ -591,7 +591,7 @@ def _round_groups(pairs: list) -> list[list]:
 
 # The EXACT bytes of lc-agent's recall injection (crates/lc-agent/src/assemble.rs,
 # assemble()): sha256 9c5c9a3b9d70… of this constant matches the Rust literal.
-# D-recall (HARNESS_FIXPLAN T9): the retrieval block stays IN the rebuilt example
+# D-recall: the retrieval block stays IN the rebuilt example
 # with this framing verbatim — recorded=served — and completion masking keeps it
 # out of the loss. Any drift here is a byte-diff failure in train/verify_render.py.
 RECALL_FRAMING = (
@@ -640,7 +640,7 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
       * DIVERSITY      — turns with no real skill-body action (and no player-responsive
                          chat) are dropped, so goto/wait spam can't re-teach "just walk".
 
-    `skip_ids` (drill selection, STAGE_PLAN.md §8): episode ids the drill-selection
+    `skip_ids` (drill selection): episode ids the drill-selection
     path already ingests via their result rows — rendering them here too would
     double-ingest one trajectory. Only main() passes them, and only while
     DRILL_RESULTS is active; the default leaves this function byte-identical.
@@ -699,9 +699,9 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             continue
 
         # PERSONA FIX: use THIS episode's own session system_prompt. The passed-in
-        # global prompt comes from the alphabetically-first episode file — which was
-        # a pre-cutoff Hunter episode, so every rebuilt example trained "You are
-        # Hunter" onto Emil's turns until 2026-07-20. Fallback: the global prompt.
+        # global prompt comes from the alphabetically-first episode file — which can
+        # be a different persona's episode, so falling back to it would train that
+        # persona's name onto Emil's turns. Fallback: the global prompt.
         ep_system = next((r["system_prompt"] for r in records
                           if r.get("kind") == "session" and r.get("system_prompt")),
                          system_prompt)
@@ -806,8 +806,8 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
                     continue
 
             # turn["obs"] is the raw served JSON string logged at record time, passed
-            # through opaquely (never re-parsed here) — old episodes recorded before
-            # 2026-07-17 #3 with the legacy hostile_mobs {dist,pos} dicts still build fine.
+            # through opaquely (never re-parsed here) — old episodes recorded with
+            # the legacy hostile_mobs {dist,pos} dicts still build fine.
             msgs = [{"role": "system", "content": ep_system},
                     {"role": "user", "content": obs}]
             # Retrieved-context block, byte-matching lc-agent's assemble():
@@ -828,7 +828,7 @@ def build_from_episodes(episodes_dir: str, system_prompt: str,
             # message with all its calls, then its results in call order — the shape
             # the model actually committed, cancelled results intact (_round_groups).
             runs = _round_groups(render)
-            # SHORT-THINK TARGET (NEXT_STEPS P0 #2): the distilled 1–2-sentence
+            # SHORT-THINK TARGET: the distilled 1–2-sentence
             # compression of THIS turn's own logged reasoning goes on the first
             # assistant message as `reasoning_content` (template-verified: renders
             # inside <think> mid-conversation). Later rounds get grounded
@@ -891,7 +891,7 @@ def _render_item(kind: str, count) -> str:
 # can never train the model on a field it will not see at serve time.
 _LIVE_OBS_EXTRAS = (
     "nearby_blocks", "armor", "furnace_ready",
-    # 2026-07-22 observation additions (bot/src/observe.rs): the standing plan
+    # observation additions (bot/src/observe.rs): the standing plan
     # with [done]/[next] markers + provenance stamp, long-range sightlines,
     # the tech-tree pointer, spatial-memory summaries, craftable-now list, and
     # background body status. Scenarios teaching the new affordances
@@ -963,7 +963,7 @@ def render_situation_to_obs(situation: dict) -> str:
         "events": situation.get("events", []),
         # Pass through unchanged: the scenario bank already authors `nearby_mobs` as
         # compact "{Kind} {DIR}{dist}" strings (e.g. "Blaze E22"), matching what
-        # observe.rs now serves for hostile_mobs (2026-07-17 #3) — no re-rendering here.
+        # observe.rs serves for hostile_mobs — no re-rendering here.
         "hostile_mobs": situation.get("nearby_mobs", situation.get("hostile_mobs", [])),
         "players_nearby": (situation.get("players_nearby")
                            or situation.get("nearby_players")
@@ -1001,10 +1001,10 @@ def render_situation_to_obs(situation: dict) -> str:
 
 
 # Tools that ENQUEUE under the body-action queue: their serve-time result is an
-# ack, never the outcome. PER SURFACE (T-scenario residue, re-review 2026-07-27):
-# the legacy names died in the 2026-07-26 controls cut, and controls-1's movement
-# verbs are goto/follow/hunt (skills.rs: `hunt` always enqueues; `goto`/`follow`
-# queue beyond arm's reach — where every authored scenario walk lands).
+# ack, never the outcome. PER SURFACE: the legacy names died in the controls cut,
+# and controls-1's movement verbs are goto/follow/hunt (skills.rs: `hunt` always
+# enqueues; `goto`/`follow` queue beyond arm's reach — where every authored
+# scenario walk lands).
 MOVEMENT_TOOLS_BY_SURFACE = {
     "legacy": frozenset({"goto", "follow_player", "hunt_player", "hunt_mob",
                          "mine_block"}),
@@ -1059,13 +1059,17 @@ def _c1_movement_label(name: str, args: dict) -> str:
 
 def _queue_ack(label: str, position: int) -> str:
     """The controls-1 queue ack EXACTLY as bot/src/skills.rs::ack_outcome
-    renders Ack::Queued (C11): JSON facts — `queued`, `position` — plus the one
-    factual note. Byte-shape parity with controls::Outcome::render (key order
-    ok/facts/note, compact separators, unescaped unicode)."""
-    return json.dumps(
-        {"ok": True, "queued": label, "position": position,
-         "note": "nothing has happened yet; the result arrives when it finishes"},
-        ensure_ascii=False, separators=(",", ":"))
+    renders Ack::Queued (C11; json-2 since 2026-08-01, slimmed 2026-08-09):
+    the verdict slot is `ack` — an ack carries NO `ok`, so there is no
+    success token to misread — then `task`, and `position` only when the
+    task queued BEHIND something (the note and position-0 are gone; the ack
+    shape itself says "nothing has happened yet"). Byte-shape parity with
+    controls::Outcome::render (key order ack/facts, compact separators,
+    unescaped unicode)."""
+    body = {"ack": "queued", "task": label}
+    if position > 0:
+        body["position"] = position
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":"))
 
 
 def _as_result_json(msg: str, ok: bool = True) -> str:
@@ -1074,7 +1078,7 @@ def _as_result_json(msg: str, ok: bool = True) -> str:
     result is JSON: shaped results pass through byte-identical, prose wraps as
     {"ok":…,"note":…}. Scenario results must go through here on controls-1
     builds or they train a prose shape the serve stopped producing at the cut."""
-    if msg.startswith("{") and msg.endswith("}") and '"ok":' in msg:
+    if msg.startswith("{") and msg.endswith("}") and ('"ok":' in msg or '"ack":' in msg):
         return msg
     return json.dumps({"ok": ok, "note": msg}, ensure_ascii=False,
                       separators=(",", ":"))
@@ -1189,7 +1193,7 @@ def build_from_scenarios(scenarios_dir: str,
                 # every action was dropped (e.g. a lone meta chat) — nothing to train.
                 continue
 
-            # PHASE 6 ASYNC CONTRACT (TOOLS.md amendment 2026-07-20): movement
+            # PHASE 6 ASYNC CONTRACT (TOOLS.md amendment): movement
             # results in the authored scenario are OUTCOMES ("arrived"), but at
             # serve time movement returns an ACK — render the acks the model
             # actually sees. D-followup (T11): scenarios are SINGLE-turn
@@ -1199,10 +1203,10 @@ def build_from_scenarios(scenarios_dir: str,
             # never be a training context, so the authored plan renders flat
             # in ONE turn and the per-target-turn split downstream makes each
             # call its own example.
-            # RESULT-SHAPE PARITY (re-review 2026-07-27): render the result
-            # shapes THIS build's surface serves. controls-1 has emitted the
-            # C11 JSON fact ack and as_result-wrapped JSON for every outcome
-            # since the cut — synthesizing the pre-cut "queued: ..." prose (or
+            # RESULT-SHAPE PARITY: render the result
+            # shapes THIS build's surface serves. controls-1 emits the
+            # C11 JSON fact ack and as_result-wrapped JSON for every outcome —
+            # synthesizing the pre-cut "queued: ..." prose (or
             # bare-prose results) would train strings the harness retired.
             movement = MOVEMENT_TOOLS_BY_SURFACE.get(ACTIVE_TOOL_SURFACE,
                                                      frozenset())
@@ -1235,8 +1239,7 @@ def build_from_scenarios(scenarios_dir: str,
                 # SCENARIO DECISION THINK: the authored `why`, rewritten
                 # first-person (train/scenario_thinks.py), on the scenario's
                 # FIRST assistant message — replaces the _fallback_think
-                # "Next: {action}" restatement this builder used to fall back
-                # to after dropping the why. Later assistant messages get the
+                # "Next: {action}" restatement. Later assistant messages get the
                 # coverage-gate fallback (never empty).
                 if first_asst:
                     th = (scenario_thinks or {}).get(scn_id)
@@ -1435,7 +1438,7 @@ def build_from_converted(conv_dir: str,
 # --------------------------------------------------------------------------------------
 # Source (f): drill episodes — stage rollouts SELECTED against runner result rows
 # --------------------------------------------------------------------------------------
-# STAGE_PLAN.md §8. Admission (episode_gate's DRILL_EPISODES exception) says a drill
+# Admission (episode_gate's DRILL_EPISODES exception) says a drill
 # MAY train; selection says whether THIS rollout is worth imitating, and only the
 # runner's world-truth result rows can answer that — never the episode's own ok:true
 # chatter (success-shaped lies). The row shape is a FIXED contract with
@@ -1443,7 +1446,8 @@ def build_from_converted(conv_dir: str,
 # is the single statement of it, and test_runner_results_contract.py pins the
 # runner's jq template, this constant, and a golden captured row to each other.
 DRILL_RESULT_FIELDS = frozenset({
-    "stage_id", "family", "registry_version", "spec_hash", "rollout", "seed",
+    "stage_id", "family", "registry_version", "spec_hash", "spec_key",
+    "registry_dirty", "rollout", "seed",
     "variant", "seed_level", "completion", "guards_ok", "turns", "par_turns",
     "wall_s", "env_fail", "episode",
 })
@@ -1472,7 +1476,8 @@ DRILL_SETBACK_MARKERS_DEFAULT = "failed_call,damage,death"
 
 # Every reason a seen rollout does not train, counted per stage in the MANIFEST —
 # the no-silent-caps rule: a trajectory that vanishes must vanish into a number.
-DRILL_DROP_REASONS = ("no_completion", "guard_tripped", "over_par",
+DRILL_DROP_REASONS = ("no_spec_key", "no_completion", "guard_tripped",
+                      "over_par",
                       "no_setback", "gate_excluded", "no_engagement", "dedup",
                       "per_stage_cap", "frac_cap")
 
@@ -1496,8 +1501,8 @@ def _drill_env(name: str, default, cast):
         return default
     try:
         return cast(raw)
-    except (TypeError, ValueError):
-        raise DrillSelectionError(f"{name}={raw!r} is not a valid {cast.__name__}")
+    except (TypeError, ValueError) as exc:
+        raise DrillSelectionError(f"{name}={raw!r} is not a valid {cast.__name__}") from exc
 
 
 def drill_results_spec() -> str | None:
@@ -1555,6 +1560,57 @@ def load_drill_results(paths: list[str]) -> list[dict]:
         if len(rows) == n:
             raise DrillSelectionError(f"{path}: no result rows")
     return rows
+
+
+# Rows written before 2026-08-03 carry only `spec_hash` (full-object
+# provenance). The backfill map — train/stages/spec_key_backfill.json,
+# GENERATED by train/stages/gen_spec_key_backfill.py, never hand-written —
+# recovers the behavioral `spec_key` for every spec_hash reproducible from a
+# COMMITTED revision of stages.json: {old_spec_hash: {spec_key, git_rev}}.
+# Hashes from never-committed registry states have no entry, and their rows
+# stay excluded from selection (counted as no_spec_key): unauditable is
+# unpoolable (SPEC_HASH_DECISION.md §5 step 5).
+SPEC_KEY_BACKFILL_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "stages",
+    "spec_key_backfill.json")
+
+
+def load_spec_key_backfill(path: str | None = None) -> dict:
+    """The generated spec_hash -> {spec_key, git_rev} map; {} when the file is
+    absent (rows lacking spec_key then simply stay excluded, counted). A file
+    that exists but does not parse or holds the wrong shape fails loudly — a
+    corrupt map silently excluding 144 recoverable rows is the quiet
+    undercount §8 forbids."""
+    path = path or SPEC_KEY_BACKFILL_FILE
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DrillSelectionError(f"unreadable spec_key backfill map {path}: {exc}") from exc
+    if not isinstance(raw, dict) or not all(
+            isinstance(v, dict) and isinstance(v.get("spec_key"), str)
+            for v in raw.values()):
+        raise DrillSelectionError(
+            f"{path}: not a {{spec_hash: {{spec_key, git_rev}}}} map — "
+            f"regenerate it with train/stages/gen_spec_key_backfill.py")
+    return raw
+
+
+def _row_spec_key(r: dict, backfill: dict) -> str | None:
+    """The comparability key of one result row: its own spec_key when the
+    runner stamped one, else the backfill map's answer for its spec_hash,
+    else None (excluded)."""
+    key = r.get("spec_key")
+    if isinstance(key, str) and key:
+        return key
+    entry = backfill.get(r.get("spec_hash") or "")
+    if isinstance(entry, dict):
+        key = entry.get("spec_key")
+        if isinstance(key, str) and key:
+            return key
+    return None
 
 
 def drill_skip_ids(episodes_dir: str, rows: list[dict],
@@ -1647,6 +1703,38 @@ def _drill_variant_key(row: dict) -> str:
     return json.dumps(v, sort_keys=True)
 
 
+def _reg_version_key(v):
+    """Sort order for the informational registry_version set: numbers first and
+    numerically (v5 before v10 — a string sort reads [10, 5] and looks like a
+    bug), then anything non-numeric, then unknown. The field is provenance, so
+    a hand-edited row with a junk value must not crash a build over it."""
+    if v is None:
+        return (2, 0, "")
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return (0, v, "")
+    return (1, 0, str(v))
+
+
+def _engage_ack_required(episode_path: str) -> bool:
+    """Whether this rollout's stage requires the engine `engaging` ack for
+    selection (ENGAGE-SELECT, 2026-08-07). Read from the rollout's
+    milestones.json — the runner->selector side file with a free shape (the
+    results row is contract-pinned and its golden is never hand-edited). A
+    retreat-shaped combat stage declares `selection.engage_ack_required:
+    false` because its honest completion is equip+use, which contains no
+    engagement verb — the old unconditional filter dropped every honest
+    retreat and the stage manufactured zero rows forever. Any miss (no file,
+    no key, old runner) defaults to True: the reflex-kill hole the filter
+    exists for stays closed unless a stage explicitly opts out."""
+    try:
+        rollout_dir = os.path.dirname(os.path.dirname(episode_path))
+        with open(os.path.join(rollout_dir, "milestones.json")) as f:
+            meta = json.load(f)
+        return bool(meta.get("engage_ack_required", True))
+    except (OSError, ValueError):
+        return True
+
+
 def _drill_engaged(records: list[dict]) -> bool:
     """Combat stages train the engage/disengage DECISION, so a selectable
     combat trajectory must contain one: the combat engine's `engaging` ack on
@@ -1664,7 +1752,8 @@ def _drill_engaged(records: list[dict]) -> bool:
 
 def select_drills(rows: list[dict], gate: GateConfig,
                   k_eff: float | None = None,
-                  max_per_stage: int | None = None
+                  max_per_stage: int | None = None,
+                  backfill: dict | None = None
                   ) -> tuple[list[dict], dict]:
     """Apply the §8 selection rule per stage_id: admissible ≠ selected. Returns
     (selected_rows, meta) — meta is the MANIFEST `drills` block minus the frac
@@ -1675,10 +1764,22 @@ def select_drills(rows: list[dict], gate: GateConfig,
     as-is — the runner already refuses completion past max_turns — and the
     stage's stats carry "par": "uncalibrated" so the looseness is visible, never
     silent. A passing row must name a readable episode: the row IS the promise
-    one exists. Selection compares only within one registry_version (the
-    stages.json registry rule), so mixed-version rows for a stage fail the build.
+    one exists. Selection compares only within one `spec_key` — the BEHAVIORAL
+    hash of the stage (SPEC_HASH_DECISION.md §5: the object minus the
+    descriptive denylist, criteria_set references expanded) — so rows of one
+    stage whose behavior differs fail the build, while descriptive edits
+    (comment, title, lanes_max, par_turns calibration) leave the population
+    intact. Rows written before the field exists resolve through the generated
+    backfill map (spec_hash -> spec_key, committed registries only); a row
+    with neither is excluded and counted as no_spec_key — its spec was never
+    committed, so nobody can ever say what drill it ran. `spec_hash` stays on
+    every row as full-object provenance, and `registry_version` is
+    informational only (BREADTH_PLAN B5 — otherwise no batch ever accumulates
+    across an authoring wave). Every version and every spec_hash seen ride
+    into the stats (`registry_versions`, `spec_hashes`), so the mixing is
+    recorded, never hidden.
 
-    Beyond K_eff there is the K_rec recovery class (LOOP_PLAN P3): a
+    Beyond K_eff there is the K_rec recovery class: a
     completion that missed the efficient cut but landed inside
     ceil(K_rec * par) AND carries a setback marker (_drill_setbacks) is
     selected as "recovery" — completion despite the world going off-script
@@ -1690,8 +1791,8 @@ def select_drills(rows: list[dict], gate: GateConfig,
     reason — they could never render), near-dup dedup on the ordered tool-call
     name sequence keeping the lowest-turns representative, and the
     DRILL_MAX_PER_STAGE cap. Dedup and the cap are VARIANT-AWARE: the dedup
-    key includes the kit variant and the cap round-robins across variants
-    (LOOP_PLAN P3) — ranking raw turns across variants preferentially keeps
+    key includes the kit variant and the cap round-robins across variants —
+    ranking raw turns across variants preferentially keeps
     easiest-kit trajectories and silently undoes P6-the-principle (k
     DISTINCT solutions, not n copies of the easy one)."""
     if k_eff is None:
@@ -1708,6 +1809,8 @@ def select_drills(rows: list[dict], gate: GateConfig,
     if max_per_stage is None:
         max_per_stage = _drill_env("DRILL_MAX_PER_STAGE",
                                    DRILL_MAX_PER_STAGE_DEFAULT, int)
+    if backfill is None:
+        backfill = load_spec_key_backfill()
 
     by_stage: dict[str, list[dict]] = {}
     for row in rows:
@@ -1722,18 +1825,51 @@ def select_drills(rows: list[dict], gate: GateConfig,
     selected_as: dict[str, dict] = {}
     for sid in sorted(by_stage):
         srows = by_stage[sid]
-        versions = sorted({(r.get("registry_version"), r.get("spec_hash"))
-                           for r in srows}, key=str)
-        if len(versions) > 1:
-            raise DrillSelectionError(
-                f"stage {sid}: result rows span {len(versions)} registry_version/"
-                f"spec_hash values {versions} — selection compares only within "
-                f"one version (stages.json registry rule); split DRILL_RESULTS")
+        # Informational: the SETs of registry_versions and spec_hashes this
+        # population spans. Keeping only one would hide exactly the mixing now
+        # allowed — a spec_key pools rows across descriptive edits, and each
+        # of those edits minted a new spec_hash.
         stats = {"stage_id": sid,
-                 "registry_version": versions[0][0], "spec_hash": versions[0][1],
+                 "spec_key": None,
+                 "spec_hashes": sorted({r.get("spec_hash") for r in srows},
+                                       key=str),
+                 "registry_versions": sorted(
+                     {r.get("registry_version") for r in srows},
+                     key=_reg_version_key),
                  "rollouts_seen": len(srows), "selected": 0,
                  "dropped_by_reason": {k: 0 for k in DRILL_DROP_REASONS}}
         reasons = stats["dropped_by_reason"]
+
+        # The grouping key is the BEHAVIORAL spec (SPEC_HASH_DECISION §5, on
+        # top of BREADTH_PLAN B5): rows pool on spec_key, stamped by the
+        # runner since 2026-08-03 and backfilled from committed registry
+        # history for older rows. A row that resolves to NO spec_key ran a
+        # spec nobody committed — it is excluded and counted, never silently
+        # skipped. A differing spec_key is a different drill, and ranking
+        # turns across it is a lie — that still fails the build.
+        keyed: list[dict] = []
+        for r in srows:
+            key = _row_spec_key(r, backfill)
+            if key is None:
+                reasons["no_spec_key"] += 1
+                print(f"drills: {sid} r{r.get('rollout')}: row carries no "
+                      f"spec_key and its spec_hash "
+                      f"{str(r.get('spec_hash'))[:12]!r} resolves through no "
+                      f"committed registry (spec_key_backfill.json) — "
+                      f"excluded; an unauditable spec is unpoolable",
+                      file=sys.stderr)
+                continue
+            keyed.append((key, r))
+        specs = sorted({key for key, _ in keyed})
+        if len(specs) > 1:
+            raise DrillSelectionError(
+                f"stage {sid}: result rows span {len(specs)} spec_key values "
+                f"{specs} — a changed behavioral spec is a changed drill and "
+                f"selection compares only within one spec_key "
+                f"(SPEC_HASH_DECISION.md §5); split DRILL_RESULTS")
+        if keyed:
+            stats["spec_key"] = specs[0]
+        srows = [r for _, r in keyed]
 
         # -- the selection rule -------------------------------------------------
         cands: list[dict] = []
@@ -1790,7 +1926,11 @@ def select_drills(rows: list[dict], gate: GateConfig,
                 continue
             # Rows without `family` predate the field (pre-v3 runner) and are
             # treated as non-combat; combat selection needs the v3+ runner.
-            if r.get("family") == "combat" and not _drill_engaged(records):
+            # A stage may opt out of the engaging-ack requirement via
+            # selection.engage_ack_required: false (retreat-shaped completions
+            # contain no engagement verb) — see _engage_ack_required.
+            if (r.get("family") == "combat" and not _drill_engaged(records)
+                    and _engage_ack_required(r["episode"])):
                 reasons["no_engagement"] += 1
                 print(f"drills: {sid} r{r.get('rollout')}: completion without "
                       f"an engine engagement (incidental/reflex kill) — "
@@ -1815,8 +1955,8 @@ def select_drills(rows: list[dict], gate: GateConfig,
                 reasons["dedup"] += 1
                 continue
             seen_seqs.add(seq)
-            # seed_level rides along (registry v9 seed ladder, DOJO_PLAN.md §5)
-            # so a later cut by scaffold strength needs no re-run; rows from
+            # seed_level rides along (registry v9 seed ladder) so a later cut
+            # by scaffold strength needs no re-run; rows from
             # pre-v9 runners carry no field and read as level 0 (unseeded).
             selected_as[os.path.abspath(r["episode"])] = \
                 {"class": klass, "setbacks": marks,
@@ -2371,7 +2511,7 @@ def _write_jsonl(path: str, examples: list[Example]) -> None:
     # META IS A JSON STRING, not an object: HF datasets' JSON loader infers its arrow
     # schema from the first block of rows, so a meta struct whose keys/types vary by
     # source (url/bucket on qa rows, curation_tags on reviewed rows) fails the cast
-    # and kills the trainer load (npc-v8 launch, 2026-07-23; null-filling doesn't fix
+    # and kills the trainer load (null-filling doesn't fix
     # it — an all-null key in block 1 gets arrow type `null` and a later string still
     # fails). A single string column always loads; consumers json.loads it. The
     # trainer reads only example["messages"].
@@ -2582,9 +2722,9 @@ def build_manifest(args, train_path: str, val_path: str,
         "drops": drops,
     }
     if builder_dirty:
-        # A dirty build's rev alone cannot reproduce it (ds-5c08fff6f048 records
-        # builder_rev 819186a + dirty:true, built from then-uncommitted code —
-        # the rev can't rebuild that data). The diff hash lets a future rebuild
+        # A dirty build's rev alone cannot reproduce it (a dirty dataset's
+        # builder_rev plus uncommitted code means the rev can't rebuild that
+        # data). The diff hash lets a future rebuild
         # at least VERIFY whether the same dirty state is present. Untracked
         # files stay uncovered — `git diff HEAD` does not see them.
         manifest["builder_diff_sha256"] = hashlib.sha256(
@@ -2657,7 +2797,7 @@ def main() -> int:
     # HARNESS FLOOR: an episode records a model AND a harness. Below this floor the
     # tool results in the recording are things the current harness no longer says —
     # notably the turn-outliving `repeated_call` breaker and the wood-not-station
-    # crafting table, both fixed 2026-07-28. Env override: HARNESS_MIN_BUILT; 0
+    # crafting table, both since fixed. Env override: HARNESS_MIN_BUILT; 0
     # disables. See train/episode_gate.py for when to raise it.
     ap.add_argument("--harness-min-built", type=int,
                     default=int(os.environ.get("HARNESS_MIN_BUILT",
@@ -2768,7 +2908,7 @@ def main() -> int:
                     continue
         print(f"scenario thinks sidecar: {len(scenario_thinks)} from {scn_thinks_path}")
 
-    # DRILL SELECTION (STAGE_PLAN.md §8): resolve the result rows FIRST, so the
+    # DRILL SELECTION: resolve the result rows FIRST, so the
     # normal episodes dir can defer its result-carrying drills to the selection
     # path — and so an admissible drill with NO row fails before anything renders.
     drill_rows: list | None = None
@@ -2829,7 +2969,11 @@ def main() -> int:
         drill_meta["results_files"] = drill_files
         for st in drill_meta["stages"]:
             par = " par=UNCALIBRATED" if st.get("par") == "uncalibrated" else ""
-            print(f"drills: {st['stage_id']} v{st['registry_version']}: "
+            # v1,2 = one spec_key whose rows span two registry_versions —
+            # legal since B5, and printed so the mixing stays visible.
+            vers = ",".join("?" if v is None else str(v)
+                            for v in st.get("registry_versions") or [None])
+            print(f"drills: {st['stage_id']} v{vers}: "
                   f"{st['selected']}/{st['rollouts_seen']} rollout(s) "
                   f"selected{par}; dropped "
                   + " ".join(f"{k}={v}" for k, v
@@ -2919,7 +3063,7 @@ def main() -> int:
               f"{curation_stats['examples_dropped']}")
         all_examples = kept
 
-    # THINK COVERAGE GATE (2026-07-24, the empty-think lobotomy fix — see
+    # THINK COVERAGE GATE (the empty-think lobotomy fix — see
     # emil-empty-think-lobotomy): the Nemotron chat template renders any
     # assistant message WITHOUT reasoning_content as a literal empty
     # "<think></think>" — so every reasoning-less row silently became an
@@ -3024,8 +3168,8 @@ def main() -> int:
     # DRILLS ALWAYS TRAIN: the val split measures held-out ORGANIC play; drill
     # trajectories are already selection-gated (select_drills) and their real
     # eval is bench v5 + the next rollout batch, not val loss. With ~6 drill
-    # ids an id-hash split can strand most of a family in val — ds-ddc37584a816
-    # put 3 of 4 recovery completions there, leaving 5 recovery rows to train.
+    # ids an id-hash split can strand most of a family in val (e.g. 3 of 4
+    # recovery completions), leaving too few of that family to train.
     organic = [ex for ex in all_examples if ex.source != "drills"]
     drill_exs = [ex for ex in all_examples if ex.source == "drills"]
     # A drill's near-dup twin trains too: key_map spans ALL examples, but drills

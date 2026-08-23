@@ -1,0 +1,115 @@
+{
+  "id": "hut_door_t0",
+  "family": "build",
+  "title": "The hut is finished except for the doorway — hang the door",
+  "enabled": true,
+  "comment": "PROOF STAGE for the block_at probe (v20, 2026-08-02), and the shape BREADTH_PLAN section 2 asks for: a placement drill that measures the PLACEMENT rather than the crafting. The door is already in his hand; the only thing under test is putting it where the gap is. The kit scaffold builds a 5x5x5 cobblestone shell four blocks east of the join point (`fill … hollow`, so the shell and its air interior are one command and one reply to check) and then cuts the two-block doorway out of its west wall at z+0. That gap is the only hole in the hut, which is what makes the target discoverable by LOOKING — perception parity, no channel a player standing there would not have. LAZIEST POLICY: use the door wherever he happens to be standing, or drop it on the ground. Neither fires anything: the completion is block_at on the two doorway cells against #minecraft:doors, so a door hung on any other block, or lying as an item, leaves both cells air and the count at 0. Nor can he fake it with the hut's own material — cobblestone is not in the doors tag, so walling the gap up scores nothing, and the `wrecked_it` cap on mined cobblestone (8, against a 98-block shell) refuses the demolish-and-rebuild route. The one thing the predicate cannot see is WHICH WAY the door faces or whether it is open; hanging it backwards still completes. That is deliberate at the floor of this ladder — the link under test is 'the door goes in the hole', and facing is a rung above. NO BATCH HAS EVER RUN THIS: --dry-scaffold verified only (the shell builds, the doorway reads air, block_at reads 0 at t0), so target, timeout and max_turns are provisional in the v10 sense and par_turns stays null.",
+  "tags": [
+    "overworld",
+    "stone",
+    "phase_settled"
+  ],
+  "capability": "hang a door in the doorway that is missing one",
+  "ladder": {
+    "id": "build_enclose",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "use",
+      "equip"
+    ],
+    "runner": [
+      "scaffold",
+      "block_at"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "oak_door:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~4 ~-1 ~-2 ~8 ~3 ~2 minecraft:cobblestone hollow",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~4 ~ ~ minecraft:air",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~4 ~1 ~ minecraft:air",
+        "expect": "Changed the block"
+      }
+    ]
+  },
+  "actors": [],
+  "budgets": {
+    "timeout_s": 300,
+    "max_turns": 20,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "door_used",
+      "desc": "the door left his hand — he placed it somewhere",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.oak_door"
+      ],
+      "target": 1
+    },
+    {
+      "id": "door_hung",
+      "desc": "both doorway cells hold a door — it went in the gap, not on the lawn",
+      "type": "block_at",
+      "block": "#minecraft:doors",
+      "cells": [
+        [
+          4,
+          0,
+          0
+        ],
+        [
+          4,
+          1,
+          0
+        ]
+      ],
+      "target": 2,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "wrecked_it",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.cobblestone"
+      ],
+      "max": 8
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

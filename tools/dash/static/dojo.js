@@ -20,16 +20,19 @@ async function post(url, body) {
   return d;
 }
 
-/* Family cards, in curriculum order. Anything the registry grows that isn't
- * listed here still renders, at the end, with its family key as the title. */
-const FAMILIES = {
-  shelter: ["shelter", "Walls before the clock runs out. Isolates block placement under time pressure — peaceful since registry v6, because the first hostile batch tested placement and threat-retreat at once and he had neither."],
-  recovery: ["recovery", "The respawn moment: night, empty-handed, your drops somewhere out there. The shape live play can only ever record as a death chain."],
-  combat: ["combat", "Engage/disengage posture — the reflex engine owns the micro (EMIL_COMBAT_ENGINE=1); the brain's skill is when to press, back off, use cover, or leave. Selection additionally requires the engine's engaging ack."],
-  build: ["build", "Full builds against a stats oracle: walls, door, light, dawn. The sealed-room flood-fill oracle arrives with t2/t3 once t1 shows the loop works."],
-  social: ["social", "Player interaction: a scripted companion (a real second player body, mock brain) or bodiless injected chat. Follow-until-told-done scored by world-truth proximity polls; instructions scored by the stat they asked for. Standing still ends a follow (stall guard)."],
-  focus: ["focus", "Attention control: pausing, condition-holding, noise-declining — paired with the body-side wait rewrite (DOJO_PLAN.md). Seed ladder scaffolds the conclusion at the easy levels (a plan he 'wrote last session'); L0 completions are the generalization evidence. Red batches (pre-change bot_rev) prove the gap and never train."],
-};
+/* Family cards, in curriculum order. Titles and descriptions come from the
+ * API's `families` block — taxonomy.json's own entries, the one authority —
+ * so this file carries only the ORDER (bootstrap → settled → underground →
+ * economy → nether → late game). A family the taxonomy grows that isn't
+ * listed here still renders, at the end, with its bare key. */
+const FAMILY_ORDER = [
+  "wood", "shelter", "focus", "social", "build", "recovery",
+  "farm", "husbandry", "mine", "caves",
+  "combat", "enemies", "structures_ow", "villager", "water_ocean",
+  "brew_enchant", "redstone",
+  "prep_nether", "portal", "nether_travel", "nether_structures",
+  "elytra", "end",
+];
 
 let DATA = null;
 
@@ -84,12 +87,24 @@ function guardLine(s) {
 }
 
 function resultLine(s) {
-  const r = s.results;
-  if (!r) return `<span class="warn">never rolled out</span>`;
-  const trips = r.guard_trips ? ` · <span class="warn">${r.guard_trips} guard-tripped</span>` : "";
-  return `${r.runs} run${r.runs === 1 ? "" : "s"} · ${r.rollouts} rollouts · ` +
-    `${r.completions} completions (<span class="${r.clean ? "ok" : "dim"}">${r.clean} clean</span>)` +
-    `${trips} · last ${esc(runStamp(r.last_run))} (v${esc(r.last_version)})`;
+  // s.results is a LIST of populations, one per spec_hash (server.py
+  // groups this way to agree with build_dataset.select_drills, which
+  // refuses to mix rows across spec_hash — folding them into one number
+  // here would show a total the selector could never build a batch from).
+  // A stage with one spec still renders as a one-line list.
+  const pops = s.results;
+  if (!pops || !pops.length) return `<span class="warn">never rolled out</span>`;
+  return pops
+    .map((r) => {
+      const trips = r.guard_trips ? ` · <span class="warn">${r.guard_trips} guard-tripped</span>` : "";
+      const vers = (r.registry_versions || []).map((v) => `v${v}`).join(",");
+      const spec = esc(String(r.spec_hash ?? "?").slice(0, 8));
+      return `<div class="result-pop"><code title="spec_hash ${esc(r.spec_hash)} — one population, per build_dataset.select_drills">${spec}</code> ` +
+        `<span class="dim">(${esc(vers)})</span>: ${r.runs} run${r.runs === 1 ? "" : "s"} · ${r.rollouts} rollouts · ` +
+        `${r.completions} completions (<span class="${r.clean ? "ok" : "dim"}">${r.clean} clean</span>)` +
+        `${trips} · last ${esc(runStamp(r.last_run))}</div>`;
+    })
+    .join("");
 }
 
 function datasetLine(s) {
@@ -110,8 +125,10 @@ function stageCard(s) {
     `<span class="chip">${esc(s.world?.difficulty)}</span>`,
     `<span class="chip">${esc(s.world?.site)}</span>`,
     `<span class="chip" title="world time at go">t=${esc(s.world?.time)}</span>`,
+    `<span class="chip ${(s.lanes_max ?? 4) >= 8 ? "on" : ""}"
+           title="lanes_max — widest run_parallel.sh lane split this stage profits from (v13: wall-clock-bound stages scale with width, fast stages plateau at 4)">${esc(s.lanes_max ?? 4)} lanes</span>`,
     s.budgets?.par_turns == null ? `<span class="chip warn" title="par_turns is null — selection runs uncalibrated">uncalibrated</span>` : "",
-    !s.results && enabled ? `<span class="chip warn">never run</span>` : "",
+    !(s.results && s.results.length) && enabled ? `<span class="chip warn">never run</span>` : "",
   ].join(" ");
   const ms = milestoneLines(s);
   const cmts = (s.comments || [])
@@ -165,11 +182,13 @@ function render() {
     if (!byFam.has(s.family)) byFam.set(s.family, []);
     byFam.get(s.family).push(s);
   }
-  const order = [...Object.keys(FAMILIES), ...[...byFam.keys()].filter((f) => !FAMILIES[f])];
+  const order = [...FAMILY_ORDER, ...[...byFam.keys()].filter((f) => !FAMILY_ORDER.includes(f))];
   $("families").innerHTML = order
     .filter((f) => byFam.has(f))
     .map((f) => {
-      const [title, desc] = FAMILIES[f] || [f, ""];
+      const fam = (DATA.families || {})[f] || {};
+      const title = f;
+      const desc = fam.def || "";
       const stages = byFam.get(f);
       const on = stages.filter((s) => s.enabled !== false).length;
       return `<section class="card wide">

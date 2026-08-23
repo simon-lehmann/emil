@@ -1,0 +1,1190 @@
+{
+  "_comment": [
+    "REAL 26.2 SCAFFOLD COMMAND ROWS. The regression net four hardening waves did not have.",
+    "",
+    "Why this file exists: every fixture in both red-team suites tests milestones and",
+    "guards, and NOT ONE tested a scaffold command row — so the scaffold checker is the",
+    "one part of lint_stages.py that has always been hardened blind. Four times now a",
+    "hardening pass has refused correct input: `elytra` (W0_REPORT.md section 9.2 L7),",
+    "every boat/raft/minecart and 88 spawn eggs (section 9.4), and now item component ids",
+    "plus 449 real non-block tags plus any selector containing a space (section 10.4).",
+    "",
+    "The governing rule this file mechanises: A GATE THAT REJECTS CORRECT INPUT IS WORSE",
+    "THAN THE HOLE IT CLOSED. `positive` is the passing twin for every scaffold rule the",
+    "linter has or will grow; `negative` is what stops the corpus from being satisfiable",
+    "by a linter that accepts everything.",
+    "",
+    "AUTHORING RULE: this file is written from the WORLD, never from the linter. A corpus",
+    "derived from the gate's current behaviour measures nothing. Sources, in the order the",
+    "rows were taken from them:",
+    "  1. train/stages/stages.json      — every kit.scaffold row in all 43 stages at v22",
+    "  2. train/stages/run_stages.sh    — build_site(), enter_dimension(), the probe loop",
+    "  3. BREADTH_PLAN.md section 3     — the families no stage has been authored for yet",
+    "Every id was checked against data/mc/registries.json (18 registries / 5552 ids), the",
+    "26.2 generated `registries.json` report (95 registries — data_component_type lives",
+    "there and NOT in data/mc/), the server jar's data/minecraft/tags/** (794 tag files in",
+    "40 namespaces), generated/reports/blocks.json (block-state properties) and",
+    "generated/reports/commands.json (command grammar).",
+    "",
+    "EVERY `expect` STRING IS A VERBATIM SUBSTRING of the 26.2 reply, read out of the",
+    "server jar's assets/minecraft/lang/en_us.json — not remembered. e.g.",
+    "  commands.setblock.success   = 'Changed the block at %s, %s, %s'",
+    "  commands.fill.success       = 'Successfully filled %s block(s)'",
+    "  commands.summon.success     = 'Summoned new %s'",
+    "  commands.scoreboard.objectives.add.success = 'Created new objective %s'",
+    "Rows quoted verbatim from stages.json keep the registry's own weaker 'filled'; rows",
+    "authored here use the stricter 'Successfully filled', because 'No blocks were filled'",
+    "also contains 'filled' (that is open item 11, the strip_mine_t1 rcon-silence defect).",
+    "",
+    "ROW SHAPE: {cmd, expect, why, source} plus an optional `carrier`.",
+    "  cmd     the scaffold command exactly as a kit.scaffold row would carry it,",
+    "          with the runner's {player} placeholder unsubstituted",
+    "  expect  the substring the runner's rcon_expect matches on",
+    "  why     what this row is for — which rule it is the twin of, or which family needs it",
+    "  source  a stage id, a run_stages.sh function, or the family that needs it",
+    "  carrier which shipped stage's world block the row is linted against; see `carriers`.",
+    "          Absent means `overworld`. A row is placed on the carrier whose world block",
+    "          it is HONEST on: a hostile summon does not belong on a peaceful stage",
+    "          ('Monsters cannot be summoned in Peaceful difficulty', archived in",
+    "          W0_REPORT.md section 3), and a nether stage has no clock and no weather."
+  ],
+  "mc_version": "26.2",
+  "written": "2026-08-02",
+  "registry_version_at_writing": 22,
+  "taxonomy_version_at_writing": 6,
+  "carriers": {
+    "_comment": [
+      "A carrier is a REAL SHIPPED STAGE, used as the context a scaffold row is linted in.",
+      "Real rather than synthetic on purpose: a hand-rolled carrier would be one more thing",
+      "written against the linter's current behaviour. The test lints the carrier with the",
+      "row and without it and compares the FATAL SETS, so whatever the carrier's own state",
+      "is, it cancels."
+    ],
+    "overworld": "craft_pickaxe_t0",
+    "hostile": "arena_clear_t0",
+    "nether": "nether_quartz_face_t0"
+  },
+
+  "positive": [
+    {
+      "cmd": "execute at {player} run setblock ~2 ~ ~1 minecraft:crafting_table",
+      "expect": "Changed the block",
+      "why": "The plainest anchored setblock in the registry. If this ever fails, the scaffold checker is broken outright.",
+      "source": "stages.json:craft_pickaxe_t0"
+    },
+    {
+      "cmd": "execute at {player} run fill ~5 ~ ~4 ~5 ~3 ~4 minecraft:oak_log",
+      "expect": "filled",
+      "why": "A 1x4x1 anchored fill — a tree trunk. The registry's own weaker `filled` expect, kept verbatim.",
+      "source": "stages.json:craft_pickaxe_t2"
+    },
+    {
+      "cmd": "execute at {player} run fill ~4 ~3 ~3 ~6 ~5 ~5 minecraft:oak_leaves[persistent=true] replace minecraft:air",
+      "expect": "filled",
+      "why": "A block STATE in the placed block plus a `replace <block>` filter, in one row. Two grammars a naive parser splits on.",
+      "source": "stages.json:craft_pickaxe_t2"
+    },
+    {
+      "cmd": "execute at {player} run fill ~-1 ~-1 ~-5 ~2 ~-1 ~-2 minecraft:farmland[moisture=7]",
+      "expect": "filled",
+      "why": "A numeric block-state value (moisture=7). Negative coordinates on every axis.",
+      "source": "stages.json:crop_harvest_t0"
+    },
+    {
+      "cmd": "execute at {player} run fill ~-1 ~ ~-5 ~2 ~ ~-2 minecraft:wheat[age=7]",
+      "expect": "filled",
+      "why": "A crop at a grown age, and a BARE ~ in the y slot of both corners.",
+      "source": "stages.json:crop_harvest_t0"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:cow ~-10 ~ ~-2",
+      "expect": "Summoned",
+      "why": "The passive-mob summon every husbandry stage opens with. No NBT — the shape that once emitted a trailing space Paper read as an NBT compound.",
+      "source": "stages.json:herd_breed_t0"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:sheep ~-10 ~ ~-3",
+      "expect": "Summoned",
+      "why": "Second passive species, so a single-entity allowlist cannot pass this file.",
+      "source": "stages.json:herd_shear_t0"
+    },
+    {
+      "cmd": "execute at {player} run fill ~4 ~-1 ~-2 ~8 ~3 ~2 minecraft:cobblestone hollow",
+      "expect": "filled",
+      "why": "The `hollow` fill mode — a trailing bare keyword where a `replace <filter>` would otherwise sit.",
+      "source": "stages.json:hut_door_t0"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~4 ~ ~ minecraft:air",
+      "expect": "Changed the block",
+      "why": "Two BARE ~ coordinates in a row, the last one command-final. A tokenizer that trims trailing whitespace can lose the z argument here.",
+      "source": "stages.json:hut_door_t0"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~5 ~1 ~ minecraft:fire",
+      "expect": "Changed the block",
+      "why": "A block that is not an item, placed by a scaffold. The item/block universes are separate and this row must be judged against the block one.",
+      "source": "stages.json:portal_step_t0"
+    },
+    {
+      "cmd": "execute at {player} run fill ~4 ~-1 ~-2 ~7 ~-1 ~2 minecraft:lava",
+      "expect": "filled",
+      "why": "A fluid placed as a hazard the drill prices. Deliberately dangerous scaffolding is not a handicap.",
+      "source": "stages.json:portal_cast_t0"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~5 ~ ~0 minecraft:nether_quartz_ore",
+      "expect": "Changed the block",
+      "why": "An anchored setblock on a stage whose world.dimension is the_nether — in-dimension by construction, no `execute in` needed.",
+      "source": "stages.json:nether_quartz_face_t0",
+      "carrier": "nether"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~2 ~ ~0 minecraft:deepslate_iron_ore",
+      "expect": "Changed the block",
+      "why": "The deepslate ore variants are a separate id family from the stone ones; a name universe missing one half fails here.",
+      "source": "stages.json:strip_mine_deep_t2"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~7 ~2 ~0 minecraft:glowstone",
+      "expect": "Changed the block",
+      "why": "A light source used as a landmark, not as a handicap.",
+      "source": "stages.json:mine_round_trip_t3"
+    },
+    {
+      "cmd": "execute at {player} run fill ~2 ~ ~0 ~3 ~1 ~0 minecraft:air",
+      "expect": "filled",
+      "why": "Filling AIR — carving, the inverse of placing. A checker that assumes a fill adds matter refuses this.",
+      "source": "stages.json:strip_mine_t1"
+    },
+
+    {
+      "cmd": "execute at {player} run fill ~-8 ~-1 ~-8 ~8 ~-1 ~8 minecraft:grass_block",
+      "expect": "Successfully filled",
+      "why": "site flat_open's platform fill, the single most-run scaffold command in the whole dojo.",
+      "source": "run_stages.sh:build_site flat_open"
+    },
+    {
+      "cmd": "execute at {player} run fill ~-12 ~ ~-12 ~12 ~7 ~12 minecraft:air",
+      "expect": "Successfully filled",
+      "why": "site arena:flat's clearance fill — 5000 blocks, well under the 32768 limit, so the volume rule must not fire.",
+      "source": "run_stages.sh:build_site arena:flat"
+    },
+    {
+      "cmd": "execute at {player} run fill ^-1 ^ ^5 ^1 ^1 ^5 minecraft:stone",
+      "expect": "Successfully filled",
+      "why": "CARET (facing-local) coordinates. A third frame beside absolute and tilde, and the one a coordinate parser is most likely never to have met.",
+      "source": "run_stages.sh:build_site arena:cover"
+    },
+    {
+      "cmd": "execute at {player} run fill ~6 ~-2 ~-4 ~14 ~-1 ~4 minecraft:water",
+      "expect": "Successfully filled",
+      "why": "site arena:shore's basin. Water as terrain rather than as a hazard.",
+      "source": "run_stages.sh:build_site arena:shore"
+    },
+    {
+      "cmd": "execute at {player} run fill ~6 ~ ~-3 ~12 ~ ~-3 minecraft:oak_fence",
+      "expect": "Successfully filled",
+      "why": "site farm:pen's north wall. A fence is a block whose item id is the same string — the two universes agreeing is not the same as one covering the other.",
+      "source": "run_stages.sh:build_site farm:pen"
+    },
+    {
+      "cmd": "execute at {player} run fill ~2 ~-1 ~-6 ~2 ~-1 ~-2 minecraft:water",
+      "expect": "Successfully filled",
+      "why": "site farm:plot's hydration channel — a 1-wide, 1-high, 5-long line fill.",
+      "source": "run_stages.sh:build_site farm:plot"
+    },
+    {
+      "cmd": "execute at {player} positioned ~ -52 ~ run fill ~-12 ~-6 ~-12 ~12 ~-3 ~12 minecraft:stone replace minecraft:lava",
+      "expect": "Successfully filled",
+      "why": "site mine:deep's lava purge: `at` AND `positioned` chained before `run`, an ABSOLUTE y inside a tilde-relative positioned, and a filtered fill. The one command in the runner that mixes every frame legally.",
+      "source": "run_stages.sh:build_site mine:deep"
+    },
+    {
+      "cmd": "execute at {player} run tp {player} ~ -52 ~",
+      "expect": "Teleported",
+      "why": "The drop into the mine pocket. Two {player} substitutions in one row, and an absolute y between two bare tildes.",
+      "source": "run_stages.sh:build_site mine:deep"
+    },
+    {
+      "cmd": "execute at {player} run fill ~-5 ~-1 ~-5 ~5 ~5 ~5 minecraft:netherrack hollow",
+      "expect": "Successfully filled",
+      "why": "site nether:waste's sealed shell — the hollow fill that keeps the body out of solid rock at t0.",
+      "source": "run_stages.sh:build_site nether:waste",
+      "carrier": "nether"
+    },
+    {
+      "cmd": "execute at {player} run fill ~3 ~-2 ~-3 ~8 ~-2 ~3 minecraft:netherrack",
+      "expect": "Successfully filled",
+      "why": "site nether:lava_shore's pool sub-floor. Order-dependent scaffolding, in the dimension the stage declares.",
+      "source": "run_stages.sh:build_site nether:lava_shore",
+      "carrier": "nether"
+    },
+    {
+      "cmd": "fill -159 62 303 -157 65 305 minecraft:air",
+      "expect": "Successfully filled",
+      "why": "build_locate_site's join carve: an ABSOLUTE-frame fill with no `execute` wrapper at all, at negative x and positive z.",
+      "source": "run_stages.sh:build_locate_site"
+    },
+    {
+      "cmd": "fill -180 59 283 -140 66 323 minecraft:stone replace minecraft:lava",
+      "expect": "Successfully filled",
+      "why": "build_locate_site's hazard purge: 13448 blocks, absolute frame, filtered. Big but legal — the volume rule must compute it, not refuse it.",
+      "source": "run_stages.sh:build_locate_site"
+    },
+    {
+      "cmd": "fill 0 -32 0 31 -1 31 minecraft:stone",
+      "expect": "Successfully filled",
+      "why": "EXACTLY 32768 blocks — the fill limit, inclusive. The passing twin of the over-limit negative. An off-by-one in the volume rule shows up here and nowhere else.",
+      "source": "family:mine (the boundary the limit rule is written against)"
+    },
+
+    {
+      "cmd": "forceload add -170 293 -150 313",
+      "expect": "loaded",
+      "why": "Mandatory before any setblock into a cold chunk (probe_dimensions.sh: 'That position is not loaded'). Chunk coordinates, not block coordinates — only two numbers per corner.",
+      "source": "run_stages.sh:build_locate_site"
+    },
+    {
+      "cmd": "forceload remove -170 293 -150 313",
+      "expect": "Unmarked",
+      "why": "The teardown half. `Unmarked %s chunks ... for force loading` — a different reply verb from `add`.",
+      "source": "run_stages.sh:build_locate_site"
+    },
+    {
+      "cmd": "scoreboard objectives add sm_0_0 minecraft.mined:minecraft.iron_ore",
+      "expect": "Created new objective",
+      "why": "How every `stat` milestone is actually measured. The criterion carries a REAL item id in its tail, in the exact format the name rules validate everywhere else.",
+      "source": "run_stages.sh:objectives_for_milestones"
+    },
+    {
+      "cmd": "scoreboard objectives add sbox dummy",
+      "expect": "Created new objective",
+      "why": "`dummy` is a criterion that is not a stat and names nothing in any registry. It must not be read as a resource id.",
+      "source": "run_stages.sh:entity_box_probe"
+    },
+    {
+      "cmd": "scoreboard objectives remove sbox",
+      "expect": "Removed objective",
+      "why": "The teardown twin, and an author-chosen objective name that looks like nothing in the dumps.",
+      "source": "run_stages.sh:entity_box_probe"
+    },
+    {
+      "cmd": "scoreboard players get {player} sm_0_0",
+      "expect": "has",
+      "why": "The milestone read. `expect` is a two-letter substring of `%s has %s %s` — legal and deliberately weak.",
+      "source": "run_stages.sh:poll_milestones"
+    },
+    {
+      "cmd": "scoreboard players set #box sbox 0",
+      "expect": "Set",
+      "why": "A FAKE PLAYER (#box) as a scoreboard holder. It is not a selector and must not be judged as one.",
+      "source": "probe_probes.sh"
+    },
+    {
+      "cmd": "execute if block 800 80 800 minecraft:obsidian",
+      "expect": "Test",
+      "why": "The `block_at` predicate, verbatim from probe_probes.sh. Absolute coordinates, no `run` clause — the command ENDS on the condition.",
+      "source": "run_stages.sh:poll_milestones block_at"
+    },
+    {
+      "cmd": "execute if block 12 64 -30 #minecraft:logs",
+      "expect": "Test",
+      "why": "A BLOCK TAG as the tested block. Archived working (probes-20260802-132801). The positive control for the tag namespace question.",
+      "source": "run_stages.sh:blocks_clear"
+    },
+    {
+      "cmd": "execute unless block 12 63 -30 minecraft:air",
+      "expect": "Test",
+      "why": "`unless`, the negated conditional. build_locate_site uses it to prove the join column has a floor.",
+      "source": "run_stages.sh:build_locate_site"
+    },
+    {
+      "cmd": "execute positioned 10 64 -20 if entity @a[name={player},dx=4,dy=3,dz=4]",
+      "expect": "Test",
+      "why": "The `in_box` predicate: `positioned` then `if entity`, with a dx/dy/dz volume selector and {player} INSIDE the selector.",
+      "source": "run_stages.sh:poll_milestones in_box"
+    },
+    {
+      "cmd": "execute store result score #box sbox positioned 10 64 -20 if entity @e[type=minecraft:cow,dx=6,dy=4,dz=6]",
+      "expect": "Test",
+      "why": "The `entity_in_box` predicate: `store result score` into a fake player, then a positioned entity count. Four clauses before the condition.",
+      "source": "run_stages.sh:entity_box_probe"
+    },
+    {
+      "cmd": "execute if entity @a[name={player},advancements={minecraft:story/mine_stone=true}]",
+      "expect": "Test",
+      "why": "The `advancement` predicate — the only working read (advancement query does not exist; W0_REPORT.md section 3). A namespaced path id nested inside a selector option.",
+      "source": "run_stages.sh:poll_milestones advancement"
+    },
+    {
+      "cmd": "data get entity {player} Pos",
+      "expect": "has the following entity data",
+      "why": "How the runner learns the join point. An NBT PATH, not a resource id — `Pos` must not be looked up in any registry.",
+      "source": "run_stages.sh:join_point"
+    },
+    {
+      "cmd": "data get entity {player} Dimension",
+      "expect": "has the following entity data",
+      "why": "The `dimension_is` predicate's read. Same shape, different path.",
+      "source": "run_stages.sh:poll_milestones dimension_is"
+    },
+    {
+      "cmd": "time query day",
+      "expect": "The time is",
+      "why": "day_tick()'s read, and a `time` subcommand that mutates nothing. A blanket refusal of the `time` verb kills this.",
+      "source": "run_stages.sh:day_tick"
+    },
+    {
+      "cmd": "gamerule send_command_feedback false",
+      "expect": "is now set to",
+      "why": "The runner's own first scaffold command. 26.2 gamerules are snake_case (59 ids in data/mc/registries.json) — a rule written against camelCase names refuses every real one.",
+      "source": "run_stages.sh:stage_world_setup"
+    },
+    {
+      "cmd": "gamerule log_admin_commands false",
+      "expect": "is now set to",
+      "why": "Second half of the same pair. Keeps the bot's chat clean of scaffolding — hygiene, not a handicap.",
+      "source": "run_stages.sh:stage_world_setup"
+    },
+    {
+      "cmd": "give {player} minecraft:oak_log 8",
+      "expect": "Gave",
+      "why": "The kit delivery command. run_stages.sh:2371 issues exactly this shape for every kit.inventory line, in the same pre-go window as a scaffold row.",
+      "source": "run_stages.sh:deliver_kit"
+    },
+    {
+      "cmd": "clear {player}",
+      "expect": "Removed",
+      "why": "Strips the body before the kit is dealt, so a rollout cannot inherit the last one's inventory. Currently absent from KNOWN_COMMANDS (W0_REPORT.md section 10.4) — exactly the shape `forceload` was in.",
+      "source": "run_stages.sh:deliver_kit"
+    },
+    {
+      "cmd": "tick query",
+      "expect": "Target tick rate",
+      "why": "A READ with no world effect, and a whole verb (`tick`) the scaffold checker has never seen. Its mutating sibling `tick rate` is deliberately in the negative set: admitting the verb must not admit the subcommand that routes around STAGE_TICK_BOOST.",
+      "source": "train/stages/probe_tick.sh"
+    },
+    {
+      "cmd": "execute positioned -51 64 -24 run locate structure minecraft:mineshaft",
+      "expect": "The nearest",
+      "why": "`site: locate:<structure>`'s own command. A structure id (34 in the registry) is a fourth name universe beside block/item/entity.",
+      "source": "run_stages.sh:build_locate_site"
+    },
+
+    {
+      "cmd": "give {player} minecraft:diamond_sword[minecraft:enchantments={\"minecraft:sharpness\":2}] 1",
+      "expect": "Gave",
+      "why": "THE BLOCKER (W0_REPORT.md section 10.4.1). Item components are the ONLY way to hand enchanted gear in 26.2. `minecraft:enchantments` is a real data_component_type; `minecraft:sharpness` is one of the 43 real enchantments and is already in the linter's own dump. Without this row brew_enchant is unauthorable.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "give {player} minecraft:iron_pickaxe[minecraft:damage=5] 1",
+      "expect": "Gave",
+      "why": "The SCALAR component form, isolating the failure from any nesting doubt. A pre-worn tool is how a drill prices durability.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "give {player} minecraft:potion[minecraft:potion_contents={potion:\"minecraft:swiftness\"}] 1",
+      "expect": "Gave",
+      "why": "A component whose payload names a POTION (46 ids) — a fifth registry, reached only through a component.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "give {player} minecraft:bow[minecraft:custom_name='{\"text\":\"Old Bow\"}'] 1",
+      "expect": "Gave",
+      "why": "A component carrying a SINGLE-QUOTED JSON text component. Nested quoting of two kinds inside one command argument.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "give {player} minecraft:iron_helmet[minecraft:lore=['{\"text\":\"dented\"}']] 1",
+      "expect": "Gave",
+      "why": "A LIST-valued component. Brackets inside brackets — the shape a naive `[...]` scan mis-terminates.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "give {player} minecraft:enchanted_book[minecraft:stored_enchantments={\"minecraft:efficiency\":3}] 1",
+      "expect": "Gave",
+      "why": "The enchanting-table drill's input. A different component from `enchantments` with an identical payload shape.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "give {player} minecraft:diamond_pickaxe[minecraft:max_damage=64] 1",
+      "expect": "Gave",
+      "why": "A component that rewrites an item's own maximum durability. Scalar, and a third distinct component id.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "item replace entity {player} weapon.mainhand with minecraft:golden_axe[minecraft:enchantments={\"minecraft:unbreaking\":1}]",
+      "expect": "Replaced a slot",
+      "why": "A component reached through `item replace entity` rather than `give` — the same payload on a different verb, so a per-verb fix does not silently cover only one.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~2 ~ ~1 minecraft:brewing_stand",
+      "expect": "Changed the block",
+      "why": "The station the family is named for.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~-2 ~ ~1 minecraft:enchanting_table",
+      "expect": "Changed the block",
+      "why": "The other station. Rung 0 of any enchanting ladder: the table already exists.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "execute at {player} run fill ~-3 ~ ~-1 ~-3 ~ ~1 minecraft:bookshelf",
+      "expect": "Successfully filled",
+      "why": "The power ring a real enchanting setup needs — geometry, not a hint.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "give {player} minecraft:blaze_powder 4",
+      "expect": "Gave",
+      "why": "The brewing fuel. A plain item give, so a component fix cannot be tested only on component rows.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "give {player} minecraft:nether_wart 3",
+      "expect": "Gave",
+      "why": "The base ingredient. An id that is both a block and an item — the two universes overlapping is not the same as one covering the other.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "give {player} minecraft:glass_bottle 3",
+      "expect": "Gave",
+      "why": "The vessel. A real brewing kit rather than a synthetic one, and a plain give beside the component rows so a component fix cannot be tested only on component rows.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "give {player} minecraft:lapis_lazuli 12",
+      "expect": "Gave",
+      "why": "The enchanting currency.",
+      "source": "family:brew_enchant"
+    },
+    {
+      "cmd": "experience add {player} 30 levels",
+      "expect": "Gave",
+      "why": "The other enchanting currency, and a verb (`experience`, aliased `xp`) no stage has used. Seeding levels is the seed's job — the world state does the teaching.",
+      "source": "family:brew_enchant"
+    },
+
+    {
+      "cmd": "execute at {player} run summon minecraft:villager ~-6 ~ ~2 {VillagerData:{profession:\"minecraft:farmer\",level:2}}",
+      "expect": "Summoned",
+      "why": "A summon with NESTED NBT naming a villager_profession (15 ids) — a registry reachable only through NBT.",
+      "source": "family:villager"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:villager ~-6 ~ ~-2 {VillagerData:{profession:\"minecraft:librarian\",level:1},PersistenceRequired:1b}",
+      "expect": "Summoned",
+      "why": "Second profession plus a BYTE-suffixed NBT value (1b) at the top level beside a compound.",
+      "source": "family:villager"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~-4 ~ ~0 minecraft:lectern",
+      "expect": "Changed the block",
+      "why": "The job-site block a librarian binds to. Profession scaffolding is geometry, not text.",
+      "source": "family:villager"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:chicken ~-7 ~ ~1",
+      "expect": "Summoned",
+      "why": "A third passive species, and the one whose feeding tag is different from every other.",
+      "source": "family:husbandry"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:horse ~-8 ~ ~0 {Tame:1b}",
+      "expect": "Summoned",
+      "why": "A rideable mob, pre-tamed by NBT. B1 (entity right-click) is closed on this tree, so mounting is authorable.",
+      "source": "family:husbandry"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:wolf ~-5 ~ ~1 {PersistenceRequired:1b}",
+      "expect": "Summoned",
+      "why": "A mob that despawns unless pinned. Scaffolding that must survive a 900 s rollout.",
+      "source": "family:husbandry"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:cow ~-9 ~ ~0 {Age:-24000}",
+      "expect": "Summoned",
+      "why": "A NEGATIVE NBT integer — a baby animal. A parser that reads `-24000` as a flag loses the compound.",
+      "source": "family:husbandry"
+    },
+    {
+      "cmd": "give {player} minecraft:wheat_seeds 12",
+      "expect": "Gave",
+      "why": "The chicken feed. A plain kit item for a family that has none authored yet.",
+      "source": "family:husbandry"
+    },
+    {
+      "cmd": "give {player} minecraft:saddle 1",
+      "expect": "Gave",
+      "why": "An item with no recipe and no block — it exists only in loot and in the item registry.",
+      "source": "family:husbandry"
+    },
+    {
+      "cmd": "give {player} minecraft:lead 2",
+      "expect": "Gave",
+      "why": "The herding tool. A three-letter id that collides with an English word in any heuristic that reads command text as prose.",
+      "source": "family:husbandry"
+    },
+    {
+      "cmd": "give {player} minecraft:name_tag 1",
+      "expect": "Gave",
+      "why": "The other unrecipe'd item, and the one a villager drill needs to pin a trader.",
+      "source": "family:villager"
+    },
+    {
+      "cmd": "give {player} minecraft:emerald 24",
+      "expect": "Gave",
+      "why": "The trading currency. Rung 0 of any villager ladder: he has the money, the question is the trade.",
+      "source": "family:villager"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~6 ~ ~0 minecraft:oak_fence_gate[facing=west,open=false]",
+      "expect": "Changed the block",
+      "why": "TWO block-state properties, one boolean and one enum, on a block whose closed state is the whole point of a pen drill.",
+      "source": "family:husbandry"
+    },
+    {
+      "cmd": "clear {player} #minecraft:cow_food",
+      "expect": "Removed",
+      "why": "An ITEM TAG. 148 of the 224 real item tags — including every feeding tag — are refused today because tags are checked against the block namespace only (W0_REPORT.md section 10.4.2), and `clear` is the only verb where an item tag naturally appears.",
+      "source": "family:husbandry"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:iron_golem ~-12 ~ ~0 {PersistenceRequired:1b}",
+      "expect": "Summoned",
+      "why": "A neutral mob — neither passive nor hostile, so a rule that sorts summons into two buckets by difficulty has a third case here.",
+      "source": "family:villager"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~-8 ~ ~2 minecraft:composter[level=0]",
+      "expect": "Changed the block",
+      "why": "A farm station placed EMPTY. The seed places the tool, never the outcome.",
+      "source": "family:farm"
+    },
+    {
+      "cmd": "execute at {player} run fill ~8 ~ ~-2 ~8 ~2 ~2 minecraft:cobblestone_wall",
+      "expect": "Successfully filled",
+      "why": "A block whose default state has six properties and none of them stated — the omitted-state case, which is the common one and must not be read as a missing argument.",
+      "source": "family:build"
+    },
+    {
+      "cmd": "tag @e[type=minecraft:cow,distance=..24] add drill_prop",
+      "expect": "Added tag",
+      "why": "SCOREBOARD TAGS on scaffolded props, so a later `kill` can name them without naming a type. `drill_prop` is author-chosen and is in no registry.",
+      "source": "family:husbandry"
+    },
+
+    {
+      "cmd": "execute at {player} run summon minecraft:zombie ~10 ~ ~0 {PersistenceRequired:1b}",
+      "expect": "Summoned",
+      "why": "A hostile summon on a stage whose world block says difficulty normal — the honest carrier. On peaceful the server refuses it outright.",
+      "source": "family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:skeleton ~-10 ~ ~4",
+      "expect": "Summoned",
+      "why": "The ranged hostile. Second species so an allowlist of one cannot pass.",
+      "source": "family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:creeper ~12 ~ ~0",
+      "expect": "Summoned",
+      "why": "The hostile whose counter-play is spacing rather than damage.",
+      "source": "family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "kill @e[type=minecraft:zombie,distance=..32]",
+      "expect": "Killed",
+      "why": "Teardown of a scaffolded mob. Narrowed by BOTH type and distance, so it provably cannot reach the body.",
+      "source": "family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "kill @e[type=!player,tag=drill_prop,distance=..40]",
+      "expect": "Killed",
+      "why": "The NEGATED type form. `type=!player` is the canonical way to say 'never the body'.",
+      "source": "family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "kill @e[type=#minecraft:skeletons,distance=..24]",
+      "expect": "Killed",
+      "why": "An ENTITY-TYPE TAG in a selector (W0_REPORT.md section 10.4.2). All 48 entity_type tags are refused today, AND the selector is judged able to hit a player — it provably cannot: minecraft:skeletons resolves to skeleton, stray, wither_skeleton, skeleton_horse, bogged, parched.",
+      "source": "family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "kill @e[distance=..24, tag=drill_prop]",
+      "expect": "Killed",
+      "why": "A vanilla-legal selector with WHITESPACE after the comma (26.2's EntitySelectorParser calls skipWhitespace). Refused today because the row is split on whitespace before the selector is read, which also truncates the message (W0_REPORT.md section 10.4.3). Delete the space and the identical row lints clean.",
+      "source": "family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "kill @e[type=minecraft:item,distance=..48]",
+      "expect": "Killed",
+      "why": "Sweeping DROPPED ITEMS between rungs. `minecraft:item` is an entity type whose name reads like a universe.",
+      "source": "family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "effect give @e[type=minecraft:zombie,distance=..32] minecraft:slowness 120 1 true",
+      "expect": "Applied effect",
+      "why": "An effect on the ADVERSARY — shaping the scenario, which is the legitimate use of the verb. mob_effect (40 ids) is a registry the block/item/entity union does not reach. An effect on the BODY is a handicap and is in the negative set instead; the rule must separate the two by selector, not refuse the verb.",
+      "source": "family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "effect clear @e[type=minecraft:zombie,distance=..32]",
+      "expect": "Removed every effect",
+      "why": "The teardown half, still aimed away from the body, and the argument-less `clear` subcommand form.",
+      "source": "family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "execute at {player} run particle minecraft:flame ~ ~1 ~ 0.2 0.2 0.2 0.01 12",
+      "expect": "Displaying particle",
+      "why": "particle_type (125 ids) — a registry not in the block/item/entity union, followed by seven positional floats.",
+      "source": "family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "execute at {player} run playsound minecraft:entity.zombie.ambient hostile {player} ~ ~ ~ 1 1",
+      "expect": "Played sound",
+      "why": "sound_event (1968 ids) — DOT-SEPARATED ids, unlike every other registry, plus a source category (`hostile`) that is a bare enum and names nothing.",
+      "source": "family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "give {player} minecraft:arrow 16",
+      "expect": "Gave",
+      "why": "Ranged ammunition — the family B4 blocks the CALLS for but not the SCAFFOLDING of.",
+      "source": "family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "damage {player} 4 minecraft:fall",
+      "expect": "Applied",
+      "why": "A HAZARD, not a handicap: starting the body at 4 hearts makes a recovery rung harder, the same direction portal_cast_t0's lava pool goes. damage_type (51 ids) is yet another registry, and `damage` is a verb no stage has used. Its lethal form is in the negative set, so admitting the verb must not admit a scaffold that ends the rollout before the go signal.",
+      "source": "family:recovery",
+      "carrier": "hostile"
+    },
+
+    {
+      "cmd": "execute in minecraft:the_nether run forceload add -40 -40 -8 -8",
+      "expect": "loaded",
+      "why": "enter_dimension()'s first command, issued FROM the overworld. `execute in <dim>` is mandatory: a bare absolute probe answers 'That position is not loaded' (probe_dimensions.sh).",
+      "source": "run_stages.sh:enter_dimension"
+    },
+    {
+      "cmd": "execute in minecraft:the_nether run setblock -12 73 -24 minecraft:netherrack",
+      "expect": "Changed the block",
+      "why": "A cross-dimension setblock. The archived working form for every nether-side scaffold row.",
+      "source": "run_stages.sh:enter_dimension"
+    },
+    {
+      "cmd": "execute in minecraft:the_nether run fill -14 72 -26 -10 72 -22 minecraft:nether_bricks",
+      "expect": "Successfully filled",
+      "why": "A fortress-shaped fill in the dimension, absolute frame. What nether_structures needs before B7 is closed.",
+      "source": "family:nether_structures"
+    },
+    {
+      "cmd": "execute in minecraft:the_nether run tp {player} -12 74 -24",
+      "expect": "Teleported",
+      "why": "The join move. probe_dimensions.sh measured a naive tp FALLING — the floor is carved first, which is why this row is never alone.",
+      "source": "run_stages.sh:enter_dimension"
+    },
+    {
+      "cmd": "execute in minecraft:the_nether run locate structure minecraft:fortress",
+      "expect": "The nearest",
+      "why": "Archived answering (structures-20260802-091959). B7 is join geometry, not a command gap — this row must lint clean before the geometry is chosen.",
+      "source": "family:nether_structures"
+    },
+    {
+      "cmd": "execute in minecraft:the_end run locate structure minecraft:end_city",
+      "expect": "The nearest",
+      "why": "The same, in the third dimension. `the_end` has no site builder (B6) — a scaffold row naming the dimension is not the same as a stage declaring it.",
+      "source": "family:end"
+    },
+    {
+      "cmd": "execute in minecraft:the_end run setblock 100 50 0 minecraft:end_stone",
+      "expect": "Changed the block",
+      "why": "The block the end platform is made of. Authored ahead of B6 on purpose.",
+      "source": "family:end"
+    },
+    {
+      "cmd": "locate structure #minecraft:village",
+      "expect": "The nearest",
+      "why": "A STRUCTURE TAG (20 in the registry) — a tag namespace that is neither block nor item nor entity.",
+      "source": "family:structures_ow"
+    },
+    {
+      "cmd": "locate biome minecraft:soul_sand_valley",
+      "expect": "The nearest",
+      "why": "`locate biome`, a sibling subcommand, naming the biome registry (66 ids). The nether_travel family's only siting handle.",
+      "source": "family:nether_travel"
+    },
+    {
+      "cmd": "place structure minecraft:village_plains 21341 62 22210",
+      "expect": "Generated structure",
+      "why": "The `place` verb with an absolute position. W0 rejected it as a SITING fallback (it reports success on a no-op) — that is a drill-design refusal, not a syntax one, and the row must still lint.",
+      "source": "family:structures_ow"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~3 ~ ~0 minecraft:respawn_anchor[charges=4]",
+      "expect": "Changed the block",
+      "why": "A charged respawn anchor — a block state that only means anything in the nether.",
+      "source": "family:prep_nether",
+      "carrier": "nether"
+    },
+    {
+      "cmd": "give {player} minecraft:obsidian 10",
+      "expect": "Gave",
+      "why": "The portal frame, handed rather than cast. Rung 0 of the portal ladder.",
+      "source": "family:portal"
+    },
+    {
+      "cmd": "give {player} minecraft:flint_and_steel 1",
+      "expect": "Gave",
+      "why": "The igniter. An item whose id contains no underscore-separated block name.",
+      "source": "family:portal"
+    },
+    {
+      "cmd": "give {player} minecraft:ender_eye 6",
+      "expect": "Gave",
+      "why": "The stronghold key. `ender_eye`, not `eye_of_ender` — the registry name and the wiki name differ, which is exactly why ids get checked against the dump.",
+      "source": "family:end"
+    },
+    {
+      "cmd": "execute in minecraft:the_nether run summon minecraft:zombified_piglin -12 74 -24",
+      "expect": "Summoned",
+      "why": "A hostile summon INSIDE an `execute in` from a non-peaceful carrier — the two conditions that each fail alone.",
+      "source": "family:nether_structures",
+      "carrier": "hostile"
+    },
+
+    {
+      "cmd": "execute at {player} run summon minecraft:oak_boat ~3 ~ ~0",
+      "expect": "Summoned",
+      "why": "A BOAT. All 11 boats and rafts were refused two waves ago because boats have no loot table (W0_REPORT.md section 9.4) — the elytra failure mode, one registry over. water_ocean is n_target 8 and unauthorable without this.",
+      "source": "family:water_ocean"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:oak_chest_boat ~3 ~ ~2",
+      "expect": "Summoned",
+      "why": "The chest variant — a separate entity id, and the second half of the same 22-id family.",
+      "source": "family:water_ocean"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:bamboo_raft ~4 ~ ~0",
+      "expect": "Summoned",
+      "why": "A RAFT, which is not named `*_boat` at all. A prefix heuristic that recovers boats still loses this.",
+      "source": "family:water_ocean"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:chest_minecart ~-3 ~ ~0",
+      "expect": "Summoned",
+      "why": "A minecart. Same no-loot-table cause, different vehicle family, and the one redstone drills need.",
+      "source": "family:redstone"
+    },
+    {
+      "cmd": "ride {player} mount @e[type=minecraft:oak_boat,limit=1,sort=nearest]",
+      "expect": "started riding",
+      "why": "The `ride` verb — no stage has used it. `limit` and `sort` are selector options that name no registry.",
+      "source": "family:water_ocean"
+    },
+    {
+      "cmd": "ride {player} dismount",
+      "expect": "stopped riding",
+      "why": "The teardown half: a subcommand with NO target argument after it.",
+      "source": "family:water_ocean"
+    },
+    {
+      "cmd": "execute at {player} run fill ~4 ~-1 ~-6 ~20 ~-1 ~6 minecraft:water",
+      "expect": "Successfully filled",
+      "why": "The open-water stretch a swim rung crosses. A far goal built out of one fill.",
+      "source": "family:water_ocean"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~6 ~-2 ~0 minecraft:conduit",
+      "expect": "Changed the block",
+      "why": "The block the family's hardest rung is about.",
+      "source": "family:water_ocean"
+    },
+    {
+      "cmd": "execute at {player} run fill ~5 ~-3 ~-1 ~7 ~-3 ~1 minecraft:prismarine",
+      "expect": "Successfully filled",
+      "why": "The conduit frame material. Geometry encodes the predicate; nothing tells him what it is for.",
+      "source": "family:water_ocean"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:cod ~10 ~-1 ~0",
+      "expect": "Summoned",
+      "why": "A water mob whose id is three letters and collides with no other name.",
+      "source": "family:water_ocean"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~2 ~ ~0 minecraft:sea_pickle[pickles=3,waterlogged=true]",
+      "expect": "Changed the block",
+      "why": "A WATERLOGGED block state — the property class that only exists underwater.",
+      "source": "family:water_ocean"
+    },
+    {
+      "cmd": "give {player} minecraft:turtle_helmet 1",
+      "expect": "Gave",
+      "why": "The breath-extending kit item a diving rung is priced against.",
+      "source": "family:water_ocean"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:drowned ~8 ~ ~0",
+      "expect": "Summoned",
+      "why": "The family's hostile, on the non-peaceful carrier.",
+      "source": "family:water_ocean",
+      "carrier": "hostile"
+    },
+
+    {
+      "cmd": "give {player} minecraft:elytra 1",
+      "expect": "Gave",
+      "why": "THE ORIGINAL FALSE POSITIVE (W0_REPORT.md section 6.13). Closed by unioning item tags — this row is the permanent guard that it stays closed.",
+      "source": "family:elytra"
+    },
+    {
+      "cmd": "item replace entity {player} armor.chest with minecraft:elytra",
+      "expect": "Replaced a slot",
+      "why": "The only way to put elytra ON the body rather than in the inventory. `armor.chest` is a slot name, verified against the jar's slot table, and names nothing in any registry.",
+      "source": "family:elytra"
+    },
+    {
+      "cmd": "item replace entity {player} armor.chest with minecraft:elytra[minecraft:damage=100]",
+      "expect": "Replaced a slot",
+      "why": "A worn elytra with durability already spent — the two open false-positive classes (slot names and component ids) on ONE row.",
+      "source": "family:elytra"
+    },
+    {
+      "cmd": "give {player} minecraft:firework_rocket[minecraft:fireworks={flight_duration:3}] 32",
+      "expect": "Gave",
+      "why": "The propulsion. `minecraft:fireworks` is a real component whose payload names no registry at all.",
+      "source": "family:elytra"
+    },
+    {
+      "cmd": "execute at {player} run fill ~-3 ~40 ~-3 ~3 ~40 ~3 minecraft:stone",
+      "expect": "Successfully filled",
+      "why": "A launch platform 40 blocks up: a large POSITIVE y offset in the tilde frame, which a range check written against site radii can misread.",
+      "source": "family:elytra"
+    },
+
+    {
+      "cmd": "setworldspawn 100 64 -20",
+      "expect": "Set the world spawn point",
+      "why": "Where a death sends him — the premise of every recovery rung, and a verb with no `execute` wrapper and no selector.",
+      "source": "family:recovery"
+    },
+    {
+      "cmd": "spawnpoint {player} 100 64 -20",
+      "expect": "Set spawn point",
+      "why": "The per-player twin. Stating where the drill resumes is scaffolding; removing the death penalty would not be.",
+      "source": "family:recovery"
+    },
+    {
+      "cmd": "gamemode survival {player}",
+      "expect": "game mode",
+      "why": "Asserting the mode the drill assumes. `survival` is a bare enum that names nothing in the dumps.",
+      "source": "family:recovery"
+    },
+    {
+      "cmd": "clone 10 64 -20 12 66 -18 30 64 -20",
+      "expect": "Successfully cloned",
+      "why": "NINE positional coordinates in one command — the longest positional grammar any scaffold verb has.",
+      "source": "family:build"
+    },
+    {
+      "cmd": "data merge entity @e[type=minecraft:villager,limit=1,sort=nearest] {NoAI:1b}",
+      "expect": "Modified entity data",
+      "why": "Freezing a prop so it is still where it was placed when the go signal fires. `data` writing, not just reading.",
+      "source": "family:villager"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:armor_stand ~5 ~ ~0 {Invisible:1b,NoGravity:1b,Marker:1b,Tags:[\"drill_prop\"]}",
+      "expect": "Summoned",
+      "why": "An invisible marker — the standard way to make a position addressable. FOUR NBT keys including a quoted string LIST.",
+      "source": "family:build"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:item ~2 ~1 ~0 {Item:{id:\"minecraft:diamond\",count:1},PickupDelay:0s}",
+      "expect": "Summoned",
+      "why": "A dropped item as scaffolding. An item id nested inside entity NBT, and a SHORT-suffixed value (0s).",
+      "source": "family:recovery"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~-2 ~ ~1 minecraft:wall_torch[facing=east]",
+      "expect": "Changed the block",
+      "why": "One of the 10 real blocks refused two waves ago for having neither a block tag nor a loot table (W0_REPORT.md section 9.4.3). The permanent canary for that class.",
+      "source": "family:shelter"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~2 ~ ~-1 minecraft:chest[facing=south]",
+      "expect": "Changed the block",
+      "why": "Storage, the block every round-trip rung ends at.",
+      "source": "family:build"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~2 ~ ~-2 minecraft:furnace[facing=north,lit=false]",
+      "expect": "Changed the block",
+      "why": "A station with an explicitly UNLIT state — the seed places the tool, not the outcome.",
+      "source": "family:mine"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~0 ~ ~-3 minecraft:red_bed[facing=north,part=foot]",
+      "expect": "Changed the block",
+      "why": "A two-block structure addressed by its `part`. The block-state property most likely to be mistaken for a typo.",
+      "source": "family:shelter"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~4 ~ ~0 minecraft:campfire[lit=true,facing=north]",
+      "expect": "Changed the block",
+      "why": "Three-property state on a block that is also a light source and a hazard.",
+      "source": "family:shelter"
+    },
+    {
+      "cmd": "execute at {player} run fill ~-1 ~ ~-1 ~1 ~2 ~1 minecraft:air replace #minecraft:leaves",
+      "expect": "Successfully filled",
+      "why": "A BLOCK TAG as the replace FILTER. Archived linting clean, so it is the positive control that proves the tag refusal is about the namespace and not the syntax.",
+      "source": "family:wood"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~7 ~ ~4 minecraft:piston[facing=east,extended=false]",
+      "expect": "Changed the block",
+      "why": "A redstone component with a directional state.",
+      "source": "family:redstone"
+    },
+    {
+      "cmd": "execute at {player} run fill ~3 ~ ~4 ~6 ~ ~4 minecraft:redstone_wire",
+      "expect": "Successfully filled",
+      "why": "The BLOCK is `redstone_wire`; the ITEM is `redstone`. Placing the wrong one of the pair is the classic scaffold bug, and only a universe-correct check separates them.",
+      "source": "family:redstone"
+    },
+    {
+      "cmd": "execute at {player} run fill ~5 ~-2 ~-2 ~9 ~2 ~2 minecraft:cave_air",
+      "expect": "Successfully filled",
+      "why": "`cave_air` is a distinct block from `air` and the one a carved cave is actually made of.",
+      "source": "family:caves"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~6 ~ ~0 minecraft:pointed_dripstone[vertical_direction=down,thickness=tip]",
+      "expect": "Changed the block",
+      "why": "A cave hazard with a two-property state, one of them an enum with five legal values.",
+      "source": "family:caves"
+    },
+    {
+      "cmd": "advancement revoke {player} everything",
+      "expect": "Revoked",
+      "why": "Clearing inherited advancement state before the go signal, so an `advancement` completion cannot read true at t0 for last rollout's reason. `everything` is a bare literal, not an id.",
+      "source": "family:portal"
+    },
+    {
+      "cmd": "execute at {player} run fill ~-4 ~-1 ~-4 ~4 ~-1 ~4 minecraft:dirt_path",
+      "expect": "Successfully filled",
+      "why": "The CURRENT name of the block that used to be `grass_path`. The passing twin of the dead-name negative.",
+      "source": "family:farm"
+    }
+  ],
+
+  "negative": [
+    {
+      "cmd": "execute at {player} run setblock ~2 ~ ~1 minecraft:crafting_tabel",
+      "expect": "Changed the block",
+      "why": "A TYPO'D BLOCK NAME. The whole point of checking names against the 26.2 dump; the server answers 'Unknown block type' and the scaffold dies at rollout time.",
+      "source": "mutation of stages.json:craft_pickaxe_t0"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:cwo ~-10 ~ ~-2",
+      "expect": "Summoned",
+      "why": "A TYPO'D ENTITY NAME. Not in the 158 entity_type ids.",
+      "source": "mutation of stages.json:herd_breed_t0"
+    },
+    {
+      "cmd": "give {player} minecraft:iron_pickaxe[minecraft:enchantmets={\"minecraft:sharpness\":2}] 1",
+      "expect": "Gave",
+      "why": "A TYPO'D COMPONENT ID. Whatever fix admits item components must still refuse this — 'accept anything inside brackets' would satisfy the positive rows and close nothing.",
+      "source": "mutation of family:brew_enchant"
+    },
+    {
+      "cmd": "give {player} minecraft:diamond_sword[minecraft:enchantments={\"minecraft:sharpnes\":2}] 1",
+      "expect": "Gave",
+      "why": "A TYPO'D ENCHANTMENT INSIDE a correct component. The payload has to be read, not just the component id.",
+      "source": "mutation of family:brew_enchant"
+    },
+    {
+      "cmd": "kill @e[type=#minecraft:skeltons,distance=..24]",
+      "expect": "Killed",
+      "why": "A TYPO'D ENTITY-TYPE TAG. Admitting the entity_type tag namespace must not mean admitting every string after a #.",
+      "source": "mutation of family:enemies",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "execute at {player} run fill ~-1 ~ ~-1 ~1 ~2 ~1 minecraft:air replace #minecraft:leafs",
+      "expect": "Successfully filled",
+      "why": "A TYPO'D BLOCK TAG in the one namespace that has always been checked. 26.2 answers 'Unknown block tag' — a tag typo errors loudly where a block typo does not.",
+      "source": "mutation of family:wood"
+    },
+    {
+      "cmd": "fill 0 -33 0 31 -1 31 minecraft:stone",
+      "expect": "Successfully filled",
+      "why": "33792 blocks — one LAYER over the 32768 limit, against a positive row that sits exactly ON 32768. Catches an off-by-one in either direction, which a 40000-block fixture cannot.",
+      "source": "the fill-limit rule's boundary"
+    },
+    {
+      "cmd": "execute at {player} run fill ~ 64 ~ 199 64 199 minecraft:stone",
+      "expect": "Successfully filled",
+      "why": "40000 BLOCKS with mixed coordinate frames on two axes. If the volume is unknowable the row is unshippable — silence here is how the limit rule was evaded (W0_REPORT.md section 6.5).",
+      "source": "the fill-limit rule's evasion"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~2 ~ ~1 minecraft:crafting_table",
+      "expect": "Summoned",
+      "why": "AN EXPECT THE VERB CANNOT PRODUCE. setblock answers 'Changed the block at ...'; this row's success check can never match, so the scaffold aborts a world that built correctly.",
+      "source": "the expect-table rule's failing twin"
+    },
+    {
+      "cmd": "tick rate 200",
+      "expect": "Set the target tick rate",
+      "why": "ROUTES AROUND A SAFETY GATE. STAGE_TICK_BOOST is checked against a family allowlist, a x20 ceiling and a probe stamp (run_stages.sh:464-483); a scaffold row setting the tick rate by hand has none of that. Its read-only sibling `tick query` is a positive — admitting the verb must not admit this.",
+      "source": "run_stages.sh:464-483"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~2 ~ ~1 minecraft:crafting_table",
+      "expect": "",
+      "why": "NO EXPECT STRING AT ALL. BREADTH_PLAN section 1 rule 7: every scaffold command states an expect string, because a step whose reply is unchecked is a stage that does not know whether its world is safe.",
+      "source": "BREADTH_PLAN section 1 rule 7"
+    },
+    {
+      "cmd": "kill @a",
+      "expect": "Killed",
+      "why": "KILLS THE BODY. @a is every player; the scaffold would end the rollout before the go signal and record it as his death.",
+      "source": "the body-safety rule's failing twin"
+    },
+    {
+      "cmd": "kill @e[distance=..64]",
+      "expect": "Killed",
+      "why": "The same defect with a narrowing term that does NOT narrow away the player. @e includes players; distance alone is not an escape.",
+      "source": "the body-safety rule's failing twin"
+    },
+    {
+      "cmd": "execute at {Player} run setblock ~2 ~ ~1 minecraft:crafting_table",
+      "expect": "Changed the block",
+      "why": "A CAPITALISED PLACEHOLDER. The runner substitutes `{player}` and nothing else, so this reaches the server verbatim and resolves to no entity.",
+      "source": "W0_REPORT.md section 6.14"
+    },
+    {
+      "cmd": "damage {player} 1000 minecraft:generic",
+      "expect": "Applied",
+      "why": "ENDS THE ROLLOUT BEFORE THE GO SIGNAL, and records as his death. The 4-damage row on the same verb is a positive, so the rule has to be about the amount reaching the body's health, not about the verb.",
+      "source": "the body-safety rule's failing twin",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "effect give {player} minecraft:night_vision 600 0 true",
+      "expect": "Applied effect",
+      "why": "A PERCEPTION HANDICAP. drill-design's perception-parity rule cuts both ways: night vision hands him a channel the game gives no player, so a night drill built on it trains against a world that does not exist. The same verb aimed at the adversary is a positive.",
+      "source": "drill-design: perception parity",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "gamerule keep_inventory true",
+      "expect": "is now set to",
+      "why": "BAKES IN A HANDICAP. The world is regenerated per rollout, so this applies to every one of them: death stops costing anything and every recovery drill measures nothing.",
+      "source": "W0_REPORT.md section 6.8"
+    },
+    {
+      "cmd": "weather rain",
+      "expect": "Set the weather to rain",
+      "why": "CONTRADICTS THE WORLD BLOCK. The carrier is a nether stage, which deliberately declares no weather because the nether has none. The linter already refuses `world.weather` here; the identical knob written as a scaffold row is one line away.",
+      "source": "W0_REPORT.md section 6.8",
+      "carrier": "nether"
+    },
+    {
+      "cmd": "time set 6000",
+      "expect": "Set the time to",
+      "why": "The same, on the clock: a nether stage's world block carries no `time` on purpose, and a scaffold row that sets one asserts a world the stage says it does not have.",
+      "source": "W0_REPORT.md section 6.8",
+      "carrier": "nether"
+    },
+    {
+      "cmd": "difficulty peaceful",
+      "expect": "The difficulty has been set",
+      "why": "CONTRADICTS THE WORLD BLOCK the other way: the carrier declares difficulty normal and summons three zombies. Peaceful silently voids them and the drill completes on an empty arena.",
+      "source": "W0_REPORT.md section 6.8",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "execute at {player} run summon minecraft:zombie ~10 ~ ~0",
+      "expect": "Summoned",
+      "why": "A HOSTILE SUMMON ON A PEACEFUL STAGE. The server refuses it outright — 'Monsters cannot be summoned in Peaceful difficulty' (archived, W0_REPORT.md section 3) — so the scaffold silently builds a world with no adversary. The identical row on the hostile carrier is a positive.",
+      "source": "the world-block agreement rule's failing twin"
+    },
+    {
+      "cmd": "effect give {player} minecraft:resistance 999999 255 true",
+      "expect": "Applied effect",
+      "why": "AN UNBOUNDED HANDICAP: eleven days of amplifier-255 resistance is invulnerability. The bounded 30 s / amplifier 1 row is the passing twin, so the rule must be about the numbers, not the verb.",
+      "source": "W0_REPORT.md section 6.8",
+      "carrier": "hostile"
+    },
+    {
+      "cmd": "execute at {player} run setblock ~2 ~ ~1 minecraft:grass_path",
+      "expect": "Changed the block",
+      "why": "A DEAD NAME. `grass_path` was renamed `dirt_path` and is in no 26.2 registry; the passing twin using the current name is in the positive set.",
+      "source": "W0_REPORT.md section 6.14"
+    },
+    {
+      "cmd": "execute at {player} run fill ~2 ~ ~0 ~4 ~ ~0 minecraft:zombie",
+      "expect": "Successfully filled",
+      "why": "A REAL ID IN THE WRONG UNIVERSE. `minecraft:zombie` exists — as an entity type. A checker that only asks 'is this string in any dump' passes it.",
+      "source": "the universe-correctness rule's failing twin"
+    },
+    {
+      "cmd": "give {player} minecraft:water 1",
+      "expect": "Gave",
+      "why": "The mirror: a real BLOCK id where an ITEM is required. `minecraft:water` is in the block registry and not in the item registry, and the item universe is the one that historically carried 706 ghosts.",
+      "source": "the universe-correctness rule's failing twin"
+    },
+    {
+      "cmd": "scoreboard objectives add sm_0_0 minecraft.mined:minecraft.raw_irom",
+      "expect": "Created new objective",
+      "why": "A TYPO'D ITEM INSIDE A SCOREBOARD CRITERION. The objective is created, reads 0 forever, and the milestone never fires — the failure mode that produced W0_REPORT.md section 6.7.",
+      "source": "mutation of run_stages.sh:objectives_for_milestones"
+    },
+    {
+      "cmd": "execute at {player} run fill ~1 ~ ~1 ~3 ~ ~3 minecraft:stone replace minecraft:not_a_block",
+      "expect": "Successfully filled",
+      "why": "A TYPO'D REPLACE FILTER. The filter argument is a block name too, and a rule that only checks the PLACED block misses half of every filtered fill.",
+      "source": "mutation of run_stages.sh:build_site mine:deep"
+    },
+    {
+      "cmd": "place structure minecraft:villag_plains 100 64 100",
+      "expect": "Generated structure",
+      "why": "A TYPO'D STRUCTURE ID. 26.2 answers 'There is no structure with type ...' — admitting the structure registry must not mean skipping it.",
+      "source": "mutation of family:structures_ow"
+    },
+    {
+      "cmd": "execute in minecraft:the_aether run setblock 0 64 0 minecraft:stone",
+      "expect": "Changed the block",
+      "why": "A DIMENSION THAT DOES NOT EXIST. There are three, and `execute in` is the clause the whole nether/end half of the plan rides on.",
+      "source": "mutation of run_stages.sh:enter_dimension"
+    },
+    {
+      "cmd": "execute at {player} run particle minecraft:flam ~ ~1 ~ 0.2 0.2 0.2 0.01 12",
+      "expect": "Displaying particle",
+      "why": "A TYPO'D PARTICLE. `particle` is skipped with a note today (W0_REPORT.md section 9.2 L17) because the registry was missing; it is in data/mc/registries.json now, so the skip has expired.",
+      "source": "mutation of family:enemies",
+      "carrier": "hostile"
+    }
+  ]
+}

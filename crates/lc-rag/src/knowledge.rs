@@ -157,7 +157,19 @@ impl KnowledgeStore {
 
 impl Memory for KnowledgeStore {
     fn recall(&self, query: &str, budget: TokenBudget) -> Vec<Snippet> {
-        let qt = bm25::tokenize(query);
+        // Cut corpus-majority terms from the query before scoring. BM25+
+        // smoothing keeps every matched term positive, so glue tokens ("a",
+        // "and", "craft") carried off-stage chunks over the zero floor on
+        // every turn — the floor filtered nothing, and top_k came back full
+        // regardless of relevance (live 2026-08-10: the Eye of Ender sheet in
+        // 22% of recalls during a wooden-tools run). A term in more than half
+        // the chunks of THIS corpus separates nothing here; with only the
+        // discriminating tokens scoring, a query about nothing in the corpus
+        // is once again a query that recalls nothing.
+        let qt: Vec<String> = bm25::tokenize(query)
+            .into_iter()
+            .filter(|t| !self.0.index.is_majority_term(t))
+            .collect();
         if qt.is_empty() {
             return vec![];
         }
@@ -282,6 +294,35 @@ mod tests {
             recipe.text.to_lowercase().contains("cobblestone"),
             "furnace section should carry the crafting recipe"
         );
+    }
+
+    #[test]
+    fn a_query_of_only_corpus_glue_words_recalls_nothing() {
+        // Four sheets that all share "craft a" but each carry one rare term.
+        let dir = tempfile::tempdir().unwrap();
+        for (name, rare) in [
+            ("wood.md", "pickaxe"),
+            ("stone.md", "furnace"),
+            ("ender.md", "blaze"),
+            ("brew.md", "potion"),
+        ] {
+            std::fs::write(
+                dir.path().join(name),
+                format!("# T\n\n### S\nhow to craft a {rare} today\n"),
+            )
+            .unwrap();
+        }
+        let ks = KnowledgeStore::open(dir.path(), 5, 2000);
+        assert_eq!(ks.len(), 4);
+        // Majority-only query: every chunk matches "craft a", none may return.
+        assert!(
+            ks.recall("craft a", TokenBudget(2000)).is_empty(),
+            "glue-word query must stay under the floor"
+        );
+        // A discriminating term still recalls its chunk.
+        let snips = ks.recall("craft a furnace", TokenBudget(2000));
+        assert_eq!(snips.len(), 1, "only the discriminating match returns");
+        assert!(snips[0].source.starts_with("stone.md"));
     }
 
     #[test]

@@ -2,9 +2,6 @@
 live injection framing bytes (crates/lc-agent/src/assemble.rs), positioned where
 assemble() put it (the user message after the observation), and no recall-based
 turn exclusion remains — completion masking keeps the block loss-free instead.
-
-The finding: episode.rs promised recall-fed turns were "excluded from SFT" while
-378/400 rows contained the block — under a DIFFERENT framing than serve.
 """
 
 from __future__ import annotations
@@ -15,14 +12,13 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import run_standalone  # noqa: E402
+import build_dataset as bd
+from _util import run_standalone
+from fixtures import FIXTURE_OBS, session_row, write_episode
 
-import build_dataset as bd  # noqa: E402
-from fixtures import FIXTURE_OBS, session_row, write_episode  # noqa: E402
-
-# sha256 of the Rust literal in assemble.rs (compiled and hashed 2026-07-26; the
-# string-continuation rules make the byte layout easy to get subtly wrong, so the
-# constant is pinned by digest, not eyeball).
+# sha256 of the Rust literal in assemble.rs. The string-continuation rules make
+# the byte layout easy to get subtly wrong, so the constant is pinned by digest,
+# not eyeball.
 _ASSEMBLE_RS_FRAMING_SHA256 = \
     "9c5c9a3b9d70590372e5dabd6d6144609af425abb33c97a7f7de7fffea3fee23"
 

@@ -1,492 +1,502 @@
 [
   {
+    "type": "function",
     "function": {
-      "description": "Say something in game chat. Short, casual player-style messages.",
       "name": "chat",
+      "description": "Say something in game chat. Short, casual player-style messages. To answer a message waiting in your observation's `chat` list, pass its id as reply_to — answering clears it from the list.",
       "parameters": {
+        "type": "object",
         "properties": {
           "message": {
             "type": "string"
+          },
+          "reply_to": {
+            "type": "string",
+            "description": "id of the chat message this answers, e.g. c3"
           }
         },
         "required": [
           "message"
-        ],
-        "type": "object"
+        ]
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Make N of an item on the crafting grid (tools, planks, sticks, a furnace...) — uses a crafting table in reach when the recipe needs one. Grid recipes only; furnace recipes belong to smelt.",
       "name": "craft",
+      "description": "Make N of an item on the crafting grid (tools, planks, sticks, a furnace...) — uses a crafting table in reach when the recipe needs one. Grid recipes only; furnace recipes belong to smelt.",
       "parameters": {
+        "type": "object",
         "properties": {
+          "item": {
+            "type": "string",
+            "description": "output item, e.g. Stick, WoodenPickaxe, Furnace"
+          },
           "count": {
-            "description": "output items to make (default 1, cap 64)",
+            "type": "integer",
+            "minimum": 1,
             "maximum": 64,
-            "minimum": 1,
-            "type": "integer"
-          },
-          "item": {
-            "description": "output item, e.g. Stick, WoodenPickaxe, Furnace",
-            "type": "string"
+            "description": "output items to make (default 1, cap 64)"
           }
         },
         "required": [
           "item"
-        ],
-        "type": "object"
+        ]
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Toss items from your inventory onto the ground in front of you — to give them to a player, or to make room.",
       "name": "drop",
+      "description": "Toss items from your inventory onto the ground in front of you — to give them to a player, or to make room.",
       "parameters": {
+        "type": "object",
         "properties": {
-          "count": {
-            "description": "items to toss (default: one stack of 64)",
-            "maximum": 2304,
-            "minimum": 1,
-            "type": "integer"
-          },
           "item": {
             "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2304,
+            "description": "items to toss (default: one stack of 64)"
           }
         },
         "required": [
           "item"
-        ],
-        "type": "object"
+        ]
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Nothing more to do right now — end your turn. Queued body work (walking, mining) keeps running; you wake on its result, on any event, or after ~45s anyway.",
       "name": "end_turn",
+      "description": "Nothing more to do right now — end your turn. Queued body work (walking, mining) keeps running; you wake on its result, on any event, or after ~45s anyway.",
       "parameters": {
-        "properties": {},
-        "type": "object"
+        "type": "object",
+        "properties": {}
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Equip an item: hold a tool/weapon/block, wear an armor piece, or hold a shield — resolved to the right slot automatically. With no item, auto-equips the best armor you have. Also how you move an item from your backpack into your hotbar.",
       "name": "equip",
+      "description": "Equip an item: hold a tool/weapon/block, wear an armor piece, or hold a shield — resolved to the right slot automatically. With no item, auto-equips the best armor you have. Also how you move an item from your backpack into your hotbar.",
       "parameters": {
+        "type": "object",
         "properties": {
           "item": {
             "type": "string"
           }
-        },
-        "type": "object"
+        }
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Walk to a player you can see and stand near them (the walk keeps aiming at them while they move; ends on arrival — call again to keep following).",
       "name": "follow",
+      "description": "Walk to a player and stand near them — someone you can see, or someone on your locator (the walk keeps aiming at them while they move; ends on arrival — call again to keep following).",
       "parameters": {
+        "type": "object",
         "properties": {
           "target": {
-            "description": "a player name you can see",
-            "type": "string"
+            "type": "string",
+            "description": "a player name — in sight or on your locator"
           }
         },
         "required": [
           "target"
-        ],
-        "type": "object"
+        ]
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Walk to block coordinates (pathfinds around obstacles and cliffs). One call is enough: the walk continues after your turn ends and you wake on arrival; re-issuing the same destination is acknowledged, not restarted. Only reaches places you could walk to.",
       "name": "goto",
+      "description": "Walk to block coordinates (pathfinds around obstacles and cliffs). One call is enough: the walk continues after your turn ends and you wake on arrival; re-issuing the same destination is acknowledged, not restarted. Only reaches places you could walk to.",
       "parameters": {
+        "type": "object",
         "properties": {
-          "allow_break": {
-            "description": "may break blocks in the way (default true)",
-            "type": "boolean"
-          },
           "target": {
-            "description": "where to walk: \"#3\" | \"x,y,z\" | a player name you can see",
-            "type": "string"
+            "type": "string",
+            "description": "where to walk: \"#3\" | a `see` cell like \"G2u-24.20\" | \"x,y,z\" | a player name you can see"
           },
           "x": {
             "type": "integer"
           },
           "y": {
-            "description": "required with x/z — the height is part of the destination",
-            "type": "integer"
+            "type": "integer",
+            "description": "required with x/z — the height is part of the destination"
           },
           "z": {
             "type": "integer"
-          }
-        },
-        "type": "object"
-      }
-    },
-    "type": "function"
-  },
-  {
-    "function": {
-      "description": "Left-click: break a block, or strike a mob/player. Say WHAT to hit — target=\"#3\" for a numbered object in your observation (best: it's the exact thing you're looking at), target=\"12,68,-4\" for one specific block by its coordinates, or a name you can see like target=\"Zombie\". A coordinate breaks THAT ONE block and reports back, so you see what is behind it before you swing again. The body equips the best tool you are CARRYING (backpack included) before swinging and picks up what drops. On a mob or player it lands `count` swings (default 1) and only steps in from within ~6 m — farther is out_of_reach; chasing is hunt. One call is enough — it continues after your turn ends; wait for the result.",
-      "name": "hit",
-      "parameters": {
-        "properties": {
-          "count": {
-            "description": "how much of a \"#3\" object to take, or swings to land on a mob/player (cap 16); default: the whole object, or 1 swing. A coordinate is always one block.",
-            "maximum": 16,
-            "minimum": 1,
-            "type": "integer"
           },
-          "target": {
-            "description": "\"#3\" | \"x,y,z\" | a mob kind or player name you can see",
-            "type": "string"
+          "allow_break": {
+            "type": "boolean",
+            "description": "may break blocks in the way (default true)"
           }
-        },
-        "required": [
-          "target"
-        ],
-        "type": "object"
+        }
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Chase down a player or mob and fight it until it dies, escapes, or you are in danger. Name something your observation lists — a player username, or a mob kind like Zombie. Picks up drops in reach and reports the outcome. For one swing at something already next to you, use hit instead.",
-      "name": "hunt",
+      "name": "hit",
+      "description": "Left-click: break a block, or strike a mob/player. Say WHAT to hit — target=\"#3\" for a numbered object in your observation (\"#3\" means exactly the object the observation numbered), target=\"T8sw-6.15\" for a cell of your `see` panorama (the token as shown; it names exactly that block), target=\"12,68,-4\" for one specific block by its coordinates, or a name you can see like target=\"Zombie\". A cell or coordinate breaks THAT ONE block and reports back, so you see what is behind it before you swing again. The body equips the best tool you are CARRYING (backpack included) before swinging and picks up what drops. On a mob or player it lands `count` swings (default 1), walking in first when the target is beyond arm's reach — the call queues then, like any other walk. A target that flees beyond where it stood ends the hit with out_of_reach and the swings that landed; running one down until it dies is hunt. One call is enough — it continues after your turn ends; wait for the result.",
       "parameters": {
+        "type": "object",
         "properties": {
           "target": {
-            "description": "a player username or mob kind you can see",
-            "type": "string"
-          }
-        },
-        "required": [
-          "target"
-        ],
-        "type": "object"
-      }
-    },
-    "type": "function"
-  },
-  {
-    "function": {
-      "description": "Sweep your surroundings and report what is out there. Rays go out in every direction and stop at the first solid thing, so you learn what SURFACES are around you — not what is hidden behind or beneath them. Leaves, water and glass let the sweep pass and are reported too. Use it when you need something you cannot currently see; then act on what comes back. Costs nothing but the call.",
-      "name": "ping",
-      "parameters": {
-        "properties": {
-          "radius": {
-            "description": "how far to sweep, in blocks (default 48). Farther is coarser — small things slip between the rays at long range.",
-            "maximum": 100,
+            "type": "string",
+            "description": "\"#3\" | a `see` cell like \"T8sw-6.15\" | \"x,y,z\" | a mob kind or player name you can see"
+          },
+          "count": {
+            "type": "integer",
             "minimum": 1,
-            "type": "integer"
+            "maximum": 16,
+            "description": "how much of a \"#3\" object to take, or swings to land on a mob/player (cap 16); default: the whole object, or 1 swing. A coordinate is always one block."
           }
         },
-        "type": "object"
+        "required": [
+          "target"
+        ]
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Mark ONE numbered step of your standing plan as done. Much cheaper than rewriting the whole plan with set_plan — use it the moment a step completes. The next open step shows as [next] in your observation.",
-      "name": "plan_step_done",
+      "name": "hunt",
+      "description": "Chase down a player or mob and fight it until it dies, escapes, or you are in danger. Name something your observation lists — a player username, or a mob kind like Zombie. Picks up drops in reach and reports the outcome. For one swing at something already next to you, use hit instead.",
       "parameters": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "a player username or mob kind you can see"
+          }
+        },
+        "required": [
+          "target"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "plan_step_done",
+      "description": "Mark ONE numbered step of your standing plan as done. The next open step shows as [next] in your observation.",
+      "parameters": {
+        "type": "object",
         "properties": {
           "step": {
-            "description": "the step number to check off",
-            "type": "integer"
+            "type": "integer",
+            "description": "the step number to check off"
           }
         },
         "required": [
           "step"
-        ],
-        "type": "object"
+        ]
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Your memory of what HAPPENED, so you still have it later: what you tried and what the world did, what a player told you, what you found and where. Not plans, not intentions — those go in `plan`. `op` picks what to do with the memory called `name`: \"save\" stores a new one (default), \"replace\" overwrites the one you already have under that name — use it when you learn the old one was wrong — and \"forget\" drops it. Comes back to you when it is relevant.",
-      "name": "remember",
+      "name": "plan_step_impossible",
+      "description": "Drop ONE numbered step of your standing plan that you cannot complete. It stops being [next] and shows as [dropped] with your reason. The steps after it are unaffected.",
       "parameters": {
+        "type": "object",
         "properties": {
-          "body": {
-            "description": "the memory itself, 1-3 sentences. Not needed to forget.",
-            "type": "string"
+          "step": {
+            "type": "integer",
+            "description": "the step number to drop"
           },
+          "why": {
+            "type": "string",
+            "description": "why it can't be completed"
+          }
+        },
+        "required": [
+          "step",
+          "why"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "remember",
+      "description": "Your memory of what HAPPENED, so you still have it later: what you tried and what the world did, what a player told you, what you found and where. Not plans, not intentions — those go in `plan`. `op` picks what to do with the memory called `name`: \"save\" stores a new one (default), \"replace\" overwrites the one you already have under that name, and \"forget\" drops it. Comes back to you when it is relevant. Memories never expire on their own: each comes back independently, so one that has stopped being true keeps coming back beside whatever was saved about it later, until it is replaced or forgotten.",
+      "parameters": {
+        "type": "object",
+        "properties": {
           "name": {
-            "description": "short title, e.g. 'Simon's tower location'",
-            "type": "string"
+            "type": "string",
+            "description": "short title, e.g. 'Simon's tower location'"
+          },
+          "body": {
+            "type": "string",
+            "description": "the memory itself, 1-3 sentences. Not needed to forget."
           },
           "op": {
-            "description": "save (default), replace, or forget",
+            "type": "string",
             "enum": [
               "save",
               "replace",
               "forget"
             ],
-            "type": "string"
+            "description": "save (default), replace, or forget"
           }
         },
         "required": [
           "name"
-        ],
-        "type": "object"
+        ]
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Replace your standing plan: up to 10 concrete steps toward your current goal. Each step names its completion evidence (done_when); the step is marked [done] the moment that evidence holds in the world. The plan appears in every observation — rewrite when priorities shift or the plan runs dry.",
       "name": "set_plan",
+      "description": "Replace your standing plan: up to 10 concrete steps toward your current goal. Each step names its completion evidence (done_when); the step is marked [done] the moment that evidence holds in the world. The plan appears in every observation.",
       "parameters": {
+        "type": "object",
         "properties": {
           "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
             "description": "the full new plan, in order",
             "items": {
+              "type": "object",
               "properties": {
+                "text": {
+                  "type": "string",
+                  "description": "one concrete step"
+                },
                 "done_when": {
+                  "type": "object",
                   "description": "the world evidence that completes this step",
                   "properties": {
-                    "block": {
-                      "description": "see_block: block name",
-                      "type": "string"
-                    },
-                    "count": {
-                      "description": "have_item: how many (default 1)",
-                      "type": "integer"
-                    },
-                    "item": {
-                      "description": "have_item: item name",
-                      "type": "string"
-                    },
                     "kind": {
+                      "type": "string",
                       "enum": [
                         "reach_y",
                         "see_block",
                         "have_item",
                         "near"
-                      ],
-                      "type": "string"
-                    },
-                    "within": {
-                      "description": "near: blocks (default 3)",
-                      "type": "number"
-                    },
-                    "x": {
-                      "description": "near: target x",
-                      "type": "integer"
+                      ]
                     },
                     "y": {
-                      "description": "reach_y: target foot level; near: target y",
-                      "type": "integer"
+                      "type": "integer",
+                      "description": "reach_y: target foot level; near: target y"
+                    },
+                    "block": {
+                      "type": "string",
+                      "description": "see_block: block name"
+                    },
+                    "item": {
+                      "type": "string",
+                      "description": "have_item: item name"
+                    },
+                    "count": {
+                      "type": "integer",
+                      "description": "have_item: how many (default 1)"
+                    },
+                    "x": {
+                      "type": "integer",
+                      "description": "near: target x"
                     },
                     "z": {
-                      "description": "near: target z",
-                      "type": "integer"
+                      "type": "integer",
+                      "description": "near: target z"
+                    },
+                    "within": {
+                      "type": "number",
+                      "description": "near: blocks (default 3)"
                     }
                   },
                   "required": [
                     "kind"
-                  ],
-                  "type": "object"
-                },
-                "text": {
-                  "description": "one concrete step",
-                  "type": "string"
+                  ]
                 }
               },
               "required": [
                 "text",
                 "done_when"
-              ],
-              "type": "object"
-            },
-            "maxItems": 10,
-            "minItems": 1,
-            "type": "array"
+              ]
+            }
           }
         },
         "required": [
           "steps"
-        ],
-        "type": "object"
+        ]
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Smelt or cook N of an item in a furnace within reach, loading input and fuel from your inventory. Furnace recipes only; grid recipes belong to craft. Call again to collect finished output.",
       "name": "smelt",
+      "description": "Smelt or cook N of an item in a furnace within reach, loading input and fuel from your inventory. Furnace recipes only; grid recipes belong to craft. Call again to collect finished output.",
       "parameters": {
+        "type": "object",
         "properties": {
-          "count": {
-            "description": "output items to smelt (default 1, cap 64)",
-            "maximum": 64,
-            "minimum": 1,
-            "type": "integer"
-          },
           "item": {
-            "description": "the OUTPUT you want, not the input",
-            "type": "string"
+            "type": "string",
+            "description": "the OUTPUT you want, not the input"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64,
+            "description": "output items to smelt (default 1, cap 64)"
           }
         },
         "required": [
           "item"
-        ],
-        "type": "object"
+        ]
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Hold or release SHIFT, your sneak key. \"on\":true holds it until you release it with \"on\":false — while held you move slowly and carefully and will not walk off an edge, and holding it while riding a boat or minecart gets you out. The observation shows `sneaking` while it is held.",
       "name": "sneak",
+      "description": "Hold or release SHIFT, your sneak key. \"on\":true holds it until you release it with \"on\":false — while held you move slowly and carefully and will not walk off an edge, and holding it while riding a boat or minecart gets you out. The observation shows `sneaking` while it is held.",
       "parameters": {
+        "type": "object",
         "properties": {
           "on": {
-            "description": "true = hold the key, false = release it",
-            "type": "boolean"
+            "type": "boolean",
+            "description": "true = hold the key, false = release it"
           }
         },
         "required": [
           "on"
-        ],
-        "type": "object"
+        ]
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Move whole stacks between you and a container you can see (chest, barrel, or a slot-driven station): put stores items in, take pulls items out, and either may be empty (just looking reports the contents). Both together is one trip. Reports what moved and what the container holds.",
       "name": "transfer",
+      "description": "Move whole stacks between you and a container you can see (chest, barrel, or a slot-driven station): put stores items in, take pulls items out, and either may be empty (just looking reports the contents). Both together is one trip. Reports what moved and what the container holds.",
       "parameters": {
+        "type": "object",
         "properties": {
+          "target": {
+            "type": "string",
+            "description": "the container: \"#3\" | a `see` cell | \"x,y,z\"; default: whatever is in focus"
+          },
           "put": {
+            "type": "array",
             "items": {
+              "type": "object",
               "properties": {
-                "count": {
-                  "description": "items to move (default: every one)",
-                  "maximum": 2304,
-                  "minimum": 1,
-                  "type": "integer"
-                },
                 "item": {
                   "type": "string"
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2304,
+                  "description": "items to move (default: every one)"
                 }
               },
               "required": [
                 "item"
-              ],
-              "type": "object"
-            },
-            "type": "array"
+              ]
+            }
           },
           "take": {
+            "type": "array",
             "items": {
+              "type": "object",
               "properties": {
-                "count": {
-                  "description": "items to move (default: every one)",
-                  "maximum": 2304,
-                  "minimum": 1,
-                  "type": "integer"
-                },
                 "item": {
                   "type": "string"
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2304,
+                  "description": "items to move (default: every one)"
                 }
               },
               "required": [
                 "item"
-              ],
-              "type": "object"
-            },
-            "type": "array"
-          },
-          "target": {
-            "description": "the container: \"#3\" | \"x,y,z\"; default: whatever is in focus",
-            "type": "string"
+              ]
+            }
           }
-        },
-        "type": "object"
+        }
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Right-click. intent=\"hand\" uses what you are HOLDING — eat food, place a block, fill/empty a bucket, till dirt with a hoe, bone-meal a crop, light a fire, draw a bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, see a villager's trades. Both take an optional target (\"#3\", \"x,y,z\", or a mob/player name). With no target, \"focus\" operates whatever the crosshair is on, and \"hand\" applies the held item to your own body — only items usable on yourself have that meaning (eating, drinking); a held block does nothing to your body, so a placement always carries a target: \"x,y,z\" is the cell the placed block ends up in. Placing a block at the coordinates you are standing in makes the body jump and place under itself — one block, one block of height.",
       "name": "use",
+      "description": "Right-click. intent=\"hand\" uses what you are HOLDING — eat food, place a block, fill/empty a bucket, till dirt with a hoe, bone-meal a crop, light a fire, draw a bow. intent=\"focus\" operates the THING YOU ARE LOOKING AT by its own function — open a chest or furnace, flip a lever, open a door, sleep in a bed, mount a boat, see a villager's trades. Both take an optional target (\"#3\", \"x,y,z\", or a mob/player name). With no target, \"focus\" operates whatever the crosshair is on, and \"hand\" applies the held item to your own body — only items usable on yourself have that meaning (eating, drinking); a held block does nothing to your body, so a placement always carries a target: \"x,y,z\" is the cell the placed block ends up in. Placing a block at the coordinates you are standing in makes the body jump and place under itself — one block, one block of height.",
       "parameters": {
+        "type": "object",
         "properties": {
           "intent": {
-            "description": "\"hand\" = use the held item; \"focus\" = operate the thing you're aimed at",
+            "type": "string",
             "enum": [
               "hand",
               "focus"
             ],
-            "type": "string"
+            "description": "\"hand\" = use the held item; \"focus\" = operate the thing you're aimed at"
           },
           "item": {
-            "description": "hand intent only; defaults to what you're already holding",
-            "type": "string"
+            "type": "string",
+            "description": "hand intent only; defaults to what you're already holding"
           },
           "target": {
-            "description": "\"#3\" | \"x,y,z\" | a mob/player name; default: whatever is in focus",
-            "type": "string"
+            "type": "string",
+            "description": "\"#3\" | a `see` cell like \"S9w-13.16\" | \"x,y,z\" | a mob/player name; default: whatever is in focus"
           }
         },
         "required": [
           "intent"
-        ],
-        "type": "object"
+        ]
       }
-    },
-    "type": "function"
+    }
   },
   {
+    "type": "function",
     "function": {
-      "description": "Deliberately do nothing until something is worth reacting to: until:\"morning\" (day breaks), until:\"chat\" (someone says something), or seconds:N of game time — give exactly one. The wait runs in your body like a walk does: the ack is not the wake, the result says why it ended, and anything that happens to you still wakes you early.",
       "name": "wait",
+      "description": "Deliberately do nothing until something is worth reacting to: until:\"morning\" (day breaks), until:\"chat\" (someone says something), or seconds:N of game time — give exactly one. The wait runs in your body like a walk does: the ack is not the wake, the result says why it ended, and anything that happens to you still wakes you early.",
       "parameters": {
+        "type": "object",
         "properties": {
-          "seconds": {
-            "maximum": 600,
-            "minimum": 1,
-            "type": "integer"
-          },
           "until": {
+            "type": "string",
             "enum": [
               "morning",
               "chat"
-            ],
-            "type": "string"
+            ]
+          },
+          "seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 600
           }
-        },
-        "type": "object"
+        }
       }
-    },
-    "type": "function"
+    }
   }
 ]

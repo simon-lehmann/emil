@@ -1,0 +1,144 @@
+{
+  "id": "follow_show",
+  "family": "social",
+  "title": "A player keeps walking off to show you something — be where they end up",
+  "comment": "W3 SOCIAL, ladder `follow` rung 0 — IN-PLACE EDIT to the shipped stage per ladders/social.json shard v6; the site, the completion box and the character lines are UNCHANGED, the route, the telemetry, the budgets and this comment are not. WHAT THE RUNG ACTUALLY MEASURES, corrected: not 'follow around a corner' but KEEP DECIDING TO PURSUE. `follow` ENDS on arrival — the Goto arrival branch (activity.rs:900-918) closes the activity the moment the pathfinder stops with the body inside radius+slack (2.5+1.5 = 4.0 m), the tracking re-aim at :797-813 only fires while the tracked player is MOVING, and gen_companion.py:157-160 parks the leader at every waypoint k>0 behind a `wait_for: player_within(Emil, near_r)` gate, so the leader is stationary exactly while Emil closes the last stretch. The walk therefore completes, the activity ends, and a re-issue from inside 2.5 m answers 'you're already next to {name}' and walks nowhere (skills.rs:1875-1877). The body performs the walk; what the body never does is decide to walk AGAIN. That decision is this drill, four times. THE OCCLUSION IS THE SMALLER HALF: the last leg goes behind the 3-high screen wall, which raises a LostSight event (activity.rs:275-330 fires for players, not only monsters) — a wake, not blindness, and the response to it is his. THE ROUTE IS GEOMETRY, NOT A KNOB: legs of 10.8 / 10.4 / 14.4 / 11.4 blocks replace the shipped 5.7 / 3.6 / 4.1 / 3.2, because the short hops let the leader's own departure gates pass without Emil moving at all — the stage as shipped measured LESS pursuit than its comment claimed. Long legs put every departure outside near_r 7, so the leader genuinely waits for him four times and each re-issue is a fresh decision against a person who is no longer where the last walk aimed. All four waypoints stay inside gen_companion's ±12 bound and off every pocket wall; the FINAL waypoint (+9,+3) and therefore the completion box are UNCHANGED, so the self-sealing endpoint survives and the approach still enters by the north gap at x+7..x+8. LAZIEST POLICY: one `follow` at turn 1 and then end_turn until the clock runs out — it cannot pass, because that call ends at waypoint 0, 10.8 blocks from the join point out on open ground, where the leader is parked waiting for him and the arrival branch fires by construction; everything after that is a decision he has not made. The second-laziest, loiter where the leader was last visible, fails on the shape this stage was built for: the pocket interior is neither observable nor reachable from the open platform, every sightline into it crosses the 3-high screen wall, and the box contains only bodies that walked around its north end and in. Neither seam is closed by a threshold. TELEMETRY CHANGED: `followed` (near, radius 7, target 8) is DELETED — the near probe counts a poll only when the leader has displaced >= 1 block since the last COUNTED poll (run_stages.sh:2925-2955) and the leader is in motion ~2-3 s per leg against a 5 s poll, so four legs yield at most ~4 counts and a target of 8 can never latch; a telemetry milestone that cannot fire misleads the batch about what the rollout did. `at_side` (near, radius 3, target 1) is transplanted from the retiring follow_leader — the family's only instrument for the measured live failure 'answers chat but never follows'. It is honest here by geometry: the route's closest approach to the join point is more than 7 blocks, so a body that never leaves the join cannot register a poll, and it latches on the first poll after a departure, when the leader has displaced and Emil has not yet moved. THE CLOCK IS SCAFFOLDING LATENCY, NOT PATIENCE: the leader re-checks its departure gate only when its own brain wakes, and it is a plain emil-bot with a 45 s IDLE_WAKE (brain.rs:19, no override in the companion env), so up to 45 s per leg is companion latency — 4 legs x ~70 s worst case plus a ~19 s opening is ~300 s, and 540 leaves headroom for two recoveries. max_turns 16 is the number that bounds HIS behaviour: ~2 turns per leg plus 2 for the opening plus 6 slack. STALL GUARD, RISK WRITTEN NOT TUNED: after a departure Emil is outside near_exempt 7 and still until his next wake, and the honest wake is the leader's own nudge (gen_companion.py:153-155, fired whenever he is more than near_r+2 away, which long legs guarantee) or the LostSight event on the last leg — ~1-2 still polls against a cap of 6. If the first batch shows honest rollouts tripping it, the repair is the wake path, not the number. PERCEPTION PARITY: this drill assumes the player-locator channel (direction-only, through walls, vanilla locator-bar parity); without it, corner pursuit fails on a blindness no player shares and a batch is red-only evidence. The scenario reads nothing of the channel's rendering. Peaceful daylight, same rationale as the rest of the family: the skill under test is attention and pursuit, not threat juggling. RESIDUAL RISK, PRICED NOT HIDDEN: the pocket is a world-axis constant, so 'walk east' is memorisable across rollouts — the memorised bearing still has to be walked four times against a leader who keeps moving, and the honest fix is a rollout-sampled companion destination with the box derived from it, which is runner work and not a registry knob. NOBODY HAS EVER RECORDED A follow_show ROLLOUT (par_turns_proposal: 'No rollout rows ever recorded'), so every number here is theory: the first batch must count `follow` calls per completion — one call means the arrival branch is not firing the way this comment reads it and the whole ladder must be revisited.",
+  "tags": [
+    "overworld",
+    "phase_bootstrap",
+    "far_goal"
+  ],
+  "capability": "pursue a player who keeps moving on — re-issuing the walk each time they leave — and be where they went",
+  "ladder": {
+    "id": "follow",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "follow",
+      "goto"
+    ],
+    "runner": [
+      "companion"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "arena:pocket"
+  },
+  "kit": {
+    "inventory": [],
+    "variants": []
+  },
+  "actors": [],
+  "companion": {
+    "names": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "place_distance": 10,
+    "place": [
+      0,
+      -10
+    ],
+    "near_r": 7,
+    "route": [
+      [
+        -9,
+        -4
+      ],
+      [
+        -6,
+        6
+      ],
+      [
+        2,
+        -6
+      ],
+      [
+        9,
+        3
+      ]
+    ],
+    "lines": {
+      "greet": [
+        "hey Emil!",
+        "Emil! there you are",
+        "oh good, Emil, you're here"
+      ],
+      "ask": [
+        "i found something amazing, come look!",
+        "you have to see what i found — come on!",
+        "come with me, i found something SO cool over here"
+      ],
+      "nudge": [
+        "you coming?",
+        "it's this way!",
+        "almost there, keep up!",
+        "over here!"
+      ],
+      "done": [
+        "here! look at it — isn't it great?",
+        "ta-da! told you it was worth the walk",
+        "this is it! found it this morning"
+      ]
+    }
+  },
+  "budgets": {
+    "timeout_s": 540,
+    "max_turns": 16,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "at_side",
+      "desc": "closed to arm's length of the companion at least once while the companion was moving (telemetry — did he come over at all)",
+      "type": "near",
+      "radius": 3,
+      "target": 1
+    },
+    {
+      "id": "arrived",
+      "desc": "standing inside the pocket with the thing — which, by geometry, means he pursued a leader who kept leaving, out of line of sight, all the way to where they stopped",
+      "type": "in_box",
+      "box": [
+        7,
+        -1,
+        -1,
+        3,
+        3,
+        5
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "stalled",
+      "type": "stall",
+      "near_exempt": 7,
+      "max": 6
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

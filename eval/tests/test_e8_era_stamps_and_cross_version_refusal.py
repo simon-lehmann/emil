@@ -14,7 +14,7 @@ import tempfile
 EVAL = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(EVAL))
 
-import bench_trend  # noqa: E402
+import bench_trend
 
 SYSTEM_PROMPT = "You are Emil, a Minecraft villager."
 PROMPT_REV = hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest()[:12]
@@ -22,8 +22,6 @@ PROMPT_REV = hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest()[:12]
 
 def test_scenario_file_is_suite_version_5():
     spec = json.loads((EVAL / "bench_scenarios.json").read_text())
-    # v5 = fresh world per STAGE (v4's per-run world let s3's shaft leak into
-    # s4 — oracle 0/3) + s5_torches parked on the furnace-fuel harness bug.
     # Bump this pin WITH the file — its job is to catch a content edit that
     # forgot the version bump.
     assert spec["suite_version"] == 5
@@ -32,10 +30,8 @@ def test_scenario_file_is_suite_version_5():
     assert [s["id"] for s in spec["scenarios"]] == [
         "s1_wood", "s2_wooden_pickaxe", "s3_stone_pickaxe", "s4_furnace"]
     assert spec["parked"][0]["scenario"]["id"] == "s5_torches"
-    # v5 pars were written 2026-07-31 by calibrate.py --write-par from the
-    # perfect 3-trial oracle sweep (sweep-20260731-083459: suite CI
-    # [1.0, 1.0], floor CI [0.0, 0.0]). A missing par would mean someone
-    # edited the file without re-calibrating.
+    # pars were written by calibrate.py --write-par from an oracle sweep. A
+    # missing par would mean someone edited the file without re-calibrating.
     assert all(isinstance(s.get("par_s"), int) for s in spec["scenarios"])
 
 

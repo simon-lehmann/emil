@@ -90,7 +90,7 @@ def encode_example(tokenizer, messages: list, tools: list | None = None) -> dict
         raise ValueError(
             "example does not end with its target assistant message — rebuild the "
             "dataset with train/build_dataset.py (split_into_target_turns)")
-    # EMPTY-THINK TRIPWIRE (2026-07-24; see emil-empty-think-lobotomy): a target
+    # EMPTY-THINK TRIPWIRE (see emil-empty-think-lobotomy): a target
     # without reasoning_content renders as a literal empty <think></think> and
     # trains the lobotomy. Only the TARGET is checked — history thinks are
     # collapsed by the template and sit inside the masked prompt region anyway.

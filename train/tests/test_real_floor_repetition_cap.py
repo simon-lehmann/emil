@@ -13,9 +13,8 @@ import tempfile
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import run_standalone  # noqa: E402
-
-import build_dataset as bd  # noqa: E402
+import build_dataset as bd
+from _util import run_standalone
 
 
 def _ex(i, source):

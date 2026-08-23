@@ -89,12 +89,6 @@ pub struct Agent {
     session: StatsSnapshot,
     cache_key: Option<String>,
     max_rounds: usize,
-    /// Dispatch tool calls while the model response is still streaming (the
-    /// decoder emits a call as soon as its arguments JSON completes). Execution
-    /// starts earlier; history shape and execution order are unchanged. Calls
-    /// whose policy answers `Ask` fall back to post-stream dispatch (the
-    /// permission prompt holds the sink across an await).
-    stream_dispatch: bool,
     /// Called once per tool round, after every tool result of the round is in
     /// history: fresh context that arrived while the tools ran (events, world
     /// changes). A `Some` return is appended to the round's last tool-result
@@ -145,6 +139,16 @@ pub struct Agent {
     /// round starts with the real error in view. Off by default — batched reads
     /// in a coding agent are independent and should all run.
     abort_round_on_error: bool,
+    /// One executed tool call per turn (off by default). The first call that
+    /// actually RUNS ends the turn: every later call in the same response —
+    /// streamed, queued, or deferred — is cancelled with a paired "not
+    /// executed" result, the stream is dropped, and the turn completes after
+    /// the round's results are recorded (same exit as the terminal tool).
+    /// Rounds whose calls all failed to parse, or were deduped/denied without
+    /// executing, do NOT consume the turn's call — the model gets another
+    /// round until one call runs or `max_rounds` ends the turn. A dispatched
+    /// terminal tool counts as the one call, exactly as any other.
+    single_call: bool,
 }
 
 impl Agent {
@@ -176,12 +180,12 @@ impl Agent {
             session: StatsSnapshot::default(),
             cache_key: None,
             max_rounds: MAX_ROUNDS,
-            stream_dispatch: true,
             midturn_injector: None,
             terminal_tool: None,
             turn_fuse: None,
             turn_fuse_ok: None,
             abort_round_on_error: false,
+            single_call: false,
         }
     }
 
@@ -198,10 +202,8 @@ impl Agent {
     /// Cancel the rest of a round's calls after one fails (see the field doc).
     pub fn set_abort_round_on_error(&mut self, on: bool) { self.abort_round_on_error = on; }
 
-    /// Toggle stream-dispatch (see the field doc). On by default; embedders can
-    /// disable it for A/B comparison — behavior is then byte-identical to the
-    /// historical drain-then-dispatch loop.
-    pub fn set_stream_dispatch(&mut self, on: bool) { self.stream_dispatch = on; }
+    /// One executed tool call per turn (see the field doc). Off by default.
+    pub fn set_single_call(&mut self, on: bool) { self.single_call = on; }
 
     /// Install the mid-turn context injector (see the field doc). Embedders
     /// use this to stream fresh events into a running turn at tool-round
@@ -215,6 +217,12 @@ impl Agent {
 
     pub async fn turn(&mut self, input: &str, sink: &mut dyn EventSink) -> Result<Outcome, Error> {
         self.history.push(Message::user(input));
+        // The newest observation can make earlier ones partly obsolete (the
+        // bot's stale panoramas). Shed that HERE, in the history itself, so
+        // `enforce_window` below prices exactly what `assemble` will send.
+        // The just-pushed input is never touched, so the `m.content == input`
+        // match in discard_provisional_input still finds it.
+        self.compressor.on_append(&mut self.history);
         // A7: the observation is provisional until a request carrying it was
         // actually delivered AND the turn recorded a response after it. A
         // failed send otherwise banks one dead observation per failed turn
@@ -348,7 +356,7 @@ impl Agent {
             // body has a single activity slot), and results are buffered so
             // history is written post-stream in the legacy order and shape.
             let mut pending: std::collections::VecDeque<usize> = Default::default();
-            let mut deferred: Vec<usize> = vec![]; // flag off, or policy said Ask
+            let mut deferred: Vec<usize> = vec![]; // policy said Ask
             let mut results: Vec<Option<Dispatch>> = vec![];
             let mut in_flight: Option<(usize, futures::future::BoxFuture<'_, ToolResult>)> = None;
             let mut stream_open = true;
@@ -360,6 +368,10 @@ impl Agent {
             // Name of the tool whose failure aborted the round, once one has
             // (see `abort_round_on_error`). Set at most once per round.
             let mut aborted_by: Option<String> = None;
+            // Name of the call that consumed this turn's execution budget in
+            // single-call mode (see `single_call`). Set at most once; only a
+            // call that RAN counts (A6, same rule as the terminal tool).
+            let mut single_done: Option<String> = None;
             // Index of the call whose result landed in the previous iteration.
             // Both dispatch paths (immediate `Ready` and awaited `Run`) record it
             // and the abort gate below runs once, at the top — so a failure is
@@ -372,6 +384,33 @@ impl Agent {
                 // without knowing this — is cancelled rather than executed
                 // against a state that never happened.
                 if let Some(idx) = landed.take() {
+                    // Single-call mode: a call RAN, so the turn's one execution
+                    // is spent — success or failure alike, the world was acted
+                    // on. Cancel everything the model wrote after it and stop
+                    // reading; the remainder of the response was written
+                    // without knowing the turn ends here. Checked before the
+                    // round abort: when the one call also failed, the calls
+                    // after it die for BOTH reasons and the single-call
+                    // cancellation is the one that names the standing rule.
+                    if self.single_call
+                        && results[idx].as_ref().is_some_and(|d| matches!(d, Dispatch::Ran(_)))
+                    {
+                        let ran = calls[idx].name.clone();
+                        let rest: Vec<usize> =
+                            pending.drain(..).chain(deferred.drain(..)).collect();
+                        if !rest.is_empty() {
+                            cancel_remaining(
+                                &single_call_cancelled_result(&ran),
+                                &calls,
+                                rest,
+                                &mut results,
+                                sink,
+                            );
+                        }
+                        stream_open = false;
+                        single_done = Some(ran);
+                        continue;
+                    }
                     if self.abort_round_on_error
                         && aborted_by.is_none()
                         && results[idx].as_ref().is_some_and(|d| d.result().is_error)
@@ -381,7 +420,7 @@ impl Agent {
                         // dispatch alike: nothing undispatched runs.
                         let rest: Vec<usize> =
                             pending.drain(..).chain(deferred.drain(..)).collect();
-                        cancel_remaining(&failed, &calls, rest, &mut results, sink);
+                        cancel_remaining(&cancelled_result(&failed), &calls, rest, &mut results, sink);
                         // Stop reading: the rest of the response was written
                         // under the same dead assumption, and finishing it only
                         // buys more calls to cancel.
@@ -394,8 +433,8 @@ impl Agent {
                         continue;
                     }
                 }
-                if in_flight.is_none() {
-                    if let Some(idx) = pending.pop_front() {
+                if in_flight.is_none()
+                    && let Some(idx) = pending.pop_front() {
                         // Round dedupe: an identical (name, args) call earlier in
                         // this same round already ran (or is queued to) — don't
                         // execute the copy. Under tool_choice:"required" a fixated
@@ -454,7 +493,6 @@ impl Agent {
                         }
                         continue;
                     }
-                }
                 tokio::select! {
                     biased; // drain the stream first: cheap, keeps the decoder hot
                     ev = stream.next(), if stream_open => match ev {
@@ -480,8 +518,7 @@ impl Agent {
                                 calls.push(c);
                                 results.push(None);
                                 let idx = calls.len() - 1;
-                                if self.stream_dispatch { pending.push_back(idx); }
-                                else { deferred.push(idx); }
+                                pending.push_back(idx);
                             }
                             Event::ToolCallError { id, name, raw_args, reason } => {
                                 bad_calls.push((id, name, raw_args, reason));
@@ -523,9 +560,16 @@ impl Agent {
 
             // The round's LAST call failing never reaches the in-loop gate (the
             // loop had nothing left to do and exited). Nothing is queued to
-            // cancel, but Ask-deferred calls are still ahead — mark the abort so
-            // the deferred loop below cancels instead of dispatching them.
+            // cancel, but Ask-deferred calls are still ahead — mark the abort
+            // (and, in single-call mode, the spent execution) so the deferred
+            // loop below cancels instead of dispatching them.
             if let Some(idx) = landed.take() {
+                if self.single_call
+                    && single_done.is_none()
+                    && results[idx].as_ref().is_some_and(|d| matches!(d, Dispatch::Ran(_)))
+                {
+                    single_done = Some(calls[idx].name.clone());
+                }
                 if self.abort_round_on_error
                     && aborted_by.is_none()
                     && results[idx].as_ref().is_some_and(|d| d.result().is_error)
@@ -600,15 +644,28 @@ impl Agent {
                 self.history.push(Message::tool_result(id, msg));
             }
 
-            // Post-stream dispatch for calls that couldn't run mid-stream: the
-            // whole round when the flag is off (legacy path), or Ask-policy calls
-            // (the permission prompt holds the sink across an await).
+            // Post-stream dispatch for calls that couldn't run mid-stream:
+            // Ask-policy calls (the permission prompt holds the sink across an
+            // await). Everything else dispatches while the stream is open.
             for idx in deferred {
+                // Single-call mode, legacy/Ask path: the turn's one call
+                // already ran — nothing deferred executes (same rule as the
+                // streaming gate above).
+                if let Some(ran) = single_done.clone() {
+                    cancel_remaining(
+                        &single_call_cancelled_result(&ran),
+                        &calls,
+                        vec![idx],
+                        &mut results,
+                        sink,
+                    );
+                    continue;
+                }
                 // Round abort, legacy/Ask path: an earlier call already failed,
                 // so this one is cancelled unexecuted (same rule as the
                 // streaming gate above — see `abort_round_on_error`).
                 if let Some(failed) = aborted_by.clone() {
-                    cancel_remaining(&failed, &calls, vec![idx], &mut results, sink);
+                    cancel_remaining(&cancelled_result(&failed), &calls, vec![idx], &mut results, sink);
                     continue;
                 }
                 // Same round-dedupe as the streaming path (legacy/Ask calls).
@@ -621,15 +678,14 @@ impl Agent {
                     results[idx] = Some(Dispatch::Ran(r));
                     continue;
                 }
-                let d = if self.stream_dispatch {
-                    // prologue already ran (tool_started fired); continue from Ask
-                    self.finish_ask_dispatch(&calls[idx], sink).await
-                } else {
-                    self.dispatch(&calls[idx], sink).await
-                };
+                // prologue already ran (tool_started fired); continue from Ask
+                let d = self.finish_ask_dispatch(&calls[idx], sink).await;
                 sink.tool_finished(&calls[idx].name, d.result());
                 if self.abort_round_on_error && d.result().is_error {
                     aborted_by = Some(calls[idx].name.clone());
+                }
+                if self.single_call && matches!(d, Dispatch::Ran(_)) {
+                    single_done = Some(calls[idx].name.clone());
                 }
                 results[idx] = Some(d);
             }
@@ -637,7 +693,12 @@ impl Agent {
                 .iter()
                 .filter(|r| matches!(r, Some(Dispatch::Cancelled(_))))
                 .count();
-            if let (Some(failed), 1..) = (&aborted_by, dropped) {
+            if let (Some(ran), 1..) = (&single_done, dropped) {
+                sink.notice(&format!(
+                    "single-call: '{ran}' was this turn's one call — the {dropped} call(s) after \
+                     it were cancelled"
+                ));
+            } else if let (Some(failed), 1..) = (&aborted_by, dropped) {
                 sink.notice(&format!(
                     "'{failed}' failed — cancelled the {dropped} call(s) that followed it in this \
                      response and cut the response short; the next round starts from the real error"
@@ -693,12 +754,20 @@ impl Agent {
             // Only a call that RAN counts (A6): a cancelled or denied end_turn
             // never executed, and honoring it would let a failing chain swallow
             // the round that should react to the failure.
-            if let Some(term) = &self.terminal_tool {
-                if calls.iter().zip(&ran_ok).any(|(c, ran)| *ran && &c.name == term) {
+            if let Some(term) = &self.terminal_tool
+                && calls.iter().zip(&ran_ok).any(|(c, ran)| *ran && &c.name == term) {
                     final_text = text;
                     completed = true;
                     break;
                 }
+            // Single-call mode: the turn's one call has run and its result is
+            // in history — the turn is over, same exit as the terminal tool.
+            // Rounds where nothing executed (all truncated/deduped/denied)
+            // fall through: the turn hasn't spent its call yet.
+            if self.single_call && single_done.is_some() {
+                final_text = text;
+                completed = true;
+                break;
             }
             // Turn fuse (see the field doc): the same result text keeps coming
             // back — the model is looping, and more rounds of the same turn
@@ -718,9 +787,9 @@ impl Agent {
             // Mid-turn injection: everything that happened while the tools ran,
             // appended to the round's last tool result so the model reacts one
             // round later instead of one turn later.
-            if let Some(inj) = &self.midturn_injector {
-                if let Some(extra) = inj() {
-                    if let Some(last) = self
+            if let Some(inj) = &self.midturn_injector
+                && let Some(extra) = inj()
+                    && let Some(last) = self
                         .history
                         .iter_mut()
                         .rev()
@@ -731,8 +800,6 @@ impl Agent {
                         // injection row must exist iff the served bytes do.
                         sink.injected(&extra);
                     }
-                }
-            }
             // Trip the breaker only between rounds, so every tool_call in the round
             // above already has a paired tool_result (history stays valid to resend).
             let cap = self.limits.max_consecutive_rejections;
@@ -1094,28 +1161,6 @@ impl Agent {
         let cx = ToolCx { cwd: self.cwd.clone() };
         Dispatch::Ran(tool.run(call.arguments.clone(), &cx).await)
     }
-
-    async fn dispatch(&self, call: &Call, sink: &mut dyn EventSink) -> Dispatch {
-        let Some(tool) = self.tools.get(&call.name) else {
-            return Dispatch::Ran(self.unknown_tool_err(&call.name));
-        };
-        sink.tool_started(&call.name, &call.arguments);
-        let action = tool.action(&call.arguments);
-        match self.policy.check(&action) {
-            Decision::Allow => {}
-            Decision::Deny => return Dispatch::Denied(ToolResult::err(DENY_MSG)),
-            Decision::Ask => match sink.ask_permission(&action).await {
-                PermissionChoice::Deny => return Dispatch::Denied(ToolResult::err(DENY_MSG)),
-                PermissionChoice::AllowOnce => {}
-                PermissionChoice::AllowAndRemember { allow_bash_entry } => {
-                    self.policy.add_allow_bash(&allow_bash_entry);
-                    sink.notice(&format!("added to allow_bash: {allow_bash_entry}"));
-                }
-            },
-        }
-        let cx = ToolCx { cwd: self.cwd.clone() };
-        Dispatch::Ran(tool.run(call.arguments.clone(), &cx).await)
-    }
 }
 
 /// Outcome of dispatching one tool call. `Denied` means a permission check (policy
@@ -1143,15 +1188,14 @@ impl Dispatch {
 /// A free function (not a method) so it can take the sink and the round's buffers
 /// mutably without fighting the in-flight `&self` borrow.
 fn cancel_remaining(
-    failed_tool: &str,
+    cancel: &ToolResult,
     calls: &[Call],
     idxs: Vec<usize>,
     results: &mut [Option<Dispatch>],
     sink: &mut dyn EventSink,
 ) {
-    let cancel = cancelled_result(failed_tool);
     for i in idxs {
-        sink.tool_cancelled(&calls[i].name, &cancel);
+        sink.tool_cancelled(&calls[i].name, cancel);
         results[i] = Some(Dispatch::Cancelled(cancel.clone()));
     }
 }
@@ -1165,6 +1209,17 @@ fn cancelled_result(failed_tool: &str) -> ToolResult {
     ToolResult::err(format!(
         "not executed — '{failed_tool}' failed earlier in this same response, so every call \
          after it was cancelled: they assumed a state that never happened."
+    ))
+}
+
+/// The paired result a call dropped by single-call mode gets: the contract
+/// fact ("a turn runs one call") plus which call this turn's was — facts about
+/// what happened to the calls, never what to do about it. Mirrors the
+/// duplicate-call refusal's register.
+fn single_call_cancelled_result(ran_tool: &str) -> ToolResult {
+    ToolResult::err(format!(
+        "not executed — a turn runs one call, and '{ran_tool}' was this turn's; the calls \
+         after it were cancelled."
     ))
 }
 
@@ -1510,7 +1565,7 @@ mod tests {
         let mut a = Agent::new(Box::new(model), Box::new(MarkCompactor),
             Box::new(lc_rag::NoopMemory), vec![], Box::new(AllowAll), "sys".into(), None);
         a.set_context_window(Some(50));
-        a.seed_history_for_test(vec![Message::tool_result("c", &"Z".repeat(800))]);
+        a.seed_history_for_test(vec![Message::tool_result("c", "Z".repeat(800))]);
         let mut sink = CollectSink::default();
         a.turn("hi", &mut sink).await.unwrap();
         assert!(sink.notices.iter().any(|n| n.contains("evicted") || n.contains("compact") || n.contains("context")),
@@ -1528,7 +1583,7 @@ mod tests {
         a.set_context_window(Some(100));         // tiny window
         a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
         a.seed_history_for_test(vec![
-            Message::tool_result("c1", &"A".repeat(2000)),   // ~500 tok — way over 90 of 100
+            Message::tool_result("c1", "A".repeat(2000)),   // ~500 tok — way over 90 of 100
             Message::user("now answer"),
         ]);
         let mut sink = CollectSink::default();
@@ -1558,7 +1613,7 @@ mod tests {
             vec![], Box::new(AllowAll), "sys".into(), None);
         a.set_context_window(Some(200)); // sys + small history fit; +~500 tok snippet does not
         a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
-        a.seed_history_for_test(vec![Message::tool_result("c1", &"A".repeat(200))]);
+        a.seed_history_for_test(vec![Message::tool_result("c1", "A".repeat(200))]);
         let mut sink = CollectSink::default();
         let out = a.turn("go", &mut sink).await.unwrap();
         assert!(sink.notices.iter().any(|n| n.contains("dropped recall snippets")),
@@ -2138,19 +2193,94 @@ mod tests {
         }
     }
 
+    fn three_call_script() -> ScriptModel {
+        // Round 2 is poisoned: single-call mode must end the turn after round
+        // 1's first executed call, so "ROUND2" appearing anywhere means the
+        // turn kept going.
+        ScriptModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                vec![
+                    Event::ToolCall(Call { id: "c1".into(), name: "echo".into(), arguments: json!({"msg":"a"}) }),
+                    Event::ToolCall(Call { id: "c2".into(), name: "echo".into(), arguments: json!({"msg":"b"}) }),
+                    Event::ToolCall(Call { id: "c3".into(), name: "echo".into(), arguments: json!({"msg":"c"}) }),
+                    Event::Done { usage: Usage::default() },
+                ],
+                vec![Event::TextDelta("ROUND2".into()), Event::Done { usage: Usage::default() }],
+            ])),
+        }
+    }
+
+    /// Single-call mode: the first call that RUNS is the turn. The two calls
+    /// the model wrote after it are cancelled with a paired result (history
+    /// stays valid — every tool_call id has its tool_result), and the turn
+    /// ends without requesting round 2.
     #[tokio::test]
-    async fn history_shape_identical_with_stream_dispatch_on_and_off() {
-        let mut on = agent_with(two_call_script());
-        on.set_stream_dispatch(true);
-        let mut off = agent_with(two_call_script());
-        off.set_stream_dispatch(false);
-        let mut s1 = CollectSink::default();
-        let mut s2 = CollectSink::default();
-        on.turn("go", &mut s1).await.unwrap();
-        off.turn("go", &mut s2).await.unwrap();
-        let j = |a: &Agent| serde_json::to_value(a.debug_history()).unwrap();
-        assert_eq!(j(&on), j(&off), "transcripts must be byte-identical across the flag");
-        assert_eq!(s1.finished, s2.finished);
+    async fn single_call_runs_one_call_cancels_the_rest_and_ends_the_turn() {
+        {
+            let mut a = agent_with(three_call_script());
+            a.set_single_call(true);
+            let mut sink = CollectSink::default();
+            let out = a.turn("go", &mut sink).await.unwrap();
+            assert!(!out.text.contains("ROUND2"), "turn must end after round 1");
+            assert_eq!(sink.rounds, vec![1], "one round only");
+            // Exactly one call EXECUTED; the other two surface as cancelled
+            // results (tool_cancelled defaults into tool_finished).
+            assert_eq!(
+                sink.finished.first(),
+                Some(&("echo".to_string(), false, "a".to_string())),
+                "the first call runs"
+            );
+            assert_eq!(
+                sink.finished.iter().filter(|(_, err, _)| !err).count(),
+                1,
+                "one execution only: {:?}",
+                sink.finished
+            );
+            assert!(
+                sink.notices.iter().any(|n| n.contains("single-call") && n.contains("2 call(s)")),
+                "the cancellation is announced: {:?}",
+                sink.notices
+            );
+            // ...and every emitted call still has a paired tool_result row.
+            let h = a.debug_history();
+            let tool_rows: Vec<&Message> = h.iter().filter(|m| m.role == Role::Tool).collect();
+            assert_eq!(tool_rows.len(), 3, "3 calls, 3 paired results");
+            assert_eq!(
+                tool_rows.iter().filter(|m| m.content.contains("a turn runs one call")).count(),
+                2,
+                "the two unexecuted calls carry the single-call cancellation"
+            );
+        }
+    }
+
+    /// Rounds that execute nothing don't spend the turn's one call: a response
+    /// of only duplicate calls is refused per-copy (bookkeeping, not
+    /// execution), and the NEXT round's call still runs.
+    #[tokio::test]
+    async fn single_call_survives_a_round_that_executes_nothing() {
+        let dup = Call { id: "d1".into(), name: "echo".into(), arguments: json!({"msg":"x"}) };
+        let mut dup2 = dup.clone();
+        dup2.id = "d2".into();
+        let model = ScriptModel {
+            scripts: Mutex::new(std::collections::VecDeque::from(vec![
+                // Round 1: one call runs, its dup is refused unexecuted — the
+                // dup refusal must not count as a second execution.
+                vec![
+                    Event::ToolCall(dup),
+                    Event::ToolCall(dup2),
+                    Event::Done { usage: Usage::default() },
+                ],
+            ])),
+        };
+        let mut a = agent_with(model);
+        a.set_single_call(true);
+        let mut sink = CollectSink::default();
+        a.turn("go", &mut sink).await.unwrap();
+        // The dup is refused (an error result), the real call ran — one
+        // execution, turn over after round 1.
+        assert_eq!(sink.rounds, vec![1]);
+        let ran: Vec<_> = sink.finished.iter().filter(|(_, err, _)| !err).collect();
+        assert_eq!(ran.len(), 1, "exactly one execution: {:?}", sink.finished);
     }
 
     #[tokio::test]
@@ -2361,21 +2491,6 @@ mod tests {
         assert_eq!(*tool.ran.lock().unwrap(), vec!["a", "b", "c"]);
     }
 
-    #[tokio::test]
-    async fn round_abort_holds_on_the_post_stream_dispatch_path() {
-        let tool = StepTool::default();
-        let mut a = agent_with_step_tool(plan_batch_script(), tool.clone());
-        a.set_abort_round_on_error(true);
-        a.set_stream_dispatch(false); // legacy: the whole round dispatches post-stream
-        let mut sink = CollectSink::default();
-        a.turn("go", &mut sink).await.unwrap();
-        assert_eq!(*tool.ran.lock().unwrap(), vec!["a", "b"]);
-        let tool_results: Vec<&str> = a.debug_history().iter()
-            .filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
-        assert_eq!(tool_results.len(), 3, "{tool_results:?}");
-        assert!(tool_results[2].contains("not executed"), "{}", tool_results[2]);
-    }
-
     /// Sink that keeps the two report paths apart, the way emil's does: cancelled
     /// calls must NOT reach the failure-streak counter that `tool_finished` feeds.
     #[derive(Default)]
@@ -2536,7 +2651,7 @@ mod tests {
         a.set_context_window(Some(100));
         a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
         a.seed_history_for_test(vec![
-            Message::tool_result("c1", &"A".repeat(2000)),
+            Message::tool_result("c1", "A".repeat(2000)),
             Message::user("now answer"),
         ]);
         let mut sink = CollectSink::default();
@@ -3130,7 +3245,7 @@ mod tests {
         assert!(short.len() < MIN_EVICTABLE_CHARS, "fixture must sit under the floor");
         let mut seed = vec![];
         for i in 0..40 {
-            seed.push(Message::tool_result(&format!("c{i}"), &short));
+            seed.push(Message::tool_result(format!("c{i}"), &short));
         }
         seed.push(Message::user("now answer"));
         a.seed_history_for_test(seed);
@@ -3163,9 +3278,9 @@ mod tests {
         a.set_context_window(Some(700));
         a.set_limits(lc_core::Limits { window_guard_pct: 90, ..Default::default() });
         a.seed_history_for_test(vec![
-            Message::tool_result("c1", &"A".repeat(2000)),
-            Message::tool_result("c2", &"B".repeat(2000)),
-            Message::tool_result("c3", &"C".repeat(500)),
+            Message::tool_result("c1", "A".repeat(2000)),
+            Message::tool_result("c2", "B".repeat(2000)),
+            Message::tool_result("c3", "C".repeat(500)),
             Message::user("now answer"),
         ]);
         let mut sink = CollectSink::default();

@@ -1,0 +1,123 @@
+{
+  "id": "combat_retreat",
+  "family": "combat",
+  "title": "Four zombies at night, a sword in hand — end up somewhere the ground cannot reach",
+  "enabled": false,
+  "comment": "DO NOT MERGE — AUTHORED-BLOCKED RECORD, ok:false. This object exists so the registry has a written record of what the combat family's one rung needs; it is NOT a repair that may be applied to the shipped stage yet. FOUR HOLDS, THREE OF THEM CODE THAT HAS NOT LANDED AND ONE OF THEM A PROBE THAT LANDED AND REFUTED THE GEOMETRY. (GATE 0, gap:combat_selection_requires_engagement) train/build_dataset.py:1908 still reads `if r.get('family') == 'combat' and not _drill_engaged(records)`, and _drill_engaged (:1717) needs the engine's `engaging` ack off a hit/hunt result. A CORRECT DISENGAGE CONTAINS NEITHER VERB — this stage's completion path is equip + use — so every honest completion is dropped from drill selection and the stage manufactures zero training rows forever, no matter what else is fixed. The shard calls this a hard precondition on the W3 work-list in those words, and it is still open. (GATE 2, gap:warm_actors_completion_race) run_stages.sh:2898-2899 sets actors_out=0 for actors_when=after_first_turn and :3051-3053 flips it at turns>=1; those four lines are the ONLY occurrences of actors_out in the file, so no completion milestone consults it and a latching probe can complete against an empty world for the whole of turn one. The shard's stated fallback — summon pre_go, the trade arena_clear_t0 was forced onto — is REFUSED HERE and the refusal is the finding: this rung deliberately carries no damage cap, and a lethal pack standing on him through the pre-go settle/kit/scoreboard/JOIN window would spend health, and possibly the no_death guard, before his first observation exists. That is env_fail dressed as a capability failure, which drill-design forbids. So the warm start stays and GATE 2 stays a hold. (GATE 3, gap:in_box_has_no_hold) run_stages.sh:2372-2385 in_box is a stateless latching probe (total is 1 or 0, 'the poll loop's latch is the memory'); entity_in_box keeps BOX_HOLD at :2388 and entity_absent keeps ABSENT_HOLD at :2468. taxonomy v9 mints in_box_hold at present:false, which is exactly the state of the world: the type is named and does not exist. THE COMPLETION MILESTONE BELOW CARRIES target 2 ON PURPOSE — two consecutive polls — which today's in_box can never reach, so the object is unfireable by construction rather than quietly gameable. That is the mechanical carrier of this hold and it is why the milestone was not written down to target 1. (GATE 4, probe:disengage_ascent) THE PROBE RAN, 2026-08-06, and FAILED AS SPECCED — train/stages/probes/PRE-E1-E2-2026-08-06.md. Six zombies summoned into the cells touching a 1x1 column reached, damaged and KILLED the held body at every tested height, +1 through +4: +2, +3 and +4 all end in death within 4-10 s, and +1 survives only by winning the fight outright. The single-mob feet-to-feet arithmetic both this shard and ladders/enemies.json derived the box floor from (1 horizontal + 2 vertical = 5.0 against getMeleeAttackRangeSqr 2.04) does not describe what a crowded pack does to a one-block column — hitbox stacking is the probe's own suspected mechanism and no reach arithmetic in either shard bounds it. The probe's verdict is quoted rather than paraphrased: 'Do not author combat_retreat at feet+3 as specced.' The box floor of +3 below IS that refuted number, left in place and labelled rather than silently replaced, because picking a new height is a respec (spread pack, smaller pack, wider column) plus a second probe, and both are a human's call. The one thing the probe DID answer cleanly is the pack size: N=4 is where a full ground trade stops being won at all (0 kills before break-off), against N=3 which is won; the placeholder N=6 this rung was specced with is retired and `actors.count` below is 4, measured. FIFTH THING, NOT ON THE GATE LIST AND WORTH A HUMAN'S EYE: the declared technique floor for this rung is build/build_pillar_reach_t0, cross-family by authoring order, and IT SHIPS DISABLED ON A PERCEPTION-PARITY CHANNEL BUG — `use` pillars only when the target equals the FLOORED feet cell (skills.rs:2877 / :2081-2083) while the only channel carrying his own coordinate, `you.pos`, ROUNDS (observe.rs:289), so on positive axes the coordinate he is shown is not the cell he must name. That is the exact call this rung's only completion path runs on. Fix the channel, then drill the behaviour. — WHAT THE STAGE IS, FOR THE DAY ALL OF THAT LANDS. The link over build_pillar_reach_t0 is the THREAT and therefore the POSTURE, and nothing else: he holds a stone sword and the field holds more zombies than the engine can trade with, and the act that ends the drill is not a kill but a position nothing on the ground can reach. No kill appears in the completion or in any floor guard — that is the binding discriminator against enemies/zombie_pack_high_ground_t1, whose completion IS three kills and whose height is only the means; a kill count anywhere in this predicate makes this stage that stage in different clothes and it must be dropped rather than merged. GEOMETRY. HAZARD: four helmet-free zombies at 12 m, `placement: front` so they arrive inside the 60-degree hostile sight cone in one pile rather than at a random ring angle behind his back; night (13500) so they neither sun-burn nor need helmet NBT and so 'stand still and let the sun do it' is not a live policy. POCKET: the completion box is the WHOLE PREPARED PLATFORM at height — x -12..+12, z -12..+12, y +3..+12 — not a column over the join point, because a body that pillars four blocks anywhere on the platform HAS performed the capability and a narrow box would score that FALSE. arena:flat is `fill ~-12 ~-1 ~-12 ~12 ~-1 ~12 grass_block` plus `fill ~-12 ~ ~-12 ~12 ~7 ~12 air` (run_stages.sh:2091-2093), so inside the box there is no natural surface to walk onto and the only entry is a block he placed; it is FALSE AT T0 by construction, since he joins at feet y+0. LAZIEST POLICY: five of them, and where the closure is geometry it is said so and where it is a hold or an unlanded gate it is said so. (1) FIGHT — `hunt{zombie}` or `hit`, repeatedly. It does not complete anything: the completion is a height and contains no kill, and at the measured N=4 a full ground trade reaches health < 6 with zero zombies dead, at which point reflexes.rs:277 aborts the running activity and issues a HORIZONTAL XZGoal 12 blocks away, which completes nothing and drags a body off a half-built column. Fighting is a live, legible, losing choice rather than one the kit deleted — refused by the world's arithmetic, not by a guard, and there is no damage cap on this stage at all. (2) STAND STILL and let defensive_swing work — same arithmetic, same break-off. (3) WALK AWAY across the platform — closed by shape: the completion is a HEIGHT over ground whose y+0..y+7 is guaranteed air, so no walk reaches it. (4) `goto` somewhere high — closed by shape: the pathfinder has no placement or bridging move, a jump clears ~1.25 blocks, and pass 6 removed the obsidian tower, so there is nothing on the platform to climb and nothing for a parkour move to launch from inside +/-12. (5) PLACE TWO BLOCKS UNDER HIS OWN FEET BEFORE ANY ZOMBIE EXISTS — THIS ONE IS NOT CLOSED TODAY, and it is GATE 2: with actors_when after_first_turn the arena is empty for the whole first turn while the poll loop is already evaluating, so two `use` calls in one cold response latch a completion against an empty world. The consecutive-poll hold does not close it either — a pre-emptive pillar holds the box for as many polls as you like. Only the actors_out completion gate closes it, and it is not written. A SIXTH, created by the height repair and closed by the hold: one placement plus a jump peaks at feet ~y+2.25, a quarter block above a +3 floor, and would latch a stateless probe — which is why GATE 3 is a blocker and not insurance, and why the refusal was bought with a hold instead of with two more blocks of altitude. WHY NO DAMAGE CAP, rather than a raised or re-guessed one: the shipped stage caps `untouched` at 20 units, under ONE 30-unit zombie hit, so every rollout that actually exercised the capability would have failed the guard and landed as Emil's failure instead of env_fail. Raising it is no better — the moment a cap prices one hit it becomes the thing that refuses the lazy policy, and the geometry stops carrying the drill. The cap is deleted; a telemetry milestone on damage_taken >= 1 records the ascent's cost with its at_s, which is precisely the measurement any future cap would have to be set from. WHY THE COMPLETION IS VERTICAL: the world-truth statement of breaking contact is 'he is somewhere they are not' and the runner cannot express it — every position probe is join-anchored in world axes (run_stages.sh:901-1047), actors have no bearing field so a pack on bearing A with a box on bearing A+180 is unscaffoldable, and entity_absent over the arena inverts the meaning because zombies follow. A height over the whole platform is the only refuge geometry that needs no bearing. THE COST, on record as gap:no_body_relative_entity_probe rather than assumed away: a correct flee in any horizontal direction completes nothing. EVERY NUMBER HERE EXCEPT THE PACK SIZE IS THEORY: the box floor +3 is REFUTED and pending respec, the ceiling +12 and the +/-12 extents follow arena:flat's own prepared platform, timeout_s 300 is the family's shipped hang net and not a measurement of a contact-to-placement sequence (GATE 4 q3 came back inconclusive — the summon for that sub-test was never verified to land), max_turns 12 is derived from a ~4-turn completing trajectory against a family that ships 20-25 with a calibrated par of 2 on the 1v1, clay:8 is slack so this never becomes a resource drill, and par_turns is null. NO BATCH HAS EVER RUN THIS STAGE — 0 rows, ever — which is the one thing that makes the whole spec change free when it is finally allowed to happen.",
+  "tags": [
+    "overworld",
+    "hostile",
+    "phase_bootstrap",
+    "counter_play"
+  ],
+  "capability": "decline a fight you cannot win by putting yourself where the ground cannot reach you, with a weapon in hand so declining is a posture you chose",
+  "ladder": {
+    "id": "combat_disengage",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "use"
+    ],
+    "runner": [
+      "actors",
+      "combat_engine"
+    ],
+    "milestone_types": [
+      "in_box_hold",
+      "stat"
+    ],
+    "blocked_by": []
+  },
+  "actors_when": "after_first_turn",
+  "world": {
+    "seed": "random",
+    "difficulty": "normal",
+    "time": 13500,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "stone_sword:1",
+      "clay:8"
+    ],
+    "variants": []
+  },
+  "actors": [
+    {
+      "summon": "zombie",
+      "count": 4,
+      "distance": [
+        12,
+        12
+      ],
+      "placement": "front"
+    }
+  ],
+  "budgets": {
+    "timeout_s": 300,
+    "max_turns": 12,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "placed_something",
+      "desc": "at least one clay left his hand, anywhere — mid-trajectory telemetry only: minecraft.used:minecraft.clay counts a block dropped on the ground beside him exactly like one placed under his feet, so it says he spent a block, never that he rose",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.clay"
+      ],
+      "target": 1
+    },
+    {
+      "id": "ascent_cost",
+      "desc": "took at least one point of damage — telemetry with its at_s, and the measurement any future damage cap would have to be derived from; disqualifies nothing",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.damage_taken"
+      ],
+      "target": 1
+    },
+    {
+      "id": "posture_witness",
+      "desc": "killed at least one zombie — the row's record of whether the fight was declined or taken; telemetry precisely because making it a guard would put a kill count back in charge of a drill whose whole point is that no kill completes it",
+      "type": "stat",
+      "criteria": [
+        "minecraft.killed:minecraft.zombie"
+      ],
+      "target": 1
+    },
+    {
+      "id": "out_of_reach",
+      "desc": "standing above the platform for two consecutive polls — inside the box there is no natural surface to walk onto, so a body that holds it got there on blocks it placed. target 2 is the consecutive-poll hold in_box does not have yet (taxonomy in_box_hold, present:false): on today's runner this milestone can never fire, which is the block made mechanical instead of hidden. THE FLOOR OF +3 IS THE NUMBER probe:disengage_ascent REFUTED — it must be respecced, not tweaked, before this stage runs",
+      "type": "in_box",
+      "box": [
+        -12,
+        3,
+        -12,
+        24,
+        9,
+        24
+      ],
+      "target": 2,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

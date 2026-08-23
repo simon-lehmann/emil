@@ -16,7 +16,7 @@ KIND_LABEL = {
 }
 
 rows = []
-for i, e in enumerate(transcript):
+for _i, e in enumerate(transcript):
     kind, text = e["kind"], e["text"]
     rows.append(
         f'<div class="bp-row bp-{kind}" data-t="{e["t"]}">'

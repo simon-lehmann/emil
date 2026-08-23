@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 """E9: the dataset roster prints the builder args a MANIFEST actually records.
 
-The roster had pinned `multicall` — a key retired with _merge_runs — so every
-new manifest rendered 'multicall=None' while the args that now steer a build
-(episode_min_epoch, keep_error_context, include_knowledge_qa, ...) never
-showed at all. The roster must render what is recorded: current keys when
-present, retired keys only when an old manifest genuinely carries them, and
-never a painted-in None for a key a manifest does not have.
+The roster must render what is recorded: current keys when present, retired
+keys only when an old manifest genuinely carries them, and never a
+painted-in None for a key a manifest does not have.
 """
 import json
 import pathlib

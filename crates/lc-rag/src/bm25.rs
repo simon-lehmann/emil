@@ -9,12 +9,37 @@
 
 use std::collections::{HashMap, HashSet};
 
-/// Split text into lowercase alphanumeric tokens (Unicode-aware).
+/// Split text into lowercase alphanumeric tokens (Unicode-aware), breaking
+/// CamelCase compounds into their words. The observation renders item names
+/// as single compounds (`WoodenPickaxe`, `CraftingTable`) while the knowledge
+/// sheets write prose ("wooden pickaxe", "crafting table") — without the
+/// split, the highest-signal identity tokens in a recall query matched
+/// nothing, and ranking fell to the generic vocabulary every chunk shares.
+/// Both indexing and querying go through this one function, so the two sides
+/// can never disagree about token shape.
 pub fn tokenize(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_lowercase())
-        .collect()
+    let mut out = Vec::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        // A word boundary inside a compound: an uppercase letter directly
+        // after a lowercase letter or digit ("BirchPlanks" → birch, planks;
+        // "SE1" stays whole).
+        let mut start = 0;
+        let mut prev: Option<char> = None;
+        for (i, c) in word.char_indices() {
+            if c.is_uppercase()
+                && prev.is_some_and(|p| p.is_lowercase() || p.is_numeric())
+            {
+                out.push(word[start..i].to_lowercase());
+                start = i;
+            }
+            prev = Some(c);
+        }
+        out.push(word[start..].to_lowercase());
+    }
+    out
 }
 
 struct Doc {
@@ -53,11 +78,27 @@ impl Bm25 {
 
     /// BM25 inverse-document-frequency. The `+ 1.0` (BM25+ smoothing) keeps the
     /// term positive even for words common across the corpus, so a matched term
-    /// always lifts a document's score above the zero floor.
+    /// always lifts a document's score above the zero floor. Callers that need
+    /// a harder floor cut such terms from the *query* via
+    /// [`Bm25::is_majority_term`] instead of bending the scoring: the diary
+    /// depends on theme-common terms staying positive (fifty "chopping wood"
+    /// days must still answer a wood query), the knowledge store does not.
     fn idf(&self, term: &str) -> f32 {
         let n = self.docs.len() as f32;
         let df = *self.df.get(term).unwrap_or(&0) as f32;
         (((n - df + 0.5) / (df + 0.5)) + 1.0).ln()
+    }
+
+    /// Corpus-adaptive stopword test: does `term` occur in more than half the
+    /// indexed documents? Such a term separates nothing in THIS corpus —
+    /// whatever it would separate in general English — so a caller wanting
+    /// "recall nothing rather than noise" drops it from the query before
+    /// scoring. The `df >= 2` guard keeps single-document corpora recallable:
+    /// there `df == n` is the only value a matched term can take, not
+    /// evidence the term is filler.
+    pub fn is_majority_term(&self, term: &str) -> bool {
+        let df = *self.df.get(term).unwrap_or(&0);
+        df >= 2 && df * 2 > self.docs.len()
     }
 
     /// Score every document against `query_tokens`, in document (insertion)
@@ -130,6 +171,43 @@ mod tests {
         let s = bm.scores(&doc("furnace"));
         assert!(s[0] > 0.0, "document containing the term scores positive");
         assert_eq!(s[1], 0.0, "document missing every query term scores exactly zero");
+    }
+
+    #[test]
+    fn tokenize_splits_camelcase_item_names_into_words() {
+        // Obs item compounds must meet sheet prose on equal tokens.
+        assert_eq!(tokenize("WoodenPickaxe"), vec!["wooden", "pickaxe"]);
+        assert_eq!(tokenize("CraftingTable at (-42,70,-33)"),
+                   vec!["crafting", "table", "at", "42", "70", "33"]);
+        // No boundary inside an all-caps run or a plain word.
+        assert_eq!(tokenize("BirchBoat SE1"), vec!["birch", "boat", "se1"]);
+        assert_eq!(tokenize("cobblestone"), vec!["cobblestone"]);
+    }
+
+    #[test]
+    fn majority_terms_are_flagged_but_still_score() {
+        let mut bm = Bm25::new();
+        bm.add(&doc("craft a wooden pickaxe"));
+        bm.add(&doc("craft a stone axe"));
+        bm.add(&doc("craft a furnace"));
+        bm.add(&doc("brew a potion"));
+        // "craft" (3/4 docs) and "a" (4/4) are majority terms; "furnace" is not.
+        assert!(bm.is_majority_term("craft"));
+        assert!(bm.is_majority_term("a"));
+        assert!(!bm.is_majority_term("furnace"));
+        assert!(!bm.is_majority_term("absent"), "an unseen term is not majority");
+        // Scoring itself stays smoothed-positive — the flag is advisory, for
+        // callers that cut such terms from the query (the knowledge store).
+        let s = bm.scores(&doc("craft"));
+        assert!(s[0] > 0.0 && s[2] > 0.0);
+    }
+
+    #[test]
+    fn a_single_document_corpus_has_no_majority_terms() {
+        // df == n is unavoidable at n == 1; the stopword test must not fire.
+        let mut bm = Bm25::new();
+        bm.add(&doc("campfires slow-cook food"));
+        assert!(!bm.is_majority_term("food"));
     }
 
     #[test]

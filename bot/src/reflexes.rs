@@ -3,7 +3,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use azalea::ecs::entity::Entity;
-use azalea::pathfinder::goals::XZGoal;
+use azalea::registry::builtin::EntityKind;
+use azalea::pathfinder::goals::{RadiusGoal, XZGoal};
 use azalea::pathfinder::{ExecutingPath, PathfinderClientExt};
 use azalea::{BlockPos, Client, EntityRef, Vec3, WalkDirection};
 
@@ -39,8 +40,8 @@ const GIVEUP_COOLDOWN: Duration = Duration::from_secs(30);
 /// is a new encounter.
 const LATCH_LINGER: Duration = Duration::from_secs(10);
 
-/// Per-mob once-per-encounter latches for the two threat wakes (doctrine
-/// 2026-07-30): the aggro wake (a hostile started closing) and the
+/// Per-mob once-per-encounter latches for the two threat wakes: the aggro
+/// wake (a hostile started closing) and the
 /// first-defensive-swing wake. Keyed by entity id, tick-thread-only
 /// (`Shared::threat_watch`). An entry survives snapshot absence for
 /// `LATCH_LINGER`, then the encounter is over and its latch re-arms — a mob
@@ -90,6 +91,93 @@ impl ThreatWatch {
     }
 }
 
+/// Creeper keep-out: blast power 3 deals meaningful damage well past arm's
+/// reach, and the fuse (~1.5 s) is far below a turn — inside this distance
+/// the body backs off on its own.
+const CREEPER_KEEP_OUT: f64 = 7.0;
+/// Where the creeper backstep aims: comfortably past the keep-out, so one
+/// walk clears the trigger instead of re-firing at every turn boundary.
+const CREEPER_FLEE_TO: f64 = 12.0;
+/// The firing band the cover reflex answers to — vanilla skeletons open fire
+/// inside ~15 m.
+const SHOOTER_RANGE: f64 = 16.0;
+/// Inside this a shooter is the defensive swing's problem, not cover's.
+const SHOOTER_MELEE: f64 = 4.0;
+/// How far around his feet the cover search looks for a sightline-breaking
+/// cell (Chebyshev, ±1 vertically).
+const COVER_RADIUS: i32 = 8;
+/// The cover search raycasts, so it runs at most this often, never per tick.
+const COVER_SEARCH_CD: Duration = Duration::from_millis(700);
+
+/// The creeper-distance rule, pure: the nearest creeper inside the keep-out,
+/// if any. Distance alone decides — swelling is never waited for.
+fn creeper_too_close(snap: &Snapshot) -> Option<&MonsterSnap> {
+    snap.monsters
+        .iter()
+        .filter(|m| matches!(m.kind, EntityKind::Creeper))
+        .filter(|m| m.dist < CREEPER_KEEP_OUT)
+        .min_by(|a, b| a.dist.total_cmp(&b.dist))
+}
+
+/// The cover trigger, pure: the nearest bow/crossbow shooter in its firing
+/// band. The monster list is LOS-gated at capture, so PRESENCE in the
+/// snapshot is the clear sightline — which also makes the trigger clear
+/// itself the moment standing behind cover actually breaks that line.
+fn shooter_in_the_open(snap: &Snapshot) -> Option<&MonsterSnap> {
+    snap.monsters
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.kind,
+                EntityKind::Skeleton | EntityKind::Stray | EntityKind::Bogged | EntityKind::Pillager
+            )
+        })
+        .filter(|m| m.dist > SHOOTER_MELEE && m.dist < SHOOTER_RANGE)
+        .min_by(|a, b| a.dist.total_cmp(&b.dist))
+}
+
+/// The point `dist` blocks straight away from a threat on the XZ plane —
+/// shared by the low-health retreat and the creeper backstep.
+fn away_from(pos: Vec3, threat: Vec3, dist: f64) -> (i32, i32) {
+    let dx = pos.x - threat.x;
+    let dz = pos.z - threat.z;
+    let len = (dx * dx + dz * dz).sqrt().max(0.1);
+    ((pos.x + dx / len * dist) as i32, (pos.z + dz / len * dist) as i32)
+}
+
+/// Nearest standable cell around `feet` the shooter cannot see — where the
+/// cover step walks to. `sees` must be the SAME predicate the monster
+/// capture gates on (`visibility::sees_entity` from the shooter's eye), so
+/// arriving at the returned cell removes the shooter from the snapshot and
+/// the trigger clears by itself. Closure-shaped for tests; `None` = the
+/// area offers no cover, and what to do about that is not a reflex's call.
+fn cover_cell(
+    feet: BlockPos,
+    sees: impl Fn(Vec3) -> bool,
+    standable: impl Fn(BlockPos) -> bool,
+) -> Option<BlockPos> {
+    let mut cells: Vec<(i32, BlockPos)> = Vec::new();
+    for dx in -COVER_RADIUS..=COVER_RADIUS {
+        for dz in -COVER_RADIUS..=COVER_RADIUS {
+            for dy in -1..=1i32 {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                let c = BlockPos::new(feet.x + dx, feet.y + dy, feet.z + dz);
+                // Vertical moves cost pathfinding time — weigh them heavier
+                // so flat cover wins ties.
+                cells.push((dx * dx + dz * dz + dy * dy * 4, c));
+            }
+        }
+    }
+    cells.sort_by_key(|(d, _)| *d);
+    cells
+        .into_iter()
+        .map(|(_, c)| c)
+        .filter(|c| standable(*c))
+        .find(|c| !sees(Vec3::new(c.x as f64 + 0.5, c.y as f64, c.z as f64 + 0.5)))
+}
+
 /// The aggro-wake trigger, pure: every hostile in the monster snapshot that is
 /// closing on him and not yet latched. THE THREAT RANGE IS THE SNAPSHOT'S OWN
 /// 24-BLOCK RADIUS (`build_snapshot`'s monster query cap): a hostile beyond it
@@ -98,9 +186,9 @@ impl ThreatWatch {
 /// own definition (`observe::approach` — radial velocity > 0.05 blocks/tick
 /// toward him), the same computation that renders "Zombie S11 closing", so the
 /// wake and the rendered line can never disagree. Under obs v2 the sight cone
-/// gates this exactly as it gates `hostile_mobs` (P15/D-cone: a hostile behind
-/// his back is not SEEN — its arrival at melee still wakes, via the
-/// first-swing path, whose look_at turns him to face it). An active engine
+/// gates this exactly as it gates `hostile_mobs` (a hostile behind his back
+/// is not SEEN — its arrival at melee still wakes, via the first-swing path,
+/// whose look_at turns him to face it). An active engine
 /// engagement suppresses every aggro wake: the engine IS the brain's executed
 /// decision, not a silence to interrupt.
 fn aggro_wakes<'a>(
@@ -148,11 +236,10 @@ pub fn tick(bot: &Client, shared: &Shared) {
             // WHERE HE DIED, NOT WHERE HE WOKE UP. By the time this drains,
             // AutoRespawnPlugin has already moved him to the spawn point — the
             // very race documented above — so `snap.pos` names the respawn, and
-            // reporting it made both the death event and the death-site pointer
-            // point at his own feet (live 2026-07-27: "drowned at (8,70,-2)"
-            // while the items were at (18,12,1), and the pointer self-cleared
-            // on the next observation). The last position seen with no death in
-            // flight is the honest answer, and it is what the drops fell at.
+            // reporting it would make both the death event and the death-site
+            // pointer point at his own feet. The last position seen with no
+            // death in flight is the honest answer, and it is what the drops
+            // fell at.
             shared.send(GameEvent::Died { cause, pos: shared.last_alive_pos(), doing });
             // Resolve any in-flight goto/hunt now so the model reacts to the
             // death this turn instead of waiting out the activity's timeout.
@@ -188,7 +275,7 @@ pub fn tick(bot: &Client, shared: &Shared) {
         *last = snap.health;
     }
 
-    // Aggro is a think trigger (doctrine 2026-07-30): a hostile starting to
+    // Aggro is a think trigger: a hostile starting to
     // come for him is a DECISION — engage, retreat, ignore — and decisions are
     // the brain's, so it is woken for a full plan-lane turn while the mob is
     // still at distance instead of the reflex resolving the encounter alone
@@ -204,7 +291,7 @@ pub fn tick(bot: &Client, shared: &Shared) {
         watch.prune(&snap.monsters);
         if let Some(pos) = snap.pos {
             let onsets: Vec<(Entity, String, String, u32)> =
-                aggro_wakes(&snap, &watch, engaged, shared.obs_v2())
+                aggro_wakes(&snap, &watch, engaged, true)
                     .into_iter()
                     .map(|m| {
                         let dx = (m.pos.x - pos.x).round() as i32;
@@ -236,18 +323,47 @@ pub fn tick(bot: &Client, shared: &Shared) {
         return;
     }
 
-    // The combat engine (EMIL_COMBAT_ENGINE, STAGE_PLAN.md P8): serves the
+    // The combat engine (EMIL_COMBAT_ENGINE): serves the
     // brain's engage orders and sustains the engagement in flight. Runs after
     // the drowning escape (survival outranks a fight) and before the swing
     // and retreat reflexes below.
     crate::combat::tick(bot, shared, &snap);
 
+    // Creeper distance: inside the keep-out the body backs off on its own,
+    // at any health — the fuse is ~1.5 s and a turn is seconds. Suppressed
+    // while the engine fights (its flinch owns creeper spacing then); the
+    // defensive swing below still lands on one that is already on top of
+    // him (knockback resets the fuse).
+    if !crate::combat::engaged(shared)
+        && !snap.dead
+        && !shared.interrupt.load(std::sync::atomic::Ordering::Relaxed)
+        && let (Some(bot_pos), Some(creeper)) = (snap.pos, creeper_too_close(&snap))
+    {
+        shared.interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
+        // What the body DOES, not why it is right — "keeping blast distance"
+        // taught the blast radius, and this string reaches him through the
+        // abort event (skills/harness-not-oracle).
+        let reason = "preempted: backing away from the Creeper";
+        activity::abort(shared, bot, reason);
+        let (away_x, away_z) = away_from(bot_pos, creeper.pos, CREEPER_FLEE_TO);
+        shared.note_reflex_hold(
+            format!("backing away from the Creeper toward ({away_x}, {away_z})"),
+        );
+        bot.start_goto(XZGoal { x: away_x, z: away_z });
+        shared.send(GameEvent::Reflex {
+            name: "creeper_distance",
+            detail: format!(
+                "Creeper {:.1}m away, backing off to ~({away_x}, {away_z})",
+                creeper.dist
+            ),
+        });
+    }
+
     // Defensive swing: any hostile mob in melee range gets hit on cooldown.
     // (Player combat is deliberate — the hunt skill — never a reflex.) The
     // swing `look_at`s its target, so it is suppressed while an activity is
-    // mid-aim — it used to wrench the crosshair straight through a Place/Use
-    // Look phase — and it reports itself as an event: a silent swing left the
-    // model reading combat aftermath it never saw happen (C19). Suppressed
+    // mid-aim, and it reports itself as an event: a silent swing left the
+    // model reading combat aftermath it never saw happen. Suppressed
     // while an engagement runs, for the same reason as the aim gate: the
     // engine owns the crosshair and the attack cooldown, and a reflex swing
     // at a bystander would wrench both mid-fight.
@@ -258,8 +374,7 @@ pub fn tick(bot: &Client, shared: &Shared) {
         let target = EntityRef::new(bot.clone(), mob.entity);
         let _ = target.look_at();
         target.attack();
-        // The reflex is last-ditch defense that also wakes the brain (doctrine
-        // 2026-07-30). Two additions, zero behavior change to the swing itself:
+        // The reflex is last-ditch defense that also wakes the brain:
         // the defense becomes visible in `body.doing` (`defending_line` — a
         // fight the body is having shows where body work shows), and the FIRST
         // swing of an encounter forces a plan-lane turn — body holds the line,
@@ -281,16 +396,11 @@ pub fn tick(bot: &Client, shared: &Shared) {
         shared.interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
         let reason = "preempted: retreating at low health";
         activity::abort(shared, bot, reason);
-        let dx = bot_pos.x - threat.pos.x;
-        let dz = bot_pos.z - threat.pos.z;
-        let len = (dx * dx + dz * dz).sqrt().max(0.1);
-        let away_x = (bot_pos.x + dx / len * 12.0) as i32;
-        let away_z = (bot_pos.z + dz / len * 12.0) as i32;
+        let (away_x, away_z) = away_from(bot_pos, threat.pos, 12.0);
         // The hold's visibility (`Shared::reflex_hold`): calls killed while
         // the flee walk owns the body carry this reason instead of a generic
         // "reflex", and `body.doing` shows the flee itself.
         shared.note_reflex_hold(
-            reason,
             format!("fleeing the {:?} toward ({away_x}, {away_z})", threat.kind),
         );
         bot.start_goto(XZGoal { x: away_x, z: away_z });
@@ -300,17 +410,65 @@ pub fn tick(bot: &Client, shared: &Shared) {
         });
     }
 
+    // Shooter cover: a bow/crossbow mob with a clear line on him gets that
+    // line BROKEN — the body steps behind the nearest cell the shooter
+    // cannot see. Melee-range shooters stay the defensive swing's; while
+    // cover holds, the shooter drops out of the LOS-gated snapshot and the
+    // trigger clears itself. Throttled: the cell search raycasts.
+    if !crate::combat::engaged(shared)
+        && !snap.dead
+        && !shared.interrupt.load(std::sync::atomic::Ordering::Relaxed)
+        && let (Some(bot_pos), Some(shooter)) = (snap.pos, shooter_in_the_open(&snap))
+    {
+        let due = {
+            let mut at = shared.cover_search_at.lock();
+            match *at {
+                Some(t) if t.elapsed() < COVER_SEARCH_CD => false,
+                _ => {
+                    *at = Some(Instant::now());
+                    true
+                }
+            }
+        };
+        if due && let Ok(world) = bot.world() {
+            let world = world.read();
+            let shooter_eye = crate::visibility::eye(shooter.pos);
+            let air = |bp: BlockPos| {
+                world.get_block_state(bp).is_some_and(|s| s.is_air())
+            };
+            let standable = |c: BlockPos| {
+                air(c) && air(c.up(1)) && world.get_block_state(c.down(1)).is_some_and(|s| !s.is_air())
+            };
+            let sees = |feet: Vec3| crate::visibility::sees_entity(&world, shooter_eye, feet);
+            if let Some(cell) = cover_cell(bot_pos.into(), sees, standable) {
+                shared.interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
+                let kind = format!("{:?}", shooter.kind);
+                let reason = "preempted: taking cover from a shooter";
+                activity::abort(shared, bot, reason);
+                shared.note_reflex_hold(
+                    format!("stepping behind cover from the {kind} at ({},{},{})", cell.x, cell.y, cell.z),
+                );
+                bot.start_goto(RadiusGoal::new(cell.center(), 1.0f32));
+                shared.send(GameEvent::Reflex {
+                    name: "shooter_cover",
+                    detail: format!(
+                        "{kind} {:.0}m away with a clear line, moving behind cover at ({},{},{})",
+                        shooter.dist, cell.x, cell.y, cell.z
+                    ),
+                });
+            }
+        }
+    }
+
     // A retreat hold's WORK ends when its flee walk does: pathfinder idle
     // (arrived, stopped by a death, or out of route) means nothing is fleeing
     // any more, and `body.doing` claiming "fleeing" past that point would be
     // the harness stating a stale fact as a current one (the `defending_line`
     // lesson). But its ATTRIBUTION must outlive the walk: the interrupt
     // window stays open to the turn boundary, and the kills it deals in
-    // between still need the holder's name — a 12-block flee finished in ~2 s
-    // and the escape gotos the model issued later that same turn died as an
-    // anonymous `by:"reflex"` again (live 2026-07-30, first retreat after the
-    // hold shipped). So: mark ended (stops `doing` rendering), and remove
-    // only once the interrupt flag has been cleared by a new turn. The 2 s
+    // between still need the holder's name. So: mark ended (stops `doing`
+    // rendering), and remove only once the interrupt flag has been cleared by
+    // a new turn. The 2 s
     // grace covers the gap between `start_goto` and `ExecutingPath` appearing
     // while the path is still being calculated. The drowning escape never
     // reaches this line while it runs (the early return above), and its hold
@@ -345,22 +503,13 @@ fn drowning(bot: &Client, shared: &Shared, snap: &Snapshot) -> bool {
     let engaged = shared.swimming.load(Ordering::Relaxed);
     let cooling = shared.swim_gave_up.lock().is_some_and(|t| t.elapsed() < GIVEUP_COOLDOWN);
 
-    match breath(snap, engaged, shared.swim_reflex() && !cooling) {
+    match breath(snap, engaged, !cooling) {
         Breath::Idle => return false,
         Breath::Engage => {
             // LOOK BEFORE TAKING THE BODY. An escape with nowhere to swim to
             // is not an escape, and holding the body then does not save him —
             // it stops the one thing that could, which is breaking his way
             // out.
-            //
-            // Live 2026-07-29, sealed in a flooded shaft: the reflex engaged,
-            // aborted the dig ("preempted: out of air"), searched, found
-            // nothing, held the body for its full 60 s cap, gave up, waited
-            // out the 30 s cooldown and took it again — while a legal
-            // underwater bare-handed Stone dig needs ~37.5 s (vanilla's ÷5
-            // eyes-in-water, see `dig_slowdown`). The dig could never fit
-            // between two escapes, so 7 of his 26 `hit` calls came back
-            // `interrupted` and none of them could ever have completed.
             //
             // The gate is the conclusion, not a timer: the moment he opens a
             // path to air, the search finds it and the reflex engages
@@ -393,7 +542,7 @@ fn drowning(bot: &Client, shared: &Shared, snap: &Snapshot) -> bool {
             // `swimming` flag): calls killed meanwhile carry this reason, and
             // `body.doing` says the body is swimming instead of stalling
             // silently.
-            shared.note_reflex_hold(reason, "swimming toward air".to_string());
+            shared.note_reflex_hold("swimming toward air".to_string());
             *shared.swim.lock() = Some(SwimRun::new());
         }
         Breath::Steer => {}
@@ -567,7 +716,7 @@ fn release(bot: &Client, shared: &Shared, outcome: Option<String>) {
 /// The defensive-swing decision, pure for tests: the nearest listed hostile
 /// inside melee range, plus the event the swing reports. `None` while an
 /// activity is mid-aim — the swing's own `look_at` would land the pending
-/// click on the wrong block (C19). Returns the whole `MonsterSnap` (not just
+/// click on the wrong block. Returns the whole `MonsterSnap` (not just
 /// the entity id): the caller records who is being defended against.
 fn defensive_swing(snap: &Snapshot, aiming: bool) -> Option<(&MonsterSnap, GameEvent)> {
     if aiming {
@@ -591,13 +740,91 @@ mod tests {
     use azalea::Vec3;
     use std::time::Duration;
 
+    fn mob(kind: EntityKind, dist: f64) -> MonsterSnap {
+        MonsterSnap {
+            entity: azalea::ecs::entity::Entity::PLACEHOLDER,
+            kind,
+            pos: Vec3::new(dist, 64.0, 0.0),
+            dist,
+            vel: Vec3::default(),
+            swelling: false,
+        }
+    }
+
+    /// The creeper-distance rule: distance alone decides, only creepers
+    /// count, and the nearest one names the trigger.
+    #[test]
+    fn a_creeper_inside_the_keep_out_triggers_the_backstep() {
+        use super::{creeper_too_close, CREEPER_KEEP_OUT};
+        let mut snap = Snapshot::default();
+        snap.monsters = vec![
+            mob(EntityKind::Zombie, 2.0),                      // melee, not a creeper
+            mob(EntityKind::Creeper, CREEPER_KEEP_OUT + 0.1),  // outside: fine
+        ];
+        assert!(creeper_too_close(&snap).is_none());
+        snap.monsters.push(mob(EntityKind::Creeper, 6.5));
+        snap.monsters.push(mob(EntityKind::Creeper, 3.0));
+        let hit = creeper_too_close(&snap).expect("inside the keep-out");
+        assert_eq!(hit.dist, 3.0, "the nearest one names the trigger");
+    }
+
+    /// The cover trigger: bow/crossbow kinds only, in the firing band —
+    /// melee-range shooters belong to the defensive swing, out-of-range ones
+    /// to nobody.
+    #[test]
+    fn cover_answers_shooters_in_their_firing_band_only() {
+        use super::{shooter_in_the_open, SHOOTER_MELEE, SHOOTER_RANGE};
+        let mut snap = Snapshot::default();
+        snap.monsters = vec![
+            mob(EntityKind::Zombie, 10.0),                    // wrong kind
+            mob(EntityKind::Skeleton, SHOOTER_MELEE - 0.5),   // the swing's problem
+            mob(EntityKind::Skeleton, SHOOTER_RANGE + 1.0),   // out of its range
+        ];
+        assert!(shooter_in_the_open(&snap).is_none());
+        snap.monsters.push(mob(EntityKind::Pillager, 12.0));
+        snap.monsters.push(mob(EntityKind::Skeleton, 9.0));
+        let hit = shooter_in_the_open(&snap).expect("a shooter with a line on him");
+        assert_eq!(hit.dist, 9.0, "the nearest shooter names the trigger");
+    }
+
+    /// The cover cell: nearest standable cell the shooter cannot see; no
+    /// hidden standable cell → None (what to do then is not a reflex's call).
+    #[test]
+    fn cover_cell_walks_to_the_nearest_hidden_standable_cell() {
+        use super::cover_cell;
+        use azalea::BlockPos;
+        let feet = BlockPos::new(0, 64, 0);
+        // Standable everywhere at his own level; the shooter sees every cell
+        // with x >= -2 (a wall west of him hides the rest).
+        let standable = |c: BlockPos| c.y == 64;
+        let sees = |p: Vec3| p.x >= -2.0;
+        let cell = cover_cell(feet, sees, standable).expect("the wall offers cover");
+        assert_eq!(cell.y, 64, "standable rule respected");
+        assert!((cell.x as f64) < -2.5, "the cell is genuinely hidden: {cell:?}");
+        assert_eq!(cell, BlockPos::new(-3, 64, 0), "nearest hidden cell wins");
+        // Everything visible → no cover to take.
+        assert!(cover_cell(feet, |_| true, standable).is_none());
+        // Nothing standable → no cover to take.
+        assert!(cover_cell(feet, sees, |_| false).is_none());
+    }
+
+    /// The shared flee projection: straight away from the threat on XZ.
+    #[test]
+    fn away_from_projects_straight_out_of_the_threat() {
+        use super::away_from;
+        let (x, z) = away_from(Vec3::new(0.0, 64.0, 0.0), Vec3::new(-10.0, 64.0, 0.0), 12.0);
+        assert_eq!((x, z), (12, 0), "east of a western threat");
+        let (x, z) = away_from(Vec3::new(5.0, 64.0, 5.0), Vec3::new(5.0, 64.0, 15.0), 10.0);
+        assert_eq!((x, z), (5, -5), "north of a southern threat");
+    }
+
     /// A snapshot with him at the origin and one zombie 12 m due east (+X),
+
     /// moving with `vel` — `(-0.2, 0, 0)` walks it straight at him.
     fn threat_snap(vel: Vec3) -> (Snapshot, azalea::ecs::entity::Entity) {
         let mut world = azalea::ecs::world::World::new();
         let zombie = world.spawn_empty().id();
-        let mut snap = Snapshot::default();
-        snap.pos = Some(Vec3::new(0.0, 64.0, 0.0));
+        let mut snap = Snapshot { pos: Some(Vec3::new(0.0, 64.0, 0.0)), ..Default::default() };
         snap.monsters.push(MonsterSnap {
             entity: zombie,
             kind: EntityKind::Zombie,
@@ -609,7 +836,7 @@ mod tests {
         (snap, zombie)
     }
 
-    /// Aggro is a think trigger (2026-07-30), once per mob-encounter: the
+    /// Aggro is a think trigger, once per mob-encounter: the
     /// first closing tick wakes, the latch silences the rest of the approach,
     /// and a mob gone past the linger and back is a new encounter that wakes
     /// again.
@@ -679,7 +906,7 @@ mod tests {
         assert!(watch.first_swing(zombie), "a mob gone and back is a new encounter");
     }
 
-    /// C19: the swing is silent no more and never wrenches a pending aim —
+    /// The swing is silent no more and never wrenches a pending aim —
     /// mid-aim it does not fire at all, and when it fires it carries the
     /// `Reflex` event the model reads next turn.
     #[test]
@@ -736,10 +963,10 @@ mod tests {
             },
             started: std::time::Instant::now(),
             done: None,
-            is_movement: false,
             from_queue: None,
             queue_label: None,
             queue_args: None,
+            start_pos: None,
         });
         assert!(crate::activity::aiming(&shared));
     }
@@ -762,15 +989,9 @@ mod tests {
 
     /// THE LIVE-LOCK. `breath` says "engage" purely from the air gauge; that is
     /// the trigger, not the decision. Taking the body is only worth it if the
-    /// search ends in air, and when he is sealed in it does not.
-    ///
-    /// Live 2026-07-29, in a flooded shaft: engage → abort the dig
-    /// ("preempted: out of air") → search → nothing → hold the body 60 s →
-    /// give up → 30 s cooldown → engage again. A legal underwater bare-handed
-    /// Stone dig takes ~37.5 s (vanilla's ÷5 for eyes-in-water, `dig_slowdown`),
-    /// so it could never fit between two escapes: 7 of 26 `hit` calls came back
-    /// `interrupted` and none of them could ever have finished. The reflex was
-    /// preempting the only action that would have made the escape possible.
+    /// search ends in air, and when he is sealed in it does not — otherwise
+    /// the reflex preempts the only action that would have made the escape
+    /// possible.
     ///
     /// The gate is the search's own conclusion rather than a timer, so it
     /// re-arms by itself the moment he breaks through to air.

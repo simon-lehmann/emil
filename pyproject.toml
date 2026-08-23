@@ -1,0 +1,26 @@
+# Lint configuration only — the repo's Python is loose scripts (eval/, train/,
+# tools/, scripts/), not an installable package. No build system on purpose.
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+# node_modules/target/__pycache__ are excluded by ruff's defaults already.
+extend-exclude = ["server", "data/datasets", "archive"]
+
+[tool.ruff.lint]
+# High-signal only: syntax/runtime errors (E9), pyflakes (F: unused imports,
+# undefined names), core pycodestyle (E4/E7), bugbear (B: real bug patterns).
+# The wider 0.16 default set is style churn on a repo of loose scripts.
+select = ["E4", "E7", "E9", "F", "B"]
+ignore = [
+    "E402", # imports after sys.path hacks — the scripts' standard preamble
+    "E701", "E702", # one-line compound statements — established house style
+    "E731", # lambda assignment
+    "E741", # single-letter names (l, O) — used deliberately in tight loops
+    "B905", # zip(strict=) pedantry — non-strict is the intended default here
+]
+
+[tool.vulture]
+paths = ["eval", "train", "tools", "scripts"]
+exclude = ["node_modules", "__pycache__"]
+min_confidence = 80

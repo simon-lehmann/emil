@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """E6: par_s is consumed — a completed stage reports seconds/par_s as
 `par_ratio` in bench.json and a "vs par" cell in bench.md.
-
-par_s used to ride through results.jsonl into nothing: calibrate.py recorded
-it and no consumer ever read it back.
 """
 import json
 import pathlib

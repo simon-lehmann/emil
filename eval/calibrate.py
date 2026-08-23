@@ -63,9 +63,9 @@ def main() -> int:
     oracle = load_run(args.oracle)
     o_st = stages(oracle)
     floor = load_run(args.floor) if args.floor else None
-    # Runs stamped with a mode (bench.sh 2026-07-30+) can refuse a swap: a
-    # floor run passed as --oracle would write do-nothing times as par. Older
-    # runs carry no mode and are trusted as before.
+    # Runs stamped with a mode can refuse a swap: a floor run passed as
+    # --oracle would write do-nothing times as par. Older runs carry no mode
+    # and are trusted as before.
     for run, flag, want in ((oracle, "--oracle", "oracle"), (floor, "--floor", "floor")):
         mode = (run or {}).get("meta", {}).get("mode")
         if mode is not None and mode != want:

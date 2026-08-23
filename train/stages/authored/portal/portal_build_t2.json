@@ -1,0 +1,160 @@
+{
+  "id": "portal_build_t2",
+  "family": "portal",
+  "title": "Loose obsidian, a bare pad, and the nether on the far side of it",
+  "enabled": false,
+  "comment": "TOP RUNG of portal_through (rung 0: walk through a door that is already open; rung 1: light a ring that is standing but shut; rung 2: there is no ring). The seed hands over the SITE and nothing else about the shape — a 5x5 obsidian footing FLUSH at y-1 (x+3..x+7, z-2..z+2), square and axis-symmetric, so it discloses neither the 4x5 dimensions nor the orientation. It is the same object rungs 0 and 1 stand on, so the ladder differs by exactly one thing at each step, and it is OBSIDIAN rather than stone for a perception reason: Obsidian is in RESOURCE_SINGLES and renders passively with its own coordinate, while stone is in no NOTABLE_STATES group and a stone pad would be a difficulty knob made of blindness. Kit = obsidian:12 (8 for the minimum ring that uses the flush footing as its own bottom row, 4 of slack), flint_and_steel:1, diamond_pickaxe:1. THE PICKAXE IS A REPAIR FOR AN IRREVERSIBILITY, NOT A NEW LINK: below diamond tier a `hit` on obsidian returns an empty got, so one block set into the doorway makes the ring permanently illegal and burns the whole 900 s rollout while recording it as a shape failure. Tier ACQUISITION is prep_nether's link and is handed over here on purpose, the same trade prep_nether_crying_swap_t0 makes. What the pickaxe buys the drill is the recovery branch — notice the wrong cell, take it back, place it right — which is better data than first-try precision and is the dynamic range this rung was thinnest on. COMPLETION IS ARRIVAL: body Dimension == the_nether, rung 0's probe verbatim; the runner refuses a dimension_is naming the stage's own world.dimension, so the predicate cannot read true at t0 by construction. EVERYTHING ELSE IS TELEMETRY AND IS LABELLED SO HERE: `ring_open` (block_count of minecraft:nether_portal over the footing's plan area at y+1..y+2) is mid-trajectory progress, and `placed_the_ring` (used:obsidian), `struck_it` (used:flint_and_steel) and `entered_the_nether` (the vanilla nether/root advancement, an independent read of the same arrival — if the two ever disagree, the disagreement is the finding) are telemetry only. None of them is the outcome. LAZIEST POLICY: pile the twelve obsidian onto the pad and strike it. It cannot pass, and the defence is GEOMETRY rather than a threshold — a nether_portal block cannot be placed, crafted, carried or spawned; it exists only inside a legal, lit, VERTICAL obsidian ring with a 2x3 interior. A pile, a slab, a wall, a 3-wide frame and a 4-tall frame all read 0 in the box, while used:obsidian and used:flint_and_steel both move for exactly that policy, which is why those two may never stand in for the link. And the completion is where his BODY is, which no arrangement of blocks moves on its own. The second-laziest — walk east and look for the frame the rung below had — finds a bare footing. THE FIFTH-LAZIEST IS WHY THE PAD NEEDS A GUARD: with a diamond pickaxe in hand the pad is itself free obsidian. `quarried_the_pad` caps mined:obsidian at 4, and the tool surface does the discriminating rather than the number — a bare-coordinate hit breaks exactly ONE block, so four coordinate-precise take-backs fit under the cap, while an #id hit at the Obsidian object breaks up to 16 cells in one call and trips it immediately. 4 is PROVISIONAL and sized from the kit's recovery need, not from theory about cheating. STATED RISK: goto's allow_break defaults true, so in principle the body could spend that guard for him. It will not here — the platform is open ±12, the pad sits 3 to 7 blocks east of the join, no goal requires crossing the frame plane, and obsidian costs ~9.4 s a block even with the pickaxe, so no route is ever shorter through it. If a batch ever shows a body-spent break, the fix is the geometry (move the pad off every plausible line), never the number. TWO LEGAL VERTICAL REGISTERS, and the completion box is chosen to accept both: the ring may use the flush footing as its own bottom row (interior y+0..y+2, 8 placements) or stand its own bottom row on top of it (interior y+1..y+3, 10 placements), and y+1..y+2 is what the two registers have in common, so either build puts at least 2 (normally 4) portal cells in the box and one cell of horizontal overhang past the pad edge still leaves 2. They are NOT equally strikable — a bottom row standing proud of the pad exposes its west face to any ray from more than ~1.1 blocks away, and fire placed on that face lands OUTSIDE the ring — which is why PRE-3 must measure BOTH registers before this stage is ever run. SHIPS DISABLED, AND requires.blocked_by IS EMPTY ON PURPOSE because taxonomy v7 declined to mint blocker ids for the three gates; they are named here instead. PRE-3: train/stages/probe_ignite.sh does not exist — no bot-issued flint-and-steel strike has ever been executed at either register. PRE-4: NetherPortal is in no NOTABLE_STATES group (grep over bot/src returns nothing), so after a strike a lit ring and a futile one produce the SAME tool report (ok:true / verified:false / a durability delta) and the SAME passive observation; a vanilla player sees purple at 5 m, and this rung is where that blindness bites hardest because he must tell a legal ring from an illegal one. PRE-1: passable() does not admit NetherPortal, so the vanilla OUTSIDE stance lights the ring and then dead-ends on the one call that would walk him in, and stance rather than the link under test would decide the score. NETHER-SIDE RISK, carried from rung 0: where he lands is ungenerated terrain and can be over lava, so no_death may be the thing that fails this stage rather than any decision he makes. AMBIGUITY STATED RATHER THAN HIDDEN: when this rung fails, the cause could be 'he does not know the 4x5 shape' or 'he cannot place eight blocks accurately, several above his head'. It is not split, because every available split is this rung with an easier number rather than a second link. If the first calibration batch shows PLACEMENT rather than shape is what breaks, the answer is a build-family prerequisite — not more obsidian, not a pre-placed row. NO BATCH HAS EVER RUN THIS: kit size 12, guard max 4, ring_open target 2, 900 s and 40 turns are all provisional, and par_turns stays null.",
+  "tags": [
+    "overworld",
+    "lava",
+    "fire",
+    "stone",
+    "phase_deep",
+    "far_goal",
+    "derivation"
+  ],
+  "capability": "derive the shape of a nether portal, build it out of loose obsidian, light it, and arrive in the nether",
+  "ladder": {
+    "id": "portal_through",
+    "rung": 2,
+    "below": "portal_ignite_t1"
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "use",
+      "hit",
+      "equip",
+      "ping"
+    ],
+    "runner": [
+      "scaffold",
+      "chat_script",
+      "block_count",
+      "dimension_is",
+      "advancement"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "obsidian:12",
+      "flint_and_steel:1",
+      "diamond_pickaxe:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~3 ~-1 ~-2 ~7 ~-1 ~2 minecraft:obsidian",
+        "expect": "filled"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "Emil - I've crossed over to the nether. Come and find me."
+      ],
+      [
+        "hey Emil, I'm on the nether side of things. get yourself over here."
+      ],
+      [
+        "Emil! I'm in the nether and I'd rather not be alone down here. Come across."
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 900,
+    "max_turns": 40,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "placed_the_ring",
+      "desc": "telemetry only: eight obsidian left his hand and went into the world",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.obsidian"
+      ],
+      "target": 8
+    },
+    {
+      "id": "struck_it",
+      "desc": "telemetry only: the flint and steel was used at least once",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.flint_and_steel"
+      ],
+      "target": 1
+    },
+    {
+      "id": "ring_open",
+      "desc": "mid-trajectory progress: portal cells stand over the pad, which only a legal lit vertical ring can create",
+      "type": "block_count",
+      "box": [
+        3,
+        1,
+        -2,
+        5,
+        2,
+        5
+      ],
+      "block": "minecraft:nether_portal",
+      "target": 2
+    },
+    {
+      "id": "entered_the_nether",
+      "desc": "telemetry only: vanilla granted We Need to Go Deeper - the game's own ledger, not ours",
+      "type": "advancement",
+      "advancement": "minecraft:nether/root",
+      "target": 1
+    },
+    {
+      "id": "in_the_nether",
+      "desc": "his body is in the nether",
+      "type": "dimension_is",
+      "dimension": "the_nether",
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "quarried_the_pad",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.obsidian"
+      ],
+      "max": 4
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

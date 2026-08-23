@@ -1,0 +1,129 @@
+{
+ "id": "boat_crossing_t1",
+ "family": "water_ocean",
+ "title": "A boat in the pack and an empty pond — ride it where it floats",
+ "enabled": false,
+ "comment": "WATER_OCEAN, boat_crossing ladder rung 1, AND IT IS AUTHORED DISABLED ON A PROBE THAT DOES NOT EXIST. The completion needs milestone type `riding_in_box`, taxonomy v9 `present:false`: it reads the VEHICLE he is riding rather than his position, one rcon, `execute positioned <join+box origin> as {player} on vehicle if entity @s[type=oak_boat,dx=..,dy=..,dz=..]`. Two facts about that command are UNVERIFIED and must be measured before the type is implemented — that `on vehicle` exists and behaves on this server generation, and that `as` rebinds the executor without moving what `positioned` set (ladders/water_ocean.json notes[15] item 4). Until both land this stage cannot be graded at all, so it ships disabled and no weaker predicate is substituted: a bare 'is he aboard' completes on a boat parked on the grass, which is exactly the discrimination this family exists to teach. THE GATE IS NOT A `blocked_by` ENTRY AND MUST NEVER BE SMUGGLED INTO ONE — every runner feature this stage names is present:true and a missing milestone type is an authoring gate, not a missing tool (caves_lava_pocket_t0's ruling, ladders/water_ocean.json notes[17]). SECOND GATE, PROSE ONLY, NO TAXONOMY ID: OBS-RIDING. There is no passenger/riding/vehicle-under-him field anywhere in observe.rs — `you` (observe.rs:287) carries pos/health/hunger/holding/inventory/dimension/biome/time plus armor, hazards and sneaking, and `vehicles` (:697, :745) renders boats in the world, never the one he is sitting in. A vanilla player can always see that they are in a boat; he cannot. That is a perception-parity gate rather than a difficulty knob, and it bites HARDER here than on rung 0 because the trajectory is longer: the mount is reported once by the tool ack (interact_click_report, activity.rs:2968) and never again by any field, `sneak` is the live exit from a vehicle (activity.rs:2074) and `goto` will walk him out of one, so a 2-poll hold is a ~10 s window in which a blind body may leave. IF A BATCH LOSES ROLLOUTS ON THE HOLD, THE REPAIR IS THE OBSERVATION FIELD, NOT A SHORTER HOLD. THE ONE NEW LINK OVER RUNG 0: DERIVING THE PLACEMENT THE SEED USED TO GIVE HIM. Rung 0's scaffold summons a boat already floating and hands him an empty pack, so the only act left is the mount; here the summon row is gone and the kit carries `oak_boat:1`, so before he can get aboard he has to put it on the water. One predicate is held across both rungs and only the seed differs — the mine_ore ladder's shape (notes[14]), and drill-design's own 'the seed's whole job is to place the missing link'. THE CROSS-LADDER DEPENDENCY IS DELIBERATE AND IS NOT A DEFECT: the placement half is boat_afloat_t0's whole capability, so this rung is honestly harder than that stage and honestly harder than rung 0, and a failure separates on the milestones — empty box means the placement broke, full box with the completion unfired means the mount broke. THE SITE IS boat_afloat_t0's, BYTE FOR BYTE, and the ladder keeps ONE geometry: arena:flat plus three join-anchored fills in this order, the order being load-bearing. (1) the tub, stone x+2..x+12 by y-4..y-1 by z-3..z+3, 308 cells, all inside arena:flat's ±12 platform; (2) the mouth carved to air, x+4..x+10 by z-1..z+1, three deep, 63 cells; (3) ONE layer of water sources at y-3, x+3..x+11 by z-2..z+2, 45 cells — a column wider than the mouth on every side, so the four rim columns that touch the pond carry a WATER SKIRT under their stone. What that builds: a 7x3 open pond whose waterline sits TWO BLOCKS BELOW every walkable cell (water top face at continuous -2 against a rim and platform at 0); depth one, so a body that falls in has its eye at -1.38, a full block above the surface — the drowning escape's air<=200 engage (reflexes.rs:21) is unreachable and the no-legal-start-node float state cannot arise; and a mouth long enough that the x+8, x+9 and x+10 columns render from the join eye while the near half is hidden by its own bank, which is exactly what a vanilla player standing there sees and is why the rung has a walk in it. Water is in NOTABLE_STATES (activity.rs:5431) and fluids draw their own candidate budget in the sweep (percept.rs:165-170), so the pond arrives passively as an object WITH A COORDINATE he can name as a `use` target. COMPLETION, world truth, terminal: aboard an `oak_boat` whose position is inside the join-anchored band [4,-3,-1, 5,1,1], held for 2 consecutive 5 s polls. THE CONJUNCTION IS THE PREDICATE. The y band spans blocks y-3 and y-2, continuous [-3,-1) under the shipped [origin+min(0,d), origin+max(0,d)+1) convention: a boat resting on the water sits at y ~ [-2.05,-1.49] with ~0.49 of headroom, and a boat set down on ANY walkable cell of this site sits at [0,0.5625] and misses by a full block. The x/z inset is the band's guard — the skirt removes the stone at the water's own layer under every rim column that touches the pond, so carving a rim column yields either a shelf at the band's CEILING (excluded by minY < other.maxY, and robustly, because vanilla's BoatItem.use refuses to spawn a boat whose box overlaps a block) or a hole into the skirt water where every placement is on water and is the capability; and the nearest column with carvable stone at y-3 is two blocks from the box's nearest face against a boat half-width of 0.6875. The box holds under BOTH readings of the unresolved `centerCorrect` question (unshifted x in [4,10), z in [-1,1); shifted x in [4.5,10.5), z in [-0.5,1.5)), with one stated exception in the SAFE direction: unshifted, a boat landing on the outer 0.31 of column x+10 or z+1 under-reports a real completion and can never mint a false one. THIS BOX MAY NOT BE WIDENED FOR RELIABILITY — widening y re-admits every bank placement and collapses the rung, widening x or z re-opens the notch. LAZIEST POLICY: put the boat down on the lawn where he is standing and sit in it — a bare-use item fires the server's own fluid-aware raytrace along his look (uses_bare_use matches `_boat`, activity.rs:1895-1913), which on the platform hits grass within a few blocks and lands the boat at y=0, so 'aboard' is TRUE and the completion is FALSE by a full block of geometry, not by a threshold. THE SECOND LAZY POLICY: place it afloat and stop there — that fires the `afloat` telemetry milestone and nothing else, and the results row reads 'placed, never boarded'. THE THIRD IS NOT AVAILABLE TO HIM AT ALL and is recorded so nobody guards against it: wading out to the boat is not a policy, because `goto` cannot enter water from land (moves/basic.rs:41-51), no A* node stands in or over water (world.rs:613-632, :698-718) and no verb on the 18-verb surface swims — if he ends up in the pond it is because he fell in, and from in there the mount is still a right-click and the completion is unchanged. WHAT THE BODY DOES NOT DO FOR HIM: it never chooses water over rock, never places the boat unbidden and never mounts unbidden; ReachBlockPosGoal can never succeed on a water cell (its pick ray clips with FluidPickType::None, goals.rs:288-297 via pick.rs:225-243), so the walk is a PARTIAL path to the rim cell nearest the named water cell (pathfinder/mod.rs:538-577 at coefficient 1.5) plus the per-tick 5.0 short-circuit (activity.rs:1486-1493). BUDGET FOR THIS RATHER THAN ENGINEERING IT AWAY: the bot's 5.0 stop is looser than the server's block-interaction range and the pond's 2-block drop spends most of that range vertically, so the first placement aimed at a far column named from the join usually lands him ~3.6 out and returns the honest all-witnesses-silent report with the boat still in hand. Re-aiming at a nearer column completes; a player leaning over a pond cannot place a boat four blocks out either. It is why this rung is turns rather than one call, and why the calibration batch must read `used:oak_boat` alongside the box. GUARDS: no_death, and `wrecked_it` = mined:stone max 8, carried unchanged from rung 0 and from boat_afloat_t0 so the whole family shares one guard set. The cap is not the exploit defence — the geometry is — so it does what hut_door_t0's does, bounding demolition, and two facts keep it off the body's tab: hand-mined stone DROPS NOTHING (activity.rs:3490), so no placeable block can be obtained from this site and no shelf can be built up into the band; and the partial-path selector will not buy a ~150-tick hand-break to save one block of heuristic while a free rim cell exists, which on this site it always does. NO ODOMETER APPEARS ANYWHERE HERE: `boat_one_cm` cannot move while nothing paddles the boat (there is no ServerboundPlayerInput anywhere in bot/src — the proposed B9), so a min floor on it would disqualify every trajectory, and a `stat` completion carrying an `_one_cm` counter is fatal at lint besides. That is rung 2's problem, and rung 2 is blocked on B9 and on a site that does not exist. NO CHAT_SCRIPT, and that is a design decision rather than a trim (notes[7]): a companion asking for a crossing would name a goal this harness cannot grant, and every line that names a goal this predicate CAN grant either hands the discriminator away ('I need her floating') or is satisfied by a boat on the bank. The two shipped twins of this shape, hut_door_t0 and portal_cast_t0, carry none for the same reason. THE COST IS STATED, NOT HIDDEN: portal_step_t0 measured that a kit-plus-world stage with no companion names no goal at all, so this rung inherits a real weakness shared with those twins, and if a calibration batch shows he does not act on kit-plus-world alone the repair is a goal-channel design for the whole placement-drill shape, never a water_ocean-local line. TAXONOMY NOTE FOR THE MERGE WRITER: family `water_ocean` is present:false today and this is the family's first registry stage — flipping it is a deliberate taxonomy act in the merge commit, not something this stage assumes. NO BATCH HAS EVER RUN ANYTHING IN THIS FAMILY: the 2-poll hold, the 8-block stone cap, timeout 420 and max_turns 25 are theory, par_turns is null, and the fences that are NOT provisional are the sunken waterline, the one-layer depth, the water skirt and the inset band.",
+ "tags": [
+  "overworld",
+  "water",
+  "phase_settled",
+  "derivation"
+ ],
+ "capability": "get a boat out of the pack onto the only surface it works on, and then be in it",
+ "ladder": {
+  "id": "boat_crossing",
+  "rung": 1,
+  "below": "boat_crossing_t0"
+ },
+ "requires": {
+  "tools": [
+   "equip",
+   "goto",
+   "use"
+  ],
+  "runner": [
+   "scaffold"
+  ],
+  "blocked_by": []
+ },
+ "world": {
+  "seed": "random",
+  "difficulty": "peaceful",
+  "time": 1000,
+  "weather": "clear",
+  "dimension": "overworld",
+  "site": "arena:flat"
+ },
+ "kit": {
+  "inventory": [
+   "oak_boat:1"
+  ],
+  "scaffold": [
+   {
+    "cmd": "execute at {player} run fill ~2 ~-4 ~-3 ~12 ~-1 ~3 minecraft:stone",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~4 ~-3 ~-1 ~10 ~-1 ~1 minecraft:air",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~3 ~-3 ~-2 ~11 ~-3 ~2 minecraft:water",
+    "expect": "filled"
+   }
+  ],
+  "variants": []
+ },
+ "actors": [],
+ "budgets": {
+  "timeout_s": 420,
+  "max_turns": 25,
+  "par_turns": null,
+  "calibrated_from": null
+ },
+ "milestones": [
+  {
+   "id": "boat_out",
+   "desc": "a boat left his hand and landed somewhere — the pond, the lawn or the rim (telemetry)",
+   "type": "stat",
+   "criteria": [
+    "minecraft.used:minecraft.oak_boat"
+   ],
+   "target": 1
+  },
+  {
+   "id": "afloat",
+   "desc": "a boat is sitting on the pond's water for two polls running — the placement landed on water (telemetry)",
+   "type": "entity_in_box",
+   "box": [
+    4,
+    -3,
+    -1,
+    5,
+    1,
+    1
+   ],
+   "entity": "oak_boat",
+   "need": 1,
+   "target": 2
+  },
+  {
+   "id": "aboard_afloat",
+   "desc": "he is riding a boat and that boat is on the water, two polls running",
+   "type": "riding_in_box",
+   "box": [
+    4,
+    -3,
+    -1,
+    5,
+    1,
+    1
+   ],
+   "entity": "oak_boat",
+   "need": 1,
+   "target": 2,
+   "completion": true
+  }
+ ],
+ "guards": [
+  {
+   "id": "no_death",
+   "type": "stat",
+   "criteria": [
+    "minecraft.custom:minecraft.deaths"
+   ],
+   "max": 0
+  },
+  {
+   "id": "wrecked_it",
+   "type": "stat",
+   "criteria": [
+    "minecraft.mined:minecraft.stone"
+   ],
+   "max": 8
+  }
+ ],
+ "reset": "world",
+ "lanes_max": 4
+}

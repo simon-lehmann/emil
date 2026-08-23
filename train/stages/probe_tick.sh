@@ -35,8 +35,14 @@ REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 COMPOSE="$REPO_DIR/server/compose.yml"
 command -v jq >/dev/null || { echo "jq not found on PATH (writes the pass stamp)" >&2; exit 2; }
 
-declare -A ALL_CTR=(  [a]=mc-stage-a [b]=mc-stage-b [c]=mc-stage-c [d]=mc-stage-d )
-declare -A ALL_PORT=( [a]=25567 [b]=25568 [c]=25569 [d]=25571 )
+declare -A ALL_CTR=(  [a]=mc-stage-a [b]=mc-stage-b [c]=mc-stage-c [d]=mc-stage-d
+                      [e]=mc-stage-e [f]=mc-stage-f [g]=mc-stage-g [h]=mc-stage-h
+                      [i]=mc-stage-i [j]=mc-stage-j [k]=mc-stage-k [l]=mc-stage-l
+                      [m]=mc-stage-m [n]=mc-stage-n [o]=mc-stage-o [p]=mc-stage-p )
+declare -A ALL_PORT=( [a]=25567 [b]=25568 [c]=25569 [d]=25571
+                      [e]=25572 [f]=25573 [g]=25574 [h]=25575
+                      [i]=25576 [j]=25577 [k]=25578 [l]=25579
+                      [m]=25580 [n]=25581 [o]=25582 [p]=25583 )
 CTR="${ALL_CTR[$SIDE]:-}"; PORT="${ALL_PORT[$SIDE]:-}"
 [ -n "$CTR" ] || { echo "unknown side '$SIDE' (a-d)" >&2; exit 2; }
 

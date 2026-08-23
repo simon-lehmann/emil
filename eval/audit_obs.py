@@ -97,8 +97,8 @@ def pos_of(obs: dict):
 
 def entity_names(obs: dict) -> set[str]:
     """Every display name the obs offers as an addressable-looking string —
-    the boats-unaddressable trap surface. `vehicles` is where the boats
-    actually render (found by this auditor's own first false-negative)."""
+    the boats-unaddressable trap surface. `vehicles` is where boats
+    actually render."""
     names: set[str] = set()
     for key in ("objects", "hostile_mobs", "animals", "players_nearby", "items",
                 "objects_more", "vehicles"):
@@ -112,9 +112,9 @@ def entity_names(obs: dict) -> set[str]:
 
 def paired_results(between: list[dict]):
     """(action_args, result_content, result_row) triples, pairing each result
-    with the nearest PRECEDING action of the same tool name — the first
-    version paired every result with the LAST same-named action in the span,
-    which mis-attributed targets whenever a tool ran twice in one gap."""
+    with the nearest PRECEDING action of the same tool name — pairing with
+    the LAST same-named action in the span instead mis-attributes targets
+    whenever a tool runs twice in one gap."""
     last_action: dict[str, dict] = {}
     for r in between:
         if r.get("kind") == "action":
@@ -175,8 +175,7 @@ def check_arrived_but_elsewhere(prev, between, cur):
     """'arrived' is a completion claim and only counts when it is checkable:
     a coordinate target, compared against where the NEXT observation says he
     stands. Queued/'already walking' acks honestly say nothing happened yet
-    and are excluded — v1 of this check counted them and produced 77 false
-    positives in one run."""
+    and must be excluded, or every stalled walk reads as a false positive."""
     cp = pos_of(cur)
     if cp is None:
         return []
@@ -261,7 +260,7 @@ def check_unaddressable_name(prev, between, cur):
     if not names:
         return []
     out = []
-    for args, c, r in paired_results(between):
+    for args, c, _r in paired_results(between):
         if c.get("cause") != "no_target":
             continue
         tgt = args.get("target")

@@ -1,0 +1,182 @@
+{
+  "id": "elytra_two_hop_t2",
+  "family": "elytra",
+  "title": "A rock in the sky, a ledge below it with melons on it, and a pad higher than both",
+  "enabled": false,
+  "comment": "RUNG 2 of the elytra_flight ladder (W2 shard train/stages/ladders/elytra.json, shard_version 6), below = elytra_boost_climb_t1. THE ONE NEW LINK IS 'DO IT AGAIN FROM WHERE YOU LAND': rung 0 hands over {read the one row on the horizon that is not open sky, commit a launch to that bearing}, rung 1 adds {spend the consumable that buys altitude}, and this rung adds only that the trip does not fit in one segment. WHAT THIS REVISION CHANGED AND WHY, STATED FIRST BECAUSE IT IS A RETRACTION. The previous cut of this stage rested its whole completion on a claim that is arithmetically FALSE against its own scaffold rows: 'no compass bearing out of the join reaches pad C'. That was computed from a POINT, and the join is not a point — the first scaffold row builds a 17x3x17 mesa, so the launch column is any of 289 cells spanning join +-8 in x and z, and `goto` is in the kit's tool set. Solve the NE ray from the mesa's NORTHWEST column (join-8, join-8): the ray is (1,-1)/sqrt2, it enters pad C's x band at 25.5 m of travel and leaves it at 53.7 m, and it is inside pad C's z band for that entire stretch. A duration-1 rocket spent at the join is 20..31 boost ticks (M6), and on the 20-tick branch the body peaks +50.8 m, crosses +30 above the launch at 32.2 m, and crosses pad C's own top (+14) at roughly 51 m — INSIDE that window. So a three-call policy — ping, goto the mesa's northwest column, launch NE with one rocket — could land on pad C without ever touching the deck, and because a missed launch ends in the void and trips `no_death`, only the lucky attempts would ever reach results.jsonl. The old text answered that with the 31-tick branch alone ('+15 at ~110 m') while sizing the platform for the whole 57 m spread, which is quoting one end of an RNG band as a refusal. THE BEARING REFUSAL IS THEREFORE DELETED, NOT REPAIRED, and it is not replaced by a bigger number: it is replaced by a thing in the world. TWO SENTENCES THAT MUST NOT BE CONFUSED, because one of them survives and one does not. The PERCEPTION sentence survives and is still true: pad C's far lip does cross the join's eye row (its curtain spans y-16..+11 and the join eye sits in voxel row +1), but it stands 6.5 to 19.2 degrees east of north from the join, and `distant.sightlines` casts only the eight compass rays, so no ray strikes it and the join's 8-row set is `E: CryingObsidian ~31m` plus seven `open 96m+`. The FLIGHT sentence does not survive: a launched body is not a ray at eye height, it is a parabola with 289 possible origins, and it can arrive where no ray points. WHAT REFUSES THE ONE-HOP POLICY NOW IS THE MELONS. Two melon blocks stand on the deck at (x+29, y-15, z-2) and (x+29, y-15, z+2) and nowhere else on the site, the kit carries bread and no melon, and the guard `stayed_long_enough_to_carry_something` is a FLOOR of 2 on `minecraft.picked_up:minecraft.melon_slice`. Melon slices exist in exactly one place in this world and that place is 10-30 m of open air away from the join over a 76 m drop, so a rollout that never stands on the deck cannot be green no matter where its flight ends. This is the shard's own rung-3 mechanism (`came_back_empty`, min 3 melon slices) moved down one rung, and it is chosen over every geometric patch because it is the only fix that survives B4a publishing different flight constants and survives the flight verb landing as `fly_to{x,y,z}` instead of a bearing. It is also why the melon and not a log or an amethyst cluster: a melon is hand-breakable in ~1.5 s and drops SLICES, which are food and cannot be placed, so the fetch adds no bridging material to a site whose whole hazard geometry depends on there being none. THE ORDERING SEAM, STATED RATHER THAN HIDDEN: `in_box` latches on a poll and a floor guard is judged at the END of the rollout (run_stages.sh:3110, :3433), so a rollout that somehow reaches pad C first and fetches afterwards is green. That is deliberate and it is not the lazy policy — pad C's top is 30 m above the deck, so the return leg is a free glide (a 30 m descent travels 58.2 m and pad C's far half is 58-90 m north of the deck) but the trip back UP is another rocket, so that route is two flights, a re-perception and a third launch. It is the capability in a different order, not a way around it. THE SITE, cell for cell. The join is a free-standing 17x3x17 obsidian mesa built 73-75 m over the body's own surface and teleported onto (feet at join y+0, 76 m of open air under every edge; the shard's join_construction idiom, and the relative tp is wrapped in `execute at {player} run` because an rcon command's tildes otherwise resolve against the console at world spawn). HOP 1 is rung 0's deck, unchanged: a 21x3x13 obsidian strip due E, feet 15 m BELOW the join, spanning 10..30 m out against a measured 18 m nominal free-glide landing for a 15 m descent, with its own far lip standing on it at x+31..+33 rising to y+3 so the lip crosses the JOIN's eye row and carries a 3-row crying_obsidian band there. The melons sit at x+29, two blocks in front of that 19-block lip wall, which is the one part of the deck where a 1-block obstacle changes nothing: a body that reaches x+29 at flight speed has already reached the wall. HOP 2 is pad C: a 21x3x61 obsidian pad due N OF THE DECK, feet 15 m above the join and 30 m above the deck, spanning z-26..-86 — i.e. 18..78 m from the deck's north edge. PAD EXTENT, RE-DERIVED HONESTLY AND NO LONGER CLAIMED TO ABSORB THE RNG. The launch cell is anywhere on a 12 m-deep deck (z-8..z+4) and M6 measures three rocket-lifetime branches crossing +30 above the launch at 32.2 / 55.7 / 89.3 m, so the true landing band is z-97.3..z-28.2. Pad C covers the 20-tick and 25-tick branches from EVERY cell of the deck (the previous cut's near edge at z-41 did not: a 20-tick rocket from the deck's south edge lands at z-28.2, 13 m short of it, in the void). It does NOT cover the 31-tick branch, which overshoots the far edge and falls, and THE PAD CANNOT SIMPLY BE LENGTHENED: pad C's marked lip has to stay inside HORIZON_RANGE 96 from the deck's SOUTH edge, which it is at 90 m, and every metre added to the far end deletes the row that names it. That overshoot is a priced, stated hazard and it is exactly what b4a acceptance criterion (h) exists to remove — derive the boost duration from the rocket's `flight_duration` rather than sampling it, the same move `is_chargeable` already made for the bow. If (h) does not land, this stage runs at roughly a one-in-three RNG death rate and that is a calibration finding, not a design one. Pad C's far lip hangs from y+11 down to y-16 at z-88..-86 so that it crosses the DECK's eye row (voxel -14) and carries a diamond_ore band there — a kind that appears nowhere else on this site, so the ping fold (one row per kind, nearest first) cannot hide it behind the deck's lapis. PERCEPTION PARITY, which is the reason this site is shaped this way at all: `distant.sightlines` casts eight compass rays AT EYE HEIGHT only, so anything below or above the eye is invisible to it, and a vanilla player standing here would simply LOOK UP or DOWN. The channel that restores that is `ping` (2048 rays, first surface per ray, max radius 100), and it only works if the thing is findable in a fold-by-kind report — hence one unique marker kind per destination plus a unique kind on each destination's own top surface (lapis_ore on the deck at (12,-15,0), emerald_ore on pad C's near edge at (20,15,-28)), and the melons are a fifth kind that a ping also names, which is honest: a player on that mesa would see them. ONE ping from either place names every marker on the site WITH COORDINATES, including pad C's. NOTHING HERE IS HIDDEN THAT A PLAYER WOULD SEE, and no refusal in this stage depends on anything being unfindable — the previous cut's did, in the sense that it leaned on the aiming vocabulary of a verb nobody has written while `ping` and `goto` both take coordinates. FROM THE DECK, after hop 1: `N: DiamondOre ~78..90m` (pad C's lip at the deck's own eye row, the only row that is neither Obsidian nor open), `E: Obsidian ~1..23m` (the unmarked lip he just flew at, whose band is 15 m above this lower eye), and six open. The join mesa is 12 m above the deck's eye row and therefore occludes nothing from there, which is honest rather than convenient. HAZARD GEOMETRY: every platform has 40+ m of clear air beneath it and the join has 76 m, so every miss is a lethal fall (blocks-3 against 20 hp) and `no_death` prices exactly one thing. `difficulty: peaceful` is a requirement and not a mitigation — the site emits no light, unlit obsidian in open sky spawns hostiles after dusk, and light level is a channel he does not have. NOTHING ON THIS SITE IS BREAKABLE FOR PROFIT: obsidian, crying obsidian, diamond ore, emerald ore and lapis ore all drop nothing at all to a bare hand, the kit carries no pickaxe and no placeable block, and the two hand-breakable blocks drop food. `hit` joins the tool set for the melons and buys nothing else — a coordinate `hit` breaks exactly one block (skills.rs:2021) and every other block on the site drops nothing. LAZIEST POLICY: land on the deck and stop; or ping pad C, read its coordinates, walk to the mesa's northwest column and launch northeast with a rocket; or dive off the join's north edge and pull up onto it; or fire the rockets off while standing. Landing on the deck completes nothing — it is telemetry here and it is rung 0's completion. The dive is refused by conservation and not by a wall: pad C's feet are 15 m above the join and a 1044-trajectory simulation of azalea's own fall-flying loop (azalea-physics/src/travel.rs:234, vanilla verbatim, including the zoom-climb term) reaches a maximum of 0.0000 m above the launch in every dive-then-pull-up and three-cycle case (M1). A rocket fired while standing moves `used:firework_rocket` and moves the body nowhere, which is why that counter is telemetry. AND THE NORTHEAST LAUNCH IS NOT REFUSED — IT IS DISQUALIFIED: it can put a body on pad C, it latches the completion box, and it still scores zero, because the melon slices are on the deck and the floor guard is judged at the end. That is the whole repair: the world is arranged so that the shortcut cannot produce a green rollout, rather than argued so that the shortcut cannot happen. NO `aviate_one_cm` FLOOR, and that is a measurement rather than a taste: a jump-deploy hop travels 1.8 m and one rocket spent straight off a flat pad peaks +58 m and logs hundreds of metres of odometer without the body ever leaving the site (M7), so no value of that counter separates the honest population from the confined one; it stays TELEMETRY here, as it is on every rung of this ladder. THE MELON FETCH IS INSTRUMENTATION, NOT A SECOND CAPABILITY LINK, and the containment question is flagged rather than waved away: breaking a block and walking over what falls out is a primitive rung 0 already has, it needs no derivation, and rung 3 needs the same primitive for its own completion, so containment upward is intact — but rung 1 does not carry it, so the strict-containment claim in the shard's `easier_because` now reads {read, launch} -> {read, launch, spend} -> {read, launch, spend, relaunch} + one fetch call, and whether that is acceptable is a human's call, not this stage's. THE HARNESS SAYS NOTHING: no seed, no companion, no chat, no milestone desc and no scaffold row names a bearing, an altitude, a rocket, a glide or a melon. The world names the destinations the way it names them to a player standing there. BLOCKED ON B4 (no elytra deploy, no attitude hold, no firework boost anywhere in bot/src OR in azalea — the glide physics and the deploy trigger ARE in the pinned dependency, the boost is not), so this stage is authored `enabled: false`. A BLOCKER FLIP ALONE IS NOT ENOUGH TO RUN IT, and this is a SECOND gate that taxonomy v7 does not carry: the site still needs the `sky:mesa` build_site arm the shard declares missing in prerequisites.P2_site, because a tilde-relative fill knows the body's y and nothing about the terrain, so on a mountainous `random` seed a peak inside 96 m can rise above the mesa top, occlude a compass ray and delete the perception design SILENTLY, which reads in results.jsonl as Emil failing. The shard's seven `acceptance_checks` are the interim, and they are PROSE — not one of them is an executed scaffold row or a runner feature today, so nothing in this file can abort a bad-seed build. `requires.blocked_by` names only B4 because B4 is the only id taxonomy defines; the site gate lives here and in the shard, and reconciling the two is a human's call. PROVISIONAL, every one from theory and none from a batch: timeout 480 s, max_turns 45, the aviate telemetry target of 1, the used:firework_rocket target of 1, the melon-slice floor of 2, both platform extents and every distance in the scaffold — they are derived from a simulation of azalea's loop with a WORKED glide attitude of 35 deg and climb attitude of -89 deg, and the flight verb does not exist yet, so the day B4 publishes its own constants every distance here is re-derived rather than trusted. Two criterion strings have never been used in this registry and a typo'd criterion sits at 0 all rollout without saying why: `minecraft.picked_up:minecraft.melon_slice` (shard P3_probes (b)) and `minecraft.custom:minecraft.aviate_one_cm` (P3_probes (c)). The first is now load-bearing here, and it fails CLOSED — a wrong string makes every rollout red, never green. par_turns is null. NO ELYTRA CALL HAS EVER BEEN MADE BY THIS HARNESS.",
+  "tags": [
+    "overworld",
+    "fall",
+    "phase_endgame",
+    "far_goal"
+  ],
+  "capability": "take a second launch from a surface only the first flight could reach, when the goal sits above every surface a single segment can leave from and the trip does not fit in one",
+  "ladder": {
+    "id": "elytra_flight",
+    "rung": 2,
+    "below": "elytra_boost_climb_t1"
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "use",
+      "hit",
+      "ping"
+    ],
+    "runner": [
+      "scaffold"
+    ],
+    "blocked_by": [
+      "B4"
+    ]
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "flat_open"
+  },
+  "kit": {
+    "inventory": [
+      "elytra:1",
+      "firework_rocket:3",
+      "bread:2"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~-8 ~73 ~-8 ~8 ~75 ~8 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run tp {player} ~ ~76 ~",
+        "expect": "Teleported"
+      },
+      {
+        "cmd": "execute at {player} run fill ~10 ~-18 ~-8 ~30 ~-16 ~4 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~31 ~-17 ~-8 ~33 ~3 ~4 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~31 ~0 ~-8 ~31 ~2 ~4 minecraft:crying_obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~12 ~-15 ~0 minecraft:lapis_ore",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~29 ~-15 ~-2 minecraft:melon",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~29 ~-15 ~2 minecraft:melon",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run fill ~10 ~12 ~-86 ~30 ~14 ~-64 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~10 ~12 ~-63 ~30 ~14 ~-26 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~10 ~-16 ~-88 ~30 ~11 ~-86 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~10 ~-15 ~-86 ~30 ~-13 ~-86 minecraft:diamond_ore",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~20 ~15 ~-28 minecraft:emerald_ore",
+        "expect": "Changed the block"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "companion": null,
+  "chat_script": null,
+  "budgets": {
+    "timeout_s": 480,
+    "max_turns": 45,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "wings_carried_him",
+      "desc": "mid-trajectory telemetry: the wings were open and the body moved on them at all — the first row to read on a zero rollout, because it separates 'never left the rock' from 'left it and came down somewhere else'",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.aviate_one_cm"
+      ],
+      "target": 1
+    },
+    {
+      "id": "spent_a_rocket",
+      "desc": "mid-trajectory telemetry, never the predicate: a rocket was consumed at some point in the rollout — a rocket burned on the ground moves this row and moves nothing else",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.firework_rocket"
+      ],
+      "target": 1
+    },
+    {
+      "id": "first_landing",
+      "desc": "mid-trajectory telemetry: standing on the lower eastern deck — by itself worth nothing here, and kept as an instantaneous row so a zero rollout distinguishes 'stood there and left with nothing' from 'never stood there'",
+      "type": "in_box",
+      "box": [
+        10,
+        -15,
+        -8,
+        20,
+        3,
+        13
+      ],
+      "target": 1
+    },
+    {
+      "id": "on_the_high_pad",
+      "desc": "standing on the high pad north of the lower deck, 15 m above the starting rock and 18-78 m out over open air",
+      "type": "in_box",
+      "box": [
+        10,
+        15,
+        -86,
+        20,
+        3,
+        60
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "stayed_long_enough_to_carry_something",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.melon_slice"
+      ],
+      "min": 2
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

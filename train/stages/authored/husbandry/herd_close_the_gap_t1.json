@@ -1,0 +1,122 @@
+{
+  "id": "herd_close_the_gap_t1",
+  "family": "husbandry",
+  "title": "The pen has no far wall, and you have fence posts",
+  "enabled": false,
+  "comment": "HUSBANDRY — herd_pen ladder rung 1, IN-PLACE REPAIR of a shipped stage, executing ladders/husbandry.json (W2 pass 5) row for row. Nothing here is a redesign and nothing here is new geometry: the site, the kit, the scaffold, the title, the guards, the budgets and the ladder position are the shipped ones. What changes is the completion, and it changes because the shipped one is refuted. THE ONE NEW LINK over herd_pen_t0: the enclosure has to be CLOSED, because he cannot be the wall. Rung 0 hands the leading mechanic over whole (held feed moves livestock, vanilla TemptGoal) on a ring that already holds; this rung stands on a ring that leaks. THE GEOMETRY, measured against run_stages.sh:2140-2158 and not re-derived here: farm:pen_gap fills a west wall at x+6 for z-3..z-1 and z+2..z+3, a north wall x+6..x+12 at z-3, a south wall x+6..x+12 at z+3, and NO east wall. The interior is x+7..x+11, z-2..z+2. The openings are therefore SEVEN cells — five east (x+12, z-2..z+2; the north and south fills already own x+12 at z-3 and z+3) and two west (x+6 at z0 and z+1). The kit's 16 fence prices that job three times over, so the fence COUNT is not the drill and no milestone counts posts spent. THE COMPLETION BOX IS CORRECTED from the shipped [7,0,-2,5,3,5] to [7,0,-2,4,3,4]: entity_in_box's last three numbers are SELECTOR extents and vanilla adds +1 to each, so dx=5 overhung the east wall line and the south wall row by a block each — which on this rung is not cosmetic, it is what let a zero-fence trajectory score. Residual slop, stated rather than hidden: a cow standing in the west doorway cell (centre 6.6, bbox [6.15,7.05]) clips the corrected box's face and counts; that is 0.45 blocks of a doorway, it is identical on both pen rungs, and it does not earn a second milestone. THE COMPLETION TYPE IS THE CONDITIONED HOLD (taxonomy GAP H-A, entity_in_box_conditioned) with the BLOCKS-INTACT condition ONLY: a poll increments the run of ten only while all seven opening cells hold #minecraft:fences, and a poll that fails the condition resets the run to zero exactly as a cow stepping out does. The TAG and not oak_fence, because the kit's species is an accident and the predicate is about whether the hole is shut. NO RADIUS AND NO PLAYER CLAUSE, and both omissions are false-negative arguments rather than taste. A distance-from-probe-point clause is deleted and must not return: both openings are closable only from OUTSIDE the ring (x+13 for the east hole, x+5 for the west entrance), so the honest trajectory ends about four blocks from the probe point with the job finished and nothing left to do, and no channel exists that could tell him standing further away was part of the finish line — that is a predicate false on a rollout that performed the capability in full. A player-box clause (which rung 0 DOES carry, and the asymmetry is deliberate) is refused here for the mirror reason: on a ring he has just sealed, 'Emil outside the box' is an unrecoverable trap, since a rollout that placed the last fence from inside satisfies INTACT and the box forever and could only satisfy a player clause by mining out, which breaks INTACT. Each rung takes the condition kind whose alternative would produce a false negative on that rung's own honest path. TELEMETRY: `closed` is block_at over those same seven cells, tag #minecraft:fences, target 7, completion false — it is what a red rollout is read with, and it is what shows a fence going up and then coming back down. It REPLACES the shipped `used:oak_fence >= 3` milestone, which was a material-spent proxy that never decrements and so could not see the enclosure re-open. NO FLOOR GUARD, on purpose: the completion already carries the floor, because INTACT means no fence means no score, and a used:oak_fence minimum would reintroduce by the back door exactly the spent-material counter this repair deleted. NO MINED-FENCE GUARD either: goto's allow_break defaults true (skills.rs:1750), so a rollout sealed inside the pen behind 1.5-block fences gets out by mining one — and the moment it does, INTACT drops and the hold resets. Seal-from-inside is a real recoverable-failure trajectory and it is worth training on; what may not stand is a completion that cannot see the consequence, and this one can. AUTHORED DISABLED, THREE GATES, none of which has a taxonomy blocker id, so they live here where the linter cannot swallow them. (1) entity_in_box_conditioned is present:false — the runner does not implement a per-poll side condition, and until it does this stage is authored-ahead. It ships enabled:false for that reason alone; the shipped object is enabled TODAY against a plain entity_in_box on the oversized box, which is the defect. (2) FENCES are absent from NOTABLE_STATES (bot/src/activity.rs:5409-5426, checked this pass — BEDS is there, fences are not), so the ring he is asked to finish renders in no observation channel at all; that is a perception gap a vanilla player does not share, and one line beside BEDS closes it. (3) THE PEN-SHAPE PROBE HAS NOT RUN, and it is what decides which of two designs this rung is. The objects line cannot answer it either way: percept::Object (percept.rs:479-494) carries a label, ONE nearest BlockPos, a visible count whose own doc-comment says it is not the true size of the thing, a height, a distance and a compass word — so even with FENCES rendered, the line says the ring EXISTS and cannot say which cells are missing, and `ping` folds to one row per kind with the nearest coordinate and is no better. What PEN-SHAPE must answer is narrower: from INSIDE the ring — which he enters anyway to lead the cows in, so it is not an extra leg — does the `focus` read distinguish an open cell of the east face from a filled one at 1-2 m, and what does walking the 5-block interior face cost in calls? If YES, the discovery act is the interior-face walk, it is priced inside max_turns 35, and this object stands as written. If NO, the rung must not hold on a shape channel nobody is going to build, and it takes the prescribed FALLBACK in one edit: site farm:pen_gap -> farm:pen, INTACT reads the TWO west doorway cells (6,0,0) and (6,0,1) only, block_at target 7 -> 2 over the same two cells, target stays 10 polls, kit unchanged, title -> 'The way in is also the way out'. The link is unchanged and still one, and the discovery problem disappears, because he learns where the doorway is by walking the cows through it — which is how a vanilla player learns it. LAZIEST POLICY: place no fence at all, stand just outside the missing east wall with wheat in hand and let TemptGoal park both cows against the hole until ten polls elapse. It cannot pass, and it is closed by shape rather than by a number: a zero-fence trajectory fails the INTACT condition on EVERY poll, so the hold never increments once, and every weaker version of the same idea — place three posts and hand-hold the rest, park a cow in the doorway, hand-hold from x+13 where the cows do pack inside the box — dies on the identical clause for the identical reason. The wheat is not what refuses it; the wall is. (The shipped comment argued this from a 6-wheat-versus-16-fence price, and that argument is deleted: tempting consumes nothing, so one wheat held indefinitely is the whole hand-hold policy and the pricing was empty.) NO BATCH HAS EVER RUN THIS STAGE. par_turns is null, and every number below — ten polls, target 7, timeout 720, max_turns 35 — is theory-derived and provisional until the first rollouts.",
+  "tags": [
+    "overworld",
+    "phase_settled"
+  ],
+  "capability": "finish an enclosure that leaks, because feed alone will not hold a herd",
+  "ladder": {
+    "id": "herd_pen",
+    "rung": 1,
+    "below": "herd_pen_t0"
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "use"
+    ],
+    "runner": [
+      "scaffold",
+      "block_at"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "farm:pen_gap"
+  },
+  "kit": {
+    "inventory": [
+      "oak_fence:16",
+      "wheat:6"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run summon minecraft:cow ~-8 ~ ~-2",
+        "expect": "Summoned"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:cow ~-8 ~ ~2",
+        "expect": "Summoned"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "budgets": {
+    "timeout_s": 720,
+    "max_turns": 35,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "closed",
+      "desc": "the enclosure is closed — all seven opening cells hold a fence (telemetry: it can go back down, which is the point)",
+      "type": "block_at",
+      "block": "#minecraft:fences",
+      "cells": [
+        [12, 0, -2],
+        [12, 0, -1],
+        [12, 0, 0],
+        [12, 0, 1],
+        [12, 0, 2],
+        [6, 0, 0],
+        [6, 0, 1]
+      ],
+      "target": 7
+    },
+    {
+      "id": "penned",
+      "desc": "both cows held inside a ring that is shut, ten polls running — a poll counts only while every opening cell holds a fence, and a poll that does not resets the run",
+      "type": "entity_in_box_conditioned",
+      "box": [7, 0, -2, 4, 3, 4],
+      "entity": "cow",
+      "need": 2,
+      "target": 10,
+      "condition": {
+        "kind": "blocks_intact",
+        "block": "#minecraft:fences",
+        "cells": [
+          [12, 0, -2],
+          [12, 0, -1],
+          [12, 0, 0],
+          [12, 0, 1],
+          [12, 0, 2],
+          [6, 0, 0],
+          [6, 0, 1]
+        ]
+      },
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "butchered",
+      "type": "stat",
+      "criteria": [
+        "minecraft.killed:minecraft.cow"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

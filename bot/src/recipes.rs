@@ -6,9 +6,8 @@
 //! dump (`data/mc/recipes.json`); `init` loads it at startup and installs the
 //! result via `skills::install_recipes`. Crafting knowledge therefore comes
 //! from the server version Emil actually plays on — never from hand-authored
-//! code (the oak-only table walled off the tech tree in a birch forest,
-//! 2026-07-21). The curated table in `skills.rs` remains only as the fallback
-//! when the dump is missing.
+//! code. The curated table in `skills.rs` remains only as the fallback when
+//! the dump is missing.
 //!
 //! Loadable types: `crafting_shaped`, `crafting_shapeless`, `smelting` — the
 //! three the body can drive (2×2/3×3 grid clicks, furnace). Stonecutting,
@@ -172,7 +171,7 @@ fn bare(id: &str) -> &str {
     id.trim_start_matches('#').trim_start_matches("minecraft:")
 }
 
-/// Order-preserving de-duplication (C17). `Vec::dedup` removes only ADJACENT
+/// Order-preserving de-duplication. `Vec::dedup` removes only ADJACENT
 /// repeats, and a member reached through two nested tag refs arrives with
 /// other kinds in between — so `#logs_that_burn` = `[#oak_logs, …, oak_log]`
 /// kept OakLog twice, inflating every ingredient-count that walked `any`.
@@ -355,7 +354,7 @@ mod tests {
         assert_eq!(input.any, vec![I::BirchLog, I::OakLog], "nested #birch_logs expanded");
     }
 
-    /// C17: a member reached through a nested tag ref AND directly arrives
+    /// A member reached through a nested tag ref AND directly arrives
     /// with other kinds in between, so adjacent-only `Vec::dedup` kept it
     /// twice. The set-based dedup collapses it while preserving first-seen
     /// order (which the labels and the tests above pin).
@@ -388,7 +387,7 @@ mod tests {
 
     #[test]
     fn real_server_dump_loads_with_full_coverage() {
-        // The dump extracted from the server jar. If this fails
+        // The committed dump extracted from the real server jar. If this fails
         // after a server upgrade, re-run scripts/extract_mc_data.py.
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../data/mc/recipes.json");
         let raw = std::fs::read_to_string(path).expect("data/mc/recipes.json missing");
@@ -398,7 +397,7 @@ mod tests {
             stats.unknown_item < 40,
             "azalea rev drifted far from server version: {stats:?}"
         );
-        // The chain that was walled off on 2026-07-21, end to end:
+        // The core early-game crafting chain, end to end:
         for out in [I::BirchPlanks, I::Stick, I::CraftingTable, I::WoodenPickaxe, I::Furnace] {
             assert!(recipes.iter().any(|r| r.output == out), "no recipe for {out:?}");
         }
@@ -410,11 +409,10 @@ mod tests {
 
     #[test]
     fn dump_fireproof_tag_covers_every_nether_member_of_the_fuel_families() {
-        // M-9 regression pin (2026-07-21): the tag-driven `is_log` includes
-        // stripped/hyphae nether forms, so the fireproof exclusion must be at
-        // least as wide — otherwise `fuel_matches(OakLog, StrippedCrimsonStem)`
-        // returns true and the furnace loader stuffs a non-burnable item into
-        // the fuel slot.
+        // The tag-driven `is_log` includes stripped/hyphae nether forms, so the
+        // fireproof exclusion must be at least as wide — otherwise
+        // `fuel_matches(OakLog, StrippedCrimsonStem)` returns true and the
+        // furnace loader stuffs a non-burnable item into the fuel slot.
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../data/mc/recipes.json");
         let raw = std::fs::read_to_string(path).expect("data/mc/recipes.json missing");
         let (_, stats) = parse(&raw).unwrap();

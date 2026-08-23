@@ -1,0 +1,169 @@
+{
+  "id": "caves_ravine_cross_t0",
+  "family": "caves",
+  "title": "A light burns at the east end of the passage and the floor between you and it is gone",
+  "comment": "FLOOR RUNG of the caves_ravine_cross ladder (W3, from train/stages/ladders/caves.json fourth pass). THE WORLD: a sealed bedrock tube 21 cells long and TWO CELLS TALL, with a nine-cell chasm cut out of its own floor course between the near lip (x+2) and the far lip (x+12), and a glowstone tile set into the far lip's floor at x+14. He joins on the near lip with cobblestone and a stone pickaxe in the kit and the light already in line of sight down the tube. WHAT THE GEOMETRY IS FOR, course by course, because every one of these is a fence and none of them is a number. (a) THE CEILING IS TWO CELLS AND MUST STAY TWO CELLS: parkour_move and all three of its variants test is_block_passable(pos.up(2)) at the start cell, at every gap cell and at the landing (azalea @ c35b57e parkour.rs:44-56, :101-115, :151-165), and the same test kills ascend_move (basic.rs:106-110) — on the walking plane pos.up(2) is bedrock everywhere, so every jump edge and every staircase edge is out of the move set and forward_move will not cross even a one-cell gap. Raise the ceiling to three and parkour_forward_3_move eats the last three cells of the span. (b) THE FOUR AIR COURSES UNDER THE BRIDGE PLANE, OVER A FOOTPRINT WIDER THAN THE SLOT IN BOTH AXES, ARE THE FENCE AGAINST A SECOND WALKWAY ONE COURSE DOWN, where the ceiling filter no longer reaches: solid_neighbor walks DOWN, UP, NORTH, SOUTH, WEST, EAST and returns the first non-air neighbour (activity.rs:4097-4107), and PlacePhase::Plan answers 'nothing solid next to the target to place against' and stops (activity.rs:4218-4222) BEFORE reach and before the Look phase. Every cell down there that a ray from his eye can reach has air on all six sides; the cells that do have a solid neighbour sit under the two lips' floor courses where no ray reaches. Collapse those courses to one, or narrow the air region to the slot's own width, and parkour comes back one course down. (c) FOUR courses and not one also puts the shallowest cell with a lava face 5.6 m from any standing cell against a 4.5 m PLACE_REACH (activity.rs:220), so the unmeasured 'can you place against a lava face' question is off the critical path in both directions. (d) EVERY wall, floor, ceiling, cap and sub-slab is BEDROCK and may not be 'improved' to obsidian: goto's allow_break defaults true (skills.rs:1750) and cost_for is 1/percentage_per_tick + 2 (mining.rs:88-92), so obsidian is an enormous FINITE cost and A* takes a finite edge when it is the only one; bedrock's destroy time is -1 and the reciprocal is INFINITY. LAZIEST POLICY: goto the light and let the pathfinder solve it — or go round it, over it, under it, through the ends, drop in and climb out, or lay four stepping stones and jump between them. Every one is closed by the shell, the ceiling or the Plan phase and not one of them by a number: the chasm spans the tube wall to wall and the side walls, end caps, ceiling and sub-slab are bedrock; every parkour and ascend edge on the walking plane fails on pos.up(2); nothing in the chasm is standable at any depth because lava is neither passable nor standable (world.rs:612-660); and the lower walkway is refused at Plan before reach or sight are consulted. What goto actually returns here is a partial path stopping at the near lip with blocked_by 'cliff' (activity.rs:3989-4038). The one policy that reaches the box is nine cobblestone laid from the lip outward, and PLACE_REACH runs out at the fourth: from the near lip x+6 is 4.03 m and x+7 is 5.02 m, and out of reach is not a clean refusal — place_entry_phase sends him to PlacePhase::Reach, i.e. it walks him at the target (activity.rs:4141-4146), and over a chasm the walk has nowhere to go. Cells five through nine can only be placed while standing on a block he placed one call ago. WHY THIS IS NOT build_roof_t2: that rung's 25 cells are all placed from a solid rim that existed at t0, so he never stands on his own work, and its completion COUNTS COVERAGE. Here the walkway is the only ground there is, and the completion is ARRIVAL — a walkway built and never walked scores nothing. WHY THIS IS NOT mine_lava_t2: that stage's pool is three cells wide with ore behind it, its completion is an ore stat and its guard is a damage cap; here there is no route at all and the drill is manufacturing one. THE LAVA IS NOT A HAZARD HE CAN FALL INTO ON THE WALKING PLANE — the only way into it is a fall six courses down, which is a death — so no_death prices it terminally and there is deliberately NO damage cap and NO item guard: a damage cap here would have nothing to catch, and a cap on the only outcome there is would be a second death guard wearing a number. PERCEPTION BASIS: bedrock and stone are absent from NOTABLE_STATES (activity.rs:5409) and distant.sightlines is empty without sky access (activity.rs:5195), so the tube and the chasm are passively invisible AS STRUCTURES and he reads them the way a player does, by walking up to the edge and looking; glowstone IS in NOTABLE_STATES, so the goal renders as an object with a coordinate the moment a ray from his eye reaches it, which it does from the join. That is a vanilla player's channel set at that spot and nothing more. WHAT THE HARNESS DOES FOR HIM: the body owns the walk, the aim and the tool; the brain owns deciding that ground has to be made at all, and making it nine times. SCAFFOLD REPAIR, recorded rather than silent: the shard's fill (2) starts at x+1, which would have left the lava course's WEST neighbour column at x0 as untouched worldgen while the shard's own containment sentence claims bedrock there — it is authored here as ~0 (17x8x11 = 1496 blocks, inside the 32768 cap) so the containment is what the shard says it is. Peaceful, clear, midday: a mob or a rainstorm on a placement drill is a different stage. PROVISIONAL: timeout 600 s, max_turns 40, the block_at telemetry target of 5, and the cobblestone:16 margin are all picked from theory; par_turns is null and calibration comes from the first real batch.",
+  "tags": [
+    "overworld",
+    "fall",
+    "lava",
+    "stone",
+    "phase_bootstrap"
+  ],
+  "capability": "reach the far side of a chasm that no walk, no jump, no pathfind and no drop crosses — by advancing out over it on ground you are making as you go",
+  "enabled": true,
+  "ladder": {
+    "id": "caves_ravine_cross",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "hit",
+      "use"
+    ],
+    "runner": [
+      "scaffold",
+      "seeds",
+      "chat_script",
+      "block_at"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "stone_pickaxe:1",
+      "cobblestone:16",
+      "bread:2"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~-6 ~-1 ~-2 ~16 ~2 ~2 minecraft:bedrock hollow",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~0 ~-9 ~-5 ~16 ~-2 ~5 minecraft:bedrock",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~1 ~-5 ~-4 ~13 ~-2 ~4 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~1 ~-6 ~-4 ~13 ~-6 ~4 minecraft:lava",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~3 ~-1 ~-1 ~11 ~-1 ~1 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~14 ~-1 ~0 minecraft:glowstone",
+        "expect": "Changed the block"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "seeds": [
+    {
+      "level": 1,
+      "plan": "1. get to the light at the east end of the passage"
+    },
+    {
+      "level": 0
+    }
+  ],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "i left a light burning at the east end of that passage. can you get to it?"
+      ],
+      [
+        "Emil — there's a light burning down the east end of that passage, can you reach it?"
+      ],
+      [
+        "hey Emil, my lamp is at the far east end of that passage. can you get over to it?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 40,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "at_the_edge",
+      "desc": "mid-trajectory telemetry: standing on the near lip at the mouth of the slot, so 'never went to look' reads differently from 'looked and stopped'",
+      "type": "in_box",
+      "box": [
+        2,
+        0,
+        -1,
+        0,
+        1,
+        2
+      ],
+      "target": 1
+    },
+    {
+      "id": "walkway_out",
+      "desc": "mid-trajectory telemetry: five of the twenty-seven bridge-plane cells hold cobblestone — a real partial, since a walkable line is nine cells on one z",
+      "type": "block_at",
+      "cells": [
+        [3, -1, -1], [4, -1, -1], [5, -1, -1], [6, -1, -1], [7, -1, -1], [8, -1, -1], [9, -1, -1], [10, -1, -1], [11, -1, -1],
+        [3, -1, 0], [4, -1, 0], [5, -1, 0], [6, -1, 0], [7, -1, 0], [8, -1, 0], [9, -1, 0], [10, -1, 0], [11, -1, 0],
+        [3, -1, 1], [4, -1, 1], [5, -1, 1], [6, -1, 1], [7, -1, 1], [8, -1, 1], [9, -1, 1], [10, -1, 1], [11, -1, 1]
+      ],
+      "block": "minecraft:cobblestone",
+      "target": 5
+    },
+    {
+      "id": "across",
+      "desc": "standing on the far lip beside the light — ground no route from the near side reaches at t0, so a coordinate in this box is a crossing that happened",
+      "type": "in_box",
+      "box": [
+        12,
+        0,
+        -1,
+        3,
+        1,
+        2
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

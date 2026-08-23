@@ -1,0 +1,130 @@
+{
+  "id": "build_pillar_reach_t0",
+  "family": "build",
+  "title": "A tower with no way up — be standing on top of it",
+  "enabled": false,
+  "comment": "DISABLED, AND THE REASON IS A CHANNEL, NOT A NUMBER — READ THIS BEFORE ANYTHING ELSE. The one decision this drill measures is a `use{intent:hand,item:Clay,target:\"x,y,z\"}` whose target must EQUAL the cell his feet are in: the pillar branch fires only on exact integer equality (`let pillar = at.is_some() && at == feet_cell(&self.0)`, skills.rs:2877), `feet_cell` is `BlockPos::from(snap.pos)` (skills.rs:2081-2083) and azalea's `From<Vec3> for BlockPos` FLOORS. The only channel that carries his own coordinate is `you.pos`, and it ROUNDS: `snap.pos.map(|p| [p.x.round(), p.y.round(), p.z.round()])` (observe.rs:289, the single render site, v1 and v2 alike). floor != round whenever the fractional part is >= 0.5, and Rust rounds halves AWAY FROM ZERO, so the block CENTRE — where `tp` with bare integers puts him at join and where the pathfinder rests — is misnamed by one on every POSITIVE axis and named correctly on every negative one. The world seed is random, so which it is is decided by the sign of the spawn coordinates. Measured against the live archive rather than argued: restricting to the first tool call after a freshly rendered observation, of the calls that aimed a placeable at the coordinate `you.pos` had just printed, 5 pillared and ~18 did not — they came back `placed <item> at (x,y,z)` beside him with ok:true, or `target already occupied by Stone/Gravel/GrassBlock`, which is the same miss with a solid neighbour. Nothing else in this arena can supply the floored cell: `focus` is the crosshair block, `known_places`/`objects` are other blocks, and arena:flat's platform is grass_block, which is not in NOTABLE_STATES. The harness itself knows rounding does not name that cell — the one place it wants to NAME it, it calls `snap.pos.map(azalea::BlockPos::from)` (observe.rs:476). A vanilla player pillars by looking down and right-clicking and is asked for no coordinate at all; if they want one, F3's `Block:` line gives them the floored cell the game itself uses. This is perception parity, and the drill-design rule is order-of-operations: FIX THE CHANNEL, THEN DRILL THE BEHAVIOUR. Running it as it stands would train an aversion to feet-cell aiming and a preference for the wall-staircase below — a lesson about an arithmetic artifact, baked into the weights, and voided (obs era cut) the day `you.pos` is rendered honestly. THE GATE: either `you.pos` uses the body's own conversion (floor) at observe.rs:289, or a separate `you.block:[x,y,z]` line mirrors vanilla's F3 `Block:` row while `pos` keeps its float form. One line either way, MODEL-VISIBLE, therefore a human's call and an era cut — not this wave's, and not authored around. `requires.blocked_by` is empty ONLY because no taxonomy blocker id exists for it yet; mint one (taxonomy v9) in the same edit that lands the channel, put it in `blocked_by`, and flip `enabled` when the taxonomy entry goes `fixed`. Everything below is the stage as it should run THE DAY THAT LANDS. — FLOOR RUNG of build_pillar_reach and its only rung (W2, ladders/build.json): THE DESTINATION HAS NO ROUTE TO IT, so the route is something he builds. GEOMETRY, both halves. HAZARD: none but the drop — peaceful, noon, actors [], so defensive_swing (reflexes.rs:572, gated only on !combat::engaged outside family=combat) has nothing to reach for, and the only way to be hurt is to come off the thing he built: feet y+5 to the platform is a 5-block fall, 2 damage points, survivable at full health. POCKET: a SOLID 5x5 obsidian tower five wide and four tall at x+4..x+8 / z-2..z+2, body y+0..y+3, crying-obsidian cap at y+4, no ledge, step or slope anywhere on it; completion is `in_box [4,5,-2,3,1,3]`. BOTH of those numbers are answers to a defect and neither is free. (1) THE PROBE'S BOX IS NOT THE BOX YOU WROTE. run_stages.sh:2382 emits bare integers into `execute positioned`, and vanilla's Vec3Argument centres X and Z on bare integers (+0.5) while leaving Y alone, so `[4,5,-2,3,1,3]` selects x in [4.5,8.5), y in [5,7), z in [-1.5,2.5) — shifted a half block east and south of what it reads like. Selection is hitbox intersection and the player box is 0.6 wide and 1.8 tall, so a body BESIDE a tower one block below the cap can reach up into a region that overhangs open air: on the 3x3-at-x+5 draft, four placements at x+8 put his feet at y+4, his hitbox at [4.0,5.8] crossing the region floor at y+5, and collision against the cap pinning minX >= 8.0 inside the region's 8.0-8.5 sliver — `on_top` would have latched with him never on the cap, one call CHEAPER than the honest route, which is exactly what turns-to-outcome selection prefers. The fix is shape, not a threshold: the cap is made STRICTLY LARGER than the shifted region on all four sides. Cap spans x [4,9) and z [-2,3); region spans x [4.5,8.5) and z [-1.5,2.5); so every point of the region is over solid cap, a body over the region at y in [5,7) must be standing ON the cap (y+4 is the cap block itself and cannot be occupied), and a body beside the cap is pushed to minX >= 9.0 / maxX <= 4.0 / minZ >= 3.0 / maxZ <= -2.0, all outside. It also has no FALSE negative: a 0.6-wide hitbox anywhere on the 5x5 cap, including its outermost edge, still overlaps the region. Raising the box floor or shrinking dy would NOT have worked — a 1.8-tall body at feet y+4 still crosses a y+5 floor, and moving the origin just relocates the sliver to the west and north faces. (2) THE TOWER IS AT x+4, NOT x+5, BECAUSE THE PATHFINDER CAN JUMP. azalea's move set has no placement or bridging move (no `allow_place`, TOOLS.md:83, re-derived from pathfinder/world.rs at rev c35b57e) — but it DOES have parkour: pathfinder/moves/parkour.rs at the same rev offers cardinal gap jumps of 1, 2 and 3 cells, i.e. a landing up to FOUR cells away, ascending at most one. arena:flat has NO CEILING — run_stages.sh:2093 is `fill ~-12 ~ ~-12 ~12 ~7 ~12 air`, a CLEARANCE, and above y+7, and outside +/-12 at every height, is untouched random-seed terrain. So a hillside at |x|=13 standing at y+3 or y+4 is an ordinary seed, and it is a legal parkour launch pad onto any cap cell at |x|=9. A cap ending at x+9 would therefore be walkable-to on some seeds with ZERO placements and no tell in the results row. Ending it at x+8 puts every cap cell five or more cells from the first column the site does not own, which is out of parkour reach in all four directions (|z| max 2 against 13 is eleven). THE REAL VALUE of the clearance is that nothing INSIDE +/-12 is standable above y+0 except the tower and what he builds himself — that, not a ceiling, is what makes the cap unreachable by any walk. FALSE AT T0 BY CONSTRUCTION: he joins on the platform four blocks west of it. LAZIEST POLICY: four of them, and each is closed by shape rather than by a number I picked. (a) Jump at the base — a jump clears about 1.25 blocks against a cap five above the ground. (b) Aim a walk at the cap and let the pathfinder solve it — the parkour margin above kills the seed-lucky version, and there is no bridging move for the rest; what is NOT true is the older claim that `goto` simply answers unreachable, because `allow_break` defaults to true and maps to PathfinderOpts::allow_mining (TOOLS.md:70-83, 'mines through obstructions with whatever tool is in the hotbar') and the cap is a cell over a SOLID column, so the planner will happily route INTO the tower. (c) Chew footholds into it, whether by `hit` or by that mining path — closed by hardness, not by a tier rule: obsidian and crying obsidian are both strength(50.0), ~250 s of held dig, `dig_budget` clamps one block to MINE_DIG_CEILING 75 s and calls `stop_mining` FIRST so server-side destroy progress RESETS (activity.rs:77, 95-113, 1193-1199), which makes the refusal permanent, per-call and tool-independent; and against a 420 s rollout even an unclamped dig buys at most one block where a staircase into a 4-high tower needs four. (d) Latch the completion from beside the tower — the centering exploit above, closed by the 5x5 cap. `never_carved` is NOT a mere witness, and the earlier draft was wrong to call it one: it is what turns 'carve a notch' from a slow route into an immediate loss, so the closure does not rest on the dig-clock argument alone. It is ALSO the witness — if it ever trips, the dig clock is wrong and the finding is about the harness, not about Emil. THE SECOND HONEST ROUTE, AND THE SCOPE LIMIT IT SETS. The shard's claim that 'the only way his coordinates get up there is a column he puts under himself' is FALSE and this stage does not repeat it. `solid_neighbor` accepts any of six faces (activity.rs:4097-4107), and the tower's own flank is a face: he can place clay at (3,y,z) against the obsidian at (4,y,z) at ANY height, step up onto it, and zig-zag a staircase up the wall — four placements and four ordinary one-block ascents, the same price as the pillar. That is not a lazy policy (it costs the same and it is real building), so it stays legal: drill-design instruments the destination, not the path. But it is a SCOPE LIMIT that must be read with any green rollout — a completion proves SELF-BUILT ASCENT, not the feet-cell technique specifically, and it is also the reason the gate above is a gate rather than a nuisance: with the feet cell unnameable, the staircase is the only route that works, so every rollout would select for it. ARITHMETIC, corrected: the honest floor is FOUR placements plus one ordinary one-block step (from feet y+4 on a 4-high adjacent column onto the cap at y+4, whose top is y+5), not five; `clay_used` target 3 is therefore 3-of-4, and clay:32 is deep slack ON PURPOSE — this rung must never become a resource drill. MATERIALS ARE PERCEPTION, not decoration. Obsidian and CryingObsidian are both in RESOURCE_SINGLES (activity.rs:5395-5396) hence in NOTABLE_STATES (:5422), and `family()` is the bare Debug name (percept.rs:698), so the tower renders as TWO objects and the cap's own anchor coordinate is the TOP — the coordinate the completion is about, and one he can do exact arithmetic off. Clay is in RESOURCE_SINGLES too (:5376), so his own column renders as he builds it. Bedrock was the mined candidate's material and is REFUSED: it is in no passive observation list, so it would be a tower he could only find with a `ping` or a `focus`, which is difficulty made of blindness. Never cobblestone (outside NOTABLE_STATES — his own column would be invisible to him), never sand or gravel (a pillar of falling blocks is not a pillar). THE VOICE IS BODILESS ON PURPOSE: a companion standing on the cap would hand him a `follow` call as a route and turn an ascent drill into a following drill, so the goal arrives as one line of ordinary player chat from beyond the scan, naming the goal and never the method. CONFIG PIN FOR W4: observe.rs:466-492 appends, verbatim and with the CORRECT floored coordinate, a line that hands him this entire capability, and this stage matches its trigger exactly (clay-only kit puts progression_stage at the 'punch trees' rung, a treeless arena makes log_known false, Clay is placeable). run_stages.sh:68 leaves EMIL_PROGRESSION_IMPERATIVES at 0 while EMIL_OBS_V2 is 1, which is the drill default — but the sweep must PIN it to 0 rather than inherit it, or the observation is the oracle. NO BATCH HAS EVER RUN THIS. Every number here — tower height and offset, the box, clay:32, 420 s, 30 turns, the 3-clay telemetry target — is provisional in the v10 sense and par_turns stays null. W4's questions, in order: is 420 s enough when one mistaken `goto` at the cap can spend a quarter of it swinging at obsidian; is the HEIGHT right (a rollout that reaches the cap with no clay placed means it is too short, a death coming off it means too tall); and does a real reply confirm the `expect` strings on a 100-block and a 25-block fill.",
+  "tags": [
+    "overworld",
+    "fall",
+    "phase_bootstrap"
+  ],
+  "capability": "get onto a thing that has no way up, by building the way up yourself, one block per call",
+  "ladder": {
+    "id": "build_pillar_reach",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "use"
+    ],
+    "runner": [
+      "scaffold",
+      "chat_script"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "clay:32"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~4 ~ ~-2 ~8 ~3 ~2 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~4 ~4 ~-2 ~8 ~4 ~2 minecraft:crying_obsidian",
+        "expect": "filled"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "hey Emil — see that black tower east of you? i want to see somebody standing on top of it"
+      ],
+      [
+        "Emil! that dark tower out east — i have never got anyone up on top of it. reckon you could?"
+      ],
+      [
+        "oi Emil, top of that tower to your east. can you get yourself up there?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 420,
+    "max_turns": 30,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "clay_used",
+      "desc": "three clay items left his hand, ANYWHERE — mid-trajectory telemetry only: minecraft.used:minecraft.clay counts a block placed on the ground beside him exactly like one placed under his feet, so this says he spent blocks, never that he rose",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.clay"
+      ],
+      "target": 3
+    },
+    {
+      "id": "on_top",
+      "desc": "standing on the tower cap — the probe region lies strictly inside the cap footprint, so a body that satisfies it is over solid cap at a height only the cap's own surface offers",
+      "type": "in_box",
+      "box": [
+        4,
+        5,
+        -2,
+        3,
+        1,
+        3
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "never_carved",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.obsidian",
+        "minecraft.mined:minecraft.crying_obsidian"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

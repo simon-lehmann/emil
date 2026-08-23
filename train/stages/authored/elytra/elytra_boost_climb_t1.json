@@ -1,0 +1,164 @@
+{
+  "id": "elytra_boost_climb_t1",
+  "family": "elytra",
+  "title": "The only other rock in this sky is higher than the one you are standing on",
+  "enabled": false,
+  "comment": "ELYTRA RUNG 1, AUTHORED-BLOCKED (B4: no flight, no deploy call, no firework boost on the 18-verb surface). ladders/elytra.json shard_version 6 is the design of record and this object is its execution WITH FIVE NAMED DEPARTURES, each forced by an arithmetic or occlusion error a critic proved in the shard's own numbers, none of them taste: (D1) the height marker moves off the deck's top surface onto the pylon's east face, because a marker lying on a surface 30 m ABOVE the observer is occluded by that surface's own near edge from every ray below it — the shard's `setblock ~-35 ~30 ~0 lapis_ore` could not be returned by any ping from the join, and a player standing on the mesa cannot see it either, so this is a parity repair and not a difficulty change; (D2) the deck is re-sized to 24..95 m from the shard's 33..78, because the shard's own M6 rocket-lifetime spread lands the body at 32.2 / 55.7 / 89.3 m and BOTH ends of that spread missed the deck it was sized for; (D3) the kit carries ONE rocket, not three, because at these constants two rockets cross the deck's altitude at ~169 m and three at ~283 m, so a three-rocket deck is unbuildable and a three-rocket kit prices rocket COUNT here, inside a rung that cannot attribute a count failure — one rocket removes the choice instead of penalising it, and rung 3's budget link stays rung 3's; (D4) the completion is a LANDING and not a transit, because in_box is a stateless latching probe (run_stages.sh:2372-2385, and in_box_hold is taxonomy present:false) so a body that clips the deck's airspace at glide speed and carries on west latches the box, and the floor guard below is what refuses it; (D5) the air gap is stated as 15 blocks, measured off the two faces, replacing the shard's 32/33 m which was the deck's near edge measured from the join centre and not a gap at all. THE SITE, AS GEOMETRY. The join is a free-standing 17x3x17 obsidian mesa built 73-75 m over the body's own surface, and a wrapped relative tp then puts his feet on its top row, so every fill below and every milestone box is anchored 76 m above raw worldgen with nothing solid in the column above any launch or landing cell. Due west, starting 24 m out, a three-row obsidian pylon rises from the join's OWN FEET LEVEL to the underside of a deck whose feet level is 30 m ABOVE his: the pylon's bottom row is the row his feet stand in, which is what makes an unboosted glide pass beneath it (he is below that row within 2 m of leaving, free-glide curve D=4 -> 1.9 m) instead of into its face. The deck runs 24..95 m out and 25 blocks wide. The pylon's east face wears a three-row crying-obsidian band at the join eye's own voxel row, so the horizon channel — eight rays at eye height, one first occluder each — reads exactly one row that is neither Obsidian nor open sky: `W: CryingObsidian ~24m`, and seven `open 96m+`. THE HEIGHT COMES OFF THE SAME FACE: a three-block lapis column set into the pylon's east face at the deck's own rows, which one `ping` returns as `LapisOre x1 nearest (-24,27,0)` — 24 m west and 27 m up, on an unobstructed ray, which is the read a player gets by looking at the wall in front of him. IT IS DELIBERATELY NOT THE GOAL'S COORDINATE: it names a solid block on a vertical face 3 m below the deck's feet level and outside the completion box, so `goto` at the ping row is not the drill even before it is refused. Everything else on the site is obsidian, crying obsidian, one ore column or melon — 3-to-50 hardness for the rock, all of it dropping nothing at all to a bare hand, and melon dropping SLICES, which are food and cannot be placed. No kit variant carries a pickaxe or a placeable block, so 'there is nothing to bridge, pillar or tunnel with' is a property of the material list rather than an assertion. HAZARD GEOMETRY: 76 m of open air under every cell of the corridor, which is 73 damage against 20 max, which is why no_death prices exactly one thing and why difficulty: peaceful is a requirement and not a mitigation (the site emits no light and unlit obsidian in open sky spawns hostiles after dusk). LAZIEST POLICY: glide the way the rung below glides and never spend the rocket; or spend it standing on the mesa; or dive off the west edge to build speed and pull up onto the deck; or read the ping row and call goto at it; or fire it, clip the deck's airspace on the way past and keep going. Every one is refused by a shape, not by a threshold. (i) CONSERVATION, MEASURED: across a 900-point sweep of dive-then-pull-up trajectories and a 144-point sweep of three-cycle ones through azalea's own fall-flying loop (azalea-physics/src/travel.rs:234, vanilla verbatim), the maximum altitude ever reached above the launch is 0.0000 m — the zoom-climb term converts dive depth back into altitude and cannot exceed what the dive spent, because the loop has no thrust term. The deck's floor is 30 m above the launch floor, so every unboosted trajectory ends below it, at any attitude, with any depth of air beneath it, AT ANY DECK SIZE — which is why the deck can be sized for the rocket's RNG without weakening the refusal by a metre. (ii) THE STANDING SPEND moves minecraft.used:firework_rocket without moving the body, and with one rocket in the kit it is terminal rather than merely wasteful — that counter is telemetry precisely because it reads identically whether the body went with it. (iii) THE STRANDED RECOVERY IS REFUSED BY THE SAME ARITHMETIC, and this is what the 76 m join height buys beyond the fall: an unglided or wrong-bearing exit puts him on raw worldgen 106 m below the deck, and one rocket off flat ground peaks +58.7 m — 47 m short — so there is no second attempt from underneath. (iv) `goto` ANSWERS UNREACHABLE ACROSS THE GAP: 15 blocks of open air separate the mesa's west edge (x-8) from the pylon's east face (x-24), azalea's pathfinder places no blocks to bridge, the kit carries none, allow_break defaults true (skills.rs:1750) but the only solid things past the edge are obsidian and one ore column, which drop nothing to a bare hand and are not a bridge. goto IS in requires.tools, and it is there for the DECK: crossing 70 m of obsidian on foot to reach the melons is walking, and walking is not this rung's link. (v) THE FLY-THROUGH IS REFUSED BY THE FLOOR GUARD, which is the one refusal that is a counter rather than a shape and is stated as such: the box is airspace over the deck and latches on one poll, so the predicate that says he STOPPED is minecraft.picked_up:melon_slice >= 1 against a two-row melon patch that stands on the deck's near end, 6 m east of the shortest arrival and out of every flight path. A melon takes about 1.5 s of bare-handed breaking from inside reach and its slices are collected off the ground, so no body moving at glide speed can produce one; a body that overshoots the deck and glides down to the terrain cannot either, because every melon on the site is on the deck. THE TWO PREDICATES SPLIT THE FAILURES CLEANLY: box latched + floor unmet is a fly-through, box unlatched + floor unmet is an arrival that never happened, which is the attribution mine_round_trip_t3's cairn-plus-iron pair already ships. THE COMPLETION BOX ARITHMETIC, STATED BECAUSE THE LAST AUTHOR GOT IT WRONG: in_box's dx/dy/dz are SELECTOR extents, so [ox,dx] selects the half-open span [ox, ox+dx+1). [-95,30,-12,71,2,24] is therefore x-95..-24 (72 columns, the whole deck top including the pylon's crown), rows 30..32, z-12..+12 (25) — 72x3x25, not 71x2x24. WHAT IS PROVISIONAL: every distance here is derived from a simulation of the pinned azalea loop at a worked glide attitude of +35 deg and a climb attitude of -89 deg, and no elytra call has ever been made by this harness — the day B4 lands, both constants are re-read off whatever B4a publishes and every deck extent is re-derived before a single rollout. A BLOCKER FLIP IS NOT ENOUGH TO ENABLE THIS STAGE. Five conditions, and the first three are properties of code B4a has not written, carried here rather than left in shard prose because the enable decision reads this object and not the shard: (E1) the jump-triggered deploy is SUPPRESSED under a running goto or any body-side path (azalea's process_fall_flying_activation, movement.rs:441, fires on any jump input while airborne with the wings worn, and the pathfinder issues jump inputs) — without it the body opens the wings for him and the goto policy above stops being refused; (E2) a rocket spend is Emil's own act and is NEVER auto-issued by the flight activity to close a gap — without it `spent_it` and the box both go green on a harness decision, which is the 600-second standing-still follow drill again; (E3) a launch does not auto-navigate, correct heading toward a destination, or choose when to flare — without it every completion is a pathfinder test; (E4) the missing sky:mesa build_site arm, or a per-rollout acceptance-check pass, because a tilde-relative fill knows the body's own y and nothing about the terrain: a peak inside 96 m can occlude the one compass ray this whole stage is designed around, and the failure is SILENT and records as Emil failing (there is no taxonomy blocker id for a site arm, so this condition is prose by CANDIDATES_REPORT sec6.9 and cannot appear in blocked_by; it is a gate anyway); (E5) one rcon confirms minecraft.picked_up:minecraft.melon_slice is a real criterion string on this generation — the picked_up form ships live on raw_iron in mine_lava_t2 and mine_round_trip_t3, so only the item name is unproven, and a typo'd criterion sits at 0 all rollout and disqualifies every honest run without saying why.",
+  "tags": [
+    "overworld",
+    "fall",
+    "phase_endgame"
+  ],
+  "capability": "spend the one carried consumable that buys altitude, and stand on a surface higher than the one you left",
+  "ladder": {
+    "id": "elytra_flight",
+    "rung": 1,
+    "below": "elytra_launch_t0"
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "use",
+      "ping",
+      "goto",
+      "hit"
+    ],
+    "runner": [
+      "scaffold"
+    ],
+    "blocked_by": [
+      "B4"
+    ]
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "flat_open"
+  },
+  "kit": {
+    "inventory": [
+      "elytra:1",
+      "firework_rocket:1",
+      "bread:2"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~-8 ~73 ~-8 ~8 ~75 ~8 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run tp {player} ~ ~76 ~",
+        "expect": "Teleported"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-41 ~27 ~-12 ~-24 ~29 ~12 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-59 ~27 ~-12 ~-42 ~29 ~12 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-77 ~27 ~-12 ~-60 ~29 ~12 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-95 ~27 ~-12 ~-78 ~29 ~12 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-26 ~0 ~-12 ~-24 ~29 ~12 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-24 ~0 ~-12 ~-24 ~2 ~12 minecraft:crying_obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-24 ~27 ~0 ~-24 ~29 ~0 minecraft:lapis_ore",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-30 ~30 ~-12 ~-26 ~31 ~12 minecraft:melon",
+        "expect": "filled"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "companion": null,
+  "chat_script": null,
+  "budgets": {
+    "timeout_s": 420,
+    "max_turns": 35,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "spent_it",
+      "desc": "the carried consumable was used at least once (telemetry: it moves whether or not the body moved with it)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.firework_rocket"
+      ],
+      "target": 1
+    },
+    {
+      "id": "was_airborne",
+      "desc": "the flight odometer moved at all (telemetry, an odometer and never an outcome)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.aviate_one_cm"
+      ],
+      "target": 1
+    },
+    {
+      "id": "stopped_up_there",
+      "desc": "a melon slice off the patch that only exists on the far surface (telemetry — the floor guard is what makes it required)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.melon_slice"
+      ],
+      "target": 1
+    },
+    {
+      "id": "stood_on_the_high_deck",
+      "desc": "standing on the far surface, which is higher than the one he started on",
+      "type": "in_box",
+      "box": [
+        -95,
+        30,
+        -12,
+        71,
+        2,
+        24
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "flew_through",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.melon_slice"
+      ],
+      "min": 1
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

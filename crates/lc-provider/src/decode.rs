@@ -57,18 +57,16 @@ impl StreamDecoder {
 
         let Some(delta) = chunk.pointer("/choices/0/delta") else { return out };
 
-        if let Some(content) = delta.get("content").and_then(Value::as_str) {
-            if !content.is_empty() { out.push(Event::TextDelta(content.to_string())); }
-        }
+        if let Some(content) = delta.get("content").and_then(Value::as_str)
+            && !content.is_empty() { out.push(Event::TextDelta(content.to_string())); }
 
         // OpenAI-compat servers with a reasoning parser stream the thinking channel
         // alongside `content` — as `reasoning` on current vLLM (verified on this
         // box's cu130-nightly), `reasoning_content` on older builds and some other
         // servers. Accept both.
         for key in ["reasoning", "reasoning_content"] {
-            if let Some(r) = delta.get(key).and_then(Value::as_str) {
-                if !r.is_empty() { out.push(Event::ReasoningDelta(r.to_string())); }
-            }
+            if let Some(r) = delta.get(key).and_then(Value::as_str)
+                && !r.is_empty() { out.push(Event::ReasoningDelta(r.to_string())); }
         }
 
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {

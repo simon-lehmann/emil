@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 """E5: the attribution ledger compares suite_score (the v2+ partial-credit
-metric), with pass counts as secondary detail.
-
-The ledger had regressed to pass/fail counts, which cannot tell 'did
-nothing' from 'four of five milestones' — the exact blindness suite v2's
-scoring was built to remove.
+metric), with pass counts as secondary detail — pass/fail alone cannot
+tell 'did nothing' from 'four of five milestones'.
 """
 import json
 import pathlib

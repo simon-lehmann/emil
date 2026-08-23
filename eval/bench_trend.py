@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Show the bench ladder over time from eval/results/history.jsonl.
 
-Progress used to be a manual diff of bench.md files, which is why nobody did
-it. Every scored run appends one line to history.jsonl; this prints them as a
+Every scored run appends one line to history.jsonl; this prints them as a
 table.
 
 Runs are only comparable when **seed, suite_version AND observation shape
 match** (`EMIL_OBS_V2` / `EMIL_PROGRESSION_IMPERATIVES` change what the model can
-see — OBSERVATION_OVERHAUL.md §7), so the default is to show one group at a
+see), so the default is to show one group at a
 time — the most recent combination —
 and to say what it is skipping rather than quietly mixing incomparable rows.
 
@@ -39,7 +38,7 @@ def load(path: pathlib.Path) -> list[dict]:
 def ensure_single_suite_version(rows: list[dict]) -> None:
     """Refuse to trend across suite versions.
 
-    Scores are void across an era cut (HARNESS_FIXPLAN.md §0) — a table
+    Scores are void across an era cut — a table
     mixing v2 and v3 points is not a trend but a category error, so any path
     that would print one dies here rather than rendering it. Grouping
     normally keeps versions apart; this is the backstop that makes the
@@ -118,9 +117,10 @@ def main() -> int:
         return 1
 
     # The observation SHAPE is part of the comparability key, not a footnote:
-    # P2/P4 of OBSERVATION_OVERHAUL.md change what the model can see, and P4 is
-    # expected to cost score before it gains any. Averaging a hint-free v2 run
-    # in with the v1 baseline would read as a regression that never happened.
+    # EMIL_OBS_V2 / EMIL_PROGRESSION_IMPERATIVES change what the model can
+    # see, and a stricter observation can cost score before it gains any.
+    # Averaging a hint-free v2 run in with the v1 baseline would read as a
+    # regression that never happened.
     groups: dict[tuple[str, int, bool, bool], list[dict]] = {}
     for r in rows:
         key = (r.get("seed", "?"), r.get("suite_version", 0),
@@ -139,8 +139,6 @@ def main() -> int:
         render(latest, groups[latest], args.last)
         skipped = [g for g in groups if g != latest]
         if skipped:
-            # Keys are 4-tuples (seed, suite, obs_v2, imperatives) — the old
-            # 2-way unpack here crashed the moment a second group existed.
             print(f"\n{len(skipped)} other (seed, suite, obs-shape) group(s) not comparable "
                   f"with this one: " +
                   ", ".join(f"{s}/v{v}/{'v2' if o else 'v1'}"

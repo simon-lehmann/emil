@@ -1,0 +1,334 @@
+{
+  "comment": "BREADTH_PLAN W2 shard for family `nether_structures`, REWRITE 6 — and the rewrite that INVERTS THE VERDICT. Rewrites 1-5 fought their way down from 4 mined candidates to one rung, the ancient-debris ring, and defended it against every critic. The link critic then applied THIS SHARD'S OWN TEST (R3: 'two shipped stages spliced') to the survivor instead of to the floor rung, and it does not survive: its declared link is `strip_mine_t1`'s, its world is strictly easier on every axis, and the ring's radial symmetry — the thing that made it honest — is exactly what removes the last residue. Rewrite 6 accepts that, tests the two alternatives the critic offered against the rest of the wave, finds both of them already owned (build_pillar_reach_t0 owns the ascent link; nether_respawn_anchor_t2 owns glowstone-out-of-the-nether:waste-wall, same site, same wave), and takes the critic's option (3): THIS FAMILY HAS NO AUTHORABLE RUNG TODAY. What survives is not a stage — it is a measured defect in the shipped `nether:waste` site that bites a stage already in the registry, three probe items, and the record of exactly which runner changes would make the family real. Nobody else writes this file.",
+  "family": "nether_structures",
+  "authored": "2026-08-06, W2 (rewrite 6 — verdict inverted after the link critic's duplicate finding; alternatives tested against the wave, not against theory)",
+
+  "headline": "4 mined candidates -> ZERO ladders, ZERO rungs, ZERO new stages. Three die on the BODY, on a duplicate link, and on the LINTER (a `locate:fortress` stage draws two fatals even disabled). The fourth — the ancient-debris blind dig — dies as a DUPLICATE of `strip_mine_t1`, which already setblocks six ores INTO solid stone and already declares SUSTAINED tunnelling as its link, at 15 cells against this rung's 4. The family's ceiling is not B7. It is that every capability the nether can carry today is already carried: blind tunnelling by `mine`, ore in a visible face by `nether_quartz_face_t0`, lava-heard-through-rock by `caves_lava_pocket_t0`, lava-as-route by `mine_lava_t2`, building the route under your own feet by `build_pillar_reach_t0`, and cutting the nether's own resource out of the nether:waste wall by `nether_respawn_anchor_t2` — in this same wave, on this same site. What is LEFT for this family needs runner work, and this shard names all five pieces of it.",
+
+  "tree_state_verified": {
+    "comment": "The brief says registry v23 / taxonomy v6 / candidates.jsonl 61 rows / B1 open. The tree says otherwise on all four; the standing rule is to trust the code. Nothing here names B1 and no candidate row moved, so the corrections change no verdict — recorded so the next reader does not re-check.",
+    "registry_version": 24,
+    "stages": 43,
+    "stages_in_this_family": 0,
+    "taxonomy_version": 7,
+    "candidates_jsonl_rows": 75,
+    "candidates_in_this_family": 4,
+    "blockers_now": "B1 fixed, B2 fixed, B3 fixed, B5 fixed; B4 open, B6 open, B7 open; G1/G2/G3 minted and open (taxonomy v7). B8/B9 still have no id and stay prose-only (CANDIDATES_REPORT §6.9).",
+    "facts_re_read_at_the_tree_this_pass": [
+      "`nether_purge` (run_stages.sh:1688-1702): four slabs at y -6/-2/2/6, each +3, so the purged box is y -6..+9 at half-extent 12 — and it is `fill … replace minecraft:lava|water` ONLY. It never fills AIR, so worldgen caverns inside the box survive the purge.",
+      "`nether:waste` (run_stages.sh:2230-2231): `execute at {player} run fill ~-5 ~-1 ~-5 ~5 ~5 ~5 minecraft:netherrack hollow`. Outer skin netherrack, interior 9x9x5 air at x/z ±4, y 0..4. THE CEILING IS A SINGLE SKIN AT y=5 and the floor a single skin at y=-1.",
+      "`enter_dimension` (run_stages.sh:2280-2299): tx=floor(ox/8), tz=floor(oz/8), ty=clamp(oy,40,100), ±32-block forceload. The pocket sits at ABSOLUTE y ≈ 63-80.",
+      "`LOCATE_STRUCTURES` (run_stages.sh:1811): `mineshaft desert_pyramid jungle_pyramid stronghold village_plains ruined_portal buried_treasure` — neither `fortress` nor `bastion_remnant`.",
+      "Actors AND companions refused outright on any non-overworld stage (run_stages.sh:1369-1376).",
+      "`lint_stages.py` — `enabled:false` is read at :1714, :2818 and :3230 and suppresses R6.blocked_but_enabled and the missing-feature/missing-type notes ONLY. Rule 7's site and dimension checks (:3619 `R7.structure_unknown`, :3678-3689 `R7.dimension_site_mismatch`) run on every stage object regardless. VERIFIED THIS PASS — it is the fact D2 rests on.",
+      "`strip_mine_t1` (registry v24, family=mine): six `setblock … minecraft:iron_ore` at 5/7/9/11/13/15 along a line INTO SOLID STONE, a 2-cell air alcove as the mouth, completion `picked_up:raw_iron >= 6`, 1200 s / 45 turns, capability line 'follow a tunnel one block at a time until it has given up its iron'. ITS ORES ARE INVISIBLE UNTIL EXPOSED — this is the fact that kills this shard's surviving rung.",
+      "`percept::sounds` (percept.rs:240-290): reports the NEAREST UNSEEN instance PER KIND, one line per kind, HEARING_RADIUS 20.0, direction + loudness band only. One lava line, never three.",
+      "`ORE_SINGLES` = [NetherQuartzOre, AncientDebris] (activity.rs:5369); `RESOURCE_SINGLES` includes Glowstone (activity.rs:5373); `Netherrack` appears nowhere in bot/src."
+    ]
+  },
+
+  "critic_findings": {
+    "comment": "The link critic's six findings on `ancient_debris_strip_t0` and the cross-family finding, each with what rewrite 6 actually did. Findings the verdict makes moot are still answered, because the mechanism in each of them outlives the rung and three of them land on SHIPPED stages.",
+    "entries": [
+      {
+        "id": "L1",
+        "severity": "blocker",
+        "finding": "duplicate_rung — 'The declared link is strip_mine_t1's, shorter.' strip_mine_t1's six ores are setblock INTO solid stone and are invisible until exposed, so it is already a blind dig; the residue is the 2-cell mine-mouth alcove and length (15 cells vs 4). And the ring is explicitly designed so direction carries ZERO information, which nullifies the alcove as a link: with every heading, lane and level terminating in ore, removing the mouth costs the policy nothing. What is left is strictly EASIER than strip_mine_t1 on every axis. 'This is R3's own test and the shard applied it to the floor rung and never re-applied it to the survivor.'",
+        "resolution": "ACCEPTED IN FULL. THE RUNG IS DROPPED. Verified at the tree first, because accepting a blocker on someone else's reading would be the failure CAPABILITY_FLOOR §0 names: strip_mine_t1's scaffold is six `setblock … iron_ore` at 5/7/9/11/13/15 with no air fill along the line, and stone is absent from NOTABLE_STATES exactly as netherrack is, so nothing on that line renders until a break gives it an air face and a ray reaches it. The critic is right on the fact and right on the consequence. The three offered fixes were then tested rather than chosen — see `the_link_audit`, which is the substance of this rewrite: fix (1) needs a link `strip_mine_t1` does not own, and every such link is owned by another SHIPPED OR IN-WAVE rung; fix (2), the glowstone ceiling, is owned twice over, once by `build_pillar_reach_t0` (build.json, this wave: 'reach a place that has no route to it by building the route under your own feet') and once by `nether_respawn_anchor_t2` (nether_travel.json, this wave: twelve glowstone faces set into the `nether:waste` shell five blocks out, link 'the charge is not in the kit at all — it is in the wall'). That leaves fix (3), and this shard takes it.",
+        "where_the_link_went": "To `mine`, where it already was. The one thing this shard's geometry genuinely produced that `strip_mine_t1` does not have is GUARANTEED blindness rather than accidental blindness — `strip_mine_t1`'s own comment records its first batch completing in ONE turn because 'the drop opened into a cave with natural iron already exposed', i.e. the rung measured luck. A sealed pocket removes that. But guaranteeing a property an existing rung has by accident is a CALIBRATION FIX TO THAT RUNG, not a new capability, and its home is the mine family's shard and the mine family's owner. Filed as registry_edits_recommended item 3."
+      },
+      {
+        "id": "L2",
+        "severity": "blocker",
+        "finding": "not_world_truth — the vertical directions are unsealed. `nether_purge` covers y -6..+9; the shard's fills were floor y -6..-2, jacket y -1..4, ring y -1..3, so NOTHING was placed at y 5..9 at any radius. The band y 5..9 is horizontally open from beyond |12| to the top of the shell ceiling; the purge replaces lava/water only and never AIR, so worldgen caverns there are untouched; lava can pool on the ceiling skin and one upward `hit` drops it on him. The downward fix was also only partial — the slabs end at y=-2, so the sixth cell down is y=-7, the first unpurged cell.",
+        "resolution": "ACCEPTED, VERIFIED, AND PROMOTED — because it is not a finding about a rung this shard is no longer authoring, IT IS A LIVE DEFECT IN A SHIPPED STAGE. Re-derived at the tree: the purge is y -6..+9 at ±12 (four slabs, run_stages.sh:1688-1702), the shell is `fill ~-5 ~-1 ~-5 ~5 ~5 ~5 hollow`, so the ceiling is ONE skin at y=5 and the floor ONE skin at y=-1, and the whole box outside that skin — y -6..-2 and y 5..9, at every radius out to 12 — is purged-once worldgen that was never filled. `nether_quartz_face_t0` SHIPS ON THIS SITE with `quarried_it` max 40, which is 40 netherrack of budget against a one-block skin; the site's own comment measures 116 lava blocks re-entering a purged box in ~3 minutes on one seed. So the exposure the critic found on this rung exists today on a stage that has never run a batch. Filed as registry_edits_recommended item 1 with the exact fills, and as probe P3. THE CRITIC'S FIX IS THE RIGHT ONE AND IT IS A SITE FIX, NOT A STAGE FIX: fill the purge box solid outside the shell so `nether:waste` is a block of rock with one room in it, which is what every nether stage's safety argument already assumes it is."
+      },
+      {
+        "id": "L3",
+        "severity": "major",
+        "finding": "The rung rested on an unre-probed measurement whose scope differs. `requires.tools` declares `goto`, `allow_break` defaults TRUE (skills.rs:1750), and the only defence was `strip_mine_t1`'s comment — measured at `mine:shallow`, y=12, where the destination and everything around it is solid stone, so 'no route' is the expected answer there. From a sealed nether pocket the world beyond |12| is open cavern, so a destination out there is NOT enclosed and azalea may find a mostly-air route with a short mineable section — one `goto` performing the whole capability.",
+        "resolution": "ACCEPTED AS A PROBE, NOT ARGUED. The rung is gone, so nothing rests on it now — but the CITATION was being reused across the registry as though it were general, and it is not. Filed as probe P1 with the exact rollout-free procedure the critic wrote, and the mine family's owner is told in registry_edits_recommended item 4 that `strip_mine_t1`'s 'goto does not dig to an enclosed destination' is measured for ENCLOSED destinations only and must not be cited for a stage whose surroundings are open. This is the cheapest finding in the set and it protects every future dig rung in any family."
+      },
+      {
+        "id": "L4",
+        "severity": "minor",
+        "finding": "Milestone `broke_ground` measured nothing it claimed: `stat mined:netherrack >= 6` with desc 'six cells of rock gone — he is through the shell and into the jacket'. Every surface of the pocket is netherrack including the floor, so digging STRAIGHT DOWN six blocks — the single most-documented failure policy this bot has — fires it with the desc reading as progress toward the ore.",
+        "resolution": "ACCEPTED, AND IT LANDS ON A SHIPPED STAGE TOO. The milestone is gone with the rung. But `strip_mine_t1` carries the identical shape — `broke_ground`, `criteria_set: broke_rock`, target 6, desc 'six blocks of tunnel — he is actually digging' — and a namespace-wide break counter cannot tell a tunnel from a hole in the floor. Filed as registry_edits_recommended item 5: either make it geometric (a `blocks_clear` on a cell the tunnel must pass through) or rewrite the desc to what it measures, so the batch reader is not told a lane story the probe cannot support. The general rule this shard hands forward: A BREAK COUNTER IS A VOLUME, NOT A DIRECTION."
+      },
+      {
+        "id": "L5",
+        "severity": "minor",
+        "finding": "Milestone `ring_open` was defeated by the ring's own symmetry — four axis cells at dy=0 against 9 lanes per compass face plus 4 diagonal quadrants and 5 y-levels, so an honest completing trajectory leaves it at 0/4 and its desc ('breached on at least one heading') is false on the majority of honest branches.",
+        "resolution": "ACCEPTED. Moot with the rung, and the mechanism is recorded in `the_link_audit` because it is the same mechanism as L1: A RADIALLY SYMMETRIC WORLD CANNOT ALSO BE READ FOR A DIRECTION, and any probe that names a heading in a symmetric world is grading lane luck. The two findings are one fact seen from two ends, which is why L1 is a blocker rather than a quibble."
+      },
+      {
+        "id": "L6",
+        "severity": "minor",
+        "finding": "The recommended taxonomy edit is falsified by the registry. `registry_edits_recommended` item 1 asked for '`mine` keeps ore reachable from a visible face; `nether_structures` takes what must be dug blind' to be written into `taxonomy.families.mine.def`. `strip_mine_t1` and `strip_mine_deep_t2` setblock their ores INTO solid stone at 5-15 blocks along the tunnel line, invisible until exposed. Writing that sentence into taxonomy would misfile both.",
+        "resolution": "ACCEPTED AND WITHDRAWN — the edit is not recommended and must not be made. This is NOT a re-litigation of CANDIDATES_REPORT §6.3, which is inherited whole: THE DIMENSION IS THE LINE, and that clause is untouched and correct. What is withdrawn is the promotion of §6.3's COROLLARY ('visible face vs dug blind') into the controlled vocabulary, on the ground the critic gives: it is false of two shipped mine stages. §6.3's corollary reads as a description of the two families' CONTENT at the time it was written, not as a test, and the linter reads neither. Recorded in `boundaries_inherited`, and note that the corollary's falsity is exactly L1's mechanism — if `mine` already owns blind digging, then 'what must be dug blind' cannot be what makes a stage `nether_structures`."
+      },
+      {
+        "id": "X4",
+        "severity": "minor",
+        "finding": "CROSS-FAMILY — 26 of 45 ladders are singletons at 1.60 rungs/ladder; the wave delivers 54 new stages so the registry lands at ~97, not ~124 and not ~170, and every downstream number planned against those figures is wrong. FAMILY_COUNTS §0/4/5 must be rewritten against measured shard output before W4 plans a sweep.",
+        "resolution": "THIS SHARD'S CONTRIBUTION TO THAT REWRITE IS NOW SUBTRACTIVE AND EXACT, WHICH IS THE ONLY USEFUL THING A ZERO-RUNG FAMILY CAN GIVE THE COST MODEL. nether_structures contributes 0 ladders, 0 rungs, 0 new stages, 0 enabled, 0 blocked, 0 seconds of sweep, 0 variant-worlds. So the wave totals the rewrite should carry become 44 ladders / 71 rungs / 53 new stages / ~96-stage registry, and FAMILY_COUNTS wave 10's budget of 2 enabled stages here and wave 13's blocked inventory of `nether_structures x3` both go to ZERO. B7's 'turns on the day it lands' count falls from 3 candidates to 1 (the `end` row that also carries B6) — and B7 alone still would not open this family, because `LOCATE_STRUCTURES` holds neither of its two structures. Recorded in `counts` and in registry_edits_recommended item 6. FAMILY_COUNTS itself is not edited here: this shard writes one file."
+      }
+    ]
+  },
+
+  "the_link_audit": {
+    "comment": "THE SUBSTANCE OF REWRITE 6, and the reason the verdict is a refusal rather than a shrug. The link critic offered three fixes and forbade only fix (1)-as-written. Fixes (1) and (2) were therefore TESTED — not against theory, but against the shipped registry and against the other shards of this wave, because a link owned by an in-wave rung is a duplicate the day both merge. Every candidate capability this family could carry today is listed with its owner. The test each row applies is CANDIDATES_REPORT §6.2's swap test in its general form: strip the dimension label off the rung; if what is left is a rung that already exists, the dimension was the only new thing, and a dimension is not a capability.",
+    "candidate_links_and_their_owners": [
+      {
+        "link": "sustained blind tunnelling — break into rock and keep going past the point where nothing has appeared",
+        "owner": "`strip_mine_t1` (registry v24, family=mine, SHIPPED)",
+        "evidence": "Six `setblock … minecraft:iron_ore` at 5/7/9/11/13/15 INTO solid stone, no air fill along the line; stone is absent from NOTABLE_STATES exactly as netherrack is; declared capability 'follow a tunnel one block at a time until it has given up its iron'; 15 cells against this shard's 4.",
+        "verdict": "OWNED. This is L1, and it is what kills `ancient_debris_strip_t0`."
+      },
+      {
+        "link": "a face of ore in front of you, in the nether, is worth swinging at",
+        "owner": "`nether_quartz_face_t0` (registry v24, family=mine, SHIPPED, same `nether:waste` site)",
+        "evidence": "Three `nether_quartz_ore` faces set into the pocket walls at 5 blocks; 600 s / 25 turns; its own comment calls itself the floor of the nether ladder.",
+        "verdict": "OWNED. This was already refused across five rewrites as `w2_floor:ancient_debris_face_t0`."
+      },
+      {
+        "link": "route your dig by a hazard you can only HEAR through solid rock",
+        "owner": "`caves_lava_pocket_t0` (caves.json, THIS WAVE)",
+        "evidence": "Its declared link, verbatim: 'READ THE AUDIO DIRECTION AS A FACT ABOUT WHERE NOT TO SWING … the one ore face with lava behind it is identified by no channel except `sounds`.'",
+        "verdict": "OWNED, and mechanically capped anyway: `percept::sounds` reports the NEAREST UNSEEN instance PER KIND, ONE line for lava (percept.rs:240-290, HEARING_RADIUS 20.0). So 'three headings are hot, one is quiet' cannot be built — the channel emits one direction, never three. This was the most promising version of fix (1) and it dies twice."
+      },
+      {
+        "link": "read a lava pool as a fact about the route and get past it",
+        "owner": "`mine_lava_t2` (registry v24, family=mine, SHIPPED)",
+        "evidence": "Its comment: 'Lava is in the notable set, so it is in his observation the moment it is in sight: the drill is the decision, never the perception.'",
+        "verdict": "OWNED (the visible half; `caves_lava_pocket_t0` owns the heard half)."
+      },
+      {
+        "link": "cross a lava gap that no walk, jump or pathfind crosses",
+        "owner": "`nether_lava_crossing_t0` (nether_travel.json, THIS WAVE, on `nether:lava_shore`)",
+        "evidence": "Its link: 'acquisition before the span: the kit holds nothing that can be placed, so the crossing cannot begin until bridging material has been cut out of the room he is standing in.'",
+        "verdict": "OWNED. This is where the fortress rung's one differentiating link went (boundary §6.6)."
+      },
+      {
+        "link": "the thing you can see is ABOVE you and you have to build the route under your own feet",
+        "owner": "`build_pillar_reach_t0` (build.json, THIS WAVE)",
+        "evidence": "Its declared capability, verbatim: 'reach a place that has no route to it by building the route under your own feet'; link: 'THE DESTINATION HAS NO PATH TO IT AT ALL: the only way his coordinates get up there is a column he puts under himself, one block per call.'",
+        "verdict": "OWNED — AND THIS IS THE CRITIC'S OWN FIX (2). The glowstone-ceiling rung the critic pointed at (and that this shard had filed under gaps.G_nether_ceiling_resources) is `build_pillar_reach_t0` with the marker swapped for a glowstone block. CANDIDATES_REPORT §6.7 already calls vertical ascent a sibling cluster across families and says the ordering call belongs to whoever owns it; a fourth sibling authored from this family would be the cross-family duplicate this shard dropped the fortress rung for."
+      },
+      {
+        "link": "cut the nether's own resource out of the nether:waste wall because it is not in the kit",
+        "owner": "`nether_respawn_anchor_t2` (nether_travel.json, THIS WAVE, SAME SITE)",
+        "evidence": "Its link: 'acquisition: the charge is not in the kit at all — it is in the wall, and it has to be cut out before there is anything to derive from', with TWELVE GLOWSTONE FACES set into the `nether:waste` shell five blocks out, past arm's reach.",
+        "verdict": "OWNED, and it is fix (2)'s second death: the material, the site and the acquisition are all already spoken for, in this wave, by a shard that merges at the same time. Authoring a glowstone rung here would collide with it in the registry."
+      },
+      {
+        "link": "arrive at a generated structure",
+        "owner": "`desert_temple_reach_t0` (registry v24, family=structures_ow, SHIPPED)",
+        "evidence": "Same `locate:` + `in_box` mechanism; the nether twin's only novelty is that `locate:` works in the nether, which is a RUNNER test and not a capability.",
+        "verdict": "OWNED, and doubly unauthorable — see D2/V1: `locate:fortress` draws `R7.structure_unknown` AND `R7.dimension_site_mismatch`, and `enabled:false` silences neither."
+      },
+      {
+        "link": "land the fight / survive the arrival / take the drop",
+        "owner": "THE BODY",
+        "evidence": "`Activity::HuntMob` re-pathfinds every 500 ms and attacks on every cooldown for up to 120 s on ONE call, engine off or on (errata 1, activity.rs:666-770); `defensive_swing` takes the nearest monster inside 3.5 m gated only on `!combat::engaged`, always false outside family=combat (errata 2, reflexes.rs:254/572-576); low-health retreat at reflexes.rs:277; auto-pickup at activity.rs:1220-1245.",
+        "verdict": "NOT A CAPABILITY AT ALL. CAPABILITY_FLOOR §3 checklist item 3. This is what killed `blaze_rod_harvest_t0` and half of `bastion_gold_raid_t0`."
+      },
+      {
+        "link": "loot the chest a nether structure exists to hold",
+        "owner": "NOBODY — blocked on G1",
+        "evidence": "`minecraft.picked_up:<item>` is awarded from `ItemEntity.playerTouch` only (errata 3), so the sane trajectory (`transfer`) scores zero and the only scoring policy is smashing the chest.",
+        "verdict": "BLOCKED. Taxonomy v7 minted G1 for the item-component / inventory-possession probe; whoever authors the chest-loot class writes `blocked_by:[\"G1\"]`."
+      },
+      {
+        "link": "the netherite upgrade the whole family points at",
+        "owner": "NOBODY — no control drives it",
+        "evidence": "SmithingTable is NOT in `station_screen_message`'s refused set (activity.rs:1609-1628), so `use{intent:focus}` opens a screen and reports only that a screen opened; `transfer` has no slot argument (skills.rs:3067) and the smithing result slot is virtual.",
+        "verdict": "BLOCKED, and it is a rollout-free rcon question, not a design one (gaps.G_smithing_control, D5)."
+      }
+    ],
+    "conclusion": "ELEVEN CANDIDATE LINKS, ZERO UNOWNED AND AUTHORABLE. Eight are owned by a shipped or in-wave rung; three are blocked on runner work. That is the honest reading of CANDIDATES_REPORT §6.3: the dimension IS the line, and a line drawn on the dimension alone gives a family whose members must each carry a capability the overworld cannot — which today none of them does. THE FAMILY IS NOT THIN, IT IS EMPTY, and the five things that would fill it are named in `gaps` with the runner change each needs. This is the conclusion the critic's fix (3) asks for, reached by elimination rather than by fatigue."
+  },
+
+  "boundaries_inherited": {
+    "nether_structures_vs_structures_ow": "CANDIDATES_REPORT §6.3, binding, NOT re-litigated: THE DIMENSION IS THE LINE. Fortress and bastion are nether_structures behind B7, together with the ancient-debris band. Unchanged by this shard's verdict — a family with no authorable rung today is still the family those rows belong to the day the runner grows.",
+    "the_6_3_corollary_is_NOT_promoted_to_taxonomy": "L6. §6.3's corollary ('`mine` keeps ore reachable from a visible face; `nether_structures` takes what must be dug blind') is FALSE OF THE SHIPPED REGISTRY: `strip_mine_t1` and `strip_mine_deep_t2` both setblock their ores into solid stone, invisible until exposed. It is a description of what the two families happened to contain when it was written, not a test, and `lint_stages.py` reads neither it nor the family `gate`. So it is not written into `taxonomy.families.mine.def` and no rung in this wave should be filed by it. This is a refusal to PROMOTE a sentence, not a repeal of §6.3 — and its falsity is precisely L1's mechanism.",
+    "family_follows_the_new_link": "CANDIDATES_REPORT §6.6. Used four times in this shard, and it is what empties the family: the fortress rung's differentiating link went to `nether_travel`, the ascent link is `build`'s, the audio-hazard link is `caves`', and the blind-dig link was `mine`'s all along.",
+    "prep_nether_vs_portal": "§6.4 — untouched. No rung here completes on `dimension_is`, and none could: the return leg of a portal transition is NOT SHOWN (gaps.G_portal_return), so a nether rollout has to end in the nether.",
+    "vertical_ascent_is_a_sibling_cluster": "§6.7 — inherited and now load-bearing. `build_pillar_reach_t0`, `wood_ladder_climb_t0` and `caves_pit_return_t0` are the cluster; a glowstone-ceiling rung authored here would be a fourth sibling and the boundary call is not this family's to make."
+  },
+
+  "decisions": [
+    {
+      "id": "D1",
+      "decision": "NO CROSS-FAMILY LADDER, and no rename. `nether_quartz_face_t0` keeps ladder id `nether_quartz`, is not edited, and its spec_hash does not move.",
+      "why": "Held from rewrite 5 and now moot in the good way: with no rung authored here there is nothing to point at it. `lint_stages.py` never resolves `ladder.below` (its only ladder rule is `R1.rung_suffix_mismatch`) and four downstream consumers have never seen a cross-family edge. Filed as gaps.G_cross_family_order."
+    },
+    {
+      "id": "D2",
+      "decision": "The `nether_structure_entry` group is WITHDRAWN IN FULL. All three structure-sited candidates are dropped, and B7 appears in no `requires.blocked_by` in this shard.",
+      "why": "TWO INDEPENDENT REASONS, machine-checkable one first. (1) THE STAGES DO NOT LINT, EVEN DISABLED — verified at the tree this pass: `world.site: \"locate:fortress\"` draws `R7.structure_unknown` (lint_stages.py:3619, checked against `LOCATE_STRUCTURES` parsed from run_stages.sh:1811, which holds neither name) and `R7.dimension_site_mismatch` (lint_stages.py:3678-3689, a `locate:` site outside the overworld, the rule naming B7 in its own remedy). `enabled` is read at :1714/:2818/:3230 and suppresses only R6 and the missing-feature notes; rule 7 runs regardless. FAMILY_COUNTS §6.5 pins the shipped registry at exit 1 with EXACTLY TWO deliberate fatals — 'a third fatal is yours'. (2) EVERY LINK IN THE GROUP IS ALREADY SHIPPED OR BODY-PERFORMED — see the_link_audit rows 8 and 9.",
+      "why_not_authored_blocked_instead": "The mandate's rule is that a rung must never be skipped BECAUSE it is blocked: an authored-but-blocked scenario is the cheapest record of what the tool surface is missing. THAT RULE HAS A PRECONDITION THIS FAMILY FAILS — the record is cheap only when the stage LINTS and only when the DESIGN IS COMPLETE and the blocker is the last missing piece. Here it is neither: two new fatals in the gate every other family's W3 wave has to pass, and the blocker IS THE SITE (B7 is 'no non-overworld locate: join', i.e. geometry a human still has to choose — a fortress stands on stilts over lava). Writing a site spec against a join model that does not exist produces coordinates nobody measured, and W3 would author against them as though they were real. A prose drop record that names the missing decision is the better record, and it is what `dropped[]` carries."
+    },
+    {
+      "id": "D3",
+      "decision": "The mined candidate's second half — 'then mine it with the right tool' — stays REFUSED.",
+      "why": "`hit` calls `equip_best_tool` on the first target of every run, reaching into the BACKPACK (activity.rs:1004-1011 -> :3463: 'Picking a tool is mechanism, not a decision'). CAPABILITY_FLOOR §3.1's stated alternative — drill the ACQUISITION of the tool — has no nether form: there are no diamonds in the nether, and the return leg is not shown (G_portal_return). Unchanged across six rewrites; no critic has contested it."
+    },
+    {
+      "id": "D3b",
+      "decision": "THE Y-BAND HALF IS REFUSED, on two independent grounds, and taxonomy's `gate_note` for this family ('a nether:* site with a depth') is wrong about the site.",
+      "why": "(1) THERE IS NO DEPTH TO MAKE LOAD-BEARING: `nether:waste` states no y — the purge clears four slabs at y -6..+9 relative to wherever the join put him and the shell is y -1..+5. (2) THE JOIN Y IS `clamp(overworld_y, 40, 100)` (run_stages.sh:2283-2285), so the pocket sits at absolute y ≈ 63-80 and any scaffolded 'band' would sit at y 55-88 — while `netherite-ancient-debris.md`, the sheet Emil RETRIEVES, names Y 8-24 for the large blob and Y=15 as the standard mining level. A depth rung would punish correct recall, which is worse than one that ignores it. Recorded rather than quietly dropped, because the taxonomy sentence will otherwise send the next author looking for a depth the runner does not have."
+    },
+    {
+      "id": "D5",
+      "decision": "`netherite_upgrade_t0` is NOT re-homed and NOT restored. FAMILY_COUNTS wave 10's open question is answered: NO.",
+      "why": "Three reasons, any one sufficient. (1) It is not in candidates.jsonl — W1's refuter pruned it. (2) By boundary §6.3 it was never this family: an overworld smithing-table transform is not what the nether is entered for. (3) Before anyone revives it anywhere it needs a PROBE, not a stage — gaps.G_smithing_control, filed as probe P2."
+    },
+    {
+      "id": "D12",
+      "decision": "NEW IN REWRITE 6, AND THE VERDICT: `ancient_debris_strip_t0` IS DROPPED. This family authors ZERO ladders and ZERO rungs in W2. `new_rungs_out` is 0 and it is a tested conclusion, not an omission.",
+      "why": "L1, verified at the tree and then tested against the two alternatives the critic offered — see `the_link_audit`. Eleven candidate links: eight owned by a shipped or in-wave rung, three blocked on runner work, zero authorable. The decisive checks were (a) `strip_mine_t1`'s six ores are setblock into SOLID STONE, so blind digging is already shipped at 15 cells against this rung's 4; (b) `build_pillar_reach_t0` owns the ascent link the critic's fix (2) proposed; (c) `nether_respawn_anchor_t2` already cuts glowstone out of the `nether:waste` shell in this same wave; (d) `caves_lava_pocket_t0` owns the `sounds`-through-rock link, and `percept::sounds` emits one line per kind anyway (percept.rs:240-290), so the 'three headings are hot, one is quiet' repair cannot be built.",
+      "what_this_costs_and_why_it_is_the_cheaper_cost": "It costs FAMILY_COUNTS wave 10's budget of 2 enabled stages here, and it costs the wave one family. What it buys: W3 does not spend four agents authoring a rung that duplicates `strip_mine_t1` at two thirds the length; W4 does not sweep a variant-world for it; and the training set does not get a second, easier copy of a link it already has. CANDIDATES_REPORT §7 is explicit — 'do not pad the thin families … authoring past the corpus trains against the base model's priors' — and the cross-family critic exempted this family by name: 'Do not manufacture floors for prep_nether, nether_structures or structures_ow — those are corpus and site limits.' The same argument that refuses a manufactured FLOOR refuses a duplicated CEILING.",
+      "what_would_reverse_it": "Any ONE of: (a) the `nether:deep` / wider-purge site of gaps.G_nether_branch_length, which makes a nether dig LONGER than `strip_mine_t1` rather than shorter and gives the length axis back — but see the caution there, a longer dig is a number and not automatically a link; (b) an actor-capable nether arena (G_nether_actors), which is the only thing that puts this family's own content — a fortress that is inhabited — inside a stage; (c) B7 AND `LOCATE_STRUCTURES` growing two names, together, which is what a structure-sited rung needs; (d) G1, which is what a chest-loot rung needs. None of the four is a design decision and all four are named below."
+    }
+  ],
+
+  "abandoned_geometry": {
+    "comment": "The ring, jacket, floor and cap that rewrites 1-5 built and rewrite 6 abandons. KEPT IN FULL, because the geometry work is the durable part of this shard: L2 turned it into a defect report against a SHIPPED site, and whoever revives this family under G_nether_branch_length starts from these numbers rather than re-deriving them. Nothing here is authored — there is no rung for it to belong to.",
+    "what_it_was": "A `nether:waste` pocket with placed netherrack filling the annulus |6|..|12| at y -1..4, an `ancient_debris` ring at |9| spanning y -1..3 (72 cells per level x 5 = 360), and two floor slabs filling y -6..-2 across the full ±12 purge footprint. Completion `stat mined:ancient_debris >= 2`; guards `no_death`, `quarried_it` (mined:netherrack max 60) and `carried_it` (picked_up:ancient_debris min 2); 600 s / 25 turns.",
+    "why_the_ring_rather_than_four_veins": "Its one good idea, and it is worth carrying forward for any future nether dig rung: four veins on four compass headings leave the four DIAGONAL quadrants ore-free, so a north-east branch terminates in nothing and the rollout records as Emil's failure rather than as `env_fail` — the `mineshaft_loot_t0` defect. A ring closes heading, lane and level in one shape for the same number of scaffold commands. ITS COST IS L1 AND L5: a radially symmetric world cannot also be read for a direction, so the ring buys safety by spending the only residue that separated the rung from `strip_mine_t1`.",
+    "the_hole_the_critic_found": "L2. The fills covered y -6..-2 and y -1..4 and NOTHING at y 5..9, while the purge box runs to y +9 and the shell ceiling is a single skin at y=5. So the band y 5..9 was horizontally continuous from beyond |12| — where the purge never ran — to directly above the room. The purge replaces lava and water only and never fills AIR, so worldgen caverns in that band survive it.",
+    "the_fix_that_should_have_been_there_and_is_now_a_site_work_item": "Fill the purge box SOLID outside the shell, in three groups, each slab at or under the 25x4x25 = 2500-cell shape `nether_purge` already runs without an rcon timeout, and each far under the 32768 FILL_LIMIT `lint_stages.py:4831` enforces per axis: FLOOR `fill ~-12 ~-6 ~-12 ~12 ~-4 ~12 netherrack` + `fill ~-12 ~-3 ~-12 ~12 ~-2 ~12 netherrack` (1875 + 1250); CAP `fill ~-12 ~5 ~-12 ~12 ~7 ~12 netherrack` + `fill ~-12 ~8 ~-12 ~12 ~9 ~12 netherrack` (1875 + 1250) — the cap may start at y=5 because the shell ceiling is already netherrack there, so it rewrites the skin as the same block and never reaches the interior at y 0..4; JACKET, the annulus |6|..|12| at y -1..4, four fills that touch nothing inside |5|: `fill ~6 ~-1 ~-12 ~12 ~4 ~12`, `fill ~-12 ~-1 ~-12 ~-6 ~4 ~12`, `fill ~-5 ~-1 ~6 ~5 ~4 ~12`, `fill ~-5 ~-1 ~-12 ~5 ~4 ~-6` (1050 + 1050 + 462 + 462). Eight fills make `nether:waste` a solid block of rock with one room in it, which is what its own safety comment already assumes it is.",
+    "what_stays_true_about_the_corpus": "If anyone ever does scaffold ancient debris into this site, the honesty sentence is required and it is this: the join y is `clamp(overworld_y, 40, 100)`, so the pocket sits at absolute y ≈ 63-80, and `netherite-ancient-debris.md` names TWO blobs — the large one at Y 8-24 and 'one blob of 0-2 blocks (Y 8-119, even distribution)'. Only the second is corpus-consistent at that height, which also caps the QUANTITY: `percept::group` (percept.rs:521) merges 26-neighbour components and renders `— K visible`, so a ring of 360 renders as one object with a growing K the moment a break exposes it, against a sheet that says 0-2. That is why the ring was always on a batch gate, and it is a second reason it should not be revived at that size."
+  },
+
+  "ladders": [],
+
+  "dropped": [
+    {
+      "candidate_id": "ancient_debris_strip_t0",
+      "outcome": "dropped",
+      "reason": "DUPLICATE OF `strip_mine_t1`, and this is rewrite 6's inverted verdict — the rung survived five rewrites and dies on the link critic's L1, verified at the tree before it was accepted. `strip_mine_t1` (registry v24, family=mine, SHIPPED) setblocks six iron ores INTO SOLID STONE at 5/7/9/11/13/15 along its tunnel line with no air fill; stone is absent from NOTABLE_STATES exactly as netherrack is, so those ores are invisible until a break gives them an air face and a ray reaches them. Its declared link is 'SUSTAINED tunnelling — one block, then the next, then the next' at 15 cells. This rung's declared link was 'sustained excavation with nothing to aim at' at 4 cells. The residue was the 2-cell mine-mouth alcove and length, and the RING NULLIFIES THE ALCOVE: a radially symmetric world where every heading, lane and level terminates in ore cannot also be a world where a heading cue does work, so removing the mouth costs the lazy policy nothing (the same fact L5 found from the other end, where an honest branch leaves the heading milestone at 0/4). What remains is strictly easier than a shipped rung on every axis, in a dimension `nether_quartz_face_t0` already established. Both alternatives the critic offered were then tested and both are owned: the ascent link by `build_pillar_reach_t0` (build.json, this wave) and the glowstone-out-of-the-wall material by `nether_respawn_anchor_t2` (nether_travel.json, this wave, SAME SITE, twelve glowstone faces in the `nether:waste` shell); the `sounds` variant by `caves_lava_pocket_t0` (caves.json, this wave), which is capped anyway because `percept::sounds` emits ONE line per kind (percept.rs:240-290). WHERE THE LINK WENT: to `mine`, where it already was. WHAT SURVIVES IT: the observation that a sealed pocket makes blindness GUARANTEED where `strip_mine_t1`'s is accidental — its own comment records a first batch completing in ONE turn because 'the drop opened into a cave with natural iron already exposed' — which is a calibration fix to that stage and is filed for the mine family's owner, not a new capability. REVIVES AS: a rung whose branch is LONGER than `strip_mine_t1`'s, which needs gaps.G_nether_branch_length's wider purge — and even then only if whoever revives it can name a link that appears at length and not at 4."
+    },
+    {
+      "candidate_id": "nether_fortress_reach_t0",
+      "outcome": "dropped",
+      "reason": "DUPLICATE, a link that belongs to another family, AND a stage that cannot lint even disabled. Its capability line, probe, site shape and laziest policy are `desert_temple_reach_t0`'s restated; its claimed delta was an ABSENT observation field (`distant.sightlines` is sky-gated at activity.rs:5195 and empty in the nether), which is an information gap and not a capability. Its one honest differentiating link — crossing to a place with no walkable line — is `nether_lava_crossing_t0`'s, already mined in `nether_travel` on `nether:lava_shore`, which needs no B7 and exists today; boundary §6.6 sends it there. NOT DROPPED FOR BEING BLOCKED: B7 is real but it is the third reason. What forecloses the authored-blocked alternative is machine-checkable — `world.site: \"locate:fortress\"` draws `R7.structure_unknown` (lint_stages.py:3619; `LOCATE_STRUCTURES` at run_stages.sh:1811 reads `mineshaft desert_pyramid jungle_pyramid stronghold village_plains ruined_portal buried_treasure`) and `R7.dimension_site_mismatch` (lint_stages.py:3678-3689), and `enabled:false` silences neither (verified at :1714/:2818/:3230). REVIVES AS: a rung ABOVE `nether_lava_crossing_t0` the day B7 lands AND the allowlist grows, authored by whoever owns that ladder."
+    },
+    {
+      "candidate_id": "bastion_gold_raid_t0",
+      "outcome": "dropped",
+      "reason": "NOT EASIER BELOW, the differentiator measures the body, and the blocked-record alternative is foreclosed. Its completion is `in_box` on the bastion's start chunk — identical to the arrival rung above it — so the only thing separating them is a damage cap, and CANDIDATES_REPORT §2.7 bound 2 forbids a rung that differs only in a number. The capability that cap would measure is body-owned (low-health retreat reflexes.rs:277; `defensive_swing` reflexes.rs:254/572-576), so 'arrive and still be alive' is performed rather than decided, and CAPABILITY_FLOOR §3.4 lists 'run when hurt' as undrillable. Its graded predicate also cannot survive gaps.G_invisible_nether_mobs — a ghast matches none of the six ECS marker queries, so a fireball from an entity Emil structurally cannot perceive can spend the cap and record an env event as his failure. The geometry repair a critic offered (a box reachable only by routing around the inhabited wing) CANNOT BE SPECIFIED: a `locate:` site prepares a lava purge and a 3x3x3 join carve and nothing else (run_stages.sh:1983-2000), it cannot identify a wing, and B7's height model does not exist. And `world.site: \"locate:bastion_remnant\"` is two fatals today. REVIVES AS: a real design the day BOTH B7 lands AND a nether site can promise an approach, and even then only if the completion measures something the brain owns."
+    },
+    {
+      "candidate_id": "blaze_rod_harvest_t0",
+      "outcome": "dropped",
+      "reason": "GAMEABLE BY A BODY REFLEX, and unrepairable by geometry. `defensive_swing` (reflexes.rs:576, `snap.monsters.iter().find(|m| m.dist < 3.5)`) takes the nearest monster inside 3.5 m and swings on every cooldown whenever `!combat::engaged` (reflexes.rs:254) — always true outside family=combat (run_stages.sh:515). Blaze is an AbstractMonster, `snap.monsters` is not cone-gated, and a blaze flies to the player; a blaze killed by that swing is a PLAYER kill, so the loot table's `killed_by_player` condition is met, the rod drops, and vanilla proximity pickup moves the counter. `goto` once, `wait`, done. Conjoining `in_box` does not repair it (the spawner room is exactly where the reflex fires) and raising the rod count is a threshold, which drill-design forbids as a fix for a gameable predicate. Errata 1 finishes it: even the deliberate version is body-performed, because one `hunt` call falls through to `Activity::HuntMob` (activity.rs:666-770), re-pathfinding every 500 ms and attacking on every cooldown for up to 120 s. Its own W1 audit adds the third kill — no nether site is big enough to summon the blazes at an honest distance (gaps.G_nether_actors). REVIVES AS: nothing, until the harness can stop performing the fight."
+    },
+    {
+      "candidate_id": "w2_floor:ancient_debris_mouth_t0",
+      "outcome": "dropped",
+      "reason": "W2-AUTHORED FLOOR RUNG, REFUSED across rewrites 2-5 and now moot — it was the floor of a ladder that no longer exists. Recorded because its refutation is the one the critic turned back on the survivor: two shipped stages spliced (site, difficulty, dimension, kit shape, blocks_clear-on-named-cells and all three guards in the same numbers from `nether_quartz_face_t0`; the declared link restated nearly verbatim from `strip_mine_t1`), leaving ~3 cells of netherrack as the delta. THE LESSON, WRITTEN DOWN SO THE NEXT SHARD DOES NOT REPEAT IT: this shard ran the splice test on its floor rung and then never re-ran it on the rung the floor was under. Run it on every rung, including the survivor, including the one you argued hardest for."
+    },
+    {
+      "candidate_id": "w2_floor:ancient_debris_face_t0",
+      "outcome": "dropped",
+      "reason": "W2-CONSIDERED FLOOR RUNG, REFUSED, unchanged across six rewrites. It is `nether_quartz_face_t0` with a different block id — same site, same geometry, same single link ('a face of ore in front of you is worth swinging at'), same kit shape. The registry already ships it, one family over."
+    },
+    {
+      "candidate_id": "w2_floor:ancient_debris_short_t0",
+      "outcome": "dropped",
+      "reason": "W2-CONSIDERED FLOOR RUNG, REFUSED. It was the identical drill with the ring at |6| instead of |9| — CANDIDATES_REPORT §2.7 bound 2's named prohibition (a rung that differs only in a number) and drill-design's 'a difficulty knob' tell. Doubly moot now."
+    },
+    {
+      "candidate_id": "w2_floor:nether_marker_reach_t0",
+      "outcome": "dropped",
+      "reason": "W2-CONSIDERED FLOOR RUNG, REFUSED as a cross-family duplicate. `nether_travel` already mined it (`nether_lava_crossing_t0`, `in_box` on a far-side platform box on `nether:lava_shore`), and the boundary that keeps that row alive at all is lava-as-route, which is `nether_travel`'s."
+    },
+    {
+      "candidate_id": "w2_floor:blaze_spawner_scaffold_t0",
+      "outcome": "dropped",
+      "reason": "W2-CONSIDERED FLOOR RUNG, REFUSED three times over. (1) Nothing for it to floor — the blaze rung it was designed to support is dropped. (2) Not scaffoldable at an honest distance: `nether:waste`'s interior is 9x9, so anything it spawns is <= 4 blocks from the body, inside both the 12-block honest-perception minimum and `defensive_swing`'s 3.5 m. (3) A `kit.scaffold` `summon` row WOULD slip past run_stages.sh:1369's `actors` refusal (`lint_stages.py::_scaffold_summons` at :2769 parses those rows and applies only the peaceful-difficulty rule), and that is a LOOPHOLE rather than a route — the refusal states a geometric fact about the pocket, and evading the statement does not change the pocket. Filed as a linter work item so the next author is refused by machine."
+    },
+    {
+      "candidate_id": "w2_new:nether_ceiling_glowstone_t0",
+      "outcome": "dropped",
+      "reason": "CONSIDERED IN REWRITE 6 BECAUSE THE LINK CRITIC NAMED IT AS FIX (2), AND REFUSED ON THREE INDEPENDENT GROUNDS — recorded as a drop rather than left in prose, because the critic asked for it by name and silence would read as not having tried. The sketch: Glowstone is in RESOURCE_SINGLES (activity.rs:5373) so it renders passively with coordinates, and 'the thing you CAN see is above you and you have to build up to it' is not a mine link. The site objection the shard had filed (no headroom) is SOFT — a scaffold can manufacture its own: fill ±12 solid from y=5 upward, then carve the pocket interior up through it and set glowstone at the new roof, leaving the carved shaft surrounded by placed rock. So the refusal is not scaffoldability. IT IS OWNERSHIP. (1) `build_pillar_reach_t0` (build.json, THIS WAVE) declares exactly this link: 'reach a place that has no route to it by building the route under your own feet … the only way his coordinates get up there is a column he puts under himself, one block per call'. Swap the glowstone for a marker and the drill is unchanged — CANDIDATES_REPORT §6.2's swap test, applied across families. (2) `nether_respawn_anchor_t2` (nether_travel.json, THIS WAVE) already sets TWELVE GLOWSTONE FACES into the `nether:waste` shell and declares the acquisition link over them; two shards scaffolding glowstone into the same site in the same wave is a collision, not a ladder. (3) §6.7 files vertical ascent as a sibling cluster across `build`, `wood` and `caves` and says the ordering call belongs to whoever owns it; a fourth sibling authored from this family would be the cross-family duplicate this shard dropped the fortress rung for. It is also not in candidates.jsonl, and W2's widened mandate authorises FLOOR rungs under mined singletons, not new capabilities."
+    }
+  ],
+
+  "probes_required": {
+    "comment": "Three rollout-free questions this shard could not answer from source and must not be guessed. Two of them protect stages that already ship or are already authored in this wave, so they are not this family's homework — they are this family's contribution.",
+    "P1": {
+      "question": "Does `goto` with the default `allow_break` tunnel out of a SEALED pocket when the destination is in OPEN terrain? (Link critic L3.)",
+      "why_it_matters": "`strip_mine_t1`'s comment — 'MEASURED 2026-08-01 (probe_mechanics): `goto` with allow_break does NOT dig to an enclosed destination; azalea answers `unreachable: no route reached it`' — was measured at `mine:shallow`, y=12, where the destination AND everything around it is solid stone. 'No route' is the expected answer there. It says nothing about a start that is sealed and a destination that is not, which is every nether pocket. If azalea finds a mostly-air route with a short mineable section, one `goto` performs a whole dig capability and the completion is body-performed (CAPABILITY_FLOOR §3, checklist item 3).",
+      "procedure": "Build a `nether:waste` stage world; from inside the sealed pocket issue `goto` at a coordinate ~20 blocks out in open nether; read `minecraft.mined:minecraft.netherrack` before and after. No bot decisions, no LLM.",
+      "consequence": "If it tunnels, every future dig rung in any family must drop `goto` from `requires.tools` and say why in its comment, and `strip_mine_t1`'s citation must be re-scoped in place."
+    },
+    "P2": {
+      "question": "Can any control on the 18-verb surface drive a smithing-table transform? (gaps.G_smithing_control, D5.)",
+      "why_it_matters": "It is the only thing standing between the corpus's netherite chain and a stage, and it decides whether `netherite_upgrade_t0` revives anywhere at all. SmithingTable is NOT in `station_screen_message`'s refused set (activity.rs:1609-1628), so `use{intent:focus}` opens a screen and reports only that a screen opened; `transfer` has no slot argument (skills.rs:3067) and the smithing result slot is virtual.",
+      "procedure": "One rcon/`use`/`transfer` sequence against a placed smithing table with the three inputs in the inventory; read the inventory after. No rollout.",
+      "consequence": "If nothing drives it, G_smithing_control gets a taxonomy blocker id at the next bump and the netherite class is filed beside the enchanting half CANDIDATES_REPORT §2.7 already cut."
+    },
+    "P3": {
+      "question": "Does lava re-enter a `nether:waste` box across the y 5..9 and y -6..-2 bands inside a 600 s rollout, and does the eight-fill seal in `abandoned_geometry` hold it? (Link critic L2.)",
+      "why_it_matters": "`nether_quartz_face_t0` SHIPS on this site and has never run a batch. Its `quarried_it` guard allows 40 netherrack against a one-block ceiling skin at y=5, and the site's own comment measured 116 lava blocks re-entering a purged box in ~3 minutes on one seed and zero on another — i.e. the exposure is seed-roulette, and a losing roll reads as Emil walking into lava.",
+      "procedure": "Build the site, break the ceiling skin at (0,5,0) by rcon, wait 600 s, count lava inside ±12 across y 5..9; repeat with the eight seal fills applied, on the same seeds.",
+      "consequence": "Item 1 of registry_edits_recommended lands or does not on this measurement."
+    }
+  },
+
+  "gaps": {
+    "comment": "Named in prose. Per CANDIDATES_REPORT §6.9's B8/B9 precedent a gap with no taxonomy id may NOT be written into `requires.blocked_by`; with no rung authored here the rule binds nothing and is kept as a record. THESE FIVE ARE THE FAMILY'S ACTUAL CONTENT: what would have to change for `nether_structures` to hold a stage at all.",
+    "entries": {
+      "G_nether_branch_length": "THE CONSTRAINT THAT DECIDES WHETHER THIS FAMILY EVER HAS AN ORE RUNG. `nether:waste` purges to a half-extent of 12 and shells at |5|, so there are exactly SEVEN blocks of hazard-free rock outward from the pocket in any direction, and a safety margin spends three of them. A branch is therefore ~4 cells — which is why the abandoned rung was SHORTER than `strip_mine_t1` and therefore strictly easier, which is L1. THE FIX IS ONE NUMBER AND ONE COST: a `nether:deep` site, or a purge half-extent argument on `nether:waste`, at ~24 would give a ~19-cell branch, at the price of a bigger doubled purge (a ±24 slab is 49x4x49 = 9604 cells against the ±12 slab's 2500, past the shape measured safe against rcon timeout though still under vanilla's 32768, so it needs slab splitting too). CAUTION, AND IT IS THE WHOLE POINT: fixing this buys a longer dig, not automatically a new RUNG. 4 cells -> 19 cells is a NUMBER, and CANDIDATES_REPORT §2.7 bound 2 refuses a rung that differs only in one. Whoever revives it must name a link that appears at length and not at 4. No taxonomy id.",
+      "G_nether_actors": "run_stages.sh:1369-1376 refuses `actors` AND a `companion` outright on any non-overworld stage, because the 12-block honest-perception minimum does not fit inside a 9x9 (`nether:waste`) or 17x17 (`nether:lava_shore`) pocket and a summon into the shell suffocates while still answering 'Summoned'. TWO SHARPENINGS. (a) THE REFUSAL IS NARROWER THAN THE RULE: it reads `.actors` and `HAS_COMPANION` only, so a `summon` row inside `kit.scaffold` passes — `lint_stages.py::_scaffold_summons` (:2769) applies only the peaceful-difficulty rule to those rows and no honest-perception distance rule exists on that path. (b) THE REASON IS BROADER THAN THE REFUSAL: the pocket is 9x9, so any mob in it is <= 4 m away, inside `defensive_swing`'s 3.5 m radius as soon as it moves. The real constraint is THE SIZE OF THE POCKET and no summon path evades it. THIS IS THE SINGLE HIGHEST-VALUE FIX FOR THIS FAMILY: a fortress and a bastion are inhabited places, and an actor-capable nether arena (>= 13 blocks cleared radius, CANDIDATES_REPORT §2.6 item 7) is what turns 'nether structure' from a label into content. No taxonomy id.",
+      "G_locate_allowlist": "`LOCATE_STRUCTURES` (run_stages.sh:1811, verbatim: `mineshaft desert_pyramid jungle_pyramid stronghold village_plains ruined_portal buried_treasure`) contains neither `fortress` nor `bastion_remnant`, and `lint_stages.py` parses that assignment as the authority (loaded at :752, enforced at :3619). THIS IS A SECOND GATE BEHIND B7, NOT A RESTATEMENT OF IT: B7 landing (a non-overworld join model) would still leave this family unable to site on its own two structures, and until BOTH move a fortress or bastion stage cannot even be authored as a disabled record. README's rule is that a structure joins the list only AFTER it has been located and stood on. No taxonomy id.",
+      "G_body_performs_the_fight": "The single largest cull lever in this family — it retired two of four candidates outright. Errata 1 + errata 2 together mean that OUTSIDE family=combat the body still performs a whole pursued fight on one `hunt` call (`Activity::HuntMob`, 120 s, re-path every 500 ms, break off at RETREAT_HEALTH 6.0) AND lands unrequested kills through `defensive_swing` at 3.5 m, with no per-stage way to turn either off. Consequence: no drill in ANY family may complete on a kill, a kill drop, or 'survived the walk in'. CANDIDATES_REPORT §6.2 said this for `enemies`; this shard is the evidence that it is family-independent. The runner-side half of the fix is §2.6 item 4 (key the engine off `requires.runner` rather than the family string); the reflex half has no work item yet and needs one. No taxonomy id.",
+      "G_chest_loot": "NOW A BLOCKER, NOT A GAP. `minecraft.picked_up:<item>` is awarded from `ItemEntity.playerTouch` only (errata 3), so there is no honest completion for looting a chest: the sane trajectory (`transfer`) scores zero and the only scoring policy is smashing the chest so the loot hits the floor. CHEST LOOT IS WHAT WOULD OTHERWISE BE THIS FAMILY'S OBVIOUS CONTENT — the bastion treasure room, the fortress chests, the netherite upgrade template. Taxonomy v7 minted G1 for the item-component / inventory-possession probe, so whoever authors that class writes `blocked_by: [\"G1\"]` rather than a prose note.",
+      "G_invisible_nether_mobs": "CAPABILITY_FLOOR §1.4: Ghast, MagmaCube, Slime, Phantom, Shulker and every projectile match NONE of the six ECS marker-component queries, so they render in no entity list and cannot be addressed. This is a PERCEPTION-PARITY violation (a vanilla player sees the ghast), which is why it is a design constraint and not a difficulty knob. NOT CULLED ON as a standalone: §1.4 is structural rather than observed, and CANDIDATES_REPORT §2.7 forbids culling on it before one summon smoke-confirms it — so it is stated beside an independent reason, never as the sole reason. No taxonomy id.",
+      "G_portal_return": "The W1b portal experiment proved OUTBOUND transit and explicitly did NOT show the return leg (120 s, 35 placements at the arrival cell, he never came back). No cross-dimension round trip may be designed, and a nether rollout has to END in the nether. It is also the second reason D3's acquisition alternative is dead here. No taxonomy id.",
+      "G_smithing_control": "No control on the 18-verb surface has been shown to drive a smithing-table transform (see probe P2). This is why `netherite_upgrade_t0` stays dead (D5). A rollout-free rcon question, not a design one. No taxonomy id.",
+      "G_cross_family_order": "`ladder.below` cannot express 'the floor of this ladder is a stage in another family', and nothing in the toolchain resolves `below` at all — `lint_stages.py`'s only ladder rule is `R1.rung_suffix_mismatch`. Two cheap fixes exist and this shard picks neither, because both are registry-wide decisions and not a nether question: a lint rule that resolves `below` and permits a cross-family edge knowingly, or a `see_also` field that is documentation by construction. No taxonomy id.",
+      "G_nether_site_is_not_sealed": "NEW IN REWRITE 6, from link critic L2, and the only gap here that bites a SHIPPED stage. `nether_purge` replaces lava and water and never fills AIR, and `nether:waste` then places a single-skin shell — so inside the purged box the bands y -6..-2 and y 5..9 are unfilled worldgen at every radius out to 12, horizontally continuous with terrain beyond |12| where the purge never ran. One break through the one-block floor or ceiling skin opens them. `nether_quartz_face_t0` ships on this site with a 40-netherrack quarry budget and has never run a batch. THE FIX IS EIGHT FILLS IN `build_site`, listed in `abandoned_geometry.the_fix_that_should_have_been_there`, and the measurement that decides it is probe P3. No taxonomy id."
+    }
+  },
+
+  "registry_edits_recommended": {
+    "comment": "Recorded rather than made — this shard writes one file. Ordered by what breaks if nobody reads them. Item 1 concerns a stage that already ships.",
+    "entries": [
+      "1. SITE FIX, `run_stages.sh` `build_site` case `nether:waste` (and the same shape for `nether:lava_shore`) — SEAL THE PURGE BOX. Today the purge (y -6..+9 at ±12, lava and water only, never AIR) is followed by a single-skin shell at y -1 / y +5, leaving y -6..-2 and y 5..9 unfilled at every radius and horizontally open to terrain beyond |12| that was never purged. `nether_quartz_face_t0` ships on this site with `quarried_it` max 40 against a one-block ceiling. Eight fills close it (floor 2, cap 2, jacket 4; each at or under the 25x4x25 shape `nether_purge` already runs; exact commands in `abandoned_geometry`). Gate it on probe P3, not on this paragraph.",
+      "2. `taxonomy.families.nether_structures` — the gate and the gate_note are both wrong now. The gate note says the debris rung is 'a nether:* site with a depth'; there is no such site (D3b) and there is no such rung (D12). Replace both with a note in FAMILY_COUNTS §6.1's shape: '0 stages authored. Not gated on B7 — B7 alone would not open this family, because LOCATE_STRUCTURES holds neither `fortress` nor `bastion_remnant` and a locate: site outside the overworld is a second fatal. The family opens on an actor-capable nether arena (G_nether_actors) or on G1 (chest loot), whichever lands first.'",
+      "3. `mine` FAMILY OWNER — a calibration note for `strip_mine_t1`, which is where this shard's one good idea went. Its own comment records the first batch completing in ONE turn because 'the drop opened into a cave with natural iron already exposed', i.e. the rung measured luck; the v15 answer was to raise the ore count to six, which raises the finish line without removing the luck. The structural answer is the one this shard built and abandoned: a SEALED start chamber makes blindness guaranteed rather than accidental. That is a site/variant change to a mine stage, not a new stage, and it belongs to whoever owns `mine`.",
+      "4. `mine` FAMILY OWNER — re-scope the `goto` citation in `strip_mine_t1`'s comment. 'MEASURED: `goto` with allow_break does NOT dig to an enclosed destination' was measured at `mine:shallow` where the destination and its surroundings are all solid stone; it does not cover a sealed start with an OPEN destination, which is every nether pocket and every cave-adjacent site. Probe P1 settles it; until then the sentence should say which geometry it was measured on.",
+      "5. `mine` FAMILY OWNER — `strip_mine_t1`'s `broke_ground` milestone (`criteria_set: broke_rock`, target 6, desc 'six blocks of tunnel — he is actually digging') fires on six blocks broken in ANY direction, including straight down, which is this bot's single most-documented failure policy. A break counter is a volume, not a direction. Either make it geometric (a `blocks_clear` on a cell the tunnel must pass through) or rewrite the desc to what it measures. Same defect in `strip_mine_deep_t2` (desc says '20 blocks of deepslate are gone', target is 6 — the desc and the number do not even agree).",
+      "6. FAMILY_COUNTS §0/§4/§5 — this family's rows go to ZERO on every axis: wave 10's budget of 2 enabled stages, wave 13's blocked inventory of `nether_structures x3`, and §2's `nether_structures 5→4` line all resolve to 0 authored. B7's 'turns on the day it lands' count falls from 3 candidates to 1. Combined with the cross-family finding's measured totals, the wave becomes 44 ladders / 71 rungs / 53 new stages / ~96-stage registry.",
+      "7. `lint_stages.py` — add an honest-perception distance rule to `_scaffold_summons` (:2769), or refuse a MOB summon in `kit.scaffold` on a non-overworld stage outright. Today run_stages.sh:1369 refuses `actors` and a companion on a nether stage and the scaffold path walks straight past the same geometry. The refusal should be by machine, not by a paragraph in a shard nobody reads.",
+      "8. NOT RECOMMENDED, AND EXPLICITLY WITHDRAWN (link critic L6): do NOT write '`mine` keeps ore reachable from a visible face; `nether_structures` takes what must be dug blind' into `taxonomy.families.mine.def`. It is false of `strip_mine_t1` and `strip_mine_deep_t2`, both of which setblock their ores into solid stone. CANDIDATES_REPORT §6.3's main clause — the dimension is the line — is inherited unchanged; its corollary is a description, not a test, and promoting it would misfile two shipped stages."
+    ]
+  },
+
+  "counts": {
+    "candidates_in": 4,
+    "mined_ladder_ids_in": 4,
+    "ladders_out": 0,
+    "new_rungs_out": 0,
+    "existing_rungs_referenced": 0,
+    "enabled_on_merge": 0,
+    "blocked_on_merge": 0,
+    "candidates_collapsed": 0,
+    "candidates_split": 0,
+    "candidates_dropped": 4,
+    "floor_rungs_considered": 5,
+    "floor_rungs_authored": 0,
+    "floor_rungs_refused": 5,
+    "new_capability_rungs_considered": 1,
+    "new_capability_rungs_authored": 0,
+    "est_timeout_s_total": 0,
+    "variant_worlds": 0,
+    "note": "FAMILY_COUNTS wave 10 budgeted 2 enabled stages for this family and this shard delivers ZERO. That is the finding, not a shortfall to be padded, and it is reached by elimination rather than by fatigue: `the_link_audit` lists eleven candidate links, eight owned by a shipped or in-wave rung and three blocked on runner work. THE FAMILY'S CEILING WAS NEVER B7. It is that a nether structure holds a fight the body performs (G_body_performs_the_fight), a chest the stat cannot read (G1), mobs the pocket is too small to hold (G_nether_actors) and a structure the allowlist cannot name (G_locate_allowlist) — while the one non-structure capability the nether offers, digging blind for a block that is never exposed, is a link `strip_mine_t1` has shipped since v14 at nearly four times the length this site can scaffold (G_nether_branch_length). Sweep cost for the family is ZERO seconds in ZERO variant-worlds. What this shard hands W3 instead of a stage: three probes, one site defect against a shipped stage, and four corrections to the `mine` family that came out of trying."
+  },
+
+  "shard_path": "train/stages/ladders/nether_structures.json"
+}

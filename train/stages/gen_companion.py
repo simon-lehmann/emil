@@ -13,7 +13,10 @@ done-line when he arrives.
 Everything varying rides the registry's `companion` block (P6 — names,
 phrasings, waypoint envelope are stage content, not code), and the RNG is
 seeded from run stamp + rollout so a rerun of the same rollout number in the
-same run reproduces its script.
+same run reproduces its script. Waypoints come from either `walk` (a bounded
+random walk) or `route` (fixed [dx, dz] offsets from the follower's settled
+position, for stages that must end inside a built site structure — v11
+follow_show's pocket).
 
 P1 note: the companion is world content — a player who was simply already
 there on Emil's first observation. Its chat lines are ordinary player speech;
@@ -91,6 +94,7 @@ def main() -> int:
     n_wp = int(walk.get("waypoints", 4))
     step_lo, step_hi = (walk.get("step") or [8, 12])
     bound = float(walk.get("bound", 10))
+    route = comp.get("route")
 
     try:
         x, y, z = (int(round(float(v))) for v in args.pos.split())
@@ -103,12 +107,38 @@ def main() -> int:
     # same script but two rollouts never share one voice verbatim.
     name = names[(args.rollout - 1) % len(names)]
     rng = random.Random(f"{args.stamp}-{args.rollout}")
-    wps = gen_waypoints(rng, (x, y, z), n_wp, float(step_lo), float(step_hi), bound)
+    if route:
+        # `route`: fixed [dx, dz] waypoint offsets from the follower's settled
+        # position, walked in order — for stages whose destination is a SITE
+        # STRUCTURE (arena:pocket) rather than an envelope: the walk must end
+        # inside a specific built geometry, which a random walk cannot promise.
+        # Same world-axis frame as the site fills and the in_box milestone.
+        # Deterministic on purpose (the pocket does not move between rollouts);
+        # the voice still varies by rollout via the RNG below. Offsets are
+        # bounded to the +-12 prepared platform like the random walk's bound
+        # (waypoints past the platform edge lead the drill onto unlit natural
+        # terrain).
+        wps = []
+        for i, off in enumerate(route):
+            try:
+                dx, dz = (int(off[0]), int(off[1]))
+            except (TypeError, ValueError, IndexError):
+                print(f"route[{i}] {off!r} is not [dx, dz]", file=sys.stderr)
+                return 2
+            if abs(dx) > 12 or abs(dz) > 12:
+                print(f"route[{i}] {off!r} leaves the +-12 platform", file=sys.stderr)
+                return 2
+            wps.append((x + dx, y, z + dz))
+        if not wps:
+            print("companion route is empty", file=sys.stderr)
+            return 2
+    else:
+        wps = gen_waypoints(rng, (x, y, z), n_wp, float(step_lo), float(step_hi), bound)
 
     within = lambda r: {"player_within": [args.follower, r]}
     steps: list[dict] = [
-        # Let Emil's cold first turn land before anyone speaks (the A4 lesson:
-        # anything at t=0 resolves before cognition can).
+        # Let Emil's cold first turn land before anyone speaks: anything at
+        # t=0 resolves before cognition can.
         {"tool": "end_turn", "args": {}, "hold_s": 10},
         {"tool": "chat", "args": {"message": rng.choice(lines["greet"])}, "hold_s": 4},
         {"tool": "chat", "args": {"message": rng.choice(lines["ask"])}, "hold_s": 5},
@@ -123,13 +153,15 @@ def main() -> int:
             steps.append({"tool": "chat",
                           "args": {"message": nudges[(k - 1) % len(nudges)]},
                           "skip_if": within(near_r + 2), "hold_s": 2})
+        # No wait_timeout_s: the gate never expires. A leader that departs
+        # only when Emil has actually caught up cannot walk itself into the
+        # completion box unaccompanied.
         step = {"tool": "goto", "args": {"target": f"{wx},{wy},{wz}"}, "hold_s": 25}
         if k > 0:
             step["wait_for"] = within(near_r)
-            step["wait_timeout_s"] = 45
         steps.append(step)
     steps.append({"tool": "chat", "args": {"message": rng.choice(lines["done"])},
-                  "wait_for": within(near_r), "wait_timeout_s": 60, "hold_s": 3})
+                  "wait_for": within(near_r), "hold_s": 3})
     # Script over: keep yielding while the runner decides the rollout's fate.
     steps.append({"tool": "end_turn", "args": {}, "hold_s": 600})
 

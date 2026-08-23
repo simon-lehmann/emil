@@ -17,11 +17,10 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import TRAIN_DIR, run_standalone  # noqa: E402
-
-import collation  # noqa: E402
-from fixtures import single_round_example  # noqa: E402
-from stub_tokenizer import StubTokenizer  # noqa: E402
+import collation
+from _util import TRAIN_DIR, run_standalone
+from fixtures import single_round_example
+from stub_tokenizer import StubTokenizer
 
 
 def _tools():

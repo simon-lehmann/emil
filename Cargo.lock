@@ -35,12 +35,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "84521a3cf562bc62942e294181d9eef17eb38ceb8c68677bc49f144e4c3d4f8d"
 
 [[package]]
-name = "anyhow"
-version = "1.0.103"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
-
-[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1323,11 +1317,9 @@ checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 name = "emil-bot"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "azalea",
  "eyre",
- "futures",
  "lc-agent",
  "lc-core",
  "lc-provider",
@@ -2108,7 +2100,6 @@ dependencies = [
  "futures",
  "lc-core",
  "lc-rag",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2135,7 +2126,6 @@ dependencies = [
  "futures",
  "lc-core",
  "reqwest 0.12.28",
- "serde",
  "serde_json",
  "tokio",
  "wiremock",
@@ -3084,6 +3074,7 @@ version = "1.0.150"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
 dependencies = [
+ "indexmap",
  "itoa",
  "memchr",
  "serde",

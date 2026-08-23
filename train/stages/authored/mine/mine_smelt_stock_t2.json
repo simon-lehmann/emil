@@ -1,0 +1,134 @@
+{
+  "id": "mine_smelt_stock_t2",
+  "family": "mine",
+  "title": "Someone wants an iron pickaxe, and all the iron you have is raw",
+  "comment": "FLOOR RUNG of the mine_smelt ladder (numbered 2 so it sits adjacent to mine_smelt_t3, which stays a rung 3; lint_stages.py requires the id's _t<N> suffix to equal ladder.rung, not contiguity). What this rung isolates is the ladder's own verb rather than an increment above it: raw iron is an INPUT, not an ingredient, and this is the only crafted-tool completion in the registry whose craft chain cannot cross that gap for him. plan_craft_chain filters Station::Furnace out of the recipe graph before it starts (skills.rs:657-661, its own comment: 'a furnace sub-step (smelt time, fuel) is a real activity the model should own, not a silent detour'), and iron_ingot's only two grid recipes are circular (1 iron_block -> 9, 9 nuggets -> 1), so the planner blows its depth-4 ceiling, craft_impl skips the failed chain SILENTLY (skills.rs:2496) and the terminal craft reports missing_item on the ingot. `smelt` is the one conversion in this family the body will never perform for him. Relative to the rung above the removed link is ACQUISITION: nothing is set into the walls, no pickaxe is in the bag, so the trajectory is conversion alone. WHERE THE TURN SPREAD COMES FROM, since it is not the recipe: not `count` (dead on the furnace path — smelt_step binds it as `_wanted`, activity.rs:3646, and move_stack_into moves the whole held stack into the ingredient slot, activity.rs:3603, so one smelt call loads all three whatever number is asked for) but `wait{seconds:N}`, an integer the MODEL picks in 1..600 against a clock the load report states as a plain fact ('loaded 3x RawIron + Coal into furnace, ~30s to finish'). Read the clock and wait once: smelt / wait / smelt / craft, ~4 turns. Poll the furnace instead of waiting: a gauge line and a burnt turn per poll. Open with the kit-shaped craft: a missing_item to recover from first. LAZIEST POLICY: craft the iron pickaxe straight out of the kit on turn one — this kit, unlike rung 3's, really does contain iron, so it is exactly the policy the loadout looks like it invites. It cannot pass, and the reason is SHAPE rather than a threshold: the recipe takes ingots, the graph the body plans over holds no edge at all from raw iron to ingot, and the ingredient check runs BEFORE the station lookup (activity.rs:2671-2691), so the call dies on missing_item without even placing the table — no number was chosen anywhere in that sentence. THE SECOND LAZIEST POLICY HAS TO BE FENCED RATHER THAN SHAPED, and it is said out loud instead of glossed: y=12 is inside mineshaft range and the carve leaves natural cave air, so a chest holding iron ingots can exist in this world and `transfer{take}` needs no tool — the `furnace_opened` FLOOR (min 1 on interact_with_furnace, judged at the end of the rollout) records a trajectory that never opened a furnace as disqualified rather than trained, and the bare-handed-pickaxe detour dies the same way because quarried ore still has to go through the furnace. THAT FENCE IS THIN AND SCHEDULED, not accepted: it witnesses a menu OPEN, and both `use{intent:focus}` on the placed furnace (opens_a_screen lists Furnace, controls.rs:136-164 -> activity.rs:1555) and an empty-handed `smelt` (the missing-ingredient pre-check is guarded by `if recipe.station != Station::Furnace`) reach the identical block_interact. The first batch's milestones.json decides its replacement, BEFORE any trajectory from this stage is admitted to a dataset: if `ingots_out` (crafted:iron_ingot, target 3) reads hit:true on a completing rollout it is promoted to the floor guard at min 3 and furnace_opened is demoted to telemetry in the same edit; if it reads hit:false on a rollout that completed with furnace_opened >= 1, the furnace-result take path does not move that counter and the fence stays while a measured replacement is found (picked_up: is not a candidate — a container take produces no item entity). `quarried_it` (broke_rock max 30) is explicitly NOT load-bearing: with no pickaxe a fist breaks stone and brings nothing back (activity.rs:3473-3481), so no quarrying policy reaches the predicate at all; the cap prices wandering and 30 is provisional. NEVER tick-boosted — the furnace runs on wall-clock constants and STAGE_TICK_BOOST is restricted to the focus family (run_stages.sh:86), the same reason mine_smelt_t3 carries. The goal arrives as a character asking for the tool by name at turn 1 and naming nothing else about iron, ore, fuel or furnaces; a goal channel is load-bearing here because portal_step_t0, which names no goal at all, measured 0/3 with the model ranking other work ahead of it. NO BATCH HAS EVER RUN THIS STAGE and only two stages in this family have ever produced a result row, so every number here is provisional in the v10 sense and par_turns stays null. SHIPS DISABLED, and the reason is the rung ABOVE, not this one: at registry v28 mine_smelt_t3 still carries no crafting table in its kit (iron_pickaxe is a Table3x3 recipe and place_station_nearby only chain-crafts a station out of items already held, so as shipped it completes only when the seed drops him beside breakable mineshaft beams — luck, not capability), no goal line, and no `wait` in its declared tools. Until those three repairs land, the two rungs differ by more than the one acquisition link and the ordering claim is untestable by any batch; the commit that lands them flips this stage to enabled:true. The stage is RUNNABLE standalone without them, which is why requires.blocked_by is empty — this is a gate on the ladder claim, not a blocker on the drill.",
+  "enabled": false,
+  "tags": [
+    "overworld",
+    "fire",
+    "phase_settled",
+    "derivation"
+  ],
+  "capability": "carry raw iron through the furnace into the tool a player asked for",
+  "ladder": {
+    "id": "mine_smelt",
+    "rung": 2,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "craft",
+      "smelt",
+      "use",
+      "wait"
+    ],
+    "runner": [
+      "chat_script"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "mine:shallow"
+  },
+  "kit": {
+    "inventory": [
+      "raw_iron:3",
+      "furnace:1",
+      "coal:8",
+      "stick:4",
+      "torch:8",
+      "crafting_table:1"
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "Emil, my iron pickaxe snapped down here. could you make me another?"
+      ],
+      [
+        "hey Emil — i could really use an iron pickaxe if you can manage one"
+      ],
+      [
+        "Emil! any chance of an iron pickaxe? mine's gone."
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 20,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "furnace_down",
+      "desc": "the furnace is standing (telemetry — placing it is body work inside the first smelt call, and no rung may claim it as a link)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.furnace"
+      ],
+      "target": 1
+    },
+    {
+      "id": "ingots_out",
+      "desc": "three iron ingots came out of the furnace (telemetry on merge, and the instrument that decides whether it becomes this stage's floor guard — the furnace-result take path has never been measured)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.iron_ingot"
+      ],
+      "target": 3
+    },
+    {
+      "id": "iron_pick",
+      "desc": "the iron pickaxe that was asked for exists",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.iron_pickaxe"
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "furnace_opened",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.interact_with_furnace"
+      ],
+      "min": 1
+    },
+    {
+      "id": "quarried_it",
+      "type": "stat",
+      "criteria_set": "broke_rock",
+      "max": 30
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 8
+}

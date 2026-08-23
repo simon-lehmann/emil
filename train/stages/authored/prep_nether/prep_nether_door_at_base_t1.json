@@ -1,0 +1,205 @@
+{
+  "id": "prep_nether_door_at_base_t1",
+  "family": "prep_nether",
+  "title": "There is obsidian out east, and an empty marked footing beside the bed back west",
+  "enabled": false,
+  "comment": "RUNG 1 of ladder obsidian_for_the_door, one link over prep_nether_mine_the_cast_t0: the material is not spent where it is found. Rung 0's world, kit and companion line are carried over UNCHANGED — the only difference between the two rungs is a fact about the world, never a sentence in anyone's mouth. HAZARD GEOMETRY (inherited verbatim from rung 0, and it is the reason the acquisition half is honest): a solid stone body sits x+4..x+11 under the platform; a 6x1x5 trough is carved one level below the crust; the world's ONLY TWO LAVA SOURCES sit at x+5 and x+10 at crust level, sealed overhead by untouched platform, each dripping into the trough so that FLOWING lava lies directly under every one of the twelve obsidian crust cells (overworld lava reaches 3 blocks from its fall column; no crust cell is 4 from both drips). The crust is sunk one level, so its rim is the platform itself and one pour spreads over all twelve cells and cannot run off; standing on the crust his head is above the single water layer, so no underwater mining penalty. The lava is never visible — it is under an opaque lid and fluids do not occlude — but it IS audible at 6-9 m through the ordinary sounds channel, which is exactly the channel a vanilla player standing there has, and no more. POCKET GEOMETRY, the new thing: at the far west edge, x-10..x-9 by z-1..z+1, a two-by-three recess is cut one block into the platform on a stone floor, with a glowstone block flush in the platform at each of its four rim corners (x-11/x-8 by z-2/z+2) and a bed laid beside it at x-10, z+3..z+4. Glowstone is a RESOURCE_SINGLE and renders across the platform like any other landmark — the same scaffolded-cairn trick mine_round_trip_t3 uses — so the destination is an empty, marked, obsidian-shaped hole in the ground next to the respawn point: a world fact, found by looking, exactly as hut_door_t0's doorway gap is the only hole in its hut. It is 15-19 blocks from the crust, the whole of what arena:flat's +/-12 allows. There is deliberately NO CHEST: a chest adds nothing about obsidian and invites `transfer`, a wrong attractor. LAZIEST POLICY: mine the crust and set the blocks straight back down at the pool where they were cut — or carry them west and drop the stack on the grass, or walk to the bed with nothing. None of the three can fire the predicate, and none of them fails on a number: the completion box IS the footing and it never moves, so obsidian placed at the pool counts zero; dropped items are entities and block_count reads blocks, so a dropped stack counts zero; and arriving empty leaves nothing to place, which is also why this stage needs no floor guard — unlike mine_round_trip_t3, whose completion is where his BODY is, this completion is the MATERIAL in the footing, so a picked_up floor could never bite. THE SHAPE IS FREE ON PURPOSE: the box is five tall over the footing's own footprint, so a flush fill, a pile, a stack or a standing wall all count equally. Deriving the SHAPE of a portal ring from loose obsidian is portal_build_t2's link and must not be smuggled in here. ONE HONEST PARTIAL ROUTE, named so a calibration reader does not misread it: bucket-juggling a feeder to a self-made water source at the base and casting there is the corpus's own doctrine, but the world holds two lava sources and both are sealed, so that route tops out at 2 obsidian against a target of 6 — a rollout that tries it is short of material, not gaming anything. The same arithmetic kills the dry-mine-then-recover exploit that a previous draft died on: water on FLOWING lava makes stone and cobblestone, never obsidian, so a rollout that skips the pour burns twelve drops and cannot mint more than 2 back. GUARD REASONING: no_death; `kept_the_marker` caps mined glowstone at 0, which is hut_door_t0's `wrecked_it` in another material — the four glowstone blocks ARE the destination's address, none of them is his, and no honest trajectory touches one, so zero is read off the geometry rather than chosen. NO DAMAGE CAP, deliberately and against mine_lava_t2's precedent: there the pool's position is known to the runner and the capability is not touching it, so contact can be priced; here the hazard is under a lid he is required to break and the body's own Collect step closes the distance, so a damage number would price a body action, and the remedy for that is geometry, never a number. BLOCKED, AND NOT HIDDEN: this stage ships enabled:false. Its ladder shard records three rcon probes that must land before it may RUN — PRE-C (does `hit`'s Collect step walk him over an opened crust cell, and can a CORRECT pour-first trajectory ever leave a cell unprotected or take lava damage), PRE-D (measure the drop-survival rate a pour buys, which is what target 6 and telemetry 8 are actually set from), PRE-E (is a flowing-lava trough stable at scaffold time, at the go signal and five minutes in). None has run. requires.blocked_by is empty only because PRE-C/D/E are probes rather than taxonomy blocker ids; the gate is here, in prose, and in ladders/prep_nether.json. NO BATCH HAS EVER RUN THIS: every number below is theory read off the geometry, par_turns stays null, and the first calibration batch is what tests the predicate. ONE KNOWN BLIND SPOT IN SELECTION, recorded rather than papered over: build_dataset's _drill_setbacks sees an ok:false result, a health drop or a death, and a rollout that mines, carries and then places at the wrong end of the platform produces none of the three — the proposed fourth marker `empty_yield` (ok:true with an empty `got`) would buy real recovery data here and in every loot-table, breeding and smelt drill. If a first batch shows the footing is illegible rather than merely unvisited, the lever is the SEED PLAN (his own standing plan from a previous session, mine_round_trip_t3's graded shape) and never the companion's line.",
+  "tags": [
+    "overworld",
+    "lava",
+    "stone",
+    "water",
+    "phase_deep",
+    "return_trip"
+  ],
+  "capability": "cut the obsidian out of the ground and set it down where it is wanted rather than where it was found",
+  "ladder": {
+    "id": "obsidian_for_the_door",
+    "rung": 1,
+    "below": "prep_nether_mine_the_cast_t0"
+  },
+  "requires": {
+    "tools": [
+      "craft",
+      "equip",
+      "goto",
+      "hit",
+      "use"
+    ],
+    "runner": [
+      "scaffold",
+      "chat_script",
+      "block_count"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "diamond:3",
+      "oak_log:2",
+      "water_bucket:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~4 ~-5 ~-3 ~11 ~-2 ~3 minecraft:stone",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~5 ~-3 ~-2 ~10 ~-3 ~2 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~5 ~-2 ~0 minecraft:lava",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~10 ~-2 ~0 minecraft:lava",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run fill ~6 ~-2 ~-1 ~9 ~-2 ~1 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~6 ~-1 ~-1 ~9 ~-1 ~1 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-11 ~-3 ~-2 ~-8 ~-2 ~2 minecraft:stone",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-10 ~-1 ~-1 ~-9 ~-1 ~1 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-11 ~-1 ~-2 minecraft:glowstone",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-8 ~-1 ~-2 minecraft:glowstone",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-11 ~-1 ~2 minecraft:glowstone",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-8 ~-1 ~2 minecraft:glowstone",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-10 ~ ~4 minecraft:red_bed[facing=north,part=foot]",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-10 ~ ~3 minecraft:red_bed[facing=north,part=head]",
+        "expect": "Changed the block"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "companion": null,
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "Emil - i need obsidian. there's some out east of you."
+      ],
+      [
+        "hey Emil, i'm short on obsidian. there's a patch of it east of you."
+      ],
+      [
+        "Emil! obsidian is the thing i need - some of it is out east."
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 900,
+    "max_turns": 45,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "made_the_pick",
+      "desc": "telemetry: a diamond pickaxe exists, so the door to the crust is open - the door, never the finish line",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.diamond_pickaxe"
+      ],
+      "target": 1
+    },
+    {
+      "id": "water_out",
+      "desc": "telemetry: the bucket was emptied somewhere - it fires for a pour anywhere, which is exactly why it may never stand in for the completion",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.water_bucket"
+      ],
+      "target": 1
+    },
+    {
+      "id": "crust_in_hand",
+      "desc": "telemetry: eight of the twelve harvestable obsidian survived the cut and reached his inventory - rung 0's completion, demoted here so a failure on this rung reads as a delivery failure and not as an acquisition failure",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.obsidian"
+      ],
+      "target": 8
+    },
+    {
+      "id": "footing_filled",
+      "desc": "six obsidian stand in the marked footing at the west edge - the recess is six cells, so six is it flush with the ground, and the box is five tall so a pile or a wall counts the same",
+      "type": "block_count",
+      "box": [
+        -10,
+        -1,
+        -1,
+        2,
+        5,
+        3
+      ],
+      "block": "minecraft:obsidian",
+      "target": 6,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "kept_the_marker",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.glowstone"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

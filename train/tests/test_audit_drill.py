@@ -1,4 +1,4 @@
-"""Drill scrub auditor (train/audit_drill.py, STAGE_PLAN.md §7) — the audited
+"""Drill scrub auditor (train/audit_drill.py) — the audited
 text is build_dataset's OWN render (build_from_episodes on a one-episode dir),
 and the denylist fails an episode on any stage-scaffolding leak in the
 prompt-visible text while the header-only stage stamp (provenance, never

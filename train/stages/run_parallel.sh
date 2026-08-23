@@ -6,15 +6,18 @@
 # disjoint rollout-number range. The lanes share exactly one thing: the vLLM
 # endpoint, which batches concurrent sequences (serve/qwen.sh --max-num-seqs 4).
 #
-# Box reality check (CLAUDE.md / dgx-spark): the GB10 is bandwidth-bound and
-# single-tenant. Two lanes is the sweet spot — per-stream tok/s drops under
-# batching, which stretches every rollout's wall clock against its
-# budgets.timeout_s. More than two lanes needs more stage sides than exist.
+# Box reality check, MEASURED 2026-08-01: completion wall times are flat from
+# 2 to 4 concurrent bots (avg 23s vs 24s on combat_zombie_1v1) — the drill
+# workload's LLM rounds are sparse enough that batching doesn't stretch them,
+# so lane count is bounded by stage sides and vLLM --max-num-seqs, not by
+# per-stream tok/s. Sides a-h support up to four double-buffered lanes.
 #
 # Two modes:
-#   Split one stage across lanes:
-#     ./train/stages/run_parallel.sh --stage shelter_nightfall --rollouts 8
-#     (lane 1: rollouts 1-4 on sides a,b; lane 2: rollouts 5-8 on sides c,d)
+#   Split one stage across lanes — width comes from the stage's `lanes_max`
+#   in the registry (v13): fast stages cap at 4 lanes, wall-clock-bound
+#   stages (shelter/respawn/build) spread over 8:
+#     ./train/stages/run_parallel.sh --stage shelter_nightfall --rollouts 16
+#     (8 lanes x 2; combat_zombie_1v1 --rollouts 16 would run 4 lanes x 4)
 #   One lane per stage (different drills at once):
 #     ./train/stages/run_parallel.sh --plan follow_leader=6,shelter_nightfall=8
 #
@@ -29,7 +32,7 @@ RUNNER="$SCRIPT_DIR/run_stages.sh"
 log() { echo "[parallel $(date +%H:%M:%S)] $*"; }
 die() { echo "[parallel ABORT] $*" >&2; exit 1; }
 
-LANE_SIDES=("a,b" "c,d")   # each lane double-buffers its own pair
+LANE_SIDES=("a,b" "c,d" "e,f" "g,h" "i,j" "k,l" "m,n" "o,p")   # each lane double-buffers its own pair
 
 STAGE_ID=""
 ROLLOUTS=0
@@ -61,19 +64,36 @@ else
   [ -n "$STAGE_ID" ] || die "usage: run_parallel.sh --stage <id> --rollouts <n> | --plan a=4,b=4"
   [[ "$ROLLOUTS" =~ ^[0-9]+$ ]] && [ "$ROLLOUTS" -ge 2 ] \
     || die "--rollouts must be >= 2 to be worth two lanes (use run_stages.sh for one)"
-  # Split as evenly as possible; lane 2's rollout numbers continue lane 1's so
-  # seeds and variant round-robin cover the same set a sequential run would.
-  HALF=$(( (ROLLOUTS + 1) / 2 ))
-  L_STAGE=("$STAGE_ID" "$STAGE_ID")
-  L_ROLLOUTS=("$HALF" $(( ROLLOUTS - HALF )))
-  L_START=(1 $(( HALF + 1 )))
+  # Width comes from the registry: `lanes_max` (v13) is the widest lane count
+  # this stage measurably profits from — fast stages plateau at 4, wall-clock-
+  # bound stages carry 8 (see lanes_comment). Absent field or unknown stage
+  # falls back to 4, the measured fast-stage optimum; a truly unknown stage id
+  # still dies properly inside run_stages.sh.
+  REGISTRY="${STAGE_REGISTRY:-$SCRIPT_DIR/stages.json}"
+  STAGE_LANES="$(jq -r --arg id "$STAGE_ID" \
+    '(.stages[] | select(.id == $id) | .lanes_max) // 4' "$REGISTRY" 2>/dev/null || echo 4)"
+  [[ "$STAGE_LANES" =~ ^[0-9]+$ ]] && [ "$STAGE_LANES" -ge 1 ] || STAGE_LANES=4
+  N_USE=$(( STAGE_LANES < ${#LANE_SIDES[@]} ? STAGE_LANES : ${#LANE_SIDES[@]} ))
+  # Split as evenly as possible over the lanes in use; each lane's rollout
+  # numbers continue the previous lane's so seeds and variant round-robin
+  # cover the same set a sequential run would. A lane dealt zero rollouts is
+  # skipped by the launch loop below.
+  BASE=$(( ROLLOUTS / N_USE ))
+  REM=$(( ROLLOUTS % N_USE ))
+  NEXT_START=1
+  for i in $(seq 0 $(( N_USE - 1 ))); do
+    CNT=$(( BASE + (i < REM ? 1 : 0) ))
+    L_STAGE+=("$STAGE_ID"); L_ROLLOUTS+=("$CNT"); L_START+=("$NEXT_START")
+    NEXT_START=$(( NEXT_START + CNT ))
+  done
+  log "stage '$STAGE_ID': lanes_max $STAGE_LANES -> using $N_USE lane(s)"
 fi
 N_LANES="${#L_STAGE[@]}"
 
 # One cargo build up front: run/npc.sh rebuilds on launch, and two cold lanes
 # would serialize on the cargo target-dir lock at the worst moment (mid-join).
 log "pre-building emil-bot once (lanes would serialize on the cargo lock)"
-( cd "$REPO_DIR/bot" && cargo build --quiet ) || die "cargo build failed"
+( cd "$REPO_DIR/bot" && cargo build --quiet --profile "${EMIL_CARGO_PROFILE:-release}" ) || die "cargo build failed"
 
 LANE_PIDS=(); LANE_LABELS=()
 cleanup() {

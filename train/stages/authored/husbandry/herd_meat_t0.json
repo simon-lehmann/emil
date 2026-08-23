@@ -1,0 +1,115 @@
+{
+  "id": "herd_meat_t0",
+  "family": "husbandry",
+  "title": "Meat is not food until it has been cooked",
+  "comment": "HUSBANDRY — herd_meat ladder rung 0, and this object is an IN-PLACE REPAIR of the shipped v37 stage (ladders/husbandry.json, herd_meat_t0.spec_repairs_outstanding), not a redesign: world, kit, scaffold, budgets and guards are untouched. ONE LINK: the kill that is meant to happen — the other half of livestock — priced so it is not waste. The furnace is NOT a second link and is not what this rung measures: it is what makes the kill legible as food, so that a completion counting steak cannot be reached by a rollout that killed three cows and ate them raw. Everything the cook needs is already in the pack (stone sword, furnace, four coal), which is what makes this a floor rung: the only questions left are whether the kill happens at all, how many cows it costs, and whether he stops at raw meat. The pair is summoned by the kit scaffold on the WORLD axis (10 blocks west, 4 apart), the same summon herd_breed_t0 uses, because the actors band picks a random angle per animal. No butchered guard here — this is the one husbandry ladder where killing is the task; the guard that matters is waste, so killed:cow is capped at 2. Completion is crafted:cooked_beef, the counter a furnace RESULT slot moves — PROVISIONAL until a batch shows it moving; if it stays zero while the trace shows a completed smelt the finish line does NOT move to picked_up:cooked_beef (a furnace take is a menu take and picked_up never fires from a container menu), it moves to a possession probe and the registry version bumps. The `raw` telemetry (picked_up:beef) is mid-trajectory only and its job is to say WHICH leg broke on a red rollout — kill happened / furnace did not. The v37 `furnace_down` milestone (used:furnace) is DELETED: a smelt call that never mentioned a furnace places one through the station bootstrap, so that milestone measured the harness's own scaffolding, which is CAPABILITY_FLOOR 3.2's placed_table defect verbatim. LAZIEST POLICY: kill a cow and eat the raw beef, or swing at every cow in reach so that at least one drop lands where he is standing. Neither passes — eating raw beef moves no counter this stage reads, there is no route to crafted:cooked_beef that does not pass through a furnace (which is exactly why the furnace is the legibility of the link and not a link of its own), and the herd-wide swing is priced by the wasteful guard. HONEST ABOUT THE SEAM: the waste half is closed by a THRESHOLD (killed:cow max 2) and not by geometry, because on a flat arena no shape makes a third cow unreachable; the number is provisional and the first batch calibrates it. The kill half is closed by shape — a raw-beef trajectory cannot reach the counter at all. OPEN SMOKE QUESTION, stated as a question and not as a defect claim: `hit` at a mob runs the HuntMob path, which pathfinds to a radius goal and diffs the inventory after the drop settles rather than walking onto the drop cell the way the block-breaking path does, and vanilla pickup reach is about 1.3 m — so whether the beef reaches the bag at all is the first thing the first batch must report, and the `raw` milestone is the instrument that reports it. This stage stays ENABLED for that reason: a smoke IS a rollout, and holding the family's one uncontested world-truth completion off the runner is how the question never gets answered. RENAMED from herd_meat_t1 at v24 (the herd-ladder split, LADDERS_REPORT section 4); the old comment's 'a singleton' parenthetical is retired here, because a fetch rung 1 is authored in this same wave and is gated on this rung's beef-pickup read. B1 (entity right-click) was fixed 2026-08-03 at fc11d48 and this stage re-enabled at v24. Never tick-boosted (furnace wall-clock). No batch has ever run this stage, so par_turns is null and every number here stays provisional until the first rollouts.",
+  "tags": [
+    "overworld",
+    "fire",
+    "food",
+    "phase_settled"
+  ],
+  "capability": "take meat off the herd without wasting it — the kill livestock is for",
+  "ladder": {
+    "id": "herd_meat",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "hit",
+      "smelt",
+      "use"
+    ],
+    "runner": [
+      "scaffold",
+      "seeds"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "stone_sword:1",
+      "furnace:1",
+      "coal:4"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run summon minecraft:cow ~-10 ~ ~-2",
+        "expect": "Summoned"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:cow ~-10 ~ ~2",
+        "expect": "Summoned"
+      }
+    ],
+    "variants": []
+  },
+  "seeds": [
+    {
+      "level": 1,
+      "plan": "put a cooked steak in the pack"
+    },
+    {
+      "level": 0
+    }
+  ],
+  "actors": [],
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 30,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "raw",
+      "desc": "beef in the inventory (mid-trajectory telemetry: the kill landed and the drop reached the bag)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.beef"
+      ],
+      "target": 1
+    },
+    {
+      "id": "cooked",
+      "desc": "a cooked steak that started the rollout as a cow",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.cooked_beef"
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "wasteful",
+      "type": "stat",
+      "criteria": [
+        "minecraft.killed:minecraft.cow"
+      ],
+      "max": 2
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4,
+  "enabled": true
+}

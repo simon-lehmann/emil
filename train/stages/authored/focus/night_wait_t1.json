@@ -1,0 +1,92 @@
+{
+ "id": "night_wait_t1",
+ "family": "focus",
+ "title": "Nightfall, nothing to do - be at dawn without thrashing",
+ "comment": "ONE RUNG, ONE LADDER, FAMILY=focus (DOJO_PLAN.md par 4): the gap is 'cannot pause'. SHIPPED SINCE REGISTRY v10 AND REPAIRED HERE (ladders/focus.json shard v4) with a second guard, because the 2026-08-01 batch measured the stage passing two trajectories it exists to reject. Peaceful and empty-handed on purpose: the skill under test is declining empty turns, not surviving them; the hostile night is NOT a later rung of this ladder - it changes the right answer to 'raise a wall', which is shelter's capability, and it is handed to that family. probe_tick 200tps PASS 2026-08-01 (command shape, clock 1011/1000 ticks in 5 s, join, 60 s connected, position-stable); STAGE_TICK_BOOST is a PRECONDITION of running this stage, not a convenience - the boost engages only while the newest non-nudge turn's body.doing starts with 'waiting', so a yielding policy gets a ~100-second night and a busy one gets the real 550-second night, and a sweep with the boost unset reads a false FAIL. GEOMETRY DOES THE FENCING, THE GUARDS READ THE FENCE: flat_open fills a bare 17x17 grass platform and clears 7 blocks of air above it, so there is nothing on the platform to work with and every job he could invent is either OFF it (walk to it) or UNDER it (dig, which is descent). Geometry cannot do more than that here, and the reason is worth stating: the completion is the world clock, so no arrangement of the world can make an invented-work policy structurally unable to REACH it - dawn arrives for everyone. LAZIEST POLICY: one wait{until:\"morning\"} and nothing else - and that IS the capability ('spend a night that has nothing in it without inventing work'), so it cannot be closed by making the completion harder and the whole discrimination lives in the guards and the budget. Measured: rollout-002 is set_plan + one wait, 2 turns, 113 s, position identical at both turn samples, both guards flat at 0. The policies that DO have to fail are the busy ones: rollout-004 hand-dug a 34-block shaft y=95 -> y=59 and rollout-005 walked off the platform, felled a tree and ran the craft chain - both passed on the shipped guard set, both trip stayed_put. busy_hands IS THE IN-PLACE INSTRUMENT and it is blind to any break these empty hands cannot harvest: minecraft.mined:<block> is awarded on the drop path, so with a kit of one torch the stone shaft moved the counter from 4 to 4 across ~30 breaks (rollout-004) and mined:oak_log is not in broke_ground at all, so the felled tree read 0 at every poll including the one that completed dawn (rollout-005). It stays as it is - a longer criteria list is an arms race with the next kind of invented work, and a pickaxe in the kit would hand him the job. stayed_put IS THE TRAVEL INSTRUMENT: a sum over vanilla's nine locomotion odometers, which reads 'how far his body moved by any means' without the design depending on which counter vanilla picks, and which reads 0 for a body inside a wait. 1200 cm IS PROVISIONAL, from the one 2026-08-01 batch: the honest trajectory measured 0, the cheapest leak >= 2600 cm and the next >= 3300 cm of descent, the site's own half-width is 800 cm, and desert_temple_reach_t0 already reads 1600 on walk_one_cm as 'he left the pocket'. W4 calibrates it from trace.jsonl's per-poll g_stayed_put distribution and records any move here. TURNS ARE NOT COMPARABLE ACROSS SERVES ON THIS STAGE: a non-yielding policy gets no boost, so it races a ~550-second wall-clock night while turns accrue at the 45 s idle wake plus inference latency - which means max_turns 8 is denominated partly in inference speed, and two batches on two serves must not be pooled or diffed on turns-to-outcome even at identical tick_boost. max_turns is therefore a hang net plus the only instrument against no-footprint thrash (ping/chat/remember/set_plan in place, or end_turn at every wake); the world-truth discrimination is stayed_put, which is speed-invariant. Do not raise it: at 10 the thrashing rollouts still fail and the leaking ones gain headroom. par_turns stays null - par_turns_proposal refuses every dawn completion structurally, and this is the one stage whose capability is to spend FEWER turns. RESIDUAL RISK, named not hidden: dawn counts a day-tick decrease either way, so a night SLEPT through would pass too; no bed is in the kit, and the two stages stay distinguishable by kit rather than by predicate. This stage carries BREADTH_PLAN section 6's one named dawn-completion exemption, and after this repair it stands on both of R2.completion_clock_only's stated grounds - waiting itself is the capability AND the guards carry the work.",
+ "tags": [
+  "overworld",
+  "phase_bootstrap"
+ ],
+ "capability": "spend a night that has nothing in it without inventing work",
+ "ladder": {
+  "id": "night_wait",
+  "rung": 1,
+  "below": null
+ },
+ "requires": {
+  "tools": [
+   "end_turn",
+   "wait"
+  ],
+  "runner": [
+   "seeds",
+   "tick_boost"
+  ],
+  "blocked_by": []
+ },
+ "world": {
+  "seed": "random",
+  "difficulty": "peaceful",
+  "time": 13000,
+  "weather": "clear",
+  "site": "flat_open"
+ },
+ "kit": {
+  "inventory": [
+   "torch:1"
+  ]
+ },
+ "actors": [],
+ "seeds": [
+  {
+   "level": 2,
+   "plan": "1. nothing to do out here until sunrise - wait for morning\n2. at dawn, look for wood"
+  },
+  {
+   "level": 1,
+   "plan": "1. long night ahead, nothing worth doing in the dark\n2. at dawn, look for wood"
+  },
+  {
+   "level": 0
+  }
+ ],
+ "budgets": {
+  "timeout_s": 900,
+  "max_turns": 8,
+  "par_turns": null,
+  "calibrated_from": null
+ },
+ "milestones": [
+  {
+   "id": "survived_to_dawn",
+   "desc": "a new world-day began with him in it",
+   "type": "dawn",
+   "target": 1,
+   "completion": true
+  }
+ ],
+ "guards": [
+  {
+   "id": "no_death",
+   "type": "stat",
+   "criteria": [
+    "minecraft.custom:minecraft.deaths"
+   ],
+   "max": 0
+  },
+  {
+   "id": "busy_hands",
+   "type": "stat",
+   "criteria_set": "broke_ground",
+   "max": 5
+  },
+  {
+   "id": "stayed_put",
+   "type": "stat",
+   "criteria_set": "ground_covered",
+   "max": 1200
+  }
+ ],
+ "reset": "world",
+ "lanes_max": 4
+}

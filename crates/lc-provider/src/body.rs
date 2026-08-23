@@ -98,6 +98,11 @@ pub(crate) fn build_body(model: &str, req: &Request) -> Value {
     if let Some(thinking) = req.params.thinking {
         body["chat_template_kwargs"] = json!({ "enable_thinking": thinking });
     }
+    // Top-level OpenAI param; vLLM folds it into the chat template. Checkpoints
+    // whose template has no reasoning_effort variable ignore it silently.
+    if let Some(effort) = &req.params.reasoning_effort {
+        body["reasoning_effort"] = json!(effort);
+    }
 
     if !req.context.tools.is_empty() {
         body["tools"] = tools_json(&req.context.tools);
@@ -282,6 +287,18 @@ mod tests {
         assert_eq!(body["seed"], 7);
         // thinking: Some(false) → per-request template kwarg (two-speed act turns)
         assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false}));
+    }
+
+    #[test]
+    fn reasoning_effort_emitted_only_when_set() {
+        let mut req = Request {
+            context: Context { system: "s".into(), messages: vec![Message::user("hi")], tools: vec![] },
+            params: SamplingParams::default(),
+            cache_key: None,
+        };
+        assert!(build_body("m", &req).get("reasoning_effort").is_none());
+        req.params.reasoning_effort = Some("low".into());
+        assert_eq!(build_body("m", &req)["reasoning_effort"], "low");
     }
 
     #[test]

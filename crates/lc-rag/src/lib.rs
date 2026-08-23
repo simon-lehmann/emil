@@ -6,17 +6,11 @@ pub mod embed;
 pub mod knowledge;
 pub mod md;
 pub mod store;
-#[cfg(feature = "onnx")]
-pub mod model;
 
 pub use diary::{DiaryEntry, DiaryStore};
 pub use embed::EmbedModel;
 pub use knowledge::KnowledgeStore;
 pub use store::RagMemory;
-#[cfg(feature = "onnx")]
-pub use embed::OnnxEmbedder;
-#[cfg(feature = "onnx")]
-pub use model::ensure_model;
 
 /// Reads over both lexical stores under a single [`Memory`], so emil can hand
 /// the agent one `Box<dyn Memory>`. The recall budget is split between them —

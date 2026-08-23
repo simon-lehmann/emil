@@ -235,8 +235,8 @@ jq -n \
   --arg harness_rev "$HARNESS_REV" \
   --argjson suite_version "$(jq .suite_version "$SCENARIOS")" \
   --arg tool_choice "${EMIL_TOOL_CHOICE:-required}" \
-  --argjson obs_v2 "$([ "$EMIL_OBS_V2" = "0" ] && echo false || echo true)" \
-  --argjson imperatives "$([ "$EMIL_PROGRESSION_IMPERATIVES" = "0" ] && echo false || echo true)" \
+  --argjson obs_v2 true \
+  --argjson imperatives false \
   --arg model_path "$MODEL_PATH" \
   --argjson dataset_id "$DATASET_ID" --argjson train_run "$TRAIN_RUN" \
   --argjson stages_expected "$STAGES_EXPECTED" \
@@ -443,8 +443,6 @@ for i in $(seq 0 $((N_SCEN - 1))); do
     LLM_MAX_TOKENS="$LLM_MAX_TOKENS" LLM_CONTEXT_WINDOW="$LLM_CONTEXT_WINDOW" \
     EPISODE_DIR="$SCEN_DIR/episodes" SESSION_DIR="$SCEN_DIR/session" \
     EMIL_DIARY_DIR="$SCEN_DIR/diary" \
-    EMIL_OBS_V2="$EMIL_OBS_V2" \
-    EMIL_PROGRESSION_IMPERATIVES="$EMIL_PROGRESSION_IMPERATIVES" \
     setsid bash "$REPO_DIR/run/npc.sh" >"$BOT_LOG" 2>&1 &
   BOT_PID=$!
 

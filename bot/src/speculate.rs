@@ -88,8 +88,7 @@ impl Recognizer {
 
     /// End of a reasoning round: drain the mentions and reset the text buffer.
     /// `seen` deliberately persists — the recognizer lives for one turn, and a
-    /// mention repeated across rounds is the same intent, not a new signal
-    /// (per-round dedup produced 5x duplicate rows in the first live smoke).
+    /// mention repeated across rounds is the same intent, not a new signal.
     pub fn take_round(&mut self) -> Vec<Mention> {
         self.buf.clear();
         std::mem::take(&mut self.mentions)
@@ -139,11 +138,11 @@ impl Recognizer {
 }
 
 /// `Some(canonical)` records a mention; `None` skips the token. Only tokens
-/// that actually RESOLVE are recorded — the first live smoke showed that
-/// keeping failed identifier-looking tokens buries the signal in sentence-case
-/// English ("Actually", player names). Identifier-looking tokens get the full
-/// repair pipeline; bare lowercase words are only accepted on an exact parse,
-/// so common English never fuzzy-matches.
+/// that actually RESOLVE are recorded — keeping failed identifier-looking
+/// tokens buries the signal in sentence-case English ("Actually", player
+/// names). Identifier-looking tokens get the full repair pipeline; bare
+/// lowercase words are only accepted on an exact parse, so common English
+/// never fuzzy-matches.
 fn resolve_token<K: Named>(token: &str, ident_like: bool) -> Option<String> {
     if ident_like {
         match resolve_name::<K>(token) {
@@ -190,7 +189,7 @@ fn candidate_tokens(window: &str) -> Vec<(String, bool)> {
     // Quoted spans: '…' "…" `…` — a quote char OPENS a span only at a word
     // boundary. Word-internal apostrophes are English contractions ("I'll",
     // "Let's"), and treating them as openers paired across sentences into
-    // junk spans like "ll craft a Stick. Let" (A19).
+    // junk spans like "ll craft a Stick. Let".
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\'' || b == b'"' || b == b'`' {
@@ -199,12 +198,11 @@ fn candidate_tokens(window: &str) -> Vec<(String, bool)> {
             // can never sit inside a multibyte char — `i` is a char boundary
             // here, and `window[..i]` cannot panic. Computing this one line
             // earlier, before the check, panicked on any window containing a
-            // multibyte char: an em dash killed the brain task and froze the
-            // real-server run for eight hours (2026-07-27).
+            // multibyte char.
             let word_internal =
                 window[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
-            if !word_internal {
-                if let Some(rel) = window[i + 1..].find(b as char) {
+            if !word_internal
+                && let Some(rel) = window[i + 1..].find(b as char) {
                     let inner = &window[i + 1..i + 1 + rel];
                     if (1..=48).contains(&inner.len()) && !inner.contains('\n') {
                         out.push((inner.to_string(), true));
@@ -212,7 +210,6 @@ fn candidate_tokens(window: &str) -> Vec<(String, bool)> {
                     i += rel + 2;
                     continue;
                 }
-            }
         }
         i += 1;
     }
@@ -244,9 +241,9 @@ mod tests {
 
     #[test]
     fn multibyte_chars_do_not_panic() {
-        // The em dash is 3 bytes, and the scanner walks bytes. Slicing at a
-        // byte offset inside it panicked the brain task and froze the real-server run
-        // (2026-07-27). Emil writes em dashes constantly; so does the harness.
+        // The em dash is 3 bytes, and the scanner walks bytes — slicing at a
+        // byte offset inside it panics. Emil writes em dashes constantly; so
+        // does the harness.
         for text in [
             "I'm trapped — no pickaxe — and I should craft a WoodenPickaxe",
             "—",
@@ -295,7 +292,7 @@ mod tests {
 
     #[test]
     fn apostrophes_inside_words_never_open_quoted_spans() {
-        // A19: "I'll … Let's" — two word-internal apostrophes — paired into a
+        // "I'll … Let's" — two word-internal apostrophes — paired into a
         // junk quoted span ("ll craft a Stick. Let"). Quoted spans are the
         // only multi-word candidates, so no candidate may contain a space.
         let toks = candidate_tokens("I'll craft a Stick. Let's go");

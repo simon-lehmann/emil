@@ -20,10 +20,9 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import run_standalone  # noqa: E402
-
-import build_dataset as bd  # noqa: E402
-import review_dataset as rd  # noqa: E402
+import build_dataset as bd
+import review_dataset as rd
+from _util import run_standalone
 
 
 # ----------------------------------------------------------------------------------
@@ -43,6 +42,7 @@ def _turn_ex(i: int, n: int) -> bd.Example:
 
 def test_emitted_review_queue_rows_carry_spread_samples():
     import subprocess
+
     from _util import TRAIN_DIR
     from fixtures import FIXTURE_OBS, session_row, write_episode
     with tempfile.TemporaryDirectory() as tmp:

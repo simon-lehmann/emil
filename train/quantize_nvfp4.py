@@ -17,8 +17,8 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import collation   # noqa: E402  (load_tools: the serve-time tools block, T4)
-import merge_lora  # noqa: E402  (delta-verified ADAPTER path + lineage, T14)
+import collation
+import merge_lora
 
 MODEL = os.environ.get("MODEL", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16")
 # Optional LoRA adapter to merge into the base weights BEFORE quantization.
@@ -36,7 +36,7 @@ MAX_SEQ_LEN = int(os.environ.get("CALIB_SEQ_LEN", "2048"))
 CALIB_TOOLS = os.environ.get("CALIB_TOOLS", collation.DEFAULT_TOOLS_PATH)
 
 
-# resolve_model_class moved to merge_lora (2026-08-01): merge and quantize must
+# resolve_model_class lives in merge_lora: merge and quantize must
 # load through the SAME class, or merge-time tensor parity proves nothing about
 # what quantize loads. One definition, both callers.
 resolve_model_class = merge_lora.resolve_model_class
@@ -191,16 +191,16 @@ def verify_kept_tensors_survived(base: str, out_dir: str, ignore: list[str]) -> 
 
 
 def main():
-    from transformers import AutoConfig, AutoTokenizer
     from llmcompressor import oneshot
     from llmcompressor.modifiers.quantization import QuantizationModifier
+    from transformers import AutoConfig, AutoTokenizer
 
     config = AutoConfig.from_pretrained(MODEL, trust_remote_code=True)
     cls = resolve_model_class(config)
     # WHY device_map=cpu on big models: device_map="cuda" holds shard buffers in
     # host RAM while materializing on GPU — on the unified pool that's transient
-    # double-residency (59 GB model -> ~9.8% free -> earlyoom SIGTERM, seen
-    # 2026-07-20). On CPU, llm-compressor's sequential pipeline onloads one layer
+    # double-residency (59 GB model -> ~9.8% free -> earlyoom SIGTERM).
+    # On CPU, llm-compressor's sequential pipeline onloads one layer
     # at a time to the GPU for calibration. Small dense models are fine either way;
     # QUANT_DEVICE_MAP=cuda restores the old behavior.
     device_map = os.environ.get("QUANT_DEVICE_MAP", "cpu")
@@ -218,7 +218,7 @@ def main():
         print(f"[quant] merging adapter {ADAPTER} (delta-verified)", flush=True)
         model = merge_lora.attach_and_merge_verified(model, ADAPTER)
 
-    # LOAD parity (2026-08-01): the delta verification above is blind to tensors
+    # LOAD parity: the delta verification above is blind to tensors
     # the model class never materialized (no adapter attaches to a module that
     # does not exist) — so prove the LOADED model carries every tensor in the
     # source checkpoint's index BEFORE spending an hour quantizing weights that
@@ -236,7 +236,7 @@ def main():
     # through Marlin, a W4A16 dequant kernel — W4A4 activation scales are dead
     # weight here. Weight-only is also DATA-FREE, which matters at 30B: full
     # NVFP4 calibration grew to 77 GB RSS by layer 45/53 and earlyoom killed it
-    # twice (2026-07-20). QUANT_SCHEME=NVFP4 restores W4A4 for native-FP4 paths.
+    # twice. QUANT_SCHEME=NVFP4 restores W4A4 for native-FP4 paths.
     scheme = os.environ.get("QUANT_SCHEME", "NVFP4A16")
     ignore = build_ignore(config)
     recipe = QuantizationModifier(
@@ -264,7 +264,7 @@ def main():
             num_calibration_samples=len(texts),
             output_dir=OUT_DIR,
         )
-    # Post-save survival (2026-08-01): oneshot's save is the last place the
+    # Post-save survival: oneshot's save is the last place the
     # mtp.* head can silently vanish — die here, before the dir starts looking
     # servable.
     verify_kept_tensors_survived(MODEL, OUT_DIR, ignore)

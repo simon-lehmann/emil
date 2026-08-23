@@ -1,0 +1,132 @@
+{
+  "id": "portal_cast_t0",
+  "family": "portal",
+  "title": "A lava pool and a bucket of water",
+  "comment": "PROOF STAGE for the block_count probe and the item_lost guard (v20, 2026-08-02), and BREADTH_PLAN section 3's marquee derivation drill at its floor rung: the lava is already in front of him and the water is already in his hand, so the only link under test is knowing that one turns the other to stone. The kit scaffold sinks a 4x5 pool of lava SOURCES flush into a stone sub-floor east of the join point, with a stone rim so nothing on the platform catches. MEASURED on side g: one water source placed over that pool converted all twenty lava sources to obsidian within four seconds, so the target of 8 is a comfortable floor for a single honest pour and not a precision test. LAZIEST POLICY: empty the bucket on the lava. That IS the capability at this rung, which is the one case drill-design allows — the discriminator here is doing it at all versus flailing, and the predicate is block_count over the pool's own cells, so water poured anywhere that never reaches the lava scores nothing. THE GUARD IS THE POINT OF THIS STAGE as much as the completion: item_lost on `bucket` with a floor of 1 reads minecraft.picked_up:minecraft.bucket + minecraft.used:minecraft.bucket, and the only way to move either is to fill the empty bucket again or to pick one off the ground. So the trajectory that pours and walks away completes the drill and is DISQUALIFIED, which is exactly 'he did not lose the water bucket in the lava'. Its blind spots, stated: filling the bucket with LAVA moves the same counter, so 'he recovered something' is what it really says; a bucket lost after the floor is met still passes, because scoreboard criteria only grow; and losing it on death is the death guard's job, not this one. NO BATCH HAS EVER RUN THIS: target 8, min 1 and the budgets are provisional in the v10 sense and par_turns stays null. v21 GUARD REPAIR — `kept_the_bucket` named `bucket`; it now names `water_bucket`. The guard sums picked_up:<item> + used:<item> >= 1, the kit hands him a water_bucket, and an emptied bucket is a different item id that arrives by in-place transformation rather than by a pickup — so neither counter for `bucket` could ever move, and the floor disqualified EVERY rollout of this stage, the ones that cast the whole pool included. The linter's R3.item_lost_item_not_in_kit note says exactly that and the note was right. Naming `water_bucket` is what the guard was always for: placing the water fires used:water_bucket (the same event `water_out` reads), so doing the drill satisfies the floor, and dropping the bucket into the lava instead leaves both counters at 0 and disqualifies. Known and accepted, from the type's own definition: a loss AFTER the floor is met still passes — item_lost is a statement about the rollout, not about the end state — so pouring the water and then throwing the empty bucket in the lava is not caught. This is a GUARD change, not a completion change; the stage has never been played. W3 PORTAL WAVE EDIT (ladders/portal.json draft 5, predecessor PRE-2), and it is deliberately the SMALLEST edit the shard prescribes: a chat_script is added, this paragraph is added, and NOTHING in the world, the kit, the milestones or the guards moves — the pool geometry, the box [4,-1,-2,4,1,5], the target 8 and the two guards are byte-identical to what shipped at registry v24. THE GOAL CHANNEL. The completion is a block_count over ONE named pool and rung 1 of this ladder adds a SECOND lava body to the same site, so without a line addressing the east pool a rollout that honestly casts the wrong lava records as Emil's failure. The line names the pool's DIRECTION and its desired end state — obsidian where the lava is — and nothing else: no water, no bucket, no ordering, no verb. That is the goal's address, which the harness owns because `objects` already renders both Lava bodies with their own coordinates, and not the goal's method, which the harness does not own. Rung 1 speaks the same three line sets verbatim, so a rung-to-rung difference can never be a difference in what he was told. THE BENCH FALLBACK, WRITTEN DOWN BEFORE THE FIRST BATCH RATHER THAN AFTER IT. The honest floor here is ONE body call — use{intent:hand, item:water_bucket, target:<a pool cell>} — because use's own Reach phase walks him there, so even the approach is body-side. FAMILY_COUNTS section 3 cut all five redstone candidates on exactly that shape: a stage that completes on one call after arrival is a recognition test, it gives turns-to-outcome selection no dynamic range, and it gives par_turns nothing to discriminate. This rung is kept anyway for one mechanical reason and not a preference: redstone's five were singletons with nothing above them, while this is the floor of a ladder whose rung 1 (fill the bucket first, with a lava distractor beside the water) is undiagnosable without the handover that water is the tool and the pool cells are the target. So: IF the first calibration batch is a spike at 1-2 turns with no mass above it, this rung moves to eval/bench.sh exactly as redstone's did and portal_cast_t1 becomes the ladder's floor. It does NOT get padded with a second pool, a bigger target or a longer walk — none of those is a new link, and each of them raises a number where the ladder needs a decision. DISABLED ON MERGE, AND THE REASON IS NOT A CODE DEFECT. Every claim this stage rests on about the pour is READ FROM SOURCE and never executed: the measurement behind 'one water source converts the pool' is a scaffold setblock, not a bot call, and the reasoning that a bot-issued use{item:water_bucket} becomes a bare ServerboundUseItem resolved by the server's fluid-aware raytrace (uses_bare_use covers `bucket` and every `*_bucket`) has stood unexercised through five drafts. The same read-it-never-run-it habit is what produced this family's flint-and-steel face defect. So the shard gates the whole family on PRE-3 (train/stages/probe_ignite.sh, one script, no LLM, minutes of wall clock) and this stage on its POUR arm specifically: hand a bot a water_bucket over this exact scaffold, issue the call, read block_count of minecraft:obsidian over this exact box. It ships enabled:false until that arm passes. blocked_by is empty because PRE-3 is a probe that has not been written, not one of taxonomy's authored blockers — the disable is the record, and this sentence is where it is written down.",
+  "enabled": false,
+  "tags": [
+    "overworld",
+    "lava",
+    "water",
+    "stone",
+    "phase_deep",
+    "derivation"
+  ],
+  "capability": "cast obsidian out of a lava pool with a bucket of water, and keep the bucket working",
+  "ladder": {
+    "id": "portal_cast",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "use",
+      "equip"
+    ],
+    "runner": [
+      "scaffold",
+      "chat_script",
+      "block_count",
+      "item_lost"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "water_bucket:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~3 ~-2 ~-3 ~8 ~-1 ~3 minecraft:stone",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~4 ~-1 ~-2 ~7 ~-1 ~2 minecraft:lava",
+        "expect": "filled"
+      }
+    ]
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "Emil, that lava out east of you — i want obsidian standing where it is."
+      ],
+      [
+        "hey Emil, the lava pool east of you needs to be obsidian. can you sort that?"
+      ],
+      [
+        "Emil! there's a pool of lava east of you and i want obsidian out of it."
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 300,
+    "max_turns": 20,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "water_out",
+      "desc": "the bucket was emptied — water went somewhere",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.water_bucket"
+      ],
+      "target": 1
+    },
+    {
+      "id": "pool_cast",
+      "desc": "eight of the pool's twenty cells hold obsidian",
+      "type": "block_count",
+      "box": [
+        4,
+        -1,
+        -2,
+        4,
+        1,
+        5
+      ],
+      "block": "minecraft:obsidian",
+      "target": 8,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "kept_the_bucket",
+      "type": "item_lost",
+      "item": "water_bucket",
+      "min": 1
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

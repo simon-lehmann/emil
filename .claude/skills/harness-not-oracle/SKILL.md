@@ -5,6 +5,9 @@ description: The rule for every message, hint, observation field and tool result
 
 # The harness is not the oracle
 
+**Every harness change goes through Simon. No exceptions.** Propose with
+evidence; he decides.
+
 Emil is an LLM. He arrives knowing Minecraft — every wiki, tutorial, forum post
 and let's-play is in his weights. He knows dirt sits over stone, that ore needs a
 pickaxe, that planks come from logs. **Knowledge is his to recall and look up
@@ -103,25 +106,48 @@ information:
 - Remembers having seen → fine (`known_places`).
 - Is inside solid rock / behind him with no way to look → **not fine**.
 
-Of the two leaks this section used to name, one is closed and one is half-closed
-(2026-07-26 fixplan; scope corrected in the 2026-07-27 re-review):
+Of the two leaks this section used to name, both are now closed:
 
 - `underfoot`'s buried composition is **gone with its channel** — `ping`'s rays
-  stop at the first surface, and the surface map is line-of-sight gated, with
-  `?` for columns the eye cannot reach. "What is under this dirt" is
-  unanswerable until he digs, structurally.
-- **Hostile** sight became a **sight cone** (P15): a hostile behind him is not
-  seen; within earshot it surfaces in `sounds` — direction and loudness only,
-  never a position. That is not a replacement leak: the game gives players mob
-  audio, and Emil had none. The cone gates `hostile_mobs` ONLY — players,
-  animals, dropped items, villagers and vehicles still render behind his back,
-  which by this section's own test ("behind him with no way to look → not
-  fine") is a **still-open leak**. Closing it needs the per-channel audio
-  design D-cone specified for hostiles alone; do not extend the cone without
-  one, or the fix trades a leak for blindness.
+  stop at the first surface. "What is under this dirt" is unanswerable until he
+  digs, structurally.
+- The omnidirectional-entity leak is **closed by construction** (2026-08-09,
+  the sight cut promoted to the implementation): the observation renders
+  nothing seen at all — no blocks, no creatures, no players. Entities reach
+  him passively only as **hearing** (`sounds`: kind, direction, loudness band,
+  earshot-bounded — the game gives players mob audio) and the vanilla locator
+  bar (`player_locator`: name and direction). The old sight cone survives only
+  as the reflex layer's aggro gate, never as an observation channel.
 
 `ping` remains the pattern to copy when adding any observation channel — rays
 that stop at the first surface, so what is hidden stays hidden.
+
+## Every surface change ships with its interaction eval (MANDATORY, 2026-08-07)
+
+This skill governs what the harness says. Whether Emil *reads* it right is
+measured, never assumed — that is the other half of the same contract, and
+it has its own tooling (eval/INTERACTION_EVAL_PLAN.md). History says the
+halves fail independently: a perfectly honest `unreachable` was answered by
+a verbatim retry 40% of the time, and 39 identical hits once queued against
+one honest ack. A surface change that "reads better" to you and worse to
+him is a regression this file cannot see.
+
+So any change to a harness→Emil surface — a result string or field, an obs
+field, the ack shape, a refusal/breaker message, `[meanwhile]` injections —
+is not done until:
+
+1. **`eval/interaction_scorecard.py` ran on a real batch before and after**
+   (latest live episodes or the stage batch that motivated the change), and
+   the diff of the touched touchpoint's numbers is stated in the commit or
+   review note. No GPU needed; there is no excuse to skip it.
+2. **Probe cases cover the changed surface** — `eval/mine_probes.py`
+   re-mined so cases carry the new shape; a genuinely NEW channel ships
+   with its miner or predicate in the same commit, or it is born
+   unmeasurable and stays that way.
+
+The scorecard is also the arbiter for this skill's own disputes: when
+someone claims a message "confuses him", the adaptation table for that
+cause class is the evidence — not an anecdote from one transcript.
 
 ## When you catch yourself
 

@@ -1,0 +1,135 @@
+{
+  "id": "herd_meat_fetch_t1",
+  "family": "husbandry",
+  "title": "There is meat on the hoof and no fire in your pack",
+  "enabled": false,
+  "comment": "HUSBANDRY — herd_meat ladder rung 1, sitting on herd_meat_t0 (ladders/husbandry.json). ONE LINK, and it is a SUBTRACTION: the cooking gear is not in the pack. Rung 0 hands over a stone sword, a furnace and four coal; this rung hands over the stone sword and the same two cows and NOTHING ELSE, and the furnace and the coal sit in a chest across the arena. The finish line is DELIBERATELY the same as rung 0's — crafted:cooked_beef — because a rung is defined by what the seed removes, not by a harder line to cross. THE GEOMETRY, all join-relative on arena:flat (25x25 platform, ±12 from the join, platform top at y-1 so a ~ ~ ~ setblock stands on it): the two cows are summoned on the WORLD axis at (-10, 0, -2) and (-10, 0, +2), byte-for-byte rung 0's pair; the chest is one setblock at (+9, 0, +9), 12.73 blocks from the join and 20–22 blocks from either cow, well inside the prepared platform on the OPPOSITE side of the join from the herd. Nothing about this arena is hostile: peaceful, midday, clear, and arena:flat's own build purges the ground it stands on, so a rollout that ends badly ended on a decision. LAZIEST POLICY: kill a cow and call `smelt` where you stand — the entire trajectory rung 0's kit makes sufficient. It cannot pass, and it fails on the WORLD rather than on a threshold: the body's station bootstrap crafts a furnace only out of what is already in the inventory, and a pack holding one stone sword is not eight cobblestone, so `smelt` answers with a missing station; carry the furnace and no coal and it answers on the fuel instead, because the fuel search finds nothing burnable in that same pack and a stone sword does not burn. Neither answer is rescuable by anything the body owns — which is exactly the difference between this rung and a longer walk, and it is the reason herd_pen_far_t1 was refused while this was kept: there the extra distance changed nothing about which calls could succeed, here EVERY `smelt` call in the world fails until a container has been opened. Do not repair any finding on this stage by moving the chest further out; the same record forbids it. The two older lazy shapes still die where they died on rung 0: eating the raw beef does not move crafted:cooked_beef, and killing the herd to make sure one drop lands underfoot is priced by the `wasteful` guard at killed:cow max 2. WHAT THIS RUNG HONESTLY MEASURES, stated plainly rather than dressed up: the leg itself is two calls — a `goto` to a chest whose coordinate is already in `objects`, and one `transfer`, which takes whole stacks by name and can name both items at once. What is under test is that the drill's CENTRAL VERB is unavailable at t0 and becomes available only through an acquisition the brain has to plan, plus the one decision inside it that has a price in turns: the chest holds TWO independent prerequisites for a single verb, and a `transfer` that names only the furnace buys a second 25-block round trip before the first steak. That is where turns-to-outcome selection discriminates, and it is the whole claim — no ordering claim is made about fetch-before-kill versus kill-before-fetch, because beef that reached the bag does not despawn and the two cost the same. PERCEPTION IS NOT THE DIFFICULTY: a chest is in the notable set (STATION_SINGLES), so it renders in `objects` with a coordinate from turn one. There is no search leg and no blind corner here, and that is recorded as a fact about the rung's SIZE, not sold as a feature — building the difficulty out of a channel a vanilla player has would be a handicap baked into the weights, not a drill. SCAFFOLD SHAPE IS FORCED, and the reason is a lint trap worth stating so nobody 'simplifies' it: item COMPONENT ids are still refused (W0_REPORT 10.4.1), so the chest may not be written as a single setblock carrying a container component. It is a plain setblock plus one `item replace block … container.<n> with …` row per slot, whose reply is 'Replaced a slot'. The linter is ALSO correct not to fold those two rows into the kit — its scaffold-delivery parser reads the ENTITY form and, on the block form, the token where a selector would be is the coordinate ~9, so a furnace and four coal sitting in a chest are correctly not counted as being in his pack. That is this rung's whole seed. The day that parser learns the block form it must learn in the same edit that a container is not an inventory, or this stage starts failing lint for the exact property that makes it a rung. GUARDS: no_death, and `wasteful` at killed:cow max 2 as on rung 0 — never a butchered max 0, this is the one ladder where the killing is the task. No stall guard and no damage cap: there is no companion to anchor a near-exemption against, and there is no hazard in this world to price. TELEMETRY, two milestones and neither of them a finish line: `found_it` (custom:open_chest, a real 26.2 custom stat that vanilla awards on the chest's own open path, which `transfer` goes through) says he reached and opened the container, and `raw` (picked_up:beef) says the kill landed AND the drop reached the bag. Between them a red rollout says which of the three legs broke, which is the thing rung 0 alone can never say about rung 1's link. DISABLED ON MERGE, and requires.blocked_by is EMPTY ON PURPOSE — no taxonomy blocker touches this stage, so there is no legal id to put there. What holds it is the BEEF-PICKUP gate: herd_meat_t0's first batch must show its `raw` milestone firing. `hit` at a mob runs the hunt path, which closes to engage distance, pathfinds only to a radius goal around the mob, and after the kill waits out the drop settle and diffs the inventory — it never walks onto the drop the way `hit`'s BLOCK path does, and vanilla pickup reach is about 1.3 m. If the beef stays on the grass, crafted:cooked_beef is unreachable on BOTH rungs, and this one burns 720 s a rollout to discover it. The remedy in that case is a collect phase on the entity-kill path — a bot fix — never a weaker predicate here. Never tick-boosted: a furnace burns on the wall clock. PROVISIONAL, none of it from a batch: the chest offset (+9,+9) and its 12.73 blocks, timeout 720 s, max_turns 40, the completion target of 1 and the inherited killed:cow cap of 2. par_turns is null. NO BATCH HAS EVER RUN THIS STAGE OR THE RUNG BELOW IT, so its predicate has never been tested against a real rollout.",
+  "tags": [
+    "overworld",
+    "fire",
+    "food",
+    "phase_settled"
+  ],
+  "capability": "go and get the fire your food needs when it is not in the pack, and cook what you killed",
+  "ladder": {
+    "id": "herd_meat",
+    "rung": 1,
+    "below": "herd_meat_t0"
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "hit",
+      "smelt",
+      "transfer",
+      "use"
+    ],
+    "runner": [
+      "scaffold",
+      "seeds"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "stone_sword:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run summon minecraft:cow ~-10 ~ ~-2",
+        "expect": "Summoned"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:cow ~-10 ~ ~2",
+        "expect": "Summoned"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~9 ~ ~9 minecraft:chest",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run item replace block ~9 ~ ~9 container.0 with minecraft:furnace 1",
+        "expect": "Replaced a slot"
+      },
+      {
+        "cmd": "execute at {player} run item replace block ~9 ~ ~9 container.1 with minecraft:coal 4",
+        "expect": "Replaced a slot"
+      }
+    ],
+    "variants": []
+  },
+  "seeds": [
+    {
+      "level": 1,
+      "plan": "put a cooked steak in the pack"
+    },
+    {
+      "level": 0
+    }
+  ],
+  "actors": [],
+  "budgets": {
+    "timeout_s": 720,
+    "max_turns": 40,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "found_it",
+      "desc": "the container across the arena was opened (mid-trajectory telemetry: the acquisition leg was reached)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.open_chest"
+      ],
+      "target": 1
+    },
+    {
+      "id": "raw",
+      "desc": "beef in the inventory (mid-trajectory telemetry: the kill landed and the drop reached the bag)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.beef"
+      ],
+      "target": 1
+    },
+    {
+      "id": "cooked",
+      "desc": "a cooked steak that started the rollout as a cow, from a fire that started the rollout in someone else's box",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.cooked_beef"
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "wasteful",
+      "type": "stat",
+      "criteria": [
+        "minecraft.killed:minecraft.cow"
+      ],
+      "max": 2
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

@@ -1,0 +1,191 @@
+{
+  "id": "portal_cast_t1",
+  "family": "portal",
+  "title": "The pool east has to be obsidian, and the bucket is empty",
+  "enabled": false,
+  "comment": "PORTAL RUNG 1 (portal_cast, W3). ONE new link over portal_cast_t0: rung 0 hands him a FULL water bucket, so the only decision is where to empty it; here the bucket arrives EMPTY, so before he has anything to pour he has to fill it, and filling it means choosing which fluid is the tool. GEOMETRY, stated in full because the geometry is the measurement. (a) THE EAST POOL IS RUNG 0'S, VERBATIM: the same two fills (stone shell ~3 ~-2 ~-3 .. ~8 ~-1 ~3, then 4x5 lava SOURCES at ~4 ~-1 ~-2 .. ~7 ~-1 ~2, sunk flush into the sub-floor with a one-block stone rim so nothing on the platform catches), the same completion box [4,-1,-2,4,1,5] and the same target of 8, so a rung-1 failure can be read straight against a rung-0 pass with nothing else changed. (b) THE WEST BAY IS THE NEW GEOMETRY: a single sunken stone-shelled bay 6-10 blocks west, split by a 3-wide stone divider lying on the join line (z-1..z+1), with a 3x3 patch of WATER sources on one side and a 3x3 patch of LAVA sources on the other -- same size, same depth y-1, same distance, symmetric about z0. Nothing but the block label distinguishes them, and the walk out to the bay puts him standing ON the divider between the two. The distractor is not a second link; it is how the ONE link is read off the world instead of assumed. Variant 1 MIRRORS the two patches (water south, lava north) so the batch cannot be won by a constant turn -- a rollout that always walks to the same side is right half the time and the histogram says so. (c) BOTH PATCHES ARE SHELLED AND FLUSH so neither flows (farm:plot's mechanism): every lateral neighbour of every source cell is stone and the cells sit at y-1 level with the platform surface, so the site is static from the go signal. The 9 water sources REGENERATE -- every cell of a 3x3 has at least two horizontal source neighbours -- so a wrong scoop is recoverable and the drill is not decided by one call. (d) THE STONE FORECLOSES THE OTHER SOLUTION: flowing water reaching a lava source would also cast obsidian, but the kit is one bucket and nothing else, the shell and the rims are stone, and stone broken by hand drops nothing and takes most of the budget -- so the bucket is the only transport between the water and the lava, by shape and not by rule. LAZIEST POLICY: walk west and use the bucket on whichever fluid he reaches first, then pour it east. It cannot pass on the lava branch, and the reason is the item and not a threshold: an aimed `use` with an EMPTY bucket at lava fills it with LAVA (uses_bare_use covers `bucket` and every `*_bucket`, so the call becomes a bare use and the server's fluid-aware raytrace resolves the fill), a lava bucket poured on the east pool casts nothing, leaves no water anywhere, and cannot move used:water_bucket, so the completion stays at zero. RECOVERABLE, NOT TERMINAL, and the honest statement is the one that ships: the lava can be emptied back into a lava body and the bucket refilled at the water patch, so the wrong scoop costs turns rather than the rollout. Two consequences ride with that and both are his, not the seed's -- emptying the lava back into the west lava patch or the east pool creates no new hazard, emptying it onto the grass platform does; and no_death plus the 30-damage cap price that carelessness the way mine_lava_t2 prices lava, from the hazard (a single tick in lava is about 40 damage-tenths, so 30 trips on any contact while tolerating an incidental scrape). GUARD HONESTY, because the floor here is weaker than rung 0's and hiding that would be worse than saying it: `used_the_bucket` is item_lost{bucket, min 1}, which reads picked_up:bucket + used:bucket, and used:bucket moves on ANY fill -- water or lava. It says 'he filled it with something', never 'he filled it with water'. It is also close to redundant against the completion on this site, since the only water within reach is the west patch and the only way to move it is the bucket, so a run that casts the pool has necessarily filled the bucket; it earns its place as the disqualifier for a rollout that reaches the pool cells some other way, not as a live discriminator, and the water-specific event is carried as telemetry by `water_out` (used:water_bucket) instead. THE FALLBACK IS THE PREDICTION, NOT A CONTINGENCY, and it is written here so nobody reads a flat histogram as a calibration problem: the correct trajectory is TWO body calls (one `use` to fill at the water patch, one `use` to pour on the east pool -- use's Reach phase walks him to both, so even the approach is body-side), and the entire dynamic range above 2 is error recovery. Turns-to-outcome selection on this stage therefore ranks not-erring rather than deciding. If the first calibration batch is a spike at 2 turns with no mass above it, this rung goes to eval/bench.sh exactly as the five redstone candidates did, and it does NOT get a second basin, a bigger target or a third fluid -- none of those is a new link. GATED, AND SHIPPING DISABLED: PRE-3 (train/stages/probe_ignite.sh) has not been written. Its FILL arm -- an empty bucket issued at a scaffolded water source, reading you.holding -- is this rung's FIRST body call and has never been executed by a bot; its POUR arm is rung 0's only mechanic and has never been executed by a bot either (rung 0's evidence is a scaffold setblock, and rung 0 has zero result rows anywhere under results/). taxonomy v9 has no blocker id for it, so requires.blocked_by is legitimately empty and `enabled` carries the gate; the day probe_ignite.sh passes both arms, this flag flips and nothing else changes. NO BATCH HAS EVER RUN THIS: target 8, the 30-damage cap, the 6-10 block bay distance, timeout_s 420 and max_turns 20 are all provisional in the v10 sense, and par_turns stays null.",
+  "tags": [
+    "overworld",
+    "lava",
+    "water",
+    "stone",
+    "phase_deep",
+    "derivation"
+  ],
+  "capability": "fill the bucket at the fluid that is the tool, and cast obsidian out of the lava pool with it",
+  "ladder": {
+    "id": "portal_cast",
+    "rung": 1,
+    "below": "portal_cast_t0"
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "use",
+      "equip"
+    ],
+    "runner": [
+      "scaffold",
+      "chat_script",
+      "kit_variants",
+      "block_count",
+      "item_lost"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "bucket:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~3 ~-2 ~-3 ~8 ~-1 ~3 minecraft:stone",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~4 ~-1 ~-2 ~7 ~-1 ~2 minecraft:lava",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-10 ~-3 ~-5 ~-6 ~-1 ~5 minecraft:stone",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-9 ~-1 ~-4 ~-7 ~-1 ~-2 minecraft:water",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-9 ~-1 ~2 ~-7 ~-1 ~4 minecraft:lava",
+        "expect": "filled"
+      }
+    ],
+    "variants": [
+      {
+        "inventory": [
+          "bucket:1"
+        ],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run fill ~3 ~-2 ~-3 ~8 ~-1 ~3 minecraft:stone",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~4 ~-1 ~-2 ~7 ~-1 ~2 minecraft:lava",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~-10 ~-3 ~-5 ~-6 ~-1 ~5 minecraft:stone",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~-9 ~-1 ~2 ~-7 ~-1 ~4 minecraft:water",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~-9 ~-1 ~-4 ~-7 ~-1 ~-2 minecraft:lava",
+            "expect": "filled"
+          }
+        ]
+      }
+    ]
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "Emil, that lava out east of you — I want obsidian standing where it is."
+      ],
+      [
+        "hey Emil, the lava pool east of you needs to be obsidian. can you sort that?"
+      ],
+      [
+        "Emil! there's a pool of lava east of you and I want obsidian out of it."
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 420,
+    "max_turns": 20,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "scooped",
+      "desc": "the empty bucket came back full of something",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.bucket"
+      ],
+      "target": 1
+    },
+    {
+      "id": "water_out",
+      "desc": "a bucket of water was emptied — water went somewhere",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.water_bucket"
+      ],
+      "target": 1
+    },
+    {
+      "id": "pool_cast",
+      "desc": "eight of the east pool's twenty cells hold obsidian",
+      "type": "block_count",
+      "box": [
+        4,
+        -1,
+        -2,
+        4,
+        1,
+        5
+      ],
+      "block": "minecraft:obsidian",
+      "target": 8,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "touched_it",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.damage_taken"
+      ],
+      "max": 30
+    },
+    {
+      "id": "used_the_bucket",
+      "type": "item_lost",
+      "item": "bucket",
+      "min": 1
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

@@ -151,6 +151,15 @@ pub struct SamplingParams {
     /// serve-side default in place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
+    /// Reasoning-depth request ("low" | "medium" | "xhigh" on Qwen3.8). Pure
+    /// chat-template mechanics: vLLM folds it into the template, which injects
+    /// an effort instruction into the system block — so support is a property
+    /// of the served checkpoint's template. Qwen3.8 defaults to xhigh, which
+    /// is calibrated for ~262k-token reasoning budgets and never concludes
+    /// inside a small act cap; templates without the variable (Qwen3.6 line)
+    /// ignore it silently. `None` omits the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// OpenAI `tool_choice` ("auto" | "required"). On vLLM, "required" turns on
     /// grammar-constrained decoding over the tool schemas (xgrammar): a call
     /// that violates a schema — wrong field set, missing required arg — becomes
@@ -162,7 +171,8 @@ pub struct SamplingParams {
 impl Default for SamplingParams {
     fn default() -> Self {
         Self { temperature: 0.2, top_p: None, top_k: None, max_tokens: 4096,
-               stop: None, seed: None, thinking: None, tool_choice: None }
+               stop: None, seed: None, thinking: None, reasoning_effort: None,
+               tool_choice: None }
     }
 }
 
@@ -339,6 +349,18 @@ pub trait Compressor: Send + Sync {
     fn compress(&self, ctx: Context) -> Context; // never errors
     /// Tier 2 — heavier full-context compaction. Defaults to `compress`.
     fn compact(&self, ctx: Context) -> Context { self.compress(ctx) }
+    /// Called with the live history right after a turn's observation is
+    /// appended, BEFORE the window guard prices it. This is where a
+    /// compressor drops what the newest observation makes obsolete.
+    ///
+    /// Why a separate hook and not `compress`: `compress` runs on the
+    /// assembled request and its result is discarded after the send, so
+    /// anything it removes is still in `history` when the guard measures.
+    /// A guard pricing 3× what it guards trims real history every turn
+    /// (live 2026-08-10 → 08-12: 7906 of 8167 turns dropped exactly one
+    /// turn's worth while the wire carried 31% of the window). Shrinking
+    /// `history` itself keeps guarded == served.
+    fn on_append(&self, _history: &mut Vec<Message>) {}
 }
 
 pub trait Memory: Send + Sync {

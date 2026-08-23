@@ -1,0 +1,115 @@
+{
+  "id": "boat_afloat_t0",
+  "family": "water_ocean",
+  "title": "A boat in the pack and a pond sunk below the bank",
+  "enabled": false,
+  "comment": "WATER_OCEAN — boat_afloat ladder, rung 0 and the only rung of it (W2 water_ocean shard revision 5). AUTHORED-AHEAD AND DISABLED, and the reason is a REFUTATION rather than a missing runner feature: with the probe types that exist today this rung has no honest predicate, and the arithmetic that says so is stated below so nobody re-derives it. The link under test was one fact — a boat only works on water, so it has to go ON THE WATER and not on the ground where he happens to be standing. Nothing is crafted (the boat is in the kit), nothing is ridden (the mount and the crossing are the boat_crossing ladder), nothing is derived. THE SITE, unchanged from revision 5 because it is the best available and the defect is not in it: arena:flat plus three join-anchored fills in this order — a stone tub x+2..x+12 / y-4..y-1 / z-3..z+3 (308 cells); the MOUTH carved out of it as air, x+4..x+10 / y-3..y-1 / z-1..z+1 (63 cells); and ONE layer of water sources at y-3, x+3..x+11 / z-2..z+2 (45 cells). That builds a 7x3 open pond whose waterline sits TWO BLOCKS BELOW every walkable cell on the site (water top face at continuous -2, rim and platform tops at 0), with a WATER SKIRT one column wide under the rim, and depth one so his eye is always a clear block above the surface and the drowning reflex can never engage. THE PREDICATE WAS A Y BAND: entity_in_box on oak_boat, a boat floating on this water sitting at y~[-2.05,-1.49] and a boat set down on any walkable cell sitting at y=[0,0.5625], a full block apart. WHY THAT IS REFUTED, IN ONE PARAGRAPH OF ARITHMETIC. The y band is a STATIC discriminator on a MOBILE, GRAVITY-AFFECTED, PUSHABLE object, and the band is a gravity well beside every standable cell on the site. Two routes reach it without ever aiming at water. (1) THE DROP: place the boat on the rim so its footprint overhangs the skirt, hand-break the two stone cells under it, and it falls past the shelf onto the SKIRT WATER and floats inside the band — the skirt, added in revision 5 to make the notch-carve exploit impossible, is what makes that landing a floating one. (2) THE SHOVE: place the boat at his feet on the rim and walk; boats are pushable on land and azalea's A* is block-based and does not route around entities, so the body's own pathfinding shoves it off the bank and it falls in. Route 1 IS closable by shape and this file closes it — see the box below. Route 2 is not, and the reason is a number, not a taste: the band's 2-block drop is what makes it unfakeable, and that drop spends 3.62 of the server's 4.5-block interaction range vertically, leaving ~2.67 blocks of HORIZONTAL budget from an eye that can stand at most 0.3 past the rim's edge; a boat shoved off that same edge travels to a far face ~2.0 blocks past it. The whole separation between 'the furthest water a placement can honestly reach' and 'the furthest a shoved boat lands' is about 0.67 blocks — less than a boat's own 0.6875 half-width, and less than one tick of boat momentum on land. NO JOIN-ANCHORED INTEGER BOX SEPARATES THEM, and the same arithmetic holds from every side of the pond and under every pond layout that keeps a 2-block drop, which the y band requires. Flattening the pond does not help either: with the waterline flush the boat-on-water and boat-on-bank y ranges overlap almost exactly, which is why arena:shore was refused in the first place. A barrier does not help: anything tall enough to stop a shoved boat (a fence, a lip, a roof) either blocks the downward ray to the water or removes the 2 blocks of headroom that make a shelf non-standable. So the refutation is not 'this box is wrong', it is 'entity_in_box is the wrong instrument for this capability'. LAZIEST POLICY: put the boat down where you stand and then walk east. It does not aim at water, it does not recall the fact under test, and on the shipped geometry it completes the drill — which is why this stage may not run. The second-laziest policy, use{intent:hand, item:OakBoat} fired from the join point and never moving, is genuinely closed by shape (a boat is a bare-use item, so the server runs its own fluid-aware raytrace along his look, and from the platform or the rim that ray lands the boat on ground at y=0, a full block above the band; loitering cannot fire it and neither can a lucky look from the join point) — but closing the second-laziest policy is not closing the laziest. WHAT THIS FILE STILL CHANGED, so the stage is ready the day a gate lands rather than left as the refuted object. THE BOX IS INSET ONTO THE MOUTH'S CENTRE LANE: [5,-3,0, 4,1,0], which under vanilla's selector semantics (dx/dy/dz are EXTENTS, the volume is [origin+min(0,d), origin+max(0,d)+1), so dx:0 is ONE block — EntitySelectorParser.createAabb, copied into lint_stages.py's _box_span with two red-team fixtures behind it) spans continuous x [5,10), y [-3,-1), z [0,1). That kills THE DROP by geometry and moves no threshold: the only standable cells that touch the pond are the rim ring, a boat placed anywhere on the west rim has its far face at x<=4.99 and a boat placed on the north or south rim has its near face at |z|>=1.01, so no boat that can be dropped through the skirt has any part of its footprint inside the box, while a placement aimed at the mouth's own water still lands with most of its footprint in it. The box does NOT close THE SHOVE, and no value of it does. THE WRECKING CAP DROPS FROM 8 TO 2 for the same reason it exists: the honest rollout mines ZERO (stone hand-mined drops nothing, so he can never obtain a placeable block here, and the pathfinder never buys a ~150-tick mining edge over a free rim cell), 8 was pure headroom, and 2 leaves no route that buys its way into the band. WHAT WOULD MAKE THIS RUNG HONEST, in the order it should be tried. (G1, one cheap measurement, and it is the decider) In the dry-scaffold pass, before anything else: rcon a boat onto the west rim at join+(3,0,0), issue one goto to a cell east of the pond, and read the entity_in_box probe. If a shoved boat provably cannot reach the water on this site, THE SHOVE is not real, this object ships as written with enabled:true and nothing else changes. That measurement costs one rollout and settles the whole question. (G2, if the shove is real) The only predicate no accident can mint is RIDING: a boat gets ridden on purpose or not at all. That is the `riding_in_box` milestone type (taxonomy v9 marks it present:false) plus OBS-RIDING, the observation field observe.rs does not have — both already filed as gates on boat_crossing_t0, whose rung 0 is exactly this shape with the placement handed over. If the shove is real, this ladder's honest floor is boat_crossing_t0 and boat_afloat has no rung, which is a family finding and not a local one. (G3, worth minting either way and strictly smaller than OBS-RIDING) A milestone type that asks the capability's own question instead of proxying it through a height band: `entity_in_fluid`, one rcon and no NBT — `execute in <dim> store result score #box sbox as @e[type=oak_boat] at @s if block ~ ~ ~ minecraft:water` counts the boats whose own position is inside a water block. It retires the y band, the inset, the skirt and the reach arithmetic for every water-placement drill this family will ever want. It does NOT close the shove by itself, which is why it is G3 and not G1. ONE REFUTATION ANSWERED RATHER THAN ACCEPTED, recorded so it is not re-filed: a scaffold-feasibility critic read the box as one short on every axis and asked for [4,-3,-1,6,2,2]. That is wrong, and the mechanism is vanilla's own createAabb — dx:5 at ox:4 spans SIX blocks, x [4,10), which is what revision 5's comment claimed all along; the linter's _box_span implements it and its docstring names the two red-team fixtures that an intuition about it gets wrong; run_stages.sh box_count feeds dx/dy/dz straight to the selector, so the runner and the linter agree. The evidence that critic cited (herd_pen_t0's dx:5 over farm:pen's 5-wide interior) is a source COMMENT about the pen, not a measurement — under the real semantics that box runs one column past the interior onto the fence line, which is a harmless off-by-one in a husbandry stage and not a convention to copy. What DOES survive from that lens and is recorded here: the float band y~[-2.05,-1.49] has never been measured on Paper 26.2 and is arithmetic, so if this rung is ever unblocked the smoke pass must read a real boat's resting y before the band is trusted. NO BATCH HAS EVER RUN THIS STAGE and nothing in this family ever has: the box, the 2-poll hold, the cap, the 300 s and the 20 turns are all theory, par_turns is null, and every number is provisional in the v10 sense. NO CHAT_SCRIPT, and that is a design decision rather than a trim: for a placement drill every candidate line either names the discriminating property ('get her in the water') and hands the drill away, or is vague enough to be satisfied by a boat on the bank. The two shipped twins this stage was built from — hut_door_t0 and portal_cast_t0 — carry none for the same reason, and the goal-channel debt is SHARED with them.",
+  "tags": [
+    "overworld",
+    "water",
+    "stone",
+    "phase_settled"
+  ],
+  "capability": "a boat goes on the water, not on the rock beside it: get it out of the pack and onto the one surface it works on",
+  "ladder": {
+    "id": "boat_afloat",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "use",
+      "equip"
+    ],
+    "runner": [
+      "scaffold"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "oak_boat:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~2 ~-4 ~-3 ~12 ~-1 ~3 minecraft:stone",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~4 ~-3 ~-1 ~10 ~-1 ~1 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~3 ~-3 ~-2 ~11 ~-3 ~2 minecraft:water",
+        "expect": "filled"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": null,
+  "companion": null,
+  "budgets": {
+    "timeout_s": 300,
+    "max_turns": 20,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "boat_used",
+      "desc": "the boat left his hand and landed somewhere (telemetry)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.oak_boat"
+      ],
+      "target": 1
+    },
+    {
+      "id": "afloat",
+      "desc": "a boat is sitting on the pond's central water lane, two polls running",
+      "type": "entity_in_box",
+      "box": [
+        5,
+        -3,
+        0,
+        4,
+        1,
+        0
+      ],
+      "entity": "oak_boat",
+      "need": 1,
+      "target": 2,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "wrecked_it",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.stone"
+      ],
+      "max": 2
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

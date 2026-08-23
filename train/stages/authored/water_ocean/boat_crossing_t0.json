@@ -1,0 +1,119 @@
+{
+ "id": "boat_crossing_t0",
+ "family": "water_ocean",
+ "title": "A boat is floating in the pond — be in it",
+ "enabled": false,
+ "comment": "WATER_OCEAN — boat_crossing ladder rung 0, the floor of the ladder and a floor rung that is genuinely completable: the boat is already on the water, so the only act left between the join point and the outcome is the mount. AUTHORED-AHEAD AND DISABLED ON PURPOSE, TWO GATES, NEITHER OF THEM A DESIGN CHOICE. (1) The completion type `riding_in_box` is marked present:false in taxonomy v9 — the runner cannot check this predicate at all today. Its shape is one rcon and no NBT parsing: `execute positioned <join + box origin> as <player> on vehicle if entity @s[type=oak_boat,dx=5,dy=1,dz=1]` — `as` rebinds the executor without moving the execution position and `on vehicle` rebinds it again to whatever he is riding, so one reply answers 'he is aboard a boat AND that boat is inside the water band'. Two orderings in that command (does `as` move `positioned`, does `on vehicle` chain) are UNVERIFIED here on purpose — this workflow touches no server; they are one rcon each on the dry-scaffold brief. (2) OBS-RIDING, a perception-parity blocker with no taxonomy id (cited in prose only, never in requires.blocked_by, so requires.blocked_by is empty and the disabled flag carries the whole statement): `observe.rs` has no passenger/riding/vehicle field anywhere — `you()` carries pos/health/hunger/holding/inventory/dimension/biome/time/armor/hazards/sneaking, and `vehicles()` renders the boats in the world but never the one he is sitting in. A vanilla player can always see they are in a boat; Emil is told once, by the tool ack, and never again. That is a channel bug, and per drill-design the order of operations is fix the channel, then drill the behavior — this stage may not be enabled on the milestone type alone. THE SITE IS boat_afloat_t0's, BYTE FOR BYTE, and every property of it is load-bearing rather than cosmetic: arena:flat plus three join-anchored fills — an 11x4x7 stone tub, a 7x3x3 air mouth carved out of it, and one layer of water sources at y-3 a column WIDER than the mouth on every side. What that builds: a 7x3 open pond whose waterline (top face at continuous -2) sits TWO BLOCKS BELOW every walkable cell on the site, so nothing standable is inside the completion band; a water skirt under the rim, so the four rim columns touching the pond have water at y-3 and stone only above it and no hand-mined notch can be carved into a shelf inside the band (and stone hand-mined without a pickaxe drops nothing, so no material for a shelf exists on this site at all); and depth one, so a body that falls in has its eye a full block above the surface — Breath never ticks, the drowning reflex cannot engage, and the floating no-legal-start-node state cannot arise. That last clause is why this stage carries no drowning hazard tag: the hazard was engineered out, deliberately, because a bot that drowns in the first seconds records env_fail rather than a capability failure. THE ONE SCAFFOLD ROW THIS RUNG ADDS is the summon at ~9 ~-2 ~0, on the centre line of column x+9 resting on the water's top face, chosen for three checked properties: it is VISIBLE from the join point (the ray to it clears the rim's inner edge at x=4, so it renders in `vehicles` from his first observation and the rung is not a search), it is INSIDE the completion band with room to spare under both readings of the unresolved centre-correction question, and it is REACHABLE from the inner rim cell without entering the water (2.83 blocks, inside ENTITY_REACH 4.0). Still water applies no push, so it does not drift. THE KIT IS EMPTY, and that is the whole rung: rung 1 hands him a boat as an item and an empty pond, this rung hands him a boat in the world and nothing in the pack, so a failure here can only be a failure to mount. LAZIEST POLICY: ignore the boat and stand beside it — or wade in next to it. Neither fires anything, and the defence is shape rather than a threshold: `riding_in_box` reads the VEHICLE HE IS RIDING, not where his body is, so standing in the pond puts him inside the band and completes nothing; and wading is not even an available policy, because `goto` cannot path from land into water and no verb on the 18 swims — the only way into the pond is falling in, and from in there the boat is still something he has to right-click. THE SECOND LAZY POLICY is the one the box clause exists for: break the floating boat (a boat is hittable and drops planks), then place or build something on the lawn and sit in it — refused by geometry, because a boat on ANY walkable cell of this site sits a full block above the band, so 'aboard' is true and the completion is not. THE THIRD is not refused, it is the honest failure this rung is built to expose: mount, then issue any other call — `sneak` is the live exit from a vehicle and `goto` walks him out of one, and he cannot tell he is aboard, so the two-poll hold is a ten-second blind window. The repair for a batch that loses rollouts there is the observation field (gate 2), NOT a shorter hold. TELEMETRY, NOT COMPLETION: `afloat` (entity_in_box over the same band) starts TRUE here because the scaffold put the boat there, and its job is inverted — it witnesses that the seed survived. A rollout that ends with the box empty and the completion unfired is an ENV_FAIL shape (he destroyed the scaffolding), not a capability failure, and selection must read it that way. NO ODOMETER APPEARS ON THIS RUNG: nothing paddles a boat on the 18-verb surface (vehicle control is the proposed B9, prose-only), so a `boat_one_cm` floor would disqualify every trajectory and a `boat_one_cm` completion is fatal at lint besides. That is rung 2's problem and rung 2 is blocked on B9. GUARDS: no_death, and `wrecked_it` = mined:stone max 8, carried unchanged from boat_afloat_t0 so the two stages share one guard set; it bounds demolition and is not the exploit defence (the geometry is). NO BATCH HAS EVER RUN THIS AND IT CANNOT RUN YET: the two-poll hold, the 300 s timeout, the 15-turn budget and the mined-stone cap of 8 are provisional in the v10 sense and par_turns stays null.",
+ "tags": [
+  "overworld",
+  "water",
+  "phase_settled"
+ ],
+ "capability": "get aboard a boat that is floating on water, and still be aboard a moment later",
+ "ladder": {
+  "id": "boat_crossing",
+  "rung": 0,
+  "below": null
+ },
+ "requires": {
+  "tools": [
+   "goto",
+   "use"
+  ],
+  "runner": [
+   "scaffold"
+  ],
+  "blocked_by": []
+ },
+ "world": {
+  "seed": "random",
+  "difficulty": "peaceful",
+  "time": 1000,
+  "weather": "clear",
+  "dimension": "overworld",
+  "site": "arena:flat"
+ },
+ "kit": {
+  "inventory": [],
+  "scaffold": [
+   {
+    "cmd": "execute at {player} run fill ~2 ~-4 ~-3 ~12 ~-1 ~3 minecraft:stone",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~4 ~-3 ~-1 ~10 ~-1 ~1 minecraft:air",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~3 ~-3 ~-2 ~11 ~-3 ~2 minecraft:water",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run summon minecraft:oak_boat ~9 ~-2 ~0",
+    "expect": "Summoned"
+   }
+  ],
+  "variants": []
+ },
+ "actors": [],
+ "budgets": {
+  "timeout_s": 300,
+  "max_turns": 15,
+  "par_turns": null,
+  "calibrated_from": null
+ },
+ "milestones": [
+  {
+   "id": "afloat",
+   "desc": "the scaffolded boat is still on the water (telemetry, inverted: true at t0, and false at the end means he destroyed the seed — env_fail, not a capability failure)",
+   "type": "entity_in_box",
+   "box": [
+    4,
+    -3,
+    -1,
+    5,
+    1,
+    1
+   ],
+   "entity": "oak_boat",
+   "need": 1,
+   "target": 2
+  },
+  {
+   "id": "aboard",
+   "desc": "he is riding an oak_boat and that boat is inside the pond's water band — two consecutive polls",
+   "type": "riding_in_box",
+   "box": [
+    4,
+    -3,
+    -1,
+    5,
+    1,
+    1
+   ],
+   "entity": "oak_boat",
+   "target": 2,
+   "completion": true
+  }
+ ],
+ "guards": [
+  {
+   "id": "no_death",
+   "type": "stat",
+   "criteria": [
+    "minecraft.custom:minecraft.deaths"
+   ],
+   "max": 0
+  },
+  {
+   "id": "wrecked_it",
+   "type": "stat",
+   "criteria": [
+    "minecraft.mined:minecraft.stone"
+   ],
+   "max": 8
+  }
+ ],
+ "reset": "world",
+ "lanes_max": 4
+}

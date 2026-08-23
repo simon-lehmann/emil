@@ -50,6 +50,10 @@ services:
   mc-stage-a:
     image: itzg/minecraft-server
     container_name: mc-stage-a
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
     environment:
       EULA: "TRUE"
       TYPE: PAPER
@@ -76,6 +80,10 @@ services:
   mc-stage-b:
     image: itzg/minecraft-server
     container_name: mc-stage-b
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
     environment:
       EULA: "TRUE"
       TYPE: PAPER
@@ -106,6 +114,10 @@ services:
   mc-stage-c:
     image: itzg/minecraft-server
     container_name: mc-stage-c
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
     environment:
       EULA: "TRUE"
       TYPE: PAPER
@@ -132,6 +144,10 @@ services:
   mc-stage-d:
     image: itzg/minecraft-server
     container_name: mc-stage-d
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
     environment:
       EULA: "TRUE"
       TYPE: PAPER
@@ -154,3 +170,378 @@ services:
     stdin_open: true
     tty: true
     restart: "no"
+
+  # Sides e-h stretch the dojo to four double-buffered lanes (or eight
+  # single-side lanes) — added 2026-08-01 after the concurrency measurements:
+  # completion wall times are flat at 4 concurrent bots and KV is pinned by
+  # bytes with headroom, so the wall was the number of sides, not the GPU.
+  # Same contract as a-d. Ports continue upward from :25572 (:25570 = ViaProxy,
+  # :25571 = side d).
+  mc-stage-e:
+    image: itzg/minecraft-server
+    container_name: mc-stage-e
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches real server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_E_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_E_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_E_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_E_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_E_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_E_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25572:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-e-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  mc-stage-f:
+    image: itzg/minecraft-server
+    container_name: mc-stage-f
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches real server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_F_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_F_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_F_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_F_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_F_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_F_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25573:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-f-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  mc-stage-g:
+    image: itzg/minecraft-server
+    container_name: mc-stage-g
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches real server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_G_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_G_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_G_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_G_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_G_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_G_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25574:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-g-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  mc-stage-h:
+    image: itzg/minecraft-server
+    container_name: mc-stage-h
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches real server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_H_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_H_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_H_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_H_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_H_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_H_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25575:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-h-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  # Sides i-l: third expansion rung (2026-08-01), enabling six double-buffered
+  # lanes. Unified-memory budget note: 12 stage servers ≈ 30 GiB on top of the
+  # vLLM serve — the box holds that with >30 GB spare; a fourth rung (16
+  # servers) starts crowding the pool. Same contract as a-h.
+  mc-stage-i:
+    image: itzg/minecraft-server
+    container_name: mc-stage-i
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches real server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_I_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_I_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_I_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_I_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_I_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_I_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25576:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-i-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  mc-stage-j:
+    image: itzg/minecraft-server
+    container_name: mc-stage-j
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches real server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_J_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_J_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_J_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_J_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_J_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_J_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25577:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-j-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  mc-stage-k:
+    image: itzg/minecraft-server
+    container_name: mc-stage-k
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches real server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_K_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_K_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_K_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_K_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_K_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_K_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25578:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-k-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  mc-stage-l:
+    image: itzg/minecraft-server
+    container_name: mc-stage-l
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches real server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_L_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_L_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_L_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_L_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_L_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_L_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25579:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-l-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  # Sides m-p: fourth rung (2026-08-01), sixteen sides = eight double-buffered
+  # lanes. This is the box's edge: 16 stage servers ≈ 40 GiB next to the vLLM
+  # serve leaves ~25-30 GB of the unified pool free — do not stack another
+  # GPU job while all sixteen are up. Same contract as a-l.
+  mc-stage-m:
+    image: itzg/minecraft-server
+    container_name: mc-stage-m
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches real server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_M_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_M_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_M_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_M_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_M_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_M_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25580:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-m-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  mc-stage-n:
+    image: itzg/minecraft-server
+    container_name: mc-stage-n
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches real server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_N_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_N_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_N_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_N_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_N_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_N_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25581:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-n-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  mc-stage-o:
+    image: itzg/minecraft-server
+    container_name: mc-stage-o
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches real server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_O_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_O_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_O_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_O_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_O_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_O_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25582:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-o-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  mc-stage-p:
+    image: itzg/minecraft-server
+    container_name: mc-stage-p
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+    environment:
+      EULA: "TRUE"
+      TYPE: PAPER
+      VERSION: "26.2"          # matches real server + mineflayer support
+      ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
+      MEMORY: 2G
+      MODE: survival
+      DIFFICULTY: "${STAGE_P_DIFFICULTY:-normal}"
+      SPAWN_PROTECTION: "0"
+      VIEW_DISTANCE: "8"
+      LEVEL_TYPE: "${STAGE_P_LEVEL_TYPE:-minecraft:normal}"
+      SEED: "${STAGE_P_SEED:-}"
+      GENERATE_STRUCTURES: "${STAGE_P_GENERATE_STRUCTURES:-true}"
+      SPAWN_MONSTERS: "${STAGE_P_SPAWN_MONSTERS:-true}"
+      SPAWN_ANIMALS: "${STAGE_P_SPAWN_ANIMALS:-true}"
+    ports:
+      - "127.0.0.1:25583:25565" # localhost only, not forwarded
+    volumes:
+      - ./stage-p-data:/data
+    stdin_open: true
+    tty: true
+    restart: "no"
+

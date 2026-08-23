@@ -14,13 +14,12 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import run_standalone  # noqa: E402
-
-import build_dataset as bd  # noqa: E402
-import distill_thinks  # noqa: E402
-import episode_turns  # noqa: E402
-import synthesize_thinks  # noqa: E402
-from fixtures import FIXTURE_OBS, session_row, write_episode  # noqa: E402
+import build_dataset as bd
+import distill_thinks
+import episode_turns
+import synthesize_thinks
+from _util import run_standalone
+from fixtures import FIXTURE_OBS, session_row, write_episode
 
 RAW_REASONING = "because the pickaxe broke I look at what I hold"
 

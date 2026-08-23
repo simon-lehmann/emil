@@ -36,52 +36,12 @@ pub const LLM_UNREACHABLE_EXIT_CODE: i32 = 42;
 /// or the run loop returning. The brain is a spawned task, so its death kills
 /// only the task: without this the process stays up, stays connected, and keeps
 /// answering every liveness check the supervisor has while Emil stands still.
-/// Live 2026-07-27: a UTF-8 slice panic in the mention recognizer (speculate.rs)
-/// froze the run for eight hours, reported as "running" throughout.
 pub const BRAIN_DEAD_EXIT_CODE: i32 = 43;
-/// Event line for a timer-driven wake (A-O1): the fact that nothing prompted
-/// this turn. What to do with a quiet moment is his call.
-const IDLE_WAKE_NOTE: &str = "(idle wake)";
-/// Event line for a plan-mode turn (A-O1): why this turn is unhurried —
-/// stated as world truth, not as instructions for spending it.
-const PLAN_NUDGE: &str = "safe moment — nothing urgent is happening.";
-
-/// Event line for the forced-reasoning escalation (A-O1): the streak as
-/// facts the counter actually establishes — how many calls hit the same
-/// (normalized) error signature, and the last error verbatim. NOT "the last
-/// n calls" (the count accumulates across interleaved successes and other
-/// tools until a plan turn clears it) and NOT "the same premises" (nothing
-/// here verifies premises). The old wording diagnosed the loop for him and
-/// prescribed the set_plan fix.
-fn escalation_note(n: u32, last_error: &str) -> String {
-    format!("{n} calls failed with the same error; last error: {last_error}")
-}
-
-/// The event lines a plan-mode turn carries. PLAN_NUDGE is a WORLD-TRUTH
-/// claim ("safe moment — nothing urgent is happening."), so it may only go
-/// out when the turn IS safe: the unsafe escalation bar (the higher
-/// `take_failure_escalation_at` threshold) forces plan mode with monsters
-/// visible / low vitals / damage this burst, and stamping those turns "safe"
-/// was the harness stating a falsehood on exactly the stuck-while-threatened
-/// turns where grounding matters most (A-O1 residue, re-review 2026-07-27).
-/// An unsafe escalated turn carries the escalation note alone — that note
-/// already states why the turn escalated.
-fn plan_turn_notes(safe: bool, stuck: Option<(u32, String)>) -> Vec<String> {
-    let mut notes = Vec::new();
-    if let Some((n, last_error)) = stuck {
-        notes.push(escalation_note(n, &last_error));
-    }
-    if safe {
-        notes.push(PLAN_NUDGE.into());
-    }
-    notes
-}
-
 /// The two-speed lane pick, pure: a full-reasoning plan turn fires when one is
 /// due at a safe moment, when the identical-failure escalation trips, or when
 /// the body raised a threat wake — a hostile started closing on him, or the
-/// defensive reflex landed its first swing of an encounter (doctrine
-/// 2026-07-30). The threat wake rides the SAME forced-plan path the unsafe
+/// defensive reflex landed its first swing of an encounter. The threat wake
+/// rides the SAME forced-plan path the unsafe
 /// escalation bar uses: "it's not safe" is precisely the case the plan lane
 /// exists for — the engage/retreat/ignore decision should happen while the
 /// mob is still at distance, not after the reflex has silently resolved the
@@ -91,6 +51,12 @@ fn plan_lane(plan_due: bool, stuck: bool, threat_wake: bool) -> bool {
     plan_due || stuck || threat_wake
 }
 
+/// How many times the same call may come back with the same successful answer
+/// before the next safe turn is forced to re-plan. Looser than the ×3 failure
+/// bar because a repeated success is usually a job mid-swing — but not by much,
+/// because the failure mode it exists for ran 61 deep (live, 2026-08-12).
+const REPEAT_ESCALATION: u32 = 4;
+
 /// Layer 3: the deliberation loop. Event-driven and perpetual; each wake is
 /// one lc-agent turn in which the model may chain several tool calls.
 pub struct Brain {
@@ -98,14 +64,6 @@ pub struct Brain {
     pub shared: Shared,
     pub agent: Agent,
     pub log: std::sync::Arc<EpisodeLog>,
-    /// Reasoning-mention speculation telemetry (EMIL_SPECULATE).
-    pub speculate: bool,
-    /// Two-speed cognition: act turns run no-think with a small output cap so
-    /// the body reacts in seconds; a full-reasoning plan turn fires only when
-    /// the situation is safe and one is due. Off = every turn uses plan_params
-    /// (the pre-two-speed behavior, and the right mode for models without a
-    /// switchable think block).
-    pub two_speed: bool,
     /// A plan turn becomes due every this many turns (sooner when the standing
     /// plan is empty); it still waits for a safe moment.
     pub plan_every: u64,
@@ -163,14 +121,22 @@ impl Brain {
         // world truth (open ocean, plains), not a race — never wait again.
         let mut perception_gated = false;
         loop {
-            let mut idle = false;
+            // An idle timeout still takes a turn — the wake itself is no
+            // longer narrated to him (the events cut): a quiet moment shows
+            // as an observation with nothing new in it.
             match tokio::time::timeout(IDLE_WAKE, rx.recv()).await {
                 Ok(Some(())) => {}
                 Ok(None) => break, // channel closed
-                Err(_) => idle = true,
+                Err(_) => {}
             }
             // Collapse queued wakes; the buffer holds the actual events.
             while rx.try_recv().is_ok() {}
+            // Every wake takes a turn, mid-execution included (the 2026-08-09
+            // part-5 verdict: free wakes, constrained only by the one-call
+            // turn). A mid-execution turn CAN re-plan — the first enqueue of
+            // a new turn flushes the in-flight plan (Phase 6 re-plan rule) —
+            // and under the single-call turn shape that is a decision, not
+            // the old distracted batch.
             // Never take a turn on an empty or half-built world snapshot. The
             // first wake can beat the tick thread: position arrives first, the
             // perception layers (nearby_blocks, horizon) lag a few seconds
@@ -219,31 +185,43 @@ impl Brain {
             // Both circuit breakers disarm here too. They are within-turn
             // devices: a streak carried across the boundary refuses the first
             // call of a turn the model has just reasoned its way into, off
-            // premises from before it read this observation — Emil worked out
-            // that the crafting table was in his backpack and got
-            // `repeated_call` on the opening call of the turn that acted on it
-            // (live 2026-07-28). Fixation ACROSS turns stays covered by
-            // `failure_counts`, which forces a plan turn rather than refusing.
+            // premises from before it read this observation. Fixation ACROSS
+            // turns stays covered by `failure_counts`, which forces a plan
+            // turn rather than refusing.
             self.shared.clear_call_breakers();
 
-            // Coalesce/rank/cap the drained burst into a compact, importance-ordered
-            // event list — repeated damage/reflex lines are the dominant token cost,
-            // and directed player speech must survive to the top ("players first").
-            let mut events = summarize_events(&raw, &self.bot.username());
-            if idle && events.is_empty() {
-                events.push(IDLE_WAKE_NOTE.into());
-            }
+            // The events cut (2026-08-10): the observation carries no event
+            // feed — his senses (panorama, sounds, chat inbox, deaths) are
+            // the world channel. What survives into `meanwhile` is not
+            // perception: late results of QUEUED calls (BodyDone) and
+            // harness notices (the disconnect handoff), the same lines the
+            // mid-turn injector delivers under the same tag.
+            // `Reflex` rides with them: the body moving on its own is not
+            // perception either, it is a late result of HIS order — the same
+            // category as BodyDone. Dropping it here made prompt.rs's "you are
+            // told when one fired" false for exactly the case the queue makes
+            // common: a reflex that fires between turns, with no mid-turn
+            // injector running to catch it (live 2026-08-12).
+            let meanwhile: Vec<String> = raw
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        GameEvent::BodyDone { .. } | GameEvent::Notice(_) | GameEvent::Reflex { .. }
+                    )
+                })
+                .map(describe)
+                .collect();
             // Two-speed mode pick. Safety comes from the same snapshot the
             // observation renders: any visible hostile, low vitals, or damage
             // in this burst means act-now — reasoning is a luxury for safe
             // moments. Plan turns come due on a cadence (immediately while the
             // plan is empty) and get an explicit nudge event so the model knows
             // this turn is FOR planning.
-            if self.two_speed {
+            {
                 // The threat wake (reflexes: aggro onset / first defensive
                 // swing) is consumed here, once — whatever the mob does next,
-                // this buys exactly one plan-lane turn. Without two-speed the
-                // flag is moot: every turn already runs full reasoning.
+                // this buys exactly one plan-lane turn.
                 let threat_wake = self.shared.take_threat_wake();
                 let (safe, planning) = {
                     let snap = self.shared.snapshot.lock();
@@ -255,31 +233,41 @@ impl Brain {
                         && snap.hunger >= 8
                         && !hurt;
                     let due = self.shared.plan().is_empty()
-                        || self.shared.current_turn_seq() % self.plan_every.max(1) == 0;
+                        || self.shared.current_turn_seq().is_multiple_of(self.plan_every.max(1));
                     (safe, safe && due)
                 };
                 // Loop breaker: ≥3 identical tool failures force a reasoning
                 // turn at the next safe moment — a terse act loop can't
                 // reflect its way out of a prerequisite it keeps missing.
-                // Unsafe turns escalate too, at a higher bar: the all-night
-                // identical-failure loop ran entirely in unsafe turns and the
-                // safe-only rule meant it never escalated (live, 2026-07-22).
+                // Unsafe turns escalate too, at a higher bar.
+                // Two ways to be stuck, and they need separate evidence. The
+                // failure streak is a call that keeps NOT working; the repeat
+                // streak is a call that keeps working and changing nothing.
+                // Both end in the same place: one forced reasoning turn.
                 let stuck = if safe {
-                    self.shared.take_failure_escalation()
+                    self.shared
+                        .take_failure_escalation()
+                        .or_else(|| self.shared.take_repeat_escalation_at(REPEAT_ESCALATION))
                 } else {
-                    self.shared.take_failure_escalation_at(6)
+                    self.shared
+                        .take_failure_escalation_at(6)
+                        .or_else(|| self.shared.take_repeat_escalation_at(REPEAT_ESCALATION * 2))
                 };
-                if plan_lane(planning, stuck.is_some(), threat_wake) {
+                let lane_plan = plan_lane(planning, stuck.is_some(), threat_wake);
+                // The observation's delta-rendered reference sections
+                // (memories, deaths) re-render on plan turns — the renderer
+                // reads this flag.
+                self.shared.plan_turn.store(lane_plan, std::sync::atomic::Ordering::Relaxed);
+                if lane_plan {
                     self.agent.set_params(self.plan_params.clone());
                     self.shared.clear_failure_counts();
                     self.log.event("turn_mode", "plan");
-                    events.extend(plan_turn_notes(safe, stuck));
                 } else {
                     self.agent.set_params(self.act_params.clone());
                     self.log.event("turn_mode", if safe { "act" } else { "act (unsafe)" });
                 }
             }
-            let obs = observation(&self.shared, &events, &self.log).to_string();
+            let obs = observation(&self.shared, &meanwhile).to_string();
             self.log.turn(&obs);
             let chat_bot = self.bot.clone();
             let mut sink = NpcSink {
@@ -289,7 +277,7 @@ impl Brain {
                 round_text: String::new(),
                 recog: crate::speculate::Recognizer::new(),
                 pending_specs: Vec::new(),
-                speculate: self.speculate,
+                last_call_args: String::new(),
             };
             let turn_result = self.agent.turn(&obs, &mut sink).await;
             sink.flush_speculations();
@@ -305,6 +293,12 @@ impl Brain {
                 Err(e) => {
                     tracing::warn!("model error: {e}");
                     self.log.event("model_error", &e.to_string());
+                    // A failed turn may never have written its observation to
+                    // history (provisional input is discarded on transport
+                    // errors) — whatever the delta renderer counted as
+                    // "already shown" this turn may be lost with it. The next
+                    // observation re-renders every gated section in full.
+                    self.shared.obs_reexpand.store(true, std::sync::atomic::Ordering::Relaxed);
                     if is_transport_failure(&e) {
                         consecutive_transport_failures += 1;
                         tracing::warn!(
@@ -370,9 +364,6 @@ fn is_transport_failure(e: &AgentError) -> bool {
 /// surfaces from lc-provider's chunk loop as reqwest's decode error, whose
 /// `Display` in reqwest 0.12 is exactly "error decoding response body" with
 /// NO source chain — none of the connect-phase markers ever appear in it.
-/// Before 2026-07-21 that string fell into the else-branch and RESET the
-/// outage counter, so a flapping server that alternated connect-refused with
-/// mid-stream deaths never tripped the exit-42 watchdog.
 fn is_transport_message(msg: &str) -> bool {
     let status = msg.split_whitespace().next().and_then(|s| s.parse::<u16>().ok());
     if matches!(status, Some(500..=599)) {
@@ -443,6 +434,11 @@ fn log_life_events(log: &EpisodeLog, shared: &Shared, raw: &[GameEvent]) {
                 shared.note_death_record(*pos, cause.clone(), doing.clone());
             }
             GameEvent::Respawned { .. } => log.event("respawned", &describe(ev)),
+            // Telemetry only (never rendered from here). Until this landed the
+            // reflex layer was invisible to the episode: 8303 turns and 102
+            // deaths carried zero reflex rows, so "how often does a reflex cut
+            // a plan down" was unanswerable from the record.
+            GameEvent::Reflex { name, detail } => log.event("reflex", &format!("{name}: {detail}")),
             // Queued-body failures land here, not in tool_finished — without
             // this they evade the identical-failure escalation entirely (a
             // mine that keeps failing "no X in sight" would loop forever).
@@ -467,7 +463,12 @@ fn fmt_pos(pos: &Option<azalea::Vec3>) -> String {
 fn describe(ev: &GameEvent) -> String {
     match ev {
         GameEvent::Spawned => "you spawned into the world".into(),
-        GameEvent::Chat { sender, content } => format!("<{sender}> {content}"),
+        // The inbox id leads the line — the same `[c3]` the observation's
+        // `chat` list shows, so a mid-turn `[meanwhile]` arrival is already
+        // answerable by id without waiting for the next observation.
+        GameEvent::Chat { sender, content, id } => format!("[c{id}] <{sender}> {content}"),
+        // Already labeled by `main::label_system_line` — verbatim.
+        GameEvent::Server { line } => line.clone(),
         GameEvent::Reflex { name, detail } => format!("reflex fired: {name} ({detail})"),
         GameEvent::Damaged { health } => format!("you took damage, health now {health:.1}"),
         GameEvent::Died { cause, pos, doing } => {
@@ -562,9 +563,9 @@ fn summarize_events(raw: &[GameEvent], me: &str) -> Vec<String> {
             GameEvent::LostSight { .. } => rows.push((Rank::World, describe(ev))),
             // The aggro onset (once per mob-encounter, so no coalescing).
             GameEvent::Threat { .. } => rows.push((Rank::Threat, describe(ev))),
-            GameEvent::Chat { sender, content } => {
+            GameEvent::Chat { sender, content, .. } => {
                 // Own messages never rank as directed (belt-and-braces: the
-                // event source already drops them — self-chat loop, 2026-07-21).
+                // event source already drops them — self-chat loop).
                 let rank = if sender != me && chat_is_directed(content, me) {
                     Rank::DirectedChat
                 } else {
@@ -572,6 +573,9 @@ fn summarize_events(raw: &[GameEvent], me: &str) -> Vec<String> {
                 };
                 rows.push((rank, describe(ev)));
             }
+            // Server broadcasts: news about the world, ambient-adjacent but
+            // named — a death message must survive better than small talk.
+            GameEvent::Server { .. } => rows.push((Rank::World, describe(ev))),
             // Plan progress (Phase 6): completion of a queued body action. A
             // failure ranks with directed chat — the plan is dead and the model
             // must re-decide; successes are informative but not urgent.
@@ -601,7 +605,7 @@ fn summarize_events(raw: &[GameEvent], me: &str) -> Vec<String> {
 
     // Sort most-important-first; the sort is stable, so arrival order is kept
     // within a tier.
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
 
     // Never truncate directed speech or the survival cluster.
     let protected = rows.iter().filter(|(r, _)| *r >= Rank::DirectedChat).count();
@@ -641,12 +645,16 @@ impl Policy for AllowAll {
 ///
 /// This horizon bounds message COUNT only; the size guarantee lives in the
 /// agent's window backstop, which trims/resets by token estimate when a
-/// horizon's worth of fat messages still exceeds the window (live, 2026-07-21).
+/// horizon's worth of fat messages still exceeds the window.
 pub struct HorizonCompressor;
 
 impl Compressor for HorizonCompressor {
     fn compress(&self, ctx: Context) -> Context {
         ctx
+    }
+
+    fn on_append(&self, history: &mut Vec<lc_core::Message>) {
+        strip_stale_panoramas(history);
     }
 
     fn compact(&self, mut ctx: Context) -> Context {
@@ -659,6 +667,41 @@ impl Compressor for HorizonCompressor {
         }
         ctx.messages.drain(..cut);
         ctx
+    }
+}
+
+/// Sight is CURRENT-frame only: the newest user message keeps its `see`
+/// panorama; every older turn's copy is removed from the history as soon as
+/// the new observation lands.
+///
+/// Why: the matrix is dense symbol cells (`G6u-23.20`) that tokenize at well
+/// under 2 chars/token, while the window guard prices everything at a blind
+/// 4 chars/token — so each retained frame is undercounted ~3×, and a history
+/// holding several frames sailed past the guard straight into the serve
+/// window (400 `input_tokens`, live 2026-08-10). A stale frame is also just
+/// noise: it describes where he STOOD, not where he stands.
+///
+/// Applied to the HISTORY, not the request view (`Compressor::on_append`).
+/// A request-only strip left the full frames in `history`, which is what the
+/// window guard measures — so the guard trimmed against a phantom ~3× the
+/// real request. The episode log keeps the full record either way; the
+/// session rows now hold the stripped form, and `context_sent` still fires
+/// after compress, so recorded = served holds.
+fn strip_stale_panoramas(messages: &mut [lc_core::Message]) {
+    let newest = messages
+        .iter()
+        .rposition(|m| m.role == lc_core::Role::User && m.content.contains("\"see\""));
+    let Some(newest) = newest else { return };
+    for (i, m) in messages.iter_mut().enumerate() {
+        if i == newest || m.role != lc_core::Role::User || !m.content.contains("\"see\"") {
+            continue;
+        }
+        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&m.content)
+            && let Some(o) = v.as_object_mut()
+            && o.remove("see").is_some()
+            && let Ok(s) = serde_json::to_string(&v) {
+                m.content = s;
+            }
     }
 }
 
@@ -678,7 +721,10 @@ struct NpcSink<'a> {
     recog: crate::speculate::Recognizer,
     /// Mentions from completed reasoning rounds, awaiting a matching tool call.
     pending_specs: Vec<crate::speculate::Mention>,
-    speculate: bool,
+    /// The in-flight call's arguments, stashed by `tool_started` because the
+    /// repeated-success signature needs them and `tool_finished` is handed only
+    /// the result. Single-call turns mean at most one is ever outstanding.
+    last_call_args: String,
 }
 
 impl NpcSink<'_> {
@@ -765,24 +811,29 @@ impl EventSink for NpcSink<'_> {
     }
 
     fn reasoning_delta(&mut self, delta: &str) {
-        if self.speculate {
-            self.recog.push_delta(delta);
-        }
+        self.recog.push_delta(delta);
     }
 
     fn reasoning(&mut self, text: &str) {
         tracing::debug!("model reasoning: {text}");
         self.log.reasoning(text);
+        // Hand the round's thinking to the next observation. The chat template
+        // strips `<think>` blocks and `reasoning_content` from history
+        // outright (measured against the live endpoint, 2026-08-12), so the
+        // only surviving carrier is text — and the assistant slot is the wrong
+        // one, because assistant text is what gets SPOKEN. The observation is
+        // the honest channel: it already is the harness telling him what is
+        // true, and it re-renders every round instead of compounding.
+        self.shared.set_last_reasoning(text);
         // Round complete: mentions become matchable against this round's calls.
         self.pending_specs.extend(self.recog.take_round());
     }
 
     fn tool_started(&mut self, name: &str, input: &Value) {
         tracing::info!("action: {name} {input}");
-        if self.speculate {
-            self.match_speculation(name, input);
-        }
+        self.match_speculation(name, input);
         self.log.action(name, input);
+        self.last_call_args = input.to_string();
     }
 
     fn tool_finished(&mut self, name: &str, result: &ToolResult) {
@@ -795,6 +846,18 @@ impl EventSink for NpcSink<'_> {
         let streak = self.shared.note_tool_result(name, &result.content, result.is_error);
         if streak >= 3 {
             tracing::warn!("identical failure ×{streak}: {name} — escalating to a plan turn");
+        }
+        // The success half: the same call answered the same way. Counted here
+        // rather than in `note_tool_result` because the signature needs the
+        // arguments, which only `tool_started` sees.
+        if !result.is_error {
+            let args = std::mem::take(&mut self.last_call_args);
+            let n = self.shared.note_repeat_call(name, &args, &result.content);
+            if n >= REPEAT_ESCALATION {
+                tracing::warn!(
+                    "identical successful call ×{n}: {name} — escalating to a plan turn"
+                );
+            }
         }
     }
 
@@ -818,6 +881,13 @@ impl EventSink for NpcSink<'_> {
     }
 
     fn window_op(&mut self, op: &lc_core::WindowOp) {
+        // Trim/reset DROP whole messages — earlier full renders of the
+        // delta-rendered observation sections (memories, deaths, chat) may be
+        // gone with them, so the next observation re-expands in full. An
+        // evict only stubs tool outputs; user messages survive it.
+        if matches!(op, lc_core::WindowOp::Trim { .. } | lc_core::WindowOp::Reset { .. }) {
+            self.shared.obs_reexpand.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.log.window(op);
     }
 
@@ -857,6 +927,66 @@ impl EventSink for NpcSink<'_> {
 mod tests {
     use super::*;
 
+    /// Only the NEWEST user message keeps its `see`; older frames are removed
+    /// from the request, everything that is not an obs with a panorama is
+    /// untouched byte-for-byte.
+    #[test]
+    fn stale_panoramas_are_stripped_from_the_request() {
+        let obs = |n: u32| {
+            format!("{{\"you\":{{\"health\":{n}}},\"see\":[\"legend: G=GrassBlock\",\"[ G1u-1.1 ]\"]}}")
+        };
+        let mut messages = vec![
+            lc_core::Message::user(obs(1)),
+            lc_core::Message::assistant("ok"),
+            lc_core::Message::user("[meanwhile] goto done: {}"),
+            lc_core::Message::user(obs(2)),
+            lc_core::Message::assistant("ok"),
+            lc_core::Message::user(obs(3)),
+        ];
+        strip_stale_panoramas(&mut messages);
+        let see_count = messages.iter().filter(|m| m.content.contains("\"see\"")).count();
+        assert_eq!(see_count, 1, "exactly the newest frame survives");
+        assert!(messages[5].content.contains("\"see\""), "…and it is the newest");
+        // The stripped obs are still valid JSON with the rest intact.
+        let v: serde_json::Value = serde_json::from_str(&messages[0].content).unwrap();
+        assert_eq!(v["you"]["health"], 1);
+        assert!(v.get("see").is_none());
+        // Non-obs user messages are byte-identical.
+        assert_eq!(messages[2].content, "[meanwhile] goto done: {}");
+
+        // A history whose only frame is the newest is left alone entirely.
+        let mut solo = vec![lc_core::Message::user(obs(9))];
+        let before = solo[0].content.clone();
+        strip_stale_panoramas(&mut solo);
+        assert_eq!(solo[0].content, before);
+    }
+
+    /// The whole point of the move: it is the HISTORY that shrinks, via the
+    /// trait hook the agent calls, so the window guard prices what ships.
+    #[test]
+    fn on_append_strips_the_history_and_compress_is_a_passthrough() {
+        let obs = |n: u32| {
+            format!("{{\"you\":{{\"health\":{n}}},\"see\":[\"legend: G=GrassBlock\",\"[ G1u-1.1 ]\"]}}")
+        };
+        let mut history = vec![
+            lc_core::Message::user(obs(1)),
+            lc_core::Message::assistant("ok"),
+            lc_core::Message::user(obs(2)),
+        ];
+        let newest = history[2].content.clone();
+        Compressor::on_append(&HorizonCompressor, &mut history);
+        assert_eq!(
+            history.iter().filter(|m| m.content.contains("\"see\"")).count(),
+            1,
+            "the history itself, not just the request, holds one frame"
+        );
+        assert_eq!(history[2].content, newest, "the just-appended obs is untouched");
+
+        // compress no longer removes anything, so guarded == served.
+        let ctx = Context { system: "s".into(), messages: history.clone(), tools: vec![] };
+        assert_eq!(HorizonCompressor.compress(ctx).messages, history);
+    }
+
     fn temp_log() -> EpisodeLog {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -880,7 +1010,7 @@ mod tests {
             round_text: String::new(),
             recog: crate::speculate::Recognizer::new(),
             pending_specs: Vec::new(),
-            speculate: true,
+            last_call_args: String::new(),
         }
     }
 
@@ -944,9 +1074,8 @@ mod tests {
     #[test]
     fn harness_authors_no_first_person_memory_entries() {
         // A17: memory is Emil's own voice — the only writer is the `remember`
-        // tool. The reset handler used to plant a first-person entry that
-        // later recalls surfaced as his own words; the event row is the whole
-        // record now. (Needle assembled so this test's own source can't match.)
+        // tool; the event row is the whole record now. (Needle assembled so
+        // this test's own source can't match.)
         let src = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/brain.rs"),
         )
@@ -958,53 +1087,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn turn_mode_lines_state_facts_without_instructions() {
-        // A-O1: the harness reports WHY a turn is what it is — timer wake,
-        // safe moment, a failure streak — and stops there. Pinned verbatim:
-        // any wording drift back toward coaching ("check on your goals",
-        // "fix your plan with set_plan") must fail here, not slide through.
-        assert_eq!(IDLE_WAKE_NOTE, "(idle wake)");
-        assert_eq!(PLAN_NUDGE, "safe moment — nothing urgent is happening.");
-        // Exact wording matters here twice over: "the last N calls" would
-        // over-claim sequencing (the counter accumulates per error signature
-        // across interleaved successes), and "the same premises" would claim
-        // a verification this layer never performs.
-        assert_eq!(
-            escalation_note(3, "no OakLog within 9m"),
-            "3 calls failed with the same error; last error: no OakLog within 9m"
-        );
-    }
 
-    #[test]
-    fn plan_nudge_is_only_pushed_on_actually_safe_turns() {
-        // A-O1 residue (re-review 2026-07-27): `stuck` can force a plan turn
-        // via the UNSAFE escalation bar (monsters visible, health < 14, damage
-        // this burst), and PLAN_NUDGE — a world-truth claim of safety — went
-        // out with it. The nudge is gated on `safe`; an unsafe escalated turn
-        // carries the escalation facts alone.
-        let unsafe_escalated =
-            plan_turn_notes(false, Some((6, "no OakLog within 9m".into())));
-        assert_eq!(
-            unsafe_escalated,
-            vec![escalation_note(6, "no OakLog within 9m")],
-            "an unsafe escalated turn must not claim a safe moment"
-        );
-        assert_eq!(
-            plan_turn_notes(true, Some((3, "no OakLog within 9m".into()))),
-            vec![escalation_note(3, "no OakLog within 9m"), PLAN_NUDGE.to_string()],
-            "a safe escalated turn keeps escalation facts first, then the nudge"
-        );
-        assert_eq!(
-            plan_turn_notes(true, None),
-            vec![PLAN_NUDGE.to_string()],
-            "an ordinary due plan turn carries only the nudge"
-        );
-    }
 
     #[test]
     fn a_threat_wake_forces_the_plan_lane() {
-        // Doctrine 2026-07-30: the aggro/first-swing wake rides the SAME
+        // The aggro/first-swing wake rides the SAME
         // forced-plan path as the unsafe escalation bar — unsafe and not due,
         // it is still a full-reasoning turn, because deciding about the mob is
         // what that lane exists for.
@@ -1020,7 +1107,7 @@ mod tests {
         // hostile_mobs render carries its current state) and outranks
         // conversation without outranking hits already landing.
         let raw = vec![
-            GameEvent::Chat { sender: "bob".into(), content: "Emil help".into() },
+            GameEvent::Chat { sender: "bob".into(), content: "Emil help".into(), id: 0 },
             GameEvent::Threat { what: "Zombie".into(), dir: "NE".into(), dist: 12 },
             GameEvent::Damaged { health: 15.0 },
         ];
@@ -1043,22 +1130,43 @@ mod tests {
 
     #[test]
     fn own_chat_never_ranks_directed() {
-        // Self-chat loop (live, 2026-07-21): Emil's own broadcast questions must
+        // Self-chat loop: Emil's own broadcast questions must
         // not outrank ambient noise, or he answers himself forever.
         let raw = vec![
-            GameEvent::Chat { sender: "Emil".into(), content: "got any seeds, Emil?".into() },
-            GameEvent::Chat { sender: "bob".into(), content: "Emil help".into() },
+            GameEvent::Chat { sender: "Emil".into(), content: "got any seeds, Emil?".into(), id: 0 },
+            GameEvent::Chat { sender: "bob".into(), content: "Emil help".into(), id: 0 },
         ];
         let out = summarize_events(&raw, "Emil");
-        assert_eq!(out[0], "<bob> Emil help", "real directed chat ranks first: {out:?}");
+        assert_eq!(out[0], "[c0] <bob> Emil help", "real directed chat ranks first: {out:?}");
+    }
+
+    /// Server broadcasts: they ride `events` now that
+    /// `recent_chat` stopped rendering — verbatim (already labeled at the
+    /// source), ranked as world news above small talk, below directed speech.
+    #[test]
+    fn a_server_line_rides_events_between_directed_and_ambient() {
+        let raw = vec![
+            GameEvent::Chat { sender: "bob".into(), content: "nice weather".into(), id: 0 },
+            GameEvent::Server { line: "[server] ExamplePlayer was slain by a Zombie".into() },
+            GameEvent::Chat { sender: "bob".into(), content: "Emil help".into(), id: 0 },
+        ];
+        let out = summarize_events(&raw, "Emil");
+        let idx = |needle: &str| out.iter().position(|l| l.contains(needle)).unwrap();
+        assert_eq!(
+            out[idx("slain")],
+            "[server] ExamplePlayer was slain by a Zombie",
+            "the labeled line reaches the model verbatim"
+        );
+        assert!(idx("Emil help") < idx("slain"), "directed speech first: {out:?}");
+        assert!(idx("slain") < idx("nice weather"), "news above small talk: {out:?}");
     }
 
     #[test]
     fn lost_sight_outranks_ambient_but_not_directed_or_damage() {
         let raw = vec![
-            GameEvent::Chat { sender: "bob".into(), content: "nice weather".into() },
+            GameEvent::Chat { sender: "bob".into(), content: "nice weather".into(), id: 0 },
             GameEvent::LostSight { what: "Creeper".into(), dir: "NE".into(), dist: 7 },
-            GameEvent::Chat { sender: "bob".into(), content: "Emil help".into() },
+            GameEvent::Chat { sender: "bob".into(), content: "Emil help".into(), id: 0 },
             GameEvent::Damaged { health: 12.0 },
         ];
         let out = summarize_events(&raw, "Emil");
@@ -1087,9 +1195,9 @@ mod tests {
     fn directed_speech_survives_the_cap() {
         // Flood ambient chat well past MAX_EVENTS, plus one directed line.
         let mut raw: Vec<GameEvent> = (0..MAX_EVENTS + 5)
-            .map(|i| GameEvent::Chat { sender: "bob".into(), content: format!("line {i}") })
+            .map(|i| GameEvent::Chat { sender: "bob".into(), content: format!("line {i}"), id: 0 })
             .collect();
-        raw.push(GameEvent::Chat { sender: "bob".into(), content: "Emil help".into() });
+        raw.push(GameEvent::Chat { sender: "bob".into(), content: "Emil help".into(), id: 0 });
         let out = summarize_events(&raw, "Emil");
         assert!(out.iter().any(|l| l.contains("Emil help")), "directed line kept");
         assert!(out.iter().any(|l| l.starts_with("(+")), "overflow summary emitted");
@@ -1098,7 +1206,7 @@ mod tests {
     #[test]
     fn death_tops_the_burst() {
         let raw = vec![
-            GameEvent::Chat { sender: "bob".into(), content: "hi".into() },
+            GameEvent::Chat { sender: "bob".into(), content: "hi".into(), id: 0 },
             GameEvent::Died { cause: Some("fell from a high place".into()), pos: None, doing: None },
         ];
         let out = summarize_events(&raw, "Emil");

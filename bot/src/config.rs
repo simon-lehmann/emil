@@ -38,14 +38,14 @@ where
 
 /// Serialized in FULL into the episode header (A12): every field except the
 /// API key is provenance. A knob that bypasses `Config` is invisible to that
-/// stamp — which is why `turn_fuse` and `craft_chain` live here now instead
-/// of ad-hoc `std::env::var` reads in main.rs/skills.rs.
+/// stamp — which is why `turn_fuse` lives here now instead of ad-hoc
+/// `std::env::var` reads in main.rs/skills.rs.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Config {
     pub mc_host: String,
     pub mc_port: u16,
     pub mc_username: String,
-    /// "offline" (local server) | "microsoft" (online-mode server)
+    /// "offline" (training server) | "microsoft" (real server)
     pub mc_auth: String,
     pub llm_base_url: String,
     pub llm_model: String,
@@ -82,48 +82,21 @@ pub struct Config {
     /// affords nothing in particular, so intent/focus mismatches stop being
     /// detectable and the `focus` line loses its verb.
     pub mc_block_tags_path: String,
-    /// Curated knowledge corpus directory (how-to notes recalled into context).
-    pub knowledge_dir: String,
     /// Diary directory — the NPC's self-authored memories (one file per NPC).
     pub diary_dir: String,
     /// Top-K snippets each memory store returns per recall.
     pub memory_top_k: usize,
     /// Token budget for a single memory recall (split across the stores).
     pub memory_recall_budget: usize,
-    /// Memory index: how many `title — hook` lines ride in EVERY observation,
-    /// and how wide each may be. Small on purpose — this is a table of contents
-    /// so he can see what he has already written down, not a second recall
-    /// channel. 12 x 72 chars is under ~250 tokens; raising it competes with
-    /// the world for a context window that already overruns.
-    pub memory_index_max: usize,
-    pub memory_index_chars: usize,
     /// True only on the real server (MC_PORT 25565). Non-live episodes are
     /// stamped sandboxed in their header so build_dataset.py can drop them.
     pub live: bool,
-    /// Dispatch tool calls while the model response is still streaming (default
-    /// on). A/B knob — turning it off restores drain-then-dispatch; serve
-    /// config is untouched either way.
-    pub stream_dispatch: bool,
-    /// Recognize + statically validate tool mentions in the reasoning stream
-    /// (telemetry-only `speculation` episode rows; default on).
-    pub speculate: bool,
-    /// Stop a round at its first failed tool call and cancel the rest (default
-    /// on). A batch of calls is a plan written before any of it ran: when step 1
-    /// fails, steps 2..n act on a world that never happened. `EMIL_ABORT_ON_ERROR=0`
-    /// restores run-everything-regardless (A/B knob).
-    pub abort_on_error: bool,
     /// Consecutive transport-level LLM failures (connection refused/reset,
     /// 5xx, timeout — never ordinary model-output errors) before the brain
     /// probes `llm_base_url`'s `/models` endpoint and, if it's unreachable,
     /// exits so live.sh's restart loop and LLM preflight gate on it coming
     /// back.
     pub transport_fail_threshold: u32,
-    /// Two-speed cognition (default on): act turns run with the model's think
-    /// block disabled and a small output cap so the body reacts in seconds;
-    /// full-reasoning plan turns only happen when it's safe and due. Turn off
-    /// to restore uniform full-reasoning turns (models without a switchable
-    /// think block should also turn this off).
-    pub two_speed: bool,
     /// Output cap for no-think act turns. Tool calls with brief speech fit in
     /// a few hundred tokens; 1024 leaves slack without re-opening the
     /// minutes-long-turn failure mode.
@@ -131,25 +104,6 @@ pub struct Config {
     /// A full-reasoning plan turn becomes due every this many turns (sooner if
     /// the standing plan is empty). Only fires when the situation is safe.
     pub plan_every: u64,
-    /// OpenAI tool_choice sent with every request. "required" (default) turns
-    /// on vLLM's grammar-constrained tool-call decoding: a call that violates a
-    /// tool's JSON Schema is unsamplable, and the model must end its turn with
-    /// the explicit end_turn tool instead of a tool-free response.
-    /// EMIL_TOOL_CHOICE=auto restores unconstrained calls (A/B knob).
-    pub tool_choice: Option<String>,
-    /// Egocentric observation layers (`surface` / `objects` /
-    /// `distant`) instead of the flat `nearby_blocks` noun list —
-    /// OBSERVATION_OVERHAUL.md P2. Off by default: it changes what the model
-    /// sees, so a run with it on is NOT comparable to a v1 baseline. Bump
-    /// `suite_version` before benching with it.
-    pub obs_v2: bool,
-    /// Whether `progression` may keep writing the model's call for it
-    /// ("mine_block{…} RIGHT NOW", "do this before any crafting"). P-O1
-    /// retires the imperative ladder for the world-truth stage pointer — the
-    /// harness may improve what Emil can SEE, never say what he should DO.
-    /// Off by default everywhere; `EMIL_PROGRESSION_IMPERATIVES=1` forces the
-    /// old ladder back for a final A/B, then it dies.
-    pub progression_imperatives: bool,
     /// Turn fuse (`EMIL_TURN_FUSE`, 0 disables): after this many repeats of
     /// the same (digit-stripped) tool ERROR within one turn, the turn ends —
     /// fixation costs one turn, not a stage.
@@ -159,31 +113,21 @@ pub struct Config {
     /// usually a job that takes more than one call rather than a loop: breaking
     /// a block by hand reports the same honest `broke:[] got:0` on every swing
     /// until the one that lands. Sharing the failure budget capped him at four
-    /// swings and made anything he lacked the right tool for unfinishable
-    /// (live 2026-07-27, hand-mining deepslate at 15s a block).
+    /// swings and made anything he lacked the right tool for unfinishable.
     pub turn_fuse_ok: u32,
-    /// Craft prerequisite chain (`EMIL_CRAFT_CHAIN=0` disables): the recipe
-    /// book's auto-fill as a body skill — "craft WoodenPickaxe" with only
-    /// logs held runs logs→planks→sticks first and says so.
-    pub craft_chain: bool,
-    /// The drowning escape reflex (`EMIL_SWIM_REFLEX=0` disables): with the
-    /// breath half gone the tick thread takes the body, searches for the
-    /// nearest cell where his head would be in air, and swims there
-    /// (`swim.rs`). Off restores "the model has ten seconds to notice".
-    pub swim_reflex: bool,
     /// Body-level combat engine (`EMIL_COMBAT_ENGINE=1` enables; default OFF —
     /// repo convention: behavior-changing features ship as opt-in A/B knobs,
-    /// like stream_dispatch/obs_v2, and get promoted after validation). When
+    /// and get promoted after validation). When
     /// the brain directs `hit` at a hostile mob, the body sustains the whole
     /// engagement at reflex timescale instead of landing a bounded swing:
     /// cooldown-timed swings, hit-and-jump-back spacing vs melee mobs,
     /// jump-strafe gap-closing vs ranged mobs, and the creeper flinch
-    /// (`combat.rs`; STAGE_PLAN.md §2 P8 / §11 decision 5). The brain keeps
-    /// target + posture — the engine never picks targets and never flees.
-    /// Off restores the D-hitent bounded-swing behavior unchanged.
+    /// (`combat.rs`). The brain keeps target + posture — the engine never
+    /// picks targets and never flees. Off restores the D-hitent
+    /// bounded-swing behavior unchanged.
     pub combat_engine: bool,
-    /// Stage handshake (`EMIL_HOLD_BRAIN=1`, STAGE_PLAN.md §5.2/§11.1): join
-    /// the server but hold the brain — no LLM call, no episode file, not even
+    /// Stage handshake (`EMIL_HOLD_BRAIN=1`): join the server but hold the
+    /// brain — no LLM call, no episode file, not even
     /// the session header — until `stage_go_file` exists; the body idles under
     /// reflexes meanwhile. The hold window is where the stage runner scaffolds
     /// the world (clear/kit/tp/time/summon), so Emil's first observation is a
@@ -225,7 +169,7 @@ pub struct Config {
 /// - `EMIL_HOLD_BRAIN=1` without a go file → the brain holds forever with
 ///   nothing to release it, a run that looks alive and never turns;
 /// - `EMIL_HOLD_BRAIN=1` on the real server → stage machinery may never
-///   touch the live world (STAGE_PLAN.md §10).
+///   touch the live world.
 fn stage_from_env(
     hold_raw: Option<&str>,
     go_raw: Option<&str>,
@@ -318,7 +262,6 @@ impl Config {
 
     pub fn from_env() -> Self {
         let mc_port: u16 = parse_env("MC_PORT", 25566);
-        let obs_v2 = env_or("EMIL_OBS_V2", "0") != "0";
         // Persistent memory (session + diary) follows the NPC across restarts,
         // so anything a test run plants in it surfaces in the live NPC forever
         // (a tellraw'd fake fact once sent live Emil drowning toward a
@@ -360,13 +303,13 @@ impl Config {
             llm_api_key: env_or("LLM_API_KEY", "none"),
             // Every serve/*.sh pins max_model_len to 32768. Budget: estimated context +
             // output must fit under it INCLUDING the compressor's ~15% char-based
-            // token-estimate error (proven live 2026-07-17: estimate 13.9k = real 15.9k).
+            // token-estimate error.
             // 20480 estimated ≈ 23.6k real + 4096 output ≤ 32768 with ~5k slack.
             // Legacy 16384 serves (ornith/gemma): export LLM_CONTEXT_WINDOW=10240.
             llm_context_window: parse_env("LLM_CONTEXT_WINDOW", 20480),
             // Reasoning models need output headroom: at 512 the base burned the whole
-            // budget thinking and never reached a tool call (eval 20260720-103004,
-            // 75 rounds, 0 actions). Raise/lower together with LLM_CONTEXT_WINDOW.
+            // budget thinking and never reached a tool call. Raise/lower together
+            // with LLM_CONTEXT_WINDOW.
             llm_max_tokens: parse_env("LLM_MAX_TOKENS", 2048),
             episode_dir: env_or("EPISODE_DIR", "../data/episodes"),
             session_dir: env_or(
@@ -377,38 +320,23 @@ impl Config {
             wait_cap_s: parse_env("EMIL_WAIT_CAP_S", 720),
             turn_round_cap: parse_env("EMIL_TURN_ROUND_CAP", 6),
             mc_data_path: env_or("EMIL_MC_DATA", "../data/mc/recipes.json"),
-            mc_drops_path: env_or("EMIL_MC_DROPS", "../data/mc/loot_tables.json"),
-            mc_block_tags_path: env_or("EMIL_MC_BLOCK_TAGS", "../data/mc/block_tags.json"),
-            knowledge_dir: env_or("EMIL_KNOWLEDGE_DIR", "../data/datasets/knowledge"),
+            mc_drops_path: "../data/mc/loot_tables.json".into(),
+            mc_block_tags_path: "../data/mc/block_tags.json".into(),
             diary_dir: env_or(
                 "EMIL_DIARY_DIR",
                 if live { "../data/diary" } else { "../data/sandbox/diary" },
             ),
             memory_top_k: parse_env("EMIL_MEMORY_TOP_K", 5),
             memory_recall_budget: parse_env("EMIL_MEMORY_RECALL_BUDGET", 2000),
-            memory_index_max: parse_env("EMIL_MEMORY_INDEX_MAX", 12),
-            memory_index_chars: parse_env("EMIL_MEMORY_INDEX_CHARS", 72),
             live,
-            stream_dispatch: env_or("EMIL_STREAM_DISPATCH", "1") != "0",
-            speculate: env_or("EMIL_SPECULATE", "1") != "0",
-            abort_on_error: env_or("EMIL_ABORT_ON_ERROR", "1") != "0",
             transport_fail_threshold: parse_env("EMIL_TRANSPORT_FAIL_THRESHOLD", 10),
-            two_speed: env_or("EMIL_TWO_SPEED", "1") != "0",
             act_max_tokens: parse_env("EMIL_ACT_MAX_TOKENS", 1024),
             plan_every: parse_env("EMIL_PLAN_EVERY", 12),
-            tool_choice: match env_or("EMIL_TOOL_CHOICE", "required").as_str() {
-                "auto" | "" => None,
-                other => Some(other.to_string()),
-            },
-            obs_v2,
-            progression_imperatives: env_or("EMIL_PROGRESSION_IMPERATIVES", "0") != "0",
             turn_fuse: parse_env("EMIL_TURN_FUSE", 4),
             // 20: enough swings to finish a hand-mined block within one turn
             // (deepslate is ~15s bare-handed) while still bounding a genuine
             // success-loop. `turn_round_cap` bounds the turn regardless.
             turn_fuse_ok: parse_env("EMIL_TURN_FUSE_OK", 20),
-            craft_chain: env_or("EMIL_CRAFT_CHAIN", "1") != "0",
-            swim_reflex: env_or("EMIL_SWIM_REFLEX", "1") != "0",
             combat_engine: env_or("EMIL_COMBAT_ENGINE", "0") != "0",
             hold_brain,
             stage_go_file,
@@ -419,22 +347,35 @@ impl Config {
 
     /// The episode-header `config` value (A12): the FULL serialized `Config`
     /// (snake_case, `llm_api_key` omitted), plus the era stamps that are not
-    /// config — `tool_surface`, `result_shape`, `bot_built` (running binary's
-    /// mtime; a stale-binary episode is identifiable from the header alone).
-    /// `tool_choice` keeps its established header shape ("auto" instead of
-    /// null) so existing header readers keep their meaning. Episodes become
-    /// SFT data: `build_dataset.py` filters on `obs_v2`/`tool_surface`, and a
-    /// knob missing here is a provenance hole (the EMIL_TURN_FUSE /
-    /// EMIL_CRAFT_CHAIN hole this closes).
+    /// config — `tool_surface`, `result_shape`, `turn_shape`, `perception`,
+    /// `bot_built` (running binary's mtime; a stale-binary episode is
+    /// identifiable from the header alone).
+    /// `tool_choice` stays in the header as a constant era stamp ("required"
+    /// since the knob cull hardcoded it) so existing header readers
+    /// keep their meaning. Episodes become SFT data: `build_dataset.py`
+    /// filters on `obs_v2`/`tool_surface`, and a knob missing here is a
+    /// provenance hole (the EMIL_TURN_FUSE hole this closes).
     pub fn header(&self, bot_built: u64) -> serde_json::Value {
         let mut v = serde_json::to_value(self).unwrap_or_else(|_| serde_json::json!({}));
         if let Some(o) = v.as_object_mut() {
-            o.insert(
-                "tool_choice".into(),
-                serde_json::json!(self.tool_choice.as_deref().unwrap_or("auto")),
-            );
+            o.insert("tool_choice".into(), serde_json::json!("required"));
+            // Constant era stamp: dataset gates and bench tooling read this
+            // key, and a missing key would claim the v1 observation era.
+            // The knob died in the cull; the v2 observation build is the
+            // only one that exists.
+            o.insert("obs_v2".into(), serde_json::json!(true));
             o.insert("tool_surface".into(), serde_json::json!("controls-1"));
-            o.insert("result_shape".into(), serde_json::json!("json-1"));
+            // json-2: acks render `{"ack":"<kind>","task":…}` with no `ok`
+            // field; outcomes unchanged.
+            o.insert("result_shape".into(), serde_json::json!("json-2"));
+            // One executed call per turn, and no passive visual feed —
+            // looking is `ping`. These were `single_call`/`no_sight` knobs;
+            // now that they are the implementation the era stamps carry the
+            // provenance the config keys used to (episodes from the
+            // chained/sighted eras have the old config keys and lack these
+            // stamps).
+            o.insert("turn_shape".into(), serde_json::json!("single-call"));
+            o.insert("perception".into(), serde_json::json!("blind"));
             o.insert("bot_built".into(), serde_json::json!(bot_built));
         }
         v
@@ -496,22 +437,37 @@ mod tests {
             "llm_context_window", "llm_max_tokens",
             // paths
             "episode_dir", "session_dir", "mc_data_path", "mc_drops_path",
-            "mc_block_tags_path", "knowledge_dir", "diary_dir",
+            "mc_block_tags_path", "diary_dir",
             // behavior knobs
             "goto_timeout_cap_s", "wait_cap_s", "turn_round_cap", "memory_top_k", "memory_recall_budget",
-            "memory_index_max", "memory_index_chars", "live", "stream_dispatch", "speculate",
-            "abort_on_error", "transport_fail_threshold", "two_speed", "act_max_tokens",
-            "plan_every", "tool_choice", "obs_v2", "progression_imperatives",
-            "turn_fuse", "turn_fuse_ok", "craft_chain", "swim_reflex", "combat_engine",
+            "transport_fail_threshold", "act_max_tokens",
+            "plan_every", "tool_choice", "obs_v2",
+            "turn_fuse", "turn_fuse_ok", "combat_engine",
             // stage handshake (absent knobs serialize as null — still present)
             "hold_brain", "stage_go_file", "stage_meta",
             // era stamps riding beside the config fields
-            "tool_surface", "result_shape", "bot_built",
+            "tool_surface", "result_shape", "turn_shape", "perception", "bot_built",
         ] {
             assert!(obj.contains_key(key), "header config missing knob {key:?}");
         }
         assert!(!obj.contains_key("llm_api_key"), "the API key must never be serialized");
-        assert_eq!(obj["result_shape"], "json-1");
+        assert_eq!(obj["result_shape"], "json-2");
+        // single-call turns and blind perception are implementation, not
+        // config — the stamps carry the era, and the old knob keys must be
+        // gone (their presence would claim the chained era).
+        assert_eq!(obj["turn_shape"], "single-call");
+        assert_eq!(obj["perception"], "blind");
+        // Knob cull: A/B flags whose losing side was deleted. Their keys
+        // must be gone too — a header carrying them would claim the
+        // flippable era. (`tool_choice` stays as a constant "required" stamp
+        // because dataset gates read it.)
+        for retired in [
+            "single_call", "suspend_mind", "suspend_cap_s",
+            "stream_dispatch", "speculate", "abort_on_error", "two_speed",
+            "craft_chain", "swim_reflex", "progression_imperatives",
+        ] {
+            assert!(!obj.contains_key(retired), "retired knob {retired:?} back in the header");
+        }
         assert_eq!(obj["bot_built"], 1234);
         // pre-A12 header shape kept: tool_choice is a string, never null
         assert!(obj["tool_choice"].is_string(), "tool_choice: {:?}", obj["tool_choice"]);
@@ -545,7 +501,7 @@ mod tests {
     #[test]
     fn hold_brain_requires_a_go_file_and_refuses_the_live_server() {
         // The two startup refusals: a hold with no release, and a hold aimed
-        // at the live world (STAGE_PLAN.md §10 — stages never touch :25565).
+        // at the live world (stages never touch :25565).
         let err = stage_from_env(Some("1"), None, None, false).unwrap_err();
         assert!(err.contains("EMIL_STAGE_GO_FILE"), "{err}");
         let err = stage_from_env(Some("1"), Some("/tmp/go"), None, true).unwrap_err();

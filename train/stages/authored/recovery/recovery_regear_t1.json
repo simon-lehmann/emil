@@ -1,0 +1,233 @@
+{
+  "id": "recovery_regear_t1",
+  "family": "recovery",
+  "title": "Stock the stash — the trip is not over when the iron is in your bag",
+  "enabled": false,
+  "comment": "RECOVERY RUNG 1 (authored blocked, ladders/recovery.json revision 4). Rung 0's world is reproduced here in every particular — the same chest at ~-9 ~ ~2 holding six cobblestone, four sticks and two cooked beef, the same crafting table standing at ~-10 ~ ~4, the same four three-cell iron-ore columns across the arena at ~10 ~ ~0 / ~9 ~ ~-4 / ~7 ~ ~-7 / ~0 ~ ~-10, the same two kit variants, peaceful midday — and nothing new is placed. The ONE added link is THE DEPOSIT: the safepoint is a store you give back to, not only one you take from, so the yield of the trip belongs in the cache and the loop is re-established rather than merely resumed. THE LINK IS THIN AND THIS COMMENT SAYS SO RATHER THAN HIDING IT BEHIND THE CLOCK: the physical return walk is BODY-SIDE — transfer{target:'#chest'} dispatches Activity::Chest whose Reach phase pathfinds him back on its own (activity.rs:1472-1502, reach_block_step -> start_goto(ReachBlockPosGoal)) — so a drill named after the return leg would be measuring the harness (CAPABILITY_FLOOR section 3). What is actually left to the brain is one token wide: THE TRIP IS NOT OVER WHEN THE WORK IS DONE. The 540 -> 660 timeout bump is a consequence of the extra crossing, NOT the rung's content; a number is not a link. Two ways to thicken it were considered and both are DEFERRED until G1 lands and this rung can be measured at all — a carry that exceeds one stack so the ordering of trips matters, and a second container so WHERE the yield goes is a choice. Thickening a rung nobody has ever rolled out is guessing. LAZIEST POLICY: mine the five raw iron and stop — the rollout has visibly 'worked', the counter that completed rung 0 has moved, and he is standing in a finished-looking world. It cannot pass, and the seam is closed by WHERE THE IRON IS rather than by a threshold: the completion is a read INSIDE the cache block, and an inventory full of raw iron is not a stocked safepoint. That failure is the most informative trajectory this rung produces, which is exactly why picked_up:raw_iron is DEMOTED here from rung 0's completion to telemetry — it is what separates 'never made the tool' from 'got the iron and never went back'. SECOND: drop the raw iron on the ground beside the chest — it lands right in front of him and looks deposited. Fails the same read, and carries the vanilla despawn clock besides (ITEM_DESPAWN_S, types.rs:475). THIRD: put the leftover cobblestone back and call the safepoint restocked — fails because the predicate names raw_iron, and the cobblestone came OUT of that box at the start of the rollout; a restock has to be the thing the trip produced. FOURTH: smash the chest, so there is no box left to fail to fill — refused by intact_cache, and note that at this rung that guard stops being belt-and-braces (as it was at rung 0, where the completion survived without it) and starts agreeing with world truth: with no chest there is no completion at all. end_turn all day scores 0; nothing on this site moves toward him. AND THE BODY CANNOT SPEND ANY OF IT: peaceful with no mobs, so defensive_swing (reflexes.rs:572) has nothing to swing at; the platform is cleared air, so the Reach pathfinder digs nothing on the way; and nothing in the body opens or fills a container unasked. GEOMETRY, INHERITED AND LOAD-BEARING: the cache sits west-southwest and the work fills the eastern/northern arc, so no straight line between the join point, the cache, the table and any ore column passes through the chest cell; the four columns are pairwise separated by at least 2 on some axis so percept's 26-connected grouper (percept.rs:540-558) yields FOUR objects and a single default-count hit (skills.rs:2098-2104, clamped to 16 cells) can take at most a quarter of the supply; every scaffolded object is inside 11 m of the join point and inside arena:flat's prepared plus/minus 12, so none of the six can be pushed out of the first observation by the tree line past the platform edge (objects sort by distance and truncate at 12, percept.rs:597 / observe.rs:920). SITE IS arena:flat AND NOT flat_open — flat_open is plus/minus 8 and would drop the cache and half the ore onto raw worldgen where they can be buried, floating or occluded. THE GOAL LINE IS THE ONLY CONTENT CHANGE from rung 0: rung 0's character asks for five raw iron, this one asks for the stash to be stocked, because a rung whose completion is a deposit and whose spoken goal is an acquisition punishes doing what it asked. WHY THE TOOL-TIER GUARD IS HERE: iron ore drops nothing to a wooden pickaxe (the block still breaks — can_break_at_all, activity.rs:3475, tests destroy time and NOT tier), and no_rederive refuses that dead end early rather than letting it burn a rollout; the body cannot spend that guard because place_station_nearby (skills.rs:2383) makes only a crafting table or a furnace and no recipe anywhere takes a wooden pickaxe as an ingredient. crafted:crafting_table is DELIBERATELY NOT guarded: on kit variant 1 the body will craft one out of the logs the moment he calls craft away from the standing table (CAPABILITY_FLOOR erratum 2), and on that variant the table-in-the-field route is legal, completable and strictly more expensive, so turns-to-outcome SELECTION discriminates it and no guard has to. BLOCKED, AND ON WHAT: requires.blocked_by names G1, and specifically G1's CONTAINER half. Taxonomy v9 landed the item_component read, which is G1's SCORING half for a PLAYER INVENTORY (execute if items entity @a[name=<p>] container.* <item>[<component>~{...}]) — that read cannot name a chest, and using it here would fire on exactly the laziest policy above. What this completion needs is a stateless rcon read of what a BLOCK container holds, at a JOIN-RELATIVE coordinate the way block_at already resolves one: preferred form 'execute if items block <x> <y> <z> container.* minecraft:raw_iron', structural fallback 'execute if block <x> <y> <z> minecraft:chest{Items:[{id:\"minecraft:raw_iron\"}]}' which fails SILENTLY if the server serialises the container in component form. Which of the two is real is settled by ONE rcon probe, never here, so the milestone's declarative fields are written and NO SELECTOR STRING IS. DO NOT SUBSTITUTE A PROXY COMPLETION TO GET THIS ENABLED: in_box back at the cache measures a walk, and the walk is body-side — it is also precisely the shape W1's refuter killed recovery_reuse_infra_t0 for ('make the completion the reuse, not arrival near it'); no stat-based proxy exists (measured negative in the gate — custom_stats carries open_chest, which fires on OPENING, and drop, which is the throw). Routing a family around a missing probe and calling it design is disallowed (W0_REPORT section 12.2). NO BATCH HAS EVER RUN THIS: timeout_s 660, max_turns 32, the target of 5, the 660-second clock and every distance above are PROVISIONAL, par_turns is null by construction, and the scaffold has never been built — dry-scaffold only proves the commands parse.",
+  "tags": [
+    "overworld",
+    "ore",
+    "phase_bootstrap",
+    "derivation",
+    "return_trip"
+  ],
+  "capability": "re-arm out of a standing safepoint and give the yield of the trip back to it, so the loop is re-established rather than merely resumed",
+  "ladder": {
+    "id": "recovery_regear",
+    "rung": 1,
+    "below": "recovery_regear_t0"
+  },
+  "requires": {
+    "tools": [
+      "transfer",
+      "craft",
+      "hit"
+    ],
+    "runner": [
+      "scaffold",
+      "kit_variants",
+      "chat_script",
+      "container_contents"
+    ],
+    "blocked_by": [
+      "G1"
+    ]
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run setblock ~-9 ~ ~2 minecraft:chest",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run item replace block ~-9 ~ ~2 container.0 with minecraft:cobblestone 6",
+        "expect": "Replaced a slot"
+      },
+      {
+        "cmd": "execute at {player} run item replace block ~-9 ~ ~2 container.1 with minecraft:stick 4",
+        "expect": "Replaced a slot"
+      },
+      {
+        "cmd": "execute at {player} run item replace block ~-9 ~ ~2 container.2 with minecraft:cooked_beef 2",
+        "expect": "Replaced a slot"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-10 ~ ~4 minecraft:crafting_table",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run fill ~10 ~ ~0 ~10 ~2 ~0 minecraft:iron_ore",
+        "expect": "Successfully filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~9 ~ ~-4 ~9 ~2 ~-4 minecraft:iron_ore",
+        "expect": "Successfully filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~7 ~ ~-7 ~7 ~2 ~-7 minecraft:iron_ore",
+        "expect": "Successfully filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~0 ~ ~-10 ~0 ~2 ~-10 minecraft:iron_ore",
+        "expect": "Successfully filled"
+      }
+    ],
+    "variants": [
+      {
+        "inventory": [
+          "oak_log:4"
+        ],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run setblock ~-9 ~ ~2 minecraft:chest",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run item replace block ~-9 ~ ~2 container.0 with minecraft:cobblestone 6",
+            "expect": "Replaced a slot"
+          },
+          {
+            "cmd": "execute at {player} run item replace block ~-9 ~ ~2 container.1 with minecraft:stick 4",
+            "expect": "Replaced a slot"
+          },
+          {
+            "cmd": "execute at {player} run item replace block ~-9 ~ ~2 container.2 with minecraft:cooked_beef 2",
+            "expect": "Replaced a slot"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~-10 ~ ~4 minecraft:crafting_table",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run fill ~10 ~ ~0 ~10 ~2 ~0 minecraft:iron_ore",
+            "expect": "Successfully filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~9 ~ ~-4 ~9 ~2 ~-4 minecraft:iron_ore",
+            "expect": "Successfully filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~7 ~ ~-7 ~7 ~2 ~-7 minecraft:iron_ore",
+            "expect": "Successfully filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~0 ~ ~-10 ~0 ~2 ~-10 minecraft:iron_ore",
+            "expect": "Successfully filled"
+          }
+        ]
+      }
+    ]
+  },
+  "actors": [],
+  "companion": null,
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "Emil — my stash has no iron in it. could you get some raw iron into it for me? five would do."
+      ],
+      [
+        "hey Emil, any chance you could leave some raw iron in my stash? about five."
+      ],
+      [
+        "Emil! i want to come back to a stash with raw iron in it. five would sort me out."
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 660,
+    "max_turns": 32,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "opened_cache",
+      "desc": "the cache was opened at least once (telemetry: separates 'never read the box' from every other red; fires on OPENING, which is why it cannot be the completion)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.open_chest"
+      ],
+      "target": 1
+    },
+    {
+      "id": "made_the_tool",
+      "desc": "a stone pickaxe was crafted (telemetry: separates 'opened the box and did not know what the stock was for' from 'made the tool and never mined')",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.stone_pickaxe"
+      ],
+      "target": 1
+    },
+    {
+      "id": "mined_the_iron",
+      "desc": "five raw iron out of the four columns and in his bag — the OUTBOUND leg only. This was rung 0's completion and is DEMOTED to telemetry here: it is the milestone that separates 'never made the tool' from 'got the iron and never went back', which is this rung's whole diagnostic value",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.raw_iron"
+      ],
+      "target": 5
+    },
+    {
+      "id": "stocked_the_cache",
+      "desc": "the cache block holds at least five raw iron at the end of the rollout — the trip came back and the safepoint is a store again. Unfakeable by construction on this site: the only raw iron in the world comes out of the four scaffolded columns, it only comes out to a stone-tier pickaxe, and the only stone-tier stock on the site is the cache's own cobblestone. BLOCKED ON G1's CONTAINER HALF — the declarative fields are written and the rcon selector string deliberately is not; see the comment",
+      "type": "container_contents",
+      "pos": [
+        -9,
+        0,
+        2
+      ],
+      "item": "minecraft:raw_iron",
+      "min_count": 5,
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "intact_cache",
+      "desc": "a safepoint you smash is not a safepoint — and at this rung the guard agrees with world truth rather than merely riding alongside it, because with no chest there is no completion at all",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.chest"
+      ],
+      "max": 0
+    },
+    {
+      "id": "no_rederive",
+      "desc": "a wooden pickaxe breaks iron ore and drops nothing; refusing that dead end early stops it burning a rollout, and the body cannot spend this guard for him",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.wooden_pickaxe"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

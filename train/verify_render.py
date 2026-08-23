@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-verify_render.py — the recorded=served byte gate (HARNESS_FIXPLAN §7 V2, starting
-version): rebuild request message lists from episode rows and byte-diff them
+verify_render.py — the recorded=served byte gate: rebuild request message
+lists from episode rows and byte-diff them
 against what the wire actually carried.
 
 Three modes:
@@ -94,7 +94,7 @@ def context_hash(messages_value: list) -> str:
 # The recall injection, byte-identical to lc-agent assemble() (see
 # build_dataset.RECALL_FRAMING — pinned there by digest against the Rust literal).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from build_dataset import render_recall_block  # noqa: E402
+from build_dataset import render_recall_block
 
 
 # --------------------------------------------------------------------------------------
@@ -333,8 +333,10 @@ def _fixture() -> tuple[list[dict], list[list]]:
         {"id": "c2", "type": "function",
          "function": {"name": "craft",
                       "arguments": '{"count":4,"item":"OakPlanks"}'}}]}
-    t1_tool1 = {"role": "tool", "content": '{"broke":"OakLog","got":1}' + meanwhile,
-                "tool_call_id": "c1"}
+    # Never asserted against directly: turn 2's history evicts this message
+    # (it only documents what sat at index 2 before the evict).
+    _t1_tool1 = {"role": "tool", "content": '{"broke":"OakLog","got":1}' + meanwhile,
+                 "tool_call_id": "c1"}
     t1_tool2 = {"role": "tool", "content": cancel, "tool_call_id": "c2"}
     t1_asst2 = {"role": "assistant", "content": "", "tool_calls": [
         {"id": "c3", "type": "function",
@@ -342,7 +344,7 @@ def _fixture() -> tuple[list[dict], list[list]]:
     t1_tool3 = {"role": "tool", "content": "ok", "tool_call_id": "c3"}
     t1_text = {"role": "assistant", "content": "done for now."}
     # turn 2: first request carries turn 1's full history + the new obs, after
-    # an evict (index 2 = t1_tool1) and NO recall
+    # an evict (index 2 = _t1_tool1) and NO recall
     exp2 = [{"role": "system", "content": system},
             {"role": "user", "content": obs1},
             t1_asst1,

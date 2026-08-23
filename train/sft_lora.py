@@ -68,8 +68,8 @@ def parse_args() -> argparse.Namespace:
                          "body['tools'] bytes of a live request)")
     # batch 2 x accum 4 keeps the effective batch at 8 (unchanged training dynamics vs
     # the old 1x8) while halving optimizer-step count per sample pass.
-    # Gradient checkpointing is ON by default: GRAD_CHECKPOINT=0 earlyoom'd a 9B run at
-    # step 149 (2026-07-19) — without checkpointing, a batch pairing two long ~4k-token
+    # Gradient checkpointing is ON by default: GRAD_CHECKPOINT=0 earlyoom'd a 9B run —
+    # without checkpointing, a batch pairing two long ~4k-token
     # sequences spikes activations far past the average step, and headroom alongside the
     # live Minecraft containers dropped below earlyoom's 10% floor. The "~85 GB free"
     # estimate that justified turning it off measured steady state, not the spikes.
@@ -82,15 +82,14 @@ def parse_args() -> argparse.Namespace:
                     default=int(os.environ.get("GRAD_CHECKPOINT", 1)))
     # Resume from the newest checkpoint-* in --output-dir (transformers'
     # native resume: optimizer/scheduler/RNG/step all restored). The box's
-    # earlyoom can SIGTERM a run mid-flight (npc-v7 died at step 137,
-    # 2026-07-22, even WITH grad checkpointing — two MC JVMs shared the pool);
-    # without this, every kill costs the whole run so far.
+    # earlyoom can SIGTERM a run mid-flight even WITH grad checkpointing
+    # (two MC JVMs sharing the pool); without this, every kill costs the
+    # whole run so far.
     # BROKEN on the image's default pair (peft 0.19.1 + transformers 5.6.0):
     # _load_from_checkpoint → peft transformers_weight_conversion crashes
     # (TypeError: WeightConverter 'distributed_operation' — peft 0.19 expects
-    # a newer transformers). WORKAROUND, verified 2026-07-22 resuming npc-v7
-    # from checkpoint-150: peft 0.18.1 predates the conversion module and
-    # takes the legacy load path. Launch with
+    # a newer transformers). WORKAROUND: peft 0.18.1 predates the conversion
+    # module and takes the legacy load path. Launch with
     #   EXTRA_PIP='pip install --no-cache-dir peft==0.18.1' RESUME=1 ...
     # (a 0.19-saved adapter loads fine under 0.18.1).
     ap.add_argument("--resume", type=int,
@@ -127,8 +126,8 @@ MIN_LAYER_COVERAGE = 0.5
 
 # Rendering + span math live in collation.py (encode_example): the prompt region is
 # messages[:-1] + generation prompt, labeled -100; loss falls on the target completion
-# only, including its <|im_end|>. The EMPTY-THINK TRIPWIRE (2026-07-24; see
-# emil-empty-think-lobotomy) moved there too, scoped to the TARGET message — with
+# only, including its <|im_end|>. The EMPTY-THINK TRIPWIRE (see
+# emil-empty-think-lobotomy) lives there too, scoped to the TARGET message — with
 # completion-only masking, a history turn's collapsed "<think></think>" (template
 # truncate_history_thinking) is masked context, exactly what serve shows, and only an
 # empty-think TARGET can train the lobotomy.
@@ -207,7 +206,7 @@ def _under_any(name: str, prefixes) -> bool:
     return any(name == p or name.startswith(p + ".") for p in prefixes)
 
 
-def resolve_lora_targets(args, config, transformers_mod, torch_mod):
+def resolve_lora_targets(args, config, transformers_mod, _torch_mod):
     """Discover LoRA target modules at runtime on the META device (no weights, no GPU).
 
     Instantiates the model empty (init_empty_weights + from_config), walks named_modules(),
@@ -222,7 +221,8 @@ def resolve_lora_targets(args, config, transformers_mod, torch_mod):
          "resolved_class": <str>}
     """
     import re
-    import torch.nn as nn
+
+    from torch import nn
     try:
         from accelerate import init_empty_weights
     except ImportError as exc:  # accelerate is a trainer dep (installed by sft_lora.sh)
@@ -364,8 +364,7 @@ def main() -> int:
     import transformers
     from datasets import load_dataset
     from peft import LoraConfig, get_peft_model
-    from transformers import (AutoConfig, AutoTokenizer, Trainer,
-                              TrainingArguments)
+    from transformers import AutoConfig, AutoTokenizer, Trainer, TrainingArguments
 
     torch.manual_seed(args.seed)
 
@@ -526,7 +525,7 @@ def main() -> int:
         num_train_epochs=args.epochs,
         per_device_train_batch_size=args.batch_size,
         # Eval must stay lean: the transformers default of eval-batch 8 spiked ~18 GiB
-        # at the first val pass and got the run earlyoom-SIGTERM'd (2026-07-19).
+        # at the first val pass and got the run earlyoom-SIGTERM'd.
         # Loss-only prediction also keeps logits off the accumulation path.
         per_device_eval_batch_size=1,
         prediction_loss_only=True,
@@ -550,9 +549,9 @@ def main() -> int:
         # load_best_model_at_end is set.
         # LOAD_BEST=0 escape hatch: on transformers-v5 nightlies the end-of-train
         # best-model reload crashes in peft's WeightConverter shim
-        # ("unexpected keyword argument 'distributed_operation'", seen 2026-07-20
-        # on the Nemotron spike) AFTER all steps + checkpoints are complete —
-        # the final adapter is fine, only the reload/export path dies.
+        # ("unexpected keyword argument 'distributed_operation'") AFTER all
+        # steps + checkpoints are complete — the final adapter is fine, only
+        # the reload/export path dies.
         load_best_model_at_end=("validation" in tokenized
                                 and os.environ.get("LOAD_BEST", "1") != "0"),
         metric_for_best_model="eval_loss",

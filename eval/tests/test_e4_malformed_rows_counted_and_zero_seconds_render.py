@@ -1,10 +1,6 @@
 #!/usr/bin/env python3
 """E4: bench_score survives rows without `seconds` (counted, not KeyError),
 and a 0.0 s decision median renders as "0.0s", not "—".
-
-The old scorer did `row["seconds"]` (one truncated/partial line killed the
-whole scoring run) and rendered latency with a truthiness check, so the
-scripted stand-in's instant decisions read as missing data.
 """
 import json
 import pathlib

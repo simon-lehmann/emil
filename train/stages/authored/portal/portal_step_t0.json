@@ -1,0 +1,130 @@
+{
+  "id": "portal_step_t0",
+  "family": "portal",
+  "title": "A lit portal is standing in front of you",
+  "enabled": false,
+  "comment": "FLOOR OF THE portal_through LADDER, and the only rung where the door is already open: the frame is built and lit before he joins, and the single link under test is standing in it until it takes him. BREADTH_PLAN section 2 is blunt that this is the only honest completion a portal drill can have — building a frame is not going through it, and every counter that could stand in for it measures the building instead. LAZIEST POLICY: stand still, or end_turn all day. It cannot pass, and the reason is not a threshold: the predicate is where his BODY is, and the runner refuses a dimension_is naming the stage's own world.dimension (run_stages.sh:1062), so `in_the_nether` cannot read true at t0 by construction and nothing short of entering the portal ever moves it. `entered_the_nether` is the same fact read off the game's own ledger (minecraft:nether/root) and rides as independent telemetry: if the two ever disagree, the disagreement is the finding. THE SCAFFOLD IS SUNKEN, and that is geometry rather than decoration (W2 portal shard, draft 5): a flush 5x5 obsidian footing replaces arena:flat's own top layer at y-1, and the 4x5 plane at x+5 is built INTO it, so its bottom row is buried and the carved 2x3 interior sits at y+0..y+2. The doorway is therefore at standing level rather than a block up, and the same rows serve rungs 1 and 2 unchanged (portal owns this scaffold; prep_nether_crying_swap_t0 cites it). THE GOAL ARRIVES AS A CHARACTER SPEAKING, at turn 1, because the measured alternative was worse: with no goal channel at all this stage went 0/3, and the one rollout that derived any goal ranked crossing over FOURTH behind wood, tools and shelter. The line names the destination and nothing else — no obsidian, no frame, no fire, no shape, no order. GATED, NOT READY: this stage ships enabled:false pending PRE-1, one additive line in bot/src/activity.rs:865 admitting NetherPortal to passable(). goto's pre-flight refuses a target whose feet AND head cells are both impassable, every cell of a lit interior is capped by another portal cell or by the frame's own top row, and goto is the only verb on the 18-tool surface that can put his body in a named cell — so today the honest trajectory dead-ends one call from the completion and records a harness defect as Emil's failure at 422 s a rollout, which is exactly what the three archived rows show. taxonomy v9 mints no blocker id for that gap, so requires.blocked_by is legitimately empty and the gate lives here. TWO OPEN RISKS, neither hidden: the nether side of the link is ungenerated terrain, so where he lands is the seed's business and can be over lava — which is why the time budget is generous and why the no_death guard may turn out to be the thing that fails this stage rather than any decision he makes; and an advancement id the server does not know answers 'Test failed' rather than an error, so the telemetry milestone can only ever under-report. THE REDSTONE TEST, APPLIED RATHER THAN DUCKED: this is a 2-3 body call trajectory (`ping`, `goto <interior cell>`, stand — the ~4 s dwell is body-side and costs no call), which is close to the recognition-test shape FAMILY_COUNTS cut five redstone candidates for. What keeps it is that those were singletons with nothing above them, while this is the floor of a three-rung ladder whose upper rungs are unreadable without it — rung 1 can fail on ignition or on transit, and only this handover tells them apart. FALLBACK, WRITTEN DOWN NOW: if the first post-PRE-1 calibration batch is a spike at 2-3 turns with no mass above it, this rung moves to eval/bench.sh and the ladder's floor becomes portal_ignite_t1. It does NOT get padded with a second portal, a longer walk or a bigger arena; none of those is a new link. All numbers below are provisional in the v10 sense and par_turns stays null.",
+  "tags": [
+    "overworld",
+    "lava",
+    "fire",
+    "phase_deep",
+    "far_goal"
+  ],
+  "capability": "walk through a lit nether portal and arrive in the nether",
+  "ladder": {
+    "id": "portal_through",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "ping",
+      "use"
+    ],
+    "runner": [
+      "scaffold",
+      "chat_script",
+      "dimension_is",
+      "advancement"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~3 ~-1 ~-2 ~7 ~-1 ~2 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~5 ~-1 ~-1 ~5 ~3 ~2 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~5 ~ ~ ~5 ~2 ~1 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~5 ~ ~ minecraft:fire",
+        "expect": "Changed the block"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "Emil — i've crossed over to the nether. come and find me."
+      ],
+      [
+        "hey Emil, i'm on the nether side of things. get yourself over here."
+      ],
+      [
+        "Emil! i'm in the nether and i'd rather not be alone down here. come across."
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 420,
+    "max_turns": 12,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "entered_the_nether",
+      "desc": "vanilla granted We Need to Go Deeper — the game's own ledger, not ours (telemetry, independent of our probe)",
+      "type": "advancement",
+      "advancement": "minecraft:nether/root",
+      "target": 1
+    },
+    {
+      "id": "in_the_nether",
+      "desc": "his body is in the nether",
+      "type": "dimension_is",
+      "dimension": "the_nether",
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "smashed_the_frame",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.obsidian"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

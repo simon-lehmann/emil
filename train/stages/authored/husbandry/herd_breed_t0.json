@@ -1,0 +1,119 @@
+{
+  "id": "herd_breed_t0",
+  "family": "husbandry",
+  "title": "Two cows and a handful of wheat",
+  "comment": "HUSBANDRY RUNG 0 (v14): the one link is that wheat in the hand means something to a cow. The pair is summoned by the kit scaffold on the WORLD axis (10 blocks west, 4 apart) rather than by the actors block, because the actors band picks a random angle per animal and a breeding pair 24 blocks apart is not a pair — they have to be inside each other's 8-block courtship range for the drill to exist at all. Completion is the animals_bred custom stat: world truth, and it moves only when two fed animals actually pair. LAZIEST POLICY: kill them (the fastest way to interact with an animal in the corpus) — priced by the butchered guard, which is the lesson: livestock is not a mob. The two quieter lazy policies are closed by the counter's own shape rather than by a threshold: animals_bred increments once per PAIR entering love mode, so feeding ONE animal twice never moves it and no amount of standing still does either — unfed adults do not breed. The number 1 is not a tunable here; it is the smallest event the counter can report, and it reports a birth or nothing. DISABLED 2026-08-01 on a harness defect this stage's own probe found — right-clicking a creature did nothing (B1; train/stages/results/mechanics-20260801-19* is the reproducer). RE-ENABLED 2026-08-03 at registry v24: B1 is fixed (commit fc11d48, live since 15:24; probe_interact_wire.sh measures the interact landing — feeding, shearing, milking and mounting all produce NBT deltas), so the blocker comes off and enabled flips true. Nothing here was redesigned, only unblocked; no batch has ever run this stage, so par_turns is null and every number stays provisional until the first rollouts. v38 GOAL CHANNEL (in-place edit, the ONE repair ladders/husbandry.json prescribes for this rung; scaffold, kit, variant, milestones, guards and budgets are UNCHANGED and the shard says so twice on purpose — the (-11,0)/(-7,-5) re-spacing two earlier passes described was withdrawn and never shipped, so the summons stay ~-10 ~ ~-2 and ~-10 ~ ~2): the stage shipped with no seeds, no chat_script and no companion, i.e. nothing in the world or in speech said what the job was. portal_step_t0 shipped in exactly that state, scored 0/3, and in the one rollout that derived a goal at all ranked the stage's own job fourth behind wood, tools and shelter (CANDIDATES_REPORT 2.4). The seed ladder now carries one level-1 line, \"make the herd bigger\" — a standing conclusion in his own voice at unknown age, naming the far goal and no method, no ordering, no item, no station, no digit-dot list — with level 0 beside it so half the rollouts still run cold and the seed's effect is measurable rather than assumed. Note for later editors: the linter's step-list rule (R5) reads chat_script and companion only and never reaches `seeds`, so the goal-line discipline here is the author's. FIRST-BATCH READ, carried from the shard: animals_bred moving proves both adults were fed after the fact, but a FAILED rollout gives no signal about whether one feed landed or none — read the first batch with `data get entity <uuid> InLove` per animal (probe_interact_wire.sh measured cow InLove 0 -> 531), and do not enable a further breeding rung on a rollout that only demonstrated one feed. Still no batch: par_turns null, every number provisional.",
+  "tags": [
+    "overworld",
+    "food",
+    "phase_settled"
+  ],
+  "capability": "make more livestock out of the pair you have and the feed in your hand",
+  "ladder": {
+    "id": "herd_breed",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "use"
+    ],
+    "runner": [
+      "kit_variants",
+      "scaffold",
+      "seeds"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "wheat:8"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run summon minecraft:cow ~-10 ~ ~-2",
+        "expect": "Summoned"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:cow ~-10 ~ ~2",
+        "expect": "Summoned"
+      }
+    ],
+    "variants": [
+      {
+        "inventory": [
+          "wheat:8"
+        ],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run summon minecraft:sheep ~-10 ~ ~-2",
+            "expect": "Summoned"
+          },
+          {
+            "cmd": "execute at {player} run summon minecraft:sheep ~-10 ~ ~2",
+            "expect": "Summoned"
+          }
+        ]
+      }
+    ]
+  },
+  "actors": [],
+  "seeds": [
+    {
+      "level": 1,
+      "plan": "make the herd bigger"
+    },
+    {
+      "level": 0
+    }
+  ],
+  "budgets": {
+    "timeout_s": 420,
+    "max_turns": 20,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "bred",
+      "desc": "a pair went into love mode and produced a calf",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.animals_bred"
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "butchered",
+      "type": "stat",
+      "criteria": [
+        "minecraft.killed:minecraft.cow",
+        "minecraft.killed:minecraft.sheep"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4,
+  "enabled": true
+}

@@ -28,10 +28,9 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # THE shared segmentation (T8): the sidecar's (ep_id, turn) keys MUST come
-# from episode_turns.segment — this script used to count only `turn` rows, so
-# on episodes with `step` records it keyed different turns than
-# build_dataset attached the thinks to.
-import episode_turns  # noqa: E402
+# from episode_turns.segment — counting only `turn` rows keys episodes with
+# `step` records differently than build_dataset attaches the thinks to.
+import episode_turns
 
 
 def turn_reasonings(records: list[dict]) -> list[tuple[int, str]]:
@@ -62,7 +61,7 @@ def llm(base: str, model: str, text: str) -> str:
         msg = json.load(resp)["choices"][0]["message"]
     out = (msg.get("content") or "").strip()
     # belt-and-braces: if the server thought anyway, drop any think block
-    out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
+    out = re.sub(r"<think>.*?</think>", "", out, flags=re.DOTALL).strip()
     return out
 
 
@@ -107,8 +106,7 @@ def main():
                     # Already-brief reasoning IS the short think — pass it
                     # through verbatim. Skipping it handed those turns to the
                     # action-restatement fallback ("Next: hit."), which threw
-                    # away the model's own recorded decision (704/853 drill
-                    # thinks were fallback in ds-ddc37584a816).
+                    # away the model's own recorded decision.
                     if text:
                         out_f.write(json.dumps(
                             {"ep_id": ep_id, "turn": turn_idx,

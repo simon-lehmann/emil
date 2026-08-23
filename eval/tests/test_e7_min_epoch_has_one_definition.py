@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """E7: the episode-era cutoff is defined once, in train/build_dataset.py.
 
-audit_episodes.py used to carry a numeric copy (1784292620) whose comment
-claimed it WAS build_dataset's DEFAULT_EPISODE_MIN_EPOCH — the real value had
-moved twice. This pins: audit imports the cutoff, and no integer literal for
+This pins: audit_episodes.py imports the cutoff, and no integer literal for
 it survives in eval/audit_episodes.py.
 """
 import pathlib

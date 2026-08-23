@@ -35,24 +35,25 @@ import sys
 ERROR_CLASSES = [
     ("harness_refusal", re.compile(
         r"duplicate call|nearly identical|has now failed|truncated or invalid"
-        r"|not executed|already made this exact call", re.I)),
+        r"|not executed|already made this exact call", re.IGNORECASE)),
     ("naming", re.compile(
-        r"don't recognize|did you mean|no recipe known|unknown item", re.I)),
+        r"don't recognize|did you mean|no recipe known|unknown item", re.IGNORECASE)),
     ("precondition", re.compile(
-        r"you don't have any|not enough|get some first|need \d+", re.I)),
+        r"you don't have any|not enough|get some first|need \d+", re.IGNORECASE)),
     ("world", re.compile(
         r"line of sight|within reach|can't see|can't reach|must be smelted"
-        r"|no path|too far", re.I)),
+        r"|no path|too far", re.IGNORECASE)),
 ]
 
 
-# `controls::Cause` → the same axes the regexes above implicate. Since the
-# 2026-07-26 controls overhaul a control's result is JSON carrying a machine
-# `cause`, so the class is READ rather than guessed from English. The regex path
-# survives for the awaited activities that still return prose (craft, smelt,
-# equip, chest, place) and for pre-cut episodes.
+# `controls::Cause` → the same axes the regexes above implicate. A control's
+# result is JSON carrying a machine `cause`, so the class is READ rather than
+# guessed from English. The regex path survives for the awaited activities
+# that still return prose (craft, smelt, equip, chest, place) and for
+# pre-cut episodes.
 CAUSE_CLASSES = {
     "bad_call": "harness_refusal",
+    "repeated_call": "harness_refusal",
     "missing_item": "precondition",
     "missing_station": "precondition",
     "wrong_tool_tier": "precondition",
@@ -145,7 +146,7 @@ def episode_stats(path: str) -> dict:
         elif kind == "result":
             out["results"] += 1
             # A CANCELLED row is a consequence, not a failure: the round abort
-            # (2026-07-26) stops a response at its first failing call and pairs
+            # stops a response at its first failing call and pairs
             # every later call with a "not executed" error. Counting those makes
             # one real failure look like a dozen, and inflates whichever tool
             # happened to be later in the chain. The failure itself is still
@@ -263,7 +264,7 @@ def main() -> int:
     run = pathlib.Path(args.run_dir)
 
     meta = json.loads((run / "meta.json").read_text())
-    # Per-line parse: one truncated line (runner killed mid-append) used to
+    # Per-line parse: a truncated line (runner killed mid-append) must not
     # throw the whole scoring run away. Malformed lines are counted, not
     # silently dropped — the count is part of the run's honesty.
     rows, malformed = [], 0
@@ -281,8 +282,8 @@ def main() -> int:
         rows.append(r)
 
     # The denominator is what the run PROMISED (meta.stages_expected), not the
-    # rows that survived: a runner that crashed after s1 used to score
-    # suite=1.0 off a one-row results file. A stage with no row scores 0 and
+    # rows that survived — a runner that crashes mid-suite must not score off
+    # a partial results file. A stage with no row scores 0 and
     # carries died:true — absence of evidence is a zero, not a smaller suite.
     # (Runs from before the field default to the old surviving-rows behavior.)
     expected = list(meta.get("stages_expected") or [r["id"] for r in rows])
@@ -376,7 +377,7 @@ def main() -> int:
     # The observation SHAPE belongs next to suite_version, not buried in
     # meta.json: a v2 run is not comparable to a v1 baseline, and the whole
     # point of printing the version is to stop someone comparing them anyway
-    # (OBSERVATION_OVERHAUL.md §7, "suite comparability").
+    # (suite comparability).
     shape = "obs v2 (4 layers)" if meta.get("obs_v2") else "obs v1 (flat list)"
     # Missing field defaults to False: EMIL_PROGRESSION_IMPERATIVES defaults
     # to 0 in config.rs and run/live.sh never sets it, so a meta that doesn't

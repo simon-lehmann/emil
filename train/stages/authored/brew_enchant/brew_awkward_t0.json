@@ -1,0 +1,138 @@
+{
+  "id": "brew_awkward_t0",
+  "family": "brew_enchant",
+  "title": "A player asks for awkward potions — a brewing stand is standing right there",
+  "enabled": false,
+  "comment": "PROOF STAGE for the item-component probe, on the portal_step_t0 precedent, and the floor of the brew_awkward ladder. ONE LINK, STATED SO IT CANNOT BE INFLATED: a brewing stand is a CONTAINER, not a recipe, and it does not answer at the moment it is loaded. Nothing on the 18-verb surface names brewing — there is no `brew` and no `smelt`-shaped station verb — so the only way to drive it is `transfer`, the container verb (target/put[]/take[], no slot argument anywhere), and it wants THREE different item classes (three bottle-shaped items, one ingredient, one fuel) into one target before it does anything at all; then it runs its own 400-tick cycle and the output exists only after it. Load it, leave it, come back. Nothing is acquired and nothing is travelled to: the stand is scaffolded at ~-2 ~ ~1, 2.2 m from the join point and inside REACH_DIST 5.0, so every transfer dispatches INLINE rather than queuing. THE THREE THINGS THAT LOOK LIKE EXTRA DECISIONS ARE NAMED HERE AS NOT BEING ONES, so no reader may claim them for this rung: (i) THE CLOCK IS FREE — the idle wake is 45 s against a 20 s brew and the runner polls world truth every ~5 s, so `end_turn`, a 60 s wait and a 600 s wait satisfy the cycle identically; (ii) THE FUEL IS ONE MORE ELEMENT IN ONE ARRAY — `transfer` takes put[] as a list and the body clicks each entry in turn, so this rung spends the fuel as a decision nowhere, including in its laziest policy; (iii) THE COLLECT ORDER IS ONE BIT carried as a mechanical consequence of the one link, never as a second decision — the body drains `take` before `put` inside a single call and both transfers dispatch inline at 2.2 m, so the only reachable way to get it wrong is emitting put and take as two calls in one response, a formatting habit and not a Minecraft capability. LAZIEST POLICY: put the three water bottles into the stand and pull them straight back out — the shortest thing that looks like a brew. It cannot pass, and not because of a threshold: what comes back out is still potion:minecraft:water and the predicate names the potion's IDENTITY, so the policy moves the completion not at all. It moves only the vanilla brew_potion advancement, which fires from the bottle slot's onTake on any round trip — which is exactly why that advancement rides here as telemetry and can never be the finish line. SECOND-LAZIEST: end_turn to the budget — the kit holds no potion of any identity but water and no counter moves on its own, so the floor script scores 0 by construction. A stand missing ANY of the three item classes runs no cycle at all: that is the one link restated from the other side, and it is deliberately not attributed to the fuel specifically. WHAT THIS RUNG DOES NOT MEASURE, so the comment cannot be read as claiming it: not the clock, not the fuel, not slot routing (vanilla routes each put[] entry by the receiving slot's own mayPlace, so `transfer` needs and takes no slot argument), not travel, not acquisition, not ordering. The laziest PASSING policy — load all three classes, let the cycle run, take the output — IS the capability, which is what drill-design asks a floor rung to be. EASIER THAN RUNG 1 BECAUSE rung 1 has to take the nether wart out of the world; rung 0's world is a stand at 2.2 m, a kit that already holds every one of the three item classes, and the site's water channel standing unused (present only so the site is constant across all three rungs while ONLY THE KIT CHANGES). Nothing is out of reach and nothing but a finished cycle can move the predicate, so this rung's red IS a station failure and nothing else — the only rung on this ladder that may claim that. GUARDS: `no_death` as everywhere, and `smashed_the_stand` — portal_step_t0's `smashed_the_frame` applied to the one piece of scaffolding this ladder's only link runs through. The stand renders as a numbered object at 2.2 m and is one `hit` away; breaking it cannot FIRE the completion and is even recoverable, which is precisely why it is a GUARD deciding ADMISSIBILITY and not a predicate concern — 'destroy the drill's own scaffold, then flail' is not a trajectory worth imitating, and drills always train. Refused as a guard: any cap on mining soul sand or on opening the stand — a difficulty knob wearing a guard's clothes. WORLD SETTINGS ARE STATED RATHER THAN INHERITED: peaceful, day, clear, no actors, because that is what removes the geometry the body's defensive swing needs — a hostile could make the BODY spend a guard and record a harness action as his failure. BLOCKED, AND THE BLOCK IS THE POINT: the completion milestone's type is `item_component`, the stateless rcon read of what an ITEM IS rather than that a kind is present, and that is the SCORING half of blocker G1. Three ordered gates stand in front of a green run and none of them is hidden. G1-gate-1 (taxonomy): `item_component` is in neither milestone_types nor runner_features, so the type string in this file is not yet legal vocabulary and this stage may not merge into stages.json until one taxonomy edit adds both entries, present:false, with the same def. G1-gate-2 (selector): two candidate rcon forms exist — an `execute if items ... container.* minecraft:potion[minecraft:potion_contents~{...}]` component-predicate read and a raw-NBT inventory match — and the NBT one matches NOTHING and fails SILENTLY if the server serialised potion_contents in its compact string form, so which one the runner implements is settled by a rollout-free rcon check, never by this file. G1-gate-3 (perception): reading potion identity in his own inventory is the perception half of G1 and gates ENABLING, because a drill whose goal item he cannot tell from a water bottle is a perception-parity failure, not a difficulty knob. MEASURED NEGATIVE so nobody re-derives it: the only brewing-shaped stat this server has is interact_with_brewingstand, which fires on OPENING the stand — there is no G1-free completion for this family, and that is not an opinion about elegance. FIRST SCAFFOLD `give` IN THE REGISTRY: potions do not stack, so the row lands three 1-item stacks and each is its own click; dry-scaffold it before trusting the delivery. NO BATCH HAS EVER RUN THIS: max_turns 14 and timeout 360 s are derived from theory (five turns at the honest ceiling, eight with one full recovery cycle if he collects early, 14 with slack; 360 s reads off hut_door_t0's 300 for a one-leg stage plus the cycle and a possible re-issue) and both are provisional until the first calibration batch. par_turns is null by construction.",
+  "tags": [
+    "overworld",
+    "phase_deep",
+    "derivation"
+  ],
+  "capability": "produce an awkward potion at a station that has no verb of its own — load it, leave it, come back for what it made",
+  "ladder": {
+    "id": "brew_awkward",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "transfer",
+      "wait",
+      "end_turn"
+    ],
+    "runner": [
+      "scaffold",
+      "chat_script",
+      "item_component"
+    ],
+    "blocked_by": [
+      "G1"
+    ]
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "farm:plot"
+  },
+  "kit": {
+    "inventory": [
+      "blaze_powder:2",
+      "nether_wart:3"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run setblock ~-2 ~ ~1 minecraft:brewing_stand",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "give {player} minecraft:potion[minecraft:potion_contents={potion:\"minecraft:water\"}] 3",
+        "expect": "Gave"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "hey Emil! could you get me an awkward potion?"
+      ],
+      [
+        "Emil, i'm short on awkward potions for later",
+        "could you sort one out for me?"
+      ],
+      [
+        "morning Emil — my hands are full and i need an awkward potion. any chance?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 360,
+    "max_turns": 14,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "opened_the_stand",
+      "desc": "the stand was opened at least once (telemetry — fires on opening, which is exactly why it cannot be the finish line)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.interact_with_brewingstand"
+      ],
+      "target": 1
+    },
+    {
+      "id": "bottle_round_trip",
+      "desc": "vanilla granted Local Brewery (telemetry — it fires on any bottle taken back out of the stand, water included, so it separates 'touched the bottle slots' from 'never opened it', NOT 'brewed' from 'did not brew')",
+      "type": "advancement",
+      "advancement": "minecraft:nether/brew_potion",
+      "target": 1
+    },
+    {
+      "id": "awkward_in_hand",
+      "desc": "he is holding a potion whose identity is awkward — only a finished cycle can make one, and the kit contains no potion but water",
+      "type": "item_component",
+      "item": "minecraft:potion",
+      "component": "minecraft:potion_contents",
+      "match": {
+        "potion": "minecraft:awkward"
+      },
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "smashed_the_stand",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.brewing_stand"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

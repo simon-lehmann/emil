@@ -2,9 +2,9 @@
 """E2: inventory-milestone item ids are register-probed like stat criteria,
 and bench.sh refuses to start a suite with a rejected name.
 
-An unknown item id never failed at bench time — `clear <player> <bad-item> 0`
-errors on every poll and the milestone reads 0 forever, indistinguishable
-from an agent that never got there.
+`clear <player> <bad-item> 0` errors on every poll for an unknown item id,
+and the milestone reads 0 forever — indistinguishable from an agent that
+never got there.
 """
 import pathlib
 import sys
@@ -12,7 +12,7 @@ import sys
 EVAL = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(EVAL))
 
-import check_criteria  # noqa: E402
+import check_criteria
 
 SPEC = {
     "suite_version": 99,

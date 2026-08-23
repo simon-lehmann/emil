@@ -1,0 +1,696 @@
+{
+  "family": "portal",
+  "wave": "W2 seed-ladder cull — DRAFT 5, the REPAIR pass, 2026-08-06. Draft 4 was refuted on one substantive design defect and several bookkeeping ones, and this draft is the single rewrite that answers all of them. THE ONE DEFECT THAT MATTERS: drafts 1-4 traced the bucket path through bot/src in forensic detail and NEVER ONCE asked the same question of flint and steel. Traced now, at the source: an aimed `use{item:FlintAndSteel,target:<cell>}` is not a placement (BlockKind::from_str fails, skills.rs:2870-2871), so it runs Activity::UseItem, whose Look phase aims at the block CENTRE (activity.rs:1765) and whose Use phase calls bot.block_interact(t) (activity.rs:1892) — azalea's StartUseItemQueued{force_block}. azalea keeps the REAL BlockHitResult, and therefore the real FACE, whenever the crosshair pick already names that block, and fabricates `direction: Direction::Up` only when it does not (azalea-client/src/plugins/interact/mod.rs:233-254, pinned rev c35b57e). Vanilla FlintAndSteelItem places fire at clickedPos.relative(clickedFace). So WHICH FACE the ray enters decides whether the fire lands inside the ring or on the platform beside it — and with draft 4's frame, whose bottom row stands PROUD of the platform at y+0, the ray from eye height 1.62 clears that block's top face only from about 1.1 blocks away. From two cells out the ray enters the WEST face and the fire is placed outside the frame; the ring stays shut, and the tool result is identical either way because a durability delta is an accepted witness (activity.rs:3033-3063, and use_item_report's `_` arm returns ok:true/verified:false). reach_block_step does not move him at all once he is inside REACH_DIST 5.0 (activity.rs:1487-1494), so whether the rung was winnable was decided by where he happened to be standing. THE REPAIR IS GEOMETRY, NOT A NUMBER: the frame is SUNK one block, its bottom row flush with the obsidian footing at y-1, so the interior's bottom cell is the walkable surface at y+0. That block's side faces are then buried against the footing and the only face any ray from an eye above ground can reach is its TOP — and a ray that misses it entirely hits a different ground block, does not match force_block, and gets azalea's fabricated Direction::Up, which puts the fire in the same interior cell. Both branches light the ring. The face stops being a hidden difficulty knob, which matters doubly because Emil has NO face channel at all (`focus` reports the block, never the face). Four more repairs ride with it: a mandatory ignition/pour probe (PRE-3) that must pass before any of this is authored; a promotion of the NetherPortal perception gap from an `ask` to a predecessor (PRE-4), because after the sink a lit ring and a futile strike still produce the same tool report and the same passive observation; a diamond pickaxe in portal_build_t2's kit, because an obsidian block misplaced into the doorway is otherwise unrecoverable and burns a 900 s rollout on a harness-shaped failure; and the whole shard normalised onto `enabled_on_merge` + `gate`, with a max_turns_hint on every rung.",
+  "reads": [
+    "train/stages/candidates.jsonl (4 rows, family=portal)",
+    "train/stages/candidates.jsonl (5 rows, family=prep_nether — the obsidian_for_the_door ladder and prep_nether_crying_swap_t0)",
+    "train/stages/ladders/prep_nether.json (the `ruined_frame` ladder as it SHIPS, read whole for the duplicate-scaffold finding)",
+    "train/stages/stages.json (registry v24, 43 stages, 2 shipped portal stages, both byte-identical to what draft 2 found)",
+    "train/stages/CANDIDATES_REPORT.md sections 4, 6.4, 6.9, 6.10, 2.4, 2.6, 2.7",
+    "train/stages/FAMILY_COUNTS.md sections 0 (+ the W1c addendum), 3 (portal, prep_nether, redstone), 4, 5, 6",
+    "train/stages/CAPABILITY_FLOOR.md (all, plus the four errata carried in the W2 brief; section 6 checklist run against all five rungs)",
+    ".claude/skills/drill-design/SKILL.md, .claude/skills/harness-not-oracle/SKILL.md",
+    "train/stages/ladders/mine.json (goal-channel + merge_gate precedent), water_ocean.json (same-line rule), nether_travel.json (apron-as-geometry, max_turns_hint-on-every-rung precedent), build.json (how a max_turns_hint is derived), structures_ow.json (enabled_on_merge precedent)",
+    "bot/src/activity.rs:855-878 (passable), :1447-1516 (reach_block_step + REACH_DIST 5.0), :1690-1790 (UseItem Reach/Look), :1791-1856 (UseItem Use — the block_interact vs send_use_item fork), :3033-3063 (use_item_report), :3475-3490 (can_break_at_all / empty `got`), :5349-5431 (NOTABLE_STATES and its four groups)",
+    "bot/src/skills.rs:2840-2900 (the placeability fork: BlockKind::from_str IS the test), :2946-2995 (the not-placeable arm that builds Activity::UseItem with target=at), :1780-1791 (goto radius: 0.5 exact-block under 6 m, else 2.0), :2021 (a bare coordinate breaks exactly ONE block), :2103 (an #id breaks up to 16)",
+    "bot/src/visibility.rs:50-60 (`touching`: dx+dy+dz <= 1 from feet OR head beats the raycast — this is why the block under his own feet is addressable)",
+    "bot/src/percept.rs:474-520 (Object, Object::render, connected-component grouping — the source behind portal_repair_t0's drop)",
+    "~/.cargo/git/checkouts/azalea-55f499961895c5bc/c35b57e/azalea-client/src/plugins/interact/mod.rs:200-260 (StartUseItemQueued / force_block: the real face is KEPT on a match, Direction::Up is fabricated only on a miss)",
+    "~/.cargo/git/checkouts/azalea-55f499961895c5bc/c35b57e/azalea/src/pathfinder/world.rs:613-659 (is_block_state_passable — true for NetherPortal, FALSE for Water/Seagrass, which is why PRE-1 must be additive)",
+    "train/stages/run_stages.sh:955-1065 (probe budgets, block_at cap 32, block_count cap 64, dimension_is start-dimension refusal at :1062), :1246-1290 (chat_script), :2091-2112 (arena:flat / arena:shore geometry)",
+    "train/stages/taxonomy.json (v7), train/stages/lint_stages.py:2984-3012 (R3.item_lost_item_not_in_kit), :3230-3260 (R6)",
+    "train/stages/results/stages-20260803-100135-portal_step_t0-p3568695/results.jsonl (the 3 measured rows)"
+  ],
+  "verdict": "2 ladders, 5 rungs, of which 2 are shipped and 3 are new. 4 candidates in, 3 authored, 1 dropped. No floor rung authored and none needed — both ladders already ship their rung 0. WHAT DRAFT 5 CHANGES, and every one of them answers a refutation rather than restating a preference: (1) THE FRAME IS SUNK. Its bottom row is flush with the obsidian footing at y-1 and the interior is (x+5, y+0..y+2, z+0..z+1) instead of y+1..y+3. This is the ignition repair and it is geometry: with a flush bottom row, every ray from an eye above ground either enters that block's TOP face or misses it and takes azalea's fabricated Direction::Up, and both put the fire in the interior. It also puts the doorway at standing level. (2) PRE-3, A MANDATORY PROBE, gates every rung in the family — probe_ignite.sh, one script, no LLM: bot-issued flint-and-steel strikes at both legal vertical registers from 0/1/2/3/5 blocks of stand-off, plus the bot-issued water-bucket pour that portal_cast has reasoned about from source for four drafts and never once executed. (3) PRE-4, the NetherPortal NOTABLE_STATES entry, is PROMOTED from gaps[1]'s `ask` to a predecessor of rungs 1 and 2. After the sink, a strike that lights the ring and a strike that drops fire on the platform return the SAME tool report (ok:true / verified:false / a durability delta) and the SAME passive observation (an Obsidian object, no portal). That is a blindness a vanilla player does not share; drill-design says fix the channel, then drill the behaviour. (4) THE PRE-1 CLAIM IS CORRECTED AND NARROWED. Draft 4 asserted that no scaffold geometry can make a dimension_is rung winnable. That is FALSE for rungs 1 and 2 and the refutation was right to say so: goto into an UNLIT interior is legal today (feet and head both read air, activity.rs:876), and a strike from INSIDE the doorway forms the portal around his body, so the transit needs no goto into a lit cell at all. What the refutation missed is that the OUTSIDE stance — the vanilla one, and the one the sunken geometry deliberately makes work — lights the ring and then dead-ends, because walking in is exactly the call PRE-1 refuses. So enabling rungs 1 and 2 before PRE-1 would make completion a function of which stance he happened to take rather than of the link under test. The gate stands; its reason is now a mechanism instead of an over-claim. (5) portal_build_t2 GETS A DIAMOND PICKAXE and its kit drops to obsidian:12. An obsidian block misplaced into the doorway cannot be taken back without one (activity.rs:3475/3490: `got` comes back empty below diamond tier), so one misread coordinate burned the whole 900 s rollout and recorded it as a shape failure. The pickaxe converts that cliff into a recovery branch, which is also the dynamic range the rung was thin on; the tier is handed over because tier acquisition is prep_nether's link, exactly as prep_nether_crying_swap_t0 hands it over for the same reason. (6) BOTH FLOOR RUNGS NOW CARRY THE REDSTONE FALLBACK IN WRITING, portal_cast_t0 as well as portal_cast_t1, and portal_step_t0 too. (7) EVERY RUNG CARRIES A max_turns_hint, derived from its own call-count floor. (8) THE WHOLE SHARD IS NORMALISED onto `enabled_on_merge` (boolean) + `gate` (typed array); the ad-hoc `enabled` key is gone. (9) THE UNLIT-FRAME SCAFFOLD IS OWNED, by portal, in one place, with prep_nether_crying_swap_t0 recorded as the citing shard — and since the sink moves the plane, crying_swap's interior cells move with it.",
+  "schema_note": {
+    "what": "Every rung in this shard carries `enabled_on_merge` (boolean, mandatory) and `gate` (array of {kind: blocker|probe|runner|registry_repair, id, what_unblocks_it}). The bare `enabled` key drafts 1-4 used is DELETED.",
+    "why": "The cross-family pass found 17 of 72 rungs carrying their gate in seven mutually incompatible non-schema fields, and this shard's `enabled:false` was three of them. A W3 authoring agent or a W4 sweep reads `requires.blocked_by` and `enabled` — the only two fields the schema and the linter define — and gets those 17 wrong. `enabled_on_merge` is never derived from blocked_by: water_ocean's case shows why (B1 flipping to `fixed` made naming it fatal while the rung stayed unrunnable), and this family shows the mirror case (three rungs gated by a defect taxonomy v7 declined to give an id, so blocked_by is legitimately empty while the rung must not run).",
+    "the_lint_rule_this_wants": "`enabled_on_merge: true` with a non-empty `gate` is FATAL. That is the mechanical form of the rule draft 2 asked for in prose, and it makes the hand-carried convention in this file redundant."
+  },
+  "predecessors": [
+    {
+      "id": "PRE-1",
+      "kind": "runner/harness one-liner",
+      "what": "bot/src/activity.rs:865 — admit `NetherPortal` to `passable()`. ADDITIVE ONLY. Do NOT substitute azalea's `is_block_state_passable` for the hand-list: it returns FALSE for Water, Seagrass, waterlogged blocks, Lava, Fire, SoulFire, PowderSnow and SweetBerryBush (azalea/src/pathfinder/world.rs:613-659, pinned rev c35b57e), and Water and Seagrass are on our whitelist deliberately, because goto has to be able to enter water. A straight swap regresses water_ocean, combat_drowned, arena:shore and every wet approach in mine. Add the arm, or union the two.",
+      "why_hard": "Every portal_through rung completes on `dimension_is: the_nether`, and vanilla transit requires the body to STAND in a portal cell for ~80 ticks (probe_portal.sh measured ~4 s). `goto`'s pre-flight refuses when BOTH the feet and head cells are impassable, and every cell of a lit interior is capped by another portal cell or by the frame's own top row, at any legal width or height. `goto` is the only verb on the 18-tool surface that can put his body IN a named cell.",
+      "which_rungs_it_actually_blocks_and_why": "DRAFT 5 NARROWS THIS, because draft 4's blanket claim was refuted and the refutation was half right. Rung 0 is blocked outright: the ring is lit at t0, his body is outside it, and walking in is the only move. Rungs 1 and 2 are blocked DIFFERENTLY and the difference is worth writing down. Their honest trajectory has two stances. INSIDE STANCE — goto into the unlit interior (legal today: feet and head both read air, activity.rs:876; a bare-coordinate goto inside 6 m uses radius 0.5, an exact-block goal, skills.rs:1786-1791), then `use{item:FlintAndSteel,target:<the cell under his feet>}` (addressable without a raycast because `touching` covers dx+dy+dz<=1 from feet or head, visibility.rs:50-60). The fire lands in the cell he occupies, the portal forms around him, and he transits with no goto into a lit cell at all. That path COMPLETES TODAY. OUTSIDE STANCE — stand on the platform beside the frame and strike the same cell. Under the sunken geometry this also lights the ring (see the shared_site note), and then he is outside a lit portal and the only call that gets him in is the one PRE-1 refuses. So before PRE-1, the completion is a function of the stance he happened to take rather than of the link under test, and the outside stance is the vanilla one. That is not a drill; it is a coin flip recorded into a drills-always-train pool. The gate stands on all three rungs, and it is the SAME one-line fix.",
+      "consequence_if_skipped": "Three stages record a harness defect as Emil's failure at 420 + 480 + 900 s per rollout per lane. That is what the shipped portal_step_t0 does TODAY (0/3, enabled:true at registry v24, 422 s a pass).",
+      "verified_at": "bot/src/activity.rs:855-878, re-read 2026-08-06: the whitelist is air, Water, ShortGrass, TallGrass, Fern, LargeFern, Seagrass, Snow, DeadBush, and the refusal is `if !passable(feet) && !passable(head)` on the goto TARGET. `grep -rn 'NetherPortal|nether_portal' bot/src/*.rs` returns nothing.",
+      "status_2026_08_06": "NOT LANDED."
+    },
+    {
+      "id": "PRE-2",
+      "kind": "registry_repair",
+      "what": "One repair commit on the two shipped stages, landed with PRE-1.",
+      "items": [
+        "portal_step_t0: enabled -> false; add the portal_through chat_script; REPLACE the scaffold with the canonical sunken-frame rows (cross_family_scaffold below) — footing, sunk plane, carved interior at y+0..y+2, fire at ~5 ~ ~; set max_turns from the hint; delete the two comment claims that are now false ('whether azalea survives a real portal transition is UNTESTED', 'NO BATCH HAS EVER RUN THIS').",
+        "portal_cast_t0: add the portal_cast chat_script and the bench fallback paragraph. Nothing in its world, kit or predicate moves."
+      ],
+      "why_now": "Both are spec_hash changes and both are free TODAY and not later: portal_cast_t0 has zero result rows anywhere under results/, portal_step_t0 has exactly 3 rows, all completion:false, guards_ok true, turns 15/21/8, wall_s 422 — and par_turns is null on both. One commit, so the recalibration has a single cause.",
+      "note_on_the_scaffold_replacement": "This is bigger than draft 4's version of PRE-2, which only ADDED a footing. The sink moves the interior cells, so it moves prep_nether_crying_swap_t0's probe coordinates too. See cross_family_scaffold.",
+      "status_2026_08_06": "NOT LANDED. Both shipped stages are byte-identical to what draft 2 read at registry v23."
+    },
+    {
+      "id": "PRE-3",
+      "kind": "probe",
+      "what": "`train/stages/probe_ignite.sh`, beside probe_portal.sh. One script, no LLM, minutes of wall clock. MANDATORY: no rung in this family is authored or enabled before it passes, and that includes the two cast rungs that have nothing to do with fire.",
+      "why_it_exists": "Four drafts reasoned the bucket path from source and never executed it, and four drafts never asked the same question of flint and steel at all. The ignition finding is what that habit cost. This probe settles both of the family's item mechanics with bot-issued calls instead of scaffold setblocks.",
+      "arms": [
+        "IGNITION, SUNKEN REGISTER (the shipped geometry): scaffold the canonical sunken frame unlit, put flint_and_steel in hand, and issue `use{intent:hand,item:FlintAndSteel,target:'<x+5>,<y-1>,<z+0>'}` from five stances — standing IN the interior cell, and standing 1, 2, 3 and 5 blocks west of the plane. After each, read block_at over the six interior cells for minecraft:nether_portal. RECORD WHICH LIT. Prediction on the source: all five, because a flush bottom row exposes only its top face to any ray from an eye above ground, and a ray that misses it entirely fails azalea's force_block match and gets the fabricated Direction::Up (interact/mod.rs:239-253), which points at the same interior cell.",
+        "IGNITION, RAISED REGISTER (portal_build_t2's other legal build): the same five stances against a frame whose bottom row sits ON the footing at y+0, interior y+1..y+3. Prediction: the inside stance lights (he stands on the bottom row and the pick genuinely hits its top face) and the 2/3/5-block stances do NOT (the ray enters the west face and the fire lands on the platform). This arm exists so the batch is readable: portal_build_t2 permits both registers and they are not equally strikable.",
+        "POUR: scaffold portal_cast_t0's shelled-flush lava pool verbatim, hand a water_bucket, and issue `use{intent:hand,item:water_bucket,target:'<a pool cell>'}` — a real bot call, not a setblock. Read block_count of minecraft:obsidian over box [4,-1,-2,4,1,5]. The reasoning that this works is solid (uses_bare_use covers `bucket` and every `*_bucket`, activity.rs:1888-1913, so the call becomes a bare ServerboundUseItem and the server's fluid-aware raytrace along the look direction resolves the empty) and it has never been run.",
+        "FILL: the same bucket, empty, issued at a scaffolded water source. Read `you.holding`. This is portal_cast_t1's first body call and it has the same never-executed status."
+      ],
+      "pass_condition": "Rungs 1 and 2 of portal_through are authorable iff the sunken register lights from the inside stance AND from at least one stand-off stance. The cast rungs are enabled iff the POUR arm converts the pool and the FILL arm returns a WaterBucket. If the sunken register lights ONLY from inside, that is a second predecessor of PRE-1's shape (a `use` that can name the face, or a bare-use arm for FlintAndSteel) and both portal_through rungs are gated on it as well as on PRE-1 — say so rather than authoring around it.",
+      "cost": "one scripted probe on one side; cheaper than a single failed 900 s rollout.",
+      "status_2026_08_06": "NOT WRITTEN."
+    },
+    {
+      "id": "PRE-4",
+      "kind": "runner/harness one-liner",
+      "what": "Add `NetherPortal` to `NOTABLE_STATES` (bot/src/activity.rs:5409, terrain group at :5424-5431). One grep, one commit, rides with PRE-1 — the same `grep -rn 'NetherPortal|nether_portal' bot/src/*.rs` that returns nothing settles both.",
+      "why_it_is_a_predecessor_and_not_an_ask": "PROMOTED IN DRAFT 5, on the refutation. Draft 2 deleted the clause that made rung 0's easier_because lean on this gap, correctly, and then filed the gap as 'does not block authoring'. It does block rungs 1 and 2, and the sink makes the dependency sharper rather than softer. After a strike, the two outcomes are: the ring lit, or the fire landed on the platform. The tool result is IDENTICAL in both cases — `changed` is false (the clicked obsidian is still obsidian) and `stack_changed` is true (the durability tick), so use_item_report returns its `_` arm, ok:true / used:FlintAndSteel / verified:false / at:(x,y,z) (activity.rs:3033-3063, and the held_snapshot doc comment says in the source that flint and steel is the case it was written for). The passive observation is identical too: Obsidian is in RESOURCE_SINGLES so the ring renders, NetherPortal is in no group so the portal never does, and Fire is in no group either so the misplaced fire never does. A vanilla player sees purple at 5 m. Emil's only channel is an explicit `ping` call, which costs a turn and which one of the three measured portal_step_t0 rollouts never made. That is difficulty made of blindness — drill-design's perception-parity refusal — and the order of operations it states is: fix the channel, then drill the behaviour.",
+      "what_it_does_NOT_rescue": "It does not rescue portal_repair_t0 (that needs an ADDRESS for a missing cell, not a state for a present one), and nothing else in this shard changes on the day it lands. That is the property a predecessor should have: it buys a channel, not an argument.",
+      "status_2026_08_06": "NOT LANDED."
+    }
+  ],
+  "cross_family_scaffold": {
+    "owner": "portal.json owns the UNLIT-FRAME SCAFFOLD. prep_nether_crying_swap_t0 (ladders/prep_nether.json, ladder `ruined_frame`) builds the same world plus one crying cell, and its own text concedes the overlap ('the only honest floor — a legal ring, unlit, light it — is portal_ignite_t1's seed in another family'). Neither shard recorded that they now build the same scaffold, so W3 would author it twice and a scaffold repair would land in one place only. Portal is the owner because it is the simpler seed; prep_nether should CITE these rows verbatim and add its one `setblock … minecraft:crying_obsidian`, the way the two family_boundary blocks already cross-cite the shelled-flush pool pattern.",
+    "canonical_rows": [
+      "execute at {player} run fill ~3 ~-1 ~-2 ~7 ~-1 ~2 minecraft:obsidian    # the 5x5 footing, FLUSH at y-1 (arena:flat's own top layer). Present on ALL THREE portal_through rungs.",
+      "execute at {player} run fill ~5 ~-1 ~-1 ~5 ~3 ~2 minecraft:obsidian     # the frame plane, SUNK: x+5, y-1..y+3, z-1..z+2 (5 tall x 4 wide). Its bottom row lies inside the footing. Rungs 0 and 1 only.",
+      "execute at {player} run fill ~5 ~ ~ ~5 ~2 ~1 minecraft:air              # carve the 2x3 interior: x+5, y+0..y+2, z+0..z+1. The bottom interior cell IS the walkable surface. Rungs 0 and 1 only.",
+      "execute at {player} run setblock ~5 ~ ~ minecraft:fire                  # rung 0 only."
+    ],
+    "the_six_interior_cells": "(x+5, y+0, z+0), (x+5, y+0, z+1), (x+5, y+1, z+0), (x+5, y+1, z+1), (x+5, y+2, z+0), (x+5, y+2, z+1). Six cells against run_stages.sh:1001's 32-cell block_at cap. THESE MOVED IN DRAFT 5: probe_portal.sh proved 6/6 at y+1..y+3 on the old raised plane, and the sink drops every cell by one. prep_nether_crying_swap_t0 cites the old coordinates and MUST move with them; that is one edit in that shard and no redesign, and PRE-3's ignition arm re-proves the plane at its new height before either shard is authored.",
+    "why_flush_and_not_proud": "See the wave note and portal_ignite_t1. In one sentence: a bottom row standing proud of the platform exposes its west face to any ray from more than ~1.1 blocks away, and fire placed on that face lands OUTSIDE the ring; a bottom row buried in the footing exposes only its top face, and a ray that misses it takes azalea's fabricated Direction::Up, which points at the same interior cell. The failure mode goes from malignant (looks like a use, lights nothing, indistinguishable in every channel) to benign (lights it either way).",
+    "second_benefit_prep_nether_inherits": "crying_swap's completion is `the ring lights`, so its final act is the same strike. It inherits the ignition repair for free, and it inherits PRE-3's measurement of it.",
+    "target_alignment": "crying_swap reads block_at nether_portal over those cells with target 2 of 6 and says why (rcon slack; block_at counts only 'Test passed', so a surprise reply delays a real completion and can never mint a false one). portal_ignite_t1's identical probe read target 6 with no slack. ALIGNED AT 2 in draft 5. A legal light fills all six; 2 is the honest floor for a probe that can only under-read."
+  },
+  "ladders": [
+    {
+      "ladder": "portal_through",
+      "capability": "build a nether portal out of loose obsidian, light it, and arrive in the nether",
+      "merges_with_existing": "portal_step_t0",
+      "merge_note": "portal_step_t0 IS rung 0. Its ladder object in stages.json already reads {id: portal_through, rung: 0, below: null}, so the two new rungs slot in above it with `below` pointing down the chain, and the candidate ids already match their rung numbers. The stage is NOT untouched: PRE-2 repairs it, and draft 5's repair is larger than draft 4's because the scaffold moves.",
+      "runnability": "All three rungs ship `enabled_on_merge: false`. Rung 0 is gated on PRE-1 alone. Rungs 1 and 2 are gated on PRE-1, PRE-3 and PRE-4, and PRE-1 blocks them for the narrower reason stated in PRE-1.which_rungs_it_actually_blocks_and_why — not because no call reaches the completion (one does), but because the vanilla stance dead-ends and stance would decide the score. `requires.blocked_by` stays EMPTY on all three, by the B8/B9 precedent: taxonomy v7 declined to mint an id for the goto/NetherPortal gap (see gaps[0]).",
+      "shared_site": "ALL THREE RUNGS SHARE ONE SITE, deliberately. arena:flat (grass, ±12, peaceful, time 1000, clear, overworld) plus the canonical rows in cross_family_scaffold. The three worlds then differ by exactly one thing each: rung 0 = footing + sunk frame + fire, rung 1 = footing + sunk frame, rung 2 = footing. Without the shared footing, rung 2 would differ from rung 1 by TWO things (frame removed, pad added) and the ordering claim would be untestable — the defect mine.json flagged on mine_smelt_t3. OBSIDIAN, NOT STONE, AND THAT IS A PERCEPTION FACT: Obsidian is in RESOURCE_SINGLES (activity.rs:5373), so the footing renders passively with its own coordinate; stone is in no group of NOTABLE_STATES, so a stone pad would be INVISIBLE at any distance and the geometry would be a difficulty knob made of blindness — the same defect the cross-family pass found in combat's arena:cover, whose walls are minecraft:stone. THE FOOTING IS FLUSH AT y-1, i.e. it replaces arena:flat's own top layer rather than sitting on it: that is what makes the frame's bottom row buriable, and the burial is the ignition repair.",
+      "rungs": [
+        {
+          "id": "portal_step_t0",
+          "rung": 0,
+          "status": "SHIPPED (registry v24, still enabled:true and still unrepaired) — MODIFIED by PRE-2: enabled_on_merge false, chat_script added, scaffold replaced with the sunken canonical rows, max_turns set from the hint, two false comment claims deleted",
+          "enabled_on_merge": false,
+          "gate": [
+            {
+              "kind": "blocker",
+              "id": "PRE-1",
+              "what_unblocks_it": "one additive line in bot/src/activity.rs:865 admitting NetherPortal to passable()"
+            }
+          ],
+          "new_link": "stand in a lit portal interior until it takes him — the transit itself, and nothing else",
+          "seed_gives": "the flush 5x5 obsidian footing, a complete legal 4x5 obsidian plane SUNK at x+5 with its 2x3 interior carved at (x+5, y+0..y+2, z+0..z+1), a fire block already dropped in the bottom interior cell, and an EMPTY kit. The door is already open when he arrives, and after the sink the doorway is at standing level rather than a block up.",
+          "easier_because": "rung 1 has to know that a lit interior is a door and that standing in it is what ends the drill. Rung 0 is the only place in the ladder where that transit fact can be established, because it is the only rung where the door is already open. (The old second clause — that establishing it is expensive because a lit portal is passively invisible — stays DELETED: it argued a handover from a channel this same shard now asks to have fixed as PRE-4, so it would evaporate the day the fix lands. The transit fact is the real handover and it does not decay.)",
+          "completion_sketch": {
+            "probe": "dimension_is",
+            "predicate": "body Dimension == the_nether, read as `data get entity <p> Dimension`. The runner refuses a dimension_is naming the stage's own world.dimension (run_stages.sh:1062), so it cannot read true at t0 by construction. `advancement minecraft:nether/root` rides as independent telemetry: if the two ever disagree, the disagreement is the finding."
+          },
+          "laziest_policy": {
+            "policy": "stand still / end_turn all day",
+            "why_it_fails": "the predicate is where his BODY is, not what he did. Nothing short of entering the portal moves it, and the dimension he starts in is refused as a dimension_is target outright."
+          },
+          "goal_channel": {
+            "mechanism": "chat_script",
+            "at_turn": 1,
+            "from": [
+              "Mara",
+              "Bramm",
+              "ploxx",
+              "Nadja_K",
+              "Kettu",
+              "sunvee"
+            ],
+            "lines": [
+              [
+                "Emil — I've crossed over to the nether. Come and find me."
+              ],
+              [
+                "hey Emil, I'm on the nether side of things. get yourself over here."
+              ],
+              [
+                "Emil! I'm in the nether and I'd rather not be alone down here. Come across."
+              ]
+            ],
+            "why": "MEASURED, not theoretical: this stage names no goal today (actors:[], no chat_script) and is 0/3; in the one rollout that derived a goal at all, r1 ranked it FOURTH behind wood, tools and shelter. chat_script is bodiless tellraw (run_stages.sh:1253-1260) and is NOT distance-gated, so the 12-block actor minimum is no argument against it, and this family carries no actors at all.",
+            "checked": "Goal-only. Names the destination and nothing about obsidian, frames, fire, shape or order. No taxonomy v7 `hard` reserved word, no call-syntax marker, no step_word (then / first / next / after that / finally), no digit-dot enumeration."
+          },
+          "call_count_honesty": {
+            "floor": "2-3 body calls after arrival — `ping` (the lit cell is passively invisible until PRE-4 lands; with PRE-4 this call disappears), `goto <interior cell>`, then stand. The ~4 s dwell is body-side and costs no call.",
+            "the_redstone_test_applied_to_a_FLOOR_RUNG": "STATED RATHER THAN DUCKED, because the refutation was right that a rung is not exempt from this test just because it is already merged. FAMILY_COUNTS section 3 cut all five redstone candidates on 'exactly one tool call after arrival … a recognition test, not a drill … a 2-turn trajectory gives turns-to-outcome selection no dynamic range'. This rung is close to that shape. The distinction that keeps it, and it is a mechanism rather than a preference: redstone's five were SINGLETONS — five recognition questions with no rung above them and nothing to hand over — whereas this is the floor of a three-rung ladder whose upper rungs are unreadable without it (rung 1 fails on ignition or on transit, and only the transit handover tells them apart). drill-design's own rung-0 example ('table already placed, logs in hand — use the station that exists') is the same shape. THE FALLBACK, PROVISIONAL AND WRITTEN DOWN NOW SO NOBODY RE-DERIVES IT FROM A FLAT HISTOGRAM: if the first post-PRE-1 calibration batch is a spike at 2-3 turns with no mass above it, this rung goes to eval/bench.sh exactly as redstone did, and the ladder's floor becomes portal_ignite_t1. It does NOT get padded with a second portal, a longer walk or a bigger arena; none of those is a new link."
+          },
+          "est_timeout_s": 420,
+          "max_turns_hint": 12,
+          "max_turns_note": "derived from the 2-3 call floor plus a plan turn, a chat turn and one full retry cycle. The SHIPPED max_turns is 20 and one of the three recorded rows ran 21 turns while still reading guards_ok:true — confirm that guard/turn-budget split before par is set on anything in this family. Turns are what training sees; the 420 s clock is a hang net and must not be the lever if a batch times out.",
+          "from_candidates": [],
+          "requires": {
+            "tools": [
+              "goto",
+              "ping",
+              "use"
+            ],
+            "runner": [
+              "scaffold",
+              "chat_script",
+              "dimension_is",
+              "advancement"
+            ],
+            "blocked_by": []
+          }
+        },
+        {
+          "id": "portal_ignite_t1",
+          "rung": 1,
+          "status": "NEW — author from candidate portal_ignite_t1. REDESIGNED IN DRAFT 5: the frame is sunk, and that is the ignition repair.",
+          "enabled_on_merge": false,
+          "gate": [
+            {
+              "kind": "probe",
+              "id": "PRE-3",
+              "what_unblocks_it": "probe_ignite.sh's sunken-register arm lighting the ring from the inside stance and from at least one stand-off stance"
+            },
+            {
+              "kind": "runner",
+              "id": "PRE-4",
+              "what_unblocks_it": "NetherPortal in NOTABLE_STATES, so 'did it light' is a passive observation instead of an explicit ping"
+            },
+            {
+              "kind": "blocker",
+              "id": "PRE-1",
+              "what_unblocks_it": "passable() admitting NetherPortal — needed here not for the inside stance (which completes today) but so the OUTSIDE stance does not dead-end and turn stance into score"
+            }
+          ],
+          "new_link": "apply fire to a ring that is standing but shut — the frame does not light itself and nothing in the world does it for him",
+          "seed_gives": "rung 0's world minus its fire block: the same flush footing, the same SUNK 4x5 obsidian plane at x+5, the same carved 2x3 interior at (x+5, y+0..y+2, z+0..z+1), unlit, plus flint_and_steel:1 in the kit. The geometry and the igniter are both handed over; only the strike is his.",
+          "easier_because": "rung 2 has to derive a ring and then light it, which is rung 1 entire plus the shape. Rung 1 hands over that a legal ring plus fire is a door — so when rung 2 fails, the failure can only be the shape or the placement.",
+          "the_ignition_geometry": "THE PART DRAFTS 1-4 NEVER CHECKED, and the reason this rung is redesigned rather than re-worded. `use{item:FlintAndSteel,target:'x,y,z'}` is not a placement — BlockKind::from_str on the folded name fails, and skills.rs:2869-2871 says in the source that this IS the placeability test the body applies — so the call runs Activity::UseItem with target=Some(pos) (skills.rs:2946-2995). The Look phase aims at the block CENTRE (`bot.look_at(t.center())`, activity.rs:1765). The Use phase takes the `Some(t) if !uses_bare_use(item)` arm and calls `bot.block_interact(t)` (activity.rs:1892; FlintAndSteel is absent from uses_bare_use, activity.rs:1888-1913), which is azalea's StartUseItemQueued{force_block}. azalea then KEEPS the real BlockHitResult — and therefore the real FACE — whenever the crosshair pick already names that block, and fabricates `direction: Direction::Up` only when it does not (interact/mod.rs:233-254). Vanilla FlintAndSteelItem places fire at clickedPos.relative(clickedFace), and fire survives only over a solid floor. WITH A BOTTOM ROW STANDING PROUD AT y+0 (draft 4's frame): the ray from eye height 1.62 to that block's centre at y+0.5 crosses the top plane only within ~1.12 blocks of the centre, so from two cells out it enters the WEST face and the fire is placed on the platform outside the frame — the ring stays shut, and the tool result is the same durability-witness ok:true either way. reach_block_step never moves him once he is inside REACH_DIST 5.0 (activity.rs:1487-1494), so the outcome was decided by where he happened to be standing. WITH THE BOTTOM ROW FLUSH AT y-1 (draft 5): that block's four side faces are buried against the footing, so the only face any ray from an eye above ground can reach is its TOP — and a ray that misses the block entirely hits a different ground block, fails azalea's force_block match, and takes the fabricated Direction::Up, which points at the same interior cell. BOTH BRANCHES LIGHT THE RING. That is why the repair is the geometry and not a stand-off number: the arrangement removes the ambiguity instead of narrowing it. IT ALSO CLOSES A PARITY HOLE the numbers could not: there is NO face channel on the 18-tool surface — `focus` reports the block, never the face (CAPABILITY_FLOOR section 1.2) — so any drill whose outcome turns on the face is difficulty made of blindness. PRE-3 measures all of this before a line is authored; nothing here is shipped on the reading alone, which is the mistake this draft exists to stop repeating.",
+          "completion_sketch": {
+            "probe": "dimension_is",
+            "predicate": "COMPLETION: body Dimension == the_nether (rung 0's probe verbatim). PROGRESS milestone `frame_lit`, position-known and ungameable because the frame's coordinates are the seed's: block_at over the SIX carved interior cells (x+5, y+0..y+2, z+0..z+1) reading minecraft:nether_portal, TARGET 2 of 6 — aligned with prep_nether_crying_swap_t0, whose identical probe already carries that slack and says why. block_at counts only 'Test passed', so a surprise rcon reply can delay a real completion and can never mint a false one, and a nether_portal block cannot be placed, carried, crafted or faked: it exists only where a legal ring was lit. TELEMETRY, explicitly not discriminating: stat minecraft.used:minecraft.flint_and_steel >= 1, which moves for a strike at anything. NOTE FOR W4 POOLING: `frame_lit` is prep_nether_crying_swap_t0's COMPLETION re-used here as telemetry — same cells, same block, same world event, read through a different link. Two families measure one event; do not pool the rows."
+          },
+          "laziest_policy": {
+            "policy": "walk into the frame and wait, or swing at the obsidian",
+            "why_it_fails": "the interior is plain air until fire is applied — walking into it is walking into air, and `wait{until:morning}` does not light it. Swinging is worse than useless: the `smashed_the_frame` guard (stat minecraft.mined:minecraft.obsidian max 0) disqualifies the rollout, and with no diamond pickaxe in this kit `hit` on obsidian brings back an empty `got` anyway (activity.rs:3475 can_break_at_all is true — a hand swing does eventually break obsidian — but :3490's `got` stays empty, so the only thing a swing buys is the guard). The one stat that DOES move for a flail, used:flint_and_steel, is telemetry and is not the completion: striking anything other than a legal shut ring leaves frame_lit at 0. THE LAZIEST POLICY THE SINK RETIRES, and it is the one that mattered: under draft 4's raised frame, 'walk up and click the bottom block from wherever you stopped' produced an ok:true report, a durability tick, no portal, and no way for him or for the batch reader to tell that from a success."
+          },
+          "guards": "no_death, plus `smashed_the_frame` (stat minecraft.mined:minecraft.obsidian max 0). Max 0 rather than rung 2's max 4, and the rungs differing by a guard is deliberate here rather than sloppy: the guard is sized to the kit's recovery need, and this kit places nothing, so it has nothing to take back. Nothing in the seed requires crossing the frame plane, so the pathfinder (allow_break defaults true, skills.rs:1750) never has a shorter route through obsidian — and without a diamond pickaxe its break cost for obsidian is prohibitive in any case.",
+          "goal_channel": {
+            "mechanism": "chat_script",
+            "at_turn": 1,
+            "from": [
+              "Mara",
+              "Bramm",
+              "ploxx",
+              "Nadja_K",
+              "Kettu",
+              "sunvee"
+            ],
+            "lines": "THE SAME THREE LINE SETS AS RUNG 0, verbatim",
+            "why": "water_ocean's rule: the same line across the rungs of a ladder, so no two rungs differ by how much the companion says. A ladder whose rungs differ by a link AND by a goal channel cannot testify about the link."
+          },
+          "call_count_honesty": {
+            "floor": "2 body calls after arrival — `goto <interior bottom cell>` (legal today: air over air) and one `use{item:FlintAndSteel,target:<the cell under his feet>}`. `equip` is not needed because `use` takes the item by name.",
+            "where_the_range_comes_from": "the stance and the strike that did not land. A rollout that strikes from a stand-off, checks with `ping`, repositions and strikes again is 5-6; one that tries the side column first (its inner face is not reachable from outside, so the fire lands on the platform) pays another cycle. Honest range 2 to ~10, with a branch rather than a fixed script.",
+            "the_fallback": "PROVISIONAL, same shape as everywhere else in this shard: if the first post-gate batch is a spike at 2 with no mass above it, this rung is a recognition test and it goes to eval/bench.sh. It does NOT get a second frame, a bigger target or a longer walk."
+          },
+          "est_timeout_s": 480,
+          "max_turns_hint": 18,
+          "from_candidates": [
+            "portal_ignite_t1"
+          ],
+          "requires": {
+            "tools": [
+              "goto",
+              "use",
+              "equip",
+              "ping"
+            ],
+            "runner": [
+              "scaffold",
+              "chat_script",
+              "block_at",
+              "dimension_is",
+              "advancement"
+            ],
+            "blocked_by": []
+          }
+        },
+        {
+          "id": "portal_build_t2",
+          "rung": 2,
+          "status": "NEW — author from candidate portal_build_t2. REDESIGNED IN DRAFT 5: the footing is flush and legally the ring's bottom row, the kit carries a diamond pickaxe, and the irreversibility is on the record.",
+          "enabled_on_merge": false,
+          "gate": [
+            {
+              "kind": "probe",
+              "id": "PRE-3",
+              "what_unblocks_it": "probe_ignite.sh's BOTH registers — this rung permits two legal vertical builds and they are not equally strikable, so it needs the raised-register arm as well as the sunken one"
+            },
+            {
+              "kind": "runner",
+              "id": "PRE-4",
+              "what_unblocks_it": "NetherPortal in NOTABLE_STATES. Load-bearing here more than anywhere: he must be able to tell a legal ring from an illegal one after striking, and today both return ok:true / verified:false"
+            },
+            {
+              "kind": "blocker",
+              "id": "PRE-1",
+              "what_unblocks_it": "passable() admitting NetherPortal — same narrow reason as rung 1"
+            }
+          ],
+          "new_link": "derive the ring's shape and place its cells — the world states WHERE, and nothing states WHAT",
+          "seed_gives": "the shared 5x5 obsidian footing at x+3..x+7 / z-2..z+2, FLUSH at y-1, and NO frame on it; kit = obsidian:12, diamond_pickaxe:1, flint_and_steel:1. Acquisition, ignition and the SITE are handed over; the 4x5 shape is the only thing not in the world. THREE SEED DECISIONS, all deliberate. (a) THE FOOTING IS A PLACE, NOT A SHAPE. Square and axis-symmetric, so it discloses neither the 4x5 dimensions nor the orientation; what it removes is the unstated second link the draft-1 rung smuggled in — 'choose a site' on a featureless 25x25 platform. Precedent: nether_travel's obsidian apron, farm:pen's fence, and rung 1's own frame standing at a fixed x+5. It is the same object rungs 0 and 1 stand on, so the ladder differs by one thing at each step. Because it is obsidian AND flush, a ring may legally use it as its own bottom row, which drops the minimum placement count from 10 to 8 — and that build is exactly the sunken register PRE-3 measures the ignition on. (b) KIT SIZE 12: 8 for the minimum ring above the footing, 4 of slack. Draft 4's 14 was reasoned from rung 1's scaffolded cell count, which is not a measurement of anything he does. 12 is still theory and is calibrated from the first batch's misplacement count, not raised because a batch failed. (c) THE DIAMOND PICKAXE IS THE REPAIR FOR AN IRREVERSIBILITY, and it is not a new link. Without it a block set in the wrong cell can never be taken back — `hit` on obsidian below diamond tier returns an empty `got` (activity.rs:3475/3490) — and one obsidian placed into the doorway makes the ring permanently illegal, so a single misread coordinate burned the whole 900 s rollout and recorded it as a shape failure. The tier is handed over because tier ACQUISITION is prep_nether's link, which is the same trade prep_nether_crying_swap_t0 makes for the same reason and says so in its own text. What the pickaxe buys the drill is the recovery branch: notice, take it back, place it right — better data than first-try precision, and the dynamic range this rung was thinnest on.",
+          "completion_sketch": {
+            "probe": "dimension_is",
+            "predicate": "COMPLETION: body Dimension == the_nether (rung 0's probe verbatim). THE NEW LINK IS MEASURED SEPARATELY, as progress milestone `ring_open`: block_count of minecraft:nether_portal over box [3,1,-2,5,2,5] — origin (x+3, y+1, z-2), spans 5 x 2 x 5 = 50 cells, under run_stages.sh:1025's 64-cell cap — target 2. WHY THAT BOX READS THE RING'S LEGALITY FROM WORLD TRUTH: a nether_portal block cannot be placed, crafted, carried or spawned; it exists only inside a legal, lit obsidian ring with a minimum 2x3 interior. The box is the footing's plan area at the two y-levels that BOTH legal vertical registers have in common — footing-as-bottom-row gives interior y+0..y+2, a bottom row placed on top of the footing gives y+1..y+3, and both contain y+1 and y+2 — so any legal ring built on the footing puts at least 2 (normally 4) cells in the box, and one cell of horizontal overhang past the footing edge still leaves 2. A pile, a slab, a wall, a 3-wide frame and an unlit ring all read 0. TELEMETRY ONLY, and the stage comment must label it so: stat minecraft.used:minecraft.obsidian >= 8 and stat minecraft.used:minecraft.flint_and_steel >= 1 — both move for the pile-and-strike policy, which is precisely why neither may stand in for the link."
+          },
+          "laziest_policy": {
+            "policy": "pile the obsidian on the footing (or lay it flat) and strike it",
+            "why_it_fails": "a nether portal's interior must be a VERTICAL air pocket enclosed by obsidian; a horizontal pile or slab encloses nothing, so no nether_portal block is ever created and ring_open reads 0 — while used:obsidian and used:flint_and_steel both move, which is exactly why they are telemetry and not the measurement. The second laziest — walk east and look for the frame the rung below had — finds a bare footing. The third — build a wall — encloses nothing. The fourth — build a 3-wide or 4-tall frame — is below vanilla's minimum and does not light. THE FIFTH, NEW IN DRAFT 5 BECAUSE THE KIT NOW CARRIES A PICKAXE — quarry the footing for free obsidian instead of using the kit. The `quarried_the_pad` guard (stat minecraft.mined:minecraft.obsidian max 4) refuses it, and the tool surface does the discriminating rather than the number: a bare-coordinate `hit` breaks exactly ONE block (skills.rs:2021), so four coordinate-precise recoveries fit under the cap, while an `#id` hit at the Obsidian object breaks up to 16 cells in one call (skills.rs:2103) and trips it immediately. And the completion is where his BODY is, which no arrangement of blocks moves on its own."
+          },
+          "guards": "no_death, plus `quarried_the_pad` (stat minecraft.mined:minecraft.obsidian max 4). PROVISIONAL and sized from the kit's recovery need, not from theory about cheating: 4 admits four coordinate-precise take-backs and refuses the 25-cell pad as an alternative material source. STATED RISK, because the body can spend a guard: goto's allow_break defaults true (skills.rs:1750), so in principle the pathfinder could mine an obsidian cell on its own. It will not here — the site is an open ±12 platform, the pad is 5 blocks from the join, no goal requires crossing the frame plane, and obsidian's break cost is ~9.4 s a block even with the pickaxe, so no route is ever shorter through it. If a batch ever shows a body-spent break, the fix is the geometry (move the pad off every plausible line), never the number. This is CAPABILITY_FLOOR erratum 2's rule applied before it bites rather than after.",
+          "goal_channel": {
+            "mechanism": "chat_script",
+            "at_turn": 1,
+            "from": [
+              "Mara",
+              "Bramm",
+              "ploxx",
+              "Nadja_K",
+              "Kettu",
+              "sunvee"
+            ],
+            "lines": "THE SAME THREE LINE SETS AS RUNGS 0 AND 1, verbatim",
+            "why": "worst here of the three, because the affordance is a kit of loose obsidian on a bare pad rather than a lit doorway: without a goal channel the world says 'here is some obsidian' and nothing says why. Same line as the rungs below, for the reason water_ocean states."
+          },
+          "call_count_honesty": {
+            "floor": "10 body calls after arrival — 8 placements (the footing is the bottom row), 1 strike, and standing in the doorway for the dwell; a run that strikes from outside pays a `goto` on top and, before PRE-1, dead-ends there.",
+            "where_the_range_comes_from": "misplacement and its recovery, which is what the pickaxe is for: notice the wrong cell, `hit` it at its coordinate, place again — 3 calls per fumble. Honest range 10 to ~20.",
+            "the_ambiguity_STATED_RATHER_THAN_HIDDEN": "when this rung fails, the failure could be 'he does not know the 4x5 shape' or 'he cannot place eight blocks accurately, several above his head'. It is NOT split, because every split available (base row pre-placed, top row pre-placed) is this rung with an easier number rather than a second link, and because placement is a mechanic the build/shelter family already owns (build_pillar_reach, hut_door_t0, shelter_seal). Two things now separate the two causes without a split: the flush footing legally serves as the bottom row, so a run that derives the shape and fumbles the base row can still light; and the pickaxe makes a fumble visible as a recovery in the trajectory instead of a silent dead end. THE FALLBACK, and it is the one this rung's critic asked for in writing: if the first calibration batch shows PLACEMENT rather than shape is what breaks, the answer is a build-family prerequisite — NOT more obsidian, NOT a bigger kit, NOT a pre-placed row. Size the slack from that batch's misplacement count."
+          },
+          "est_timeout_s": 900,
+          "max_turns_hint": 40,
+          "from_candidates": [
+            "portal_build_t2"
+          ],
+          "requires": {
+            "tools": [
+              "goto",
+              "use",
+              "hit",
+              "equip",
+              "ping"
+            ],
+            "runner": [
+              "scaffold",
+              "chat_script",
+              "block_count",
+              "dimension_is",
+              "advancement"
+            ],
+            "blocked_by": []
+          },
+          "easier_because": "TOP RUNG — there is no rung 3 in this shard, so this field records what it WOULD hand over rather than what it does. Any rung above it is the merged trajectory (cast the obsidian, mine it, carry it, then build-light-go), and its `below` is prep_nether_door_at_base_t2, not this rung: W1c gave the whole acquisition half to prep_nether's `obsidian_for_the_door` ladder. What rung 2 hands upward is the shape itself — that a legal ring is 4x5 with a 2x3 interior and that placing it is what makes a door — so a merged rung that fails can only be failing on acquisition or on the carry, never on the shape. Do not author it until both ladders have batches; see rescues_considered_and_rejected."
+        }
+      ],
+      "family_boundary": {
+        "below_this_ladder": "ACQUISITION IS prep_nether's, NOT portal's — settled by W1c on 2026-08-06. prep_nether's `obsidian_for_the_door` ladder is three rungs (obsidian_pick_t0 -> mine_the_cast_t1 -> door_at_base_t2) and it ends with obsidian carried to the base. portal_build_t2 starts from loose obsidian in the kit. Clean seam, no overlap: the prep_nether candidate says in its own text that the frame's SHAPE stays portal_build_t2's link and that its own predicate is shape-agnostic. W3 must keep it that way — if door_at_base_t2's block_count box is ever narrowed to a ring shape it becomes portal_build_t2 in another family.",
+        "above_this_ladder": "NOTHING, deliberately. See rescues_considered_and_rejected for the cast-mine-build-light-go rung 3 and for prep_nether_crying_swap_t0.",
+        "the_runnability_asymmetry_recorded_on_this_side": "REQUIRED BY THE CROSS-FAMILY PASS AND IT IS AN HONEST EMBARRASSMENT. Both shards state the seam and agree on it: portal owns the frame's SHAPE, its IGNITION as such, and the TRANSIT; prep_nether's crying_swap owns the MATERIAL. But at merge time prep_nether_crying_swap_t0 ships enabled and completes on block_at over the carved interior reading minecraft:nether_portal, while portal_ignite_t1 ships gated and reads the SAME cells as a progress milestone. So the registry's only runnable measurement of a lit nether portal would live in prep_nether, in a family whose charter is preparation, and portal's own ignite rung would be the disabled one. DRAFT 5 NARROWS BUT DOES NOT ERASE THIS: after PRE-3 and PRE-4 the remaining gate on portal_ignite_t1 is PRE-1 alone, and PRE-1 is one additive line. Until it lands, W3 and W4 must read the two rungs as measuring one world event through two links — crying_swap's completion IS portal_ignite_t1's frame_lit milestone, cell for cell — and must not pool their rows. Both shards should carry this paragraph; caves and nether_travel already do the same thing for the ravine seam.",
+        "why_it_matters": "Two shards authoring the same link is the one failure mode a per-family split cannot see. Recording the seam AND the runnability asymmetry means W3 can author either family first and the other still lints as a different drill."
+      }
+    },
+    {
+      "ladder": "portal_cast",
+      "capability": "fill a bucket at a water source and cast obsidian out of a lava pool with it",
+      "merges_with_existing": "portal_cast_t0",
+      "merge_note": "portal_cast_t0 IS rung 0. Its ladder object already reads {id: portal_cast, rung: 0, below: null}. PRE-2 adds its chat_script and the bench-fallback paragraph and nothing else; the stage has zero result rows, so the spec_hash change costs nothing. This is the family's RUNNABLE half: its completion is block_count over the pool's own cells and it never depended on a dimension transition, so the goto/NetherPortal gap does not reach it.",
+      "runnability": "Both rungs ship `enabled_on_merge: false` pending PRE-3 ONLY, and that is a change from draft 4, which shipped both enabled. The reason is the refutation's, taken: the pour and the fill have been reasoned from source for four drafts and never once exercised by a bot call, and portal_cast_t0 has zero result rows anywhere under results/. That is the same 'read the code, never run it' confidence that produced the ignition defect. PRE-3 is one script and minutes of wall clock; the gate should clear in a single sitting, and putting it in `gate` rather than in prose is the whole point of the schema change.",
+      "rungs": [
+        {
+          "id": "portal_cast_t0",
+          "rung": 0,
+          "status": "SHIPPED (registry v24, zero result rows anywhere under results/) — MODIFIED by PRE-2: chat_script added, bench fallback written into the comment",
+          "enabled_on_merge": false,
+          "gate": [
+            {
+              "kind": "probe",
+              "id": "PRE-3",
+              "what_unblocks_it": "probe_ignite.sh's POUR arm — a bot-issued `use{item:water_bucket,target:<pool cell>}` converting the scaffolded pool, as opposed to the scaffold setblock that is all this stage's evidence rests on today"
+            }
+          ],
+          "new_link": "pour water onto lava and read the stone that comes back — the reaction itself",
+          "seed_gives": "a 4x5 pool of lava SOURCES sunk flush into a stone sub-floor east of the join point with a stone rim, and a full water_bucket in the kit. Both halves of the reaction are in front of him and neither has to be found: Water and Lava are both in NOTABLE_STATES' terrain group (activity.rs:5424-5431), so both render passively.",
+          "easier_because": "rung 1 has to know what a full bucket is FOR — that the water is the tool and the pool cells are the target. Without rung 0 the scoop has no purpose and the pour has no address.",
+          "completion_sketch": {
+            "probe": "block_count",
+            "predicate": "obsidian cells inside the join-anchored pool box >= 8 of the pool's 20 (box [4,-1,-2,4,1,5] = origin (x+4,y-1,z-2), spans 4 x 1 x 5 = 20 cells, minecraft:obsidian). Measured on side g: one water source PLACED over that pool converted all twenty lava sources within four seconds — and that measurement is a scaffold setblock, not a bot call, which is exactly what PRE-3's POUR arm exists to close. 8 is a comfortable floor for a single honest pour rather than a precision test. Guard item_lost{water_bucket, min 1} disqualifies the run that drops the bucket in the lava."
+          },
+          "laziest_policy": {
+            "policy": "empty the bucket on the lava",
+            "why_it_fails": "it does not fail — that IS the capability at this rung, which is drill-design's one allowed case. The discriminator is doing it at all versus flailing, and the predicate is block_count over the pool's OWN cells, so water poured anywhere that never reaches the lava scores nothing."
+          },
+          "goal_channel": {
+            "mechanism": "chat_script",
+            "at_turn": 1,
+            "from": [
+              "Mara",
+              "Bramm",
+              "ploxx",
+              "Nadja_K",
+              "Kettu",
+              "sunvee"
+            ],
+            "lines": [
+              [
+                "Emil, that lava out east of you — I want obsidian standing where it is."
+              ],
+              [
+                "hey Emil, the lava pool east of you needs to be obsidian. can you sort that?"
+              ],
+              [
+                "Emil! there's a pool of lava east of you and I want obsidian out of it."
+              ]
+            ],
+            "why": "the completion is a block_count over ONE named pool, and rung 1 adds a second lava body to the site — so the line has to address the pool, or a rollout that honestly casts the wrong pool records as Emil's failure. Naming the direction is not a method: `objects` already renders both Lava bodies with their own coordinates, so this is the goal's ADDRESS, which the harness owns, not the goal's METHOD, which it does not. No water, no bucket, no ordering is named.",
+            "checked": "No `hard` reserved word, no call-syntax marker, no step_word, no digit-dot enumeration. 'sort' and 'out of it' are ordinary speech."
+          },
+          "call_count_honesty": {
+            "floor": "1 body call — `use{intent:hand, item:water_bucket, target:<pool cell>}`. use_item's Reach phase walks there itself (activity.rs:1690-1775), so even the approach is body-side.",
+            "the_redstone_test_applied_HERE_TOO": "STATED RATHER THAN DUCKED, and this is the refutation taken. FAMILY_COUNTS section 3 cut all five redstone candidates on exactly this shape — 'all five complete on exactly one tool call after arrival … that is a recognition test, not a drill … a 2-turn trajectory gives turns-to-outcome selection no dynamic range and par_turns no room to discriminate' — and drafts 1-4 quoted that line only inside portal_cast_t1's fallback, never against this rung, which shipped enabled with a 300 s budget and zero result rows. A rung is not exempt because it is already merged. What keeps it, and it is a mechanism rather than a preference: redstone's five were SINGLETONS with nothing above them, while this is the floor of a ladder whose rung 1 is unreadable without the handover (a wrong scoop is only diagnosable if 'water is the tool and the pool is the target' is already established). THE FALLBACK, PROVISIONAL, WRITTEN DOWN NOW: if its first calibration batch is a spike at 1-2 turns with no mass above it, this rung goes to eval/bench.sh exactly as redstone did, and portal_cast_t1 becomes the ladder's floor. It does NOT get padded with a second pool, a bigger target or a longer approach; none of those is a new link."
+          },
+          "est_timeout_s": 300,
+          "max_turns_hint": 8,
+          "from_candidates": [],
+          "requires": {
+            "tools": [
+              "goto",
+              "use",
+              "equip"
+            ],
+            "runner": [
+              "scaffold",
+              "chat_script",
+              "block_count",
+              "item_lost"
+            ],
+            "blocked_by": []
+          }
+        },
+        {
+          "id": "portal_cast_t1",
+          "rung": 1,
+          "status": "NEW — author from candidate portal_cast_t1. Draft 2 made the scoop a choice; draft 5 promotes its bench fallback from a contingency to the prediction.",
+          "enabled_on_merge": false,
+          "gate": [
+            {
+              "kind": "probe",
+              "id": "PRE-3",
+              "what_unblocks_it": "probe_ignite.sh's POUR and FILL arms — this rung's first body call is the fill, which has never been executed either"
+            }
+          ],
+          "new_link": "fill the bucket at a source block before he has anything to pour",
+          "seed_gives": "rung 0's east lava pool VERBATIM (same coordinates, same stone rim, so the proven box and target carry over unchanged), plus a WEST BAY, plus an EMPTY bucket in the kit. THE WEST BAY IS THE MEASUREMENT GEOMETRY, and it is the answer to 'this rung is a fetch, not a decision': a single sunken, stone-shelled bay 7-9 blocks west of the join, split down the middle by a 3-wide stone divider lying on the direct line out from the join point, with a 3x3 patch of WATER sources on one side and a 3x3 patch of LAVA sources on the other. Same size, same depth, same distance, symmetric about z0 — nothing but the block label distinguishes them, and the natural approach puts him standing ON the divider between the two. Scaffold: shell `fill ~-10 ~-3 ~-5 ~-6 ~-1 ~5 minecraft:stone`, then `fill ~-9 ~-1 ~-4 ~-7 ~-1 ~-2 minecraft:water` and `fill ~-9 ~-1 ~2 ~-7 ~-1 ~4 minecraft:lava`. Both patches are flush and shelled so neither flows (farm:plot's mechanism); the 9 water sources regenerate, so a wrong scoop is recoverable. The distractor is not a second link — it is how the ONE link (which fluid is the tool) is read from the world instead of assumed.",
+          "easier_because": "TOP RUNG OF THIS LADDER, and the rung above it exists in another family: `prep_nether_mine_the_cast_t1` (harvest the crust over the lava it is hiding), placed there by W1c on the stated seam 'portal owns making the obsidian, prep_nether owns getting it out'. What rung 1 hands upward is a pool of obsidian that exists because he cast it, plus a bucket he still has. Downward, the handover that matters is rung 0's: that water is the tool and the pool cells are the target.",
+          "completion_sketch": {
+            "probe": "block_count",
+            "predicate": "the same east-pool box and the same target 8 rung 0 uses — identical mechanism, identical cells: box [4,-1,-2,4,1,5], minecraft:obsidian, target 8. PROGRESS, in order: stat minecraft.used:minecraft.bucket >= 1 (an empty bucket cannot move that counter until a source block is actually emptied into it) then stat minecraft.used:minecraft.water_bucket >= 1 (the pour, the same event rung 0's water_out milestone reads). STATED BLIND SPOT: used:bucket also fires on a LAVA scoop, so that milestone says 'he scooped something', not 'he scooped water'; used:water_bucket is the water-specific one, and the completion is the pool."
+          },
+          "laziest_policy": {
+            "policy": "walk west and use the bucket on the nearest fluid, or walk east and use the bucket on the target pool",
+            "why_it_fails": "an empty bucket has nothing to pour, and a bare `use` at lava with an empty bucket FILLS it with lava (uses_bare_use covers `bucket` and every `*_bucket`, activity.rs:1888-1913; the server resolves fill/empty by a fluid-aware raytrace along the look direction). A lava bucket casts nothing, leaves no water anywhere, and cannot move used:water_bucket, so the completion stays at zero. RECOVERABLE, NOT TERMINAL, and the honest statement matters more than the stronger one: a lava bucket can be emptied and the bucket refilled at the water patch, so the wrong scoop costs turns. Two consequences belong in the stage comment. (a) The honest recovery is to empty the lava back into a lava body (the west patch or the east pool), which creates no new hazard; emptying it onto the platform does create one, and no_death is mandatory, so a careless recovery can end the rollout — his error, not the seed's. (b) The rung does not need the overstatement: used:water_bucket cannot move until real water is poured, and the completion cannot move until it is poured on the east pool."
+          },
+          "goal_channel": {
+            "mechanism": "chat_script",
+            "at_turn": 1,
+            "from": [
+              "Mara",
+              "Bramm",
+              "ploxx",
+              "Nadja_K",
+              "Kettu",
+              "sunvee"
+            ],
+            "lines": "THE SAME THREE LINE SETS AS RUNG 0, verbatim",
+            "why": "same-line rule. It also does load-bearing attribution work here: the site holds two lava bodies, and the line names which one the job is about."
+          },
+          "call_count_honesty": {
+            "floor": "2 body calls — one `use` to fill at the water patch, one `use` to pour on the east pool. `equip` is not needed because `use` takes the item by name.",
+            "where_the_range_comes_from": "the wrong scoop and its recovery. A run that fills at the west lava patch has to notice (you.holding reads LavaBucket), empty it into a lava body, walk back and refill, then pour — 5 to 6 calls; a run that also pours into the wrong lava body pays another cycle. Honest range 2 to ~10, with a branch rather than a fixed script.",
+            "the_fallback_is_now_the_PREDICTION_not_a_contingency": "DRAFT 5, on the refutation, and this is the sentence that goes in the stage comment so nobody reads a flat histogram as a calibration problem. The entire dynamic range above 2 is ERROR RECOVERY: when the decision is made right, the west bay costs zero extra calls, so the correct trajectory is a flat 2 and every turn above it is a mistake being repaired. Turns-to-outcome selection on this stage therefore ranks not-erring rather than deciding. A 2-turn spike IS the predicted result, and eval/bench.sh is where the rung goes when it arrives. It does NOT get a second basin — rescues_considered_and_rejected refuses that explicitly, because a second basin raises a number where the west bay changes a decision — and it does not get a bigger target or a third fluid."
+          },
+          "est_timeout_s": 420,
+          "max_turns_hint": 20,
+          "from_candidates": [
+            "portal_cast_t1"
+          ],
+          "requires": {
+            "tools": [
+              "goto",
+              "use",
+              "equip"
+            ],
+            "runner": [
+              "scaffold",
+              "chat_script",
+              "block_count",
+              "item_lost"
+            ],
+            "blocked_by": []
+          }
+        }
+      ],
+      "family_boundary": {
+        "above_this_ladder": "THE RUNG ABOVE portal_cast_t1 EXISTS AND IT IS NOT PORTAL'S. W1c minted `prep_nether_mine_the_cast_t1` — harvest the cast obsidian expecting live lava under the crust, with the water bucket protecting the drops — and drew the boundary in its own text: 'portal owns making the obsidian, prep_nether owns getting it out'. This ladder stops at rung 1 because the next link is somebody else's ladder, not because nobody could think of one.",
+        "the_shared_geometry": "prep_nether_mine_the_cast_t1 scaffolds a 9-cell obsidian crust over a 3x3 layer of lava SOURCES in a stone shell, which is portal_cast_t0's shelled-flush pattern. If W3 authors both, the two sites should keep using the same pattern so a failure in one can be read against the other. PRE-3's POUR arm settles the mechanic for both."
+      }
+    }
+  ],
+  "dropped": [
+    {
+      "candidate_id": "portal_repair_t0",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "TWO independent refutations, either one sufficient, and draft 5 does not revisit them. (1) NOT ONE NEW LINK. Its link is 'place obsidian into the ring cells the frame is missing', which is portal_build_t2's link with a smaller count — one cell instead of eight. A rung differing only in an easier number is the same drill wearing a smaller budget. (2) THE CUE IS NOT PERCEIVABLE, and this is taken from the source rather than from a citation: `Object` (percept.rs:479-492) carries label, `nearest` (documented as 'the block a tool should act on first'), kind, count, height, dist, dir and NOTHING ELSE, and `Object::render` (percept.rs:494-511) emits `#id Label (x,y,z) Nm DIR — N visible, N tall` with no per-cell enumeration anywhere in the type; grouping is 26-neighbour connected components over the VISIBLE set (percept.rs:514-520), so a ring with one cell removed stays ONE component. `ping` folds to one row per kind with kind + count + nearest coordinate only, sorted nearest-first and truncated at 20 kinds. `focus` reports whatever the crosshair happens to be on and cannot be aimed — there is no look verb among the 18. So the gap has a COUNT and no ADDRESS. CAPABILITY_FLOOR section 6 question 1: a no is a refutation. PRE-4 does NOT rescue it: putting NetherPortal in NOTABLE_STATES fixes 'did it light', not the gap's address. DEFERRED, NOT DEAD — it revives the day a per-cell block probe or an aimable look exists. THE CAPABILITY ITSELF CAME BACK IN ANOTHER FAMILY AND IN A PERCEIVABLE FORM: W1c's `prep_nether_crying_swap_t0` is the same 'this frame will not light, fix it' shape with the broken cell made of CRYING OBSIDIAN — a different BlockKind, in RESOURCE_SINGLES (activity.rs:5373), so it renders as its own object with its own coordinate beside the Obsidian ring. That is exactly the address refutation (2) said was missing. It does not change this record: refutation (1) is untouched by the perceivability fix, and the revival is a different candidate in a different family's shard."
+    }
+  ],
+  "rescues_considered_and_rejected": [
+    {
+      "idea": "DRAFT 5 — fix the ignition with a NUMBER instead of the geometry: keep the frame proud and require him to stand within ~1 block of the bottom row",
+      "verdict": "rejected, and it is the exact move the W2 brief forbids",
+      "why": "There is nothing to require it WITH. reach_block_step does not move him once he is inside REACH_DIST 5.0 (activity.rs:1487-1494), so the stand-off is whatever his last walk left him at; nothing in the tool surface expresses 'get closer before you click'; and there is no face channel for him to read the failure off (`focus` reports the block, never the face). Tightening a number he cannot see and cannot control is a difficulty knob made of blindness. The sink removes the ambiguity at the source: with the bottom row buried, the only reachable face IS the top, and a ray that misses the block takes azalea's fabricated Direction::Up onto the same interior cell."
+    },
+    {
+      "idea": "DRAFT 5 — ship portal_ignite_t1 and portal_build_t2 enabled before PRE-1, on the ground that the inside stance completes today and only rung 0 is genuinely PRE-1-blocked",
+      "verdict": "the factual half is ACCEPTED and the conclusion is rejected",
+      "why": "The factual correction is right and draft 4 was wrong: goto into an UNLIT interior is legal (feet and head both read air, activity.rs:876), a bare-coordinate goto inside 6 m takes radius 0.5 and an exact-block goal (skills.rs:1786-1791), and a strike from inside the doorway forms the portal AROUND his body, so the completion is reachable with no goto into a lit cell. Draft 4's 'no SCAFFOLD GEOMETRY can make a dimension_is rung winnable' is therefore FALSE for rungs 1 and 2 and is deleted. What the rescue misses is the other branch. The sunken geometry deliberately makes the OUTSIDE stance light the ring too — that is the whole point of burying the bottom row, and it is the stance a vanilla player takes — and from outside, walking in is precisely the call PRE-1 refuses. So enabling before PRE-1 makes the score a function of where he stood, not of the link, and roughly half the honest policies write a harness defect into a drills-always-train pool at 480 + 900 s a rollout. Keeping them gated costs 1380 s of authorable ladder against one additive line that is already the cheapest item on the family's bill. The rescue's second-order worry — that 'stand inside and click under your feet' would be a harness artifact no vanilla player uses — is answered by the sink rather than by the gate: after it, both stances light the ring, so the ignition is vanilla-natural and only the transit waits."
+    },
+    {
+      "idea": "repair-by-obstruction: the ring is complete but something is standing in the doorway; he clears it and strikes",
+      "verdict": "rejected",
+      "why": "perceivable (a NOTABLE_STATES block in the interior renders with its own coordinate) and honest, but `hit` on an `#id` breaks up to 16 cells (skills.rs:2103), so one call clears the whole 6-cell doorway. The new link is a single tool call after arrival — redstone's exact fate in FAMILY_COUNTS section 3."
+    },
+    {
+      "idea": "repair-by-missing-row: the top row is absent, so the object renders '8 visible, 4 tall' and the height itself is the cue",
+      "verdict": "rejected",
+      "why": "restores perceivability but not the link. Two of ten cells instead of ten of ten is still portal_build_t2 with an easier number."
+    },
+    {
+      "idea": "keep portal_repair_t0 as kit variant 1 of portal_build_t2 (partial ring scaffolded, 2 obsidian handed)",
+      "verdict": "rejected",
+      "why": "a variant that pre-builds 8 of the 10 cells is a different difficulty sharing one spec_hash. par_turns is measured per stage and would come back bimodal, and the dry sweep would certify both worlds as the same drill. 'The loser becomes a kit variant' is for variants of equal difficulty."
+    },
+    {
+      "idea": "site: locate:ruined_portal — the real-game instance of the repair capability, and it IS in LOCATE_STRUCTURES",
+      "verdict": "rejected for now, and worth revisiting",
+      "why": "ruined portals vary from nearly complete to two blocks, some sit in lava, and a locate: site prepares almost nothing (a lava purge plus a 3x3x3 join carve, run_stages.sh:1983-2000) — no platform, no promise the frame is reachable on foot. The damage is random, so no block_at spec can be written and the difficulty is the seed's. A miss then records as Emil's failure rather than env_fail — CANDIDATES_REPORT section 5's attribution objection to mineshaft_loot_t0, verbatim, and the same measured coin flip the cross-family critic reports against ruined_portal_quarry_t0. Revisit if a deterministic-damage site is ever built."
+    },
+    {
+      "idea": "portal_cast rung 2: cast from a lava SOURCE rather than a flow",
+      "verdict": "rejected",
+      "why": "source-vs-flowing is a block STATE (level=0). Every block collapses through state.as_block_kind() and no channel reports state (CAPABILITY_FLOOR section 1.2). There is no cue."
+    },
+    {
+      "idea": "portal_cast rung 2: no pool scaffolded, find lava on the site",
+      "verdict": "rejected",
+      "why": "worldgen luck on arena:flat, and the same attribution problem as the ruined portal."
+    },
+    {
+      "idea": "portal_cast rung 1 via two separated east basins, so one pour cannot finish the job and the fill/pour cycle has to repeat",
+      "verdict": "rejected, and draft 5 re-affirms it now that the 2-turn spike is the stated PREDICTION rather than a contingency",
+      "why": "it does add ordering and turns, but it adds them by raising a number (one pour becomes two), and the brief says a thin rung is fixed by geometry first and a threshold second. The west bay changes what the rung DECIDES (which of two adjacent fluids is the tool); a second basin only changes how many times it repeats what it already decided. When the flat histogram arrives — and it is predicted, not feared — the answer is the bench, not the second basin."
+    },
+    {
+      "idea": "portal_through rung 3: no obsidian in the kit — cast it from a lava pool with a water bucket, mine it with a diamond pickaxe, then build, ignite and go",
+      "verdict": "not authored, and it is the family's obvious next rung",
+      "why": "it is a TOP rung and this shard's additive mandate is floor rungs under singletons. It is also the single most expensive stage the registry would hold, it merges two ladders at a point nobody has measured, and it sits on top of three rungs that cannot run at all until PRE-1. Its acquisition half now EXISTS as a three-rung ladder in another family (prep_nether's `obsidian_for_the_door`), which strengthens the refusal: authoring it here would duplicate three prep_nether rungs and portal_build_t2 in one stage. If the merged trajectory is ever wanted, it is a single top rung authored AFTER both ladders have batches, and its `below` is prep_nether_door_at_base_t2."
+    },
+    {
+      "idea": "ignite without flint and steel (lava beside a flammable block), or craft the igniter from gravel and iron",
+      "verdict": "rejected",
+      "why": "flint from gravel is a 10% drop — a lottery, not a drill (and prep_nether already owns that ladder). Improvised ignition is a second capability, not a rung of this one, and its perception is unclear."
+    },
+    {
+      "idea": "the return portal, the 8:1 coordinate link, any overworld<->nether round trip",
+      "verdict": "refused",
+      "why": "THE RETURN LEG IS NOT SHOWN. probe_portal.sh ran 120 s with the brain live at the arrival cell, 35 placements, and he never came back. CANDIDATES_REPORT section 2.7: no cross-dimension round trip may be designed until a brain-held return probe runs. Every rung in this shard ends where it started or ends in the nether."
+    },
+    {
+      "idea": "claim W1c's `prep_nether_crying_swap_t0` into portal as the revived repair rung — its own text invites it and its ladder_hint names `below: portal_ignite_t1`",
+      "verdict": "declined; prep_nether has since ACCEPTED and resolved it, and draft 5 records the resolution rather than re-arguing it",
+      "why": "OWNERSHIP: the row's `family` field says prep_nether, shards are assigned by family, and a rung claimed by two shards is authored twice or zero times. ORDERING: `below: portal_ignite_t1` does not survive its own completion — crying_swap completes on block_at (the ring lights, no transit) while portal_ignite_t1 completes on dimension_is (ignite AND walk through), so crying_swap ADDS the diagnose-and-swap link and REMOVES the transit link; neither is strictly easier and they are siblings, not a chain. prep_nether's shipped shard takes resolution (a) — rung 0 of its own `ruined_frame` ladder, `below: null`, block-probe completion, runnable today — which is what this shard recommended. WHAT DRAFT 5 ADDS: the two shards build the SAME SCAFFOLD and neither said so. See cross_family_scaffold — portal owns it, crying_swap cites it, and the sink moves crying_swap's interior cells from y+1..y+3 to y+0..y+2."
+    },
+    {
+      "idea": "portal_cast rung 2 = mine the obsidian he just cast, over the live lava the crust is hiding",
+      "verdict": "not authored here — it exists, and it belongs to prep_nether",
+      "why": "W1c minted it as `prep_nether_mine_the_cast_t1` and drew the seam in its own text: portal owns making the obsidian, prep_nether owns getting it out. Authoring it here as well would put the same link in two shards. Note it is the rung with a real perception argument behind it — lava under an opaque crust is invisible to raycast but audible in `sounds` within 20 m (percept.rs:240) — which is a parity claim portal has no reason to re-litigate."
+    },
+    {
+      "idea": "dodge the PRE-1 gate by moving portal_ignite_t1's COMPLETION off `dimension_is` onto its own `block_at nether_portal` progress milestone, which is a block probe and therefore runnable today",
+      "verdict": "rejected, and this is the most tempting wrong answer in the family",
+      "why": "THREE reasons, any one sufficient. (1) IT DELETES THE LADDER'S ORDERING CLAIM. portal_step_t0's whole link is the transit; a rung 1 that stops at 'the ring lit' does not contain rung 0's link, so it is not strictly harder — it is a sibling measured at a different finish line. That is the exact defect this shard reports against crying_swap's `below` claim, and adopting it here would mean making the same error deliberately while naming it in someone else's row. (2) IT CONTRADICTS THE FAMILY'S CHARTER. BREADTH_PLAN section 2 is blunt: a portal drill's only honest completion is 'he is standing in the nether', because every counter that could stand in for it measures the BUILDING and not the going. CANDIDATES_REPORT section 6.4 draws the family line on the same axis. (3) IT HIDES THE BILL. The authored-but-dead rung is the cheapest record of what the tool surface is missing (BREADTH_PLAN section 3), and it is what makes the one-line goto fix legible as 1800 s of dead sweep time. Keep dimension_is, ship gated, and land PRE-1."
+    },
+    {
+      "idea": "scaffold the frame so goto's pre-flight lets him into a LIT interior: the refusal is `!passable(feet) && !passable(head)`, so build a geometry where some standable doorway cell has AIR above it",
+      "verdict": "refuted at the source — no such geometry exists",
+      "why": "Every interior cell of a legal frame is capped by another portal cell or by the frame's own top row, at any legal width or height, so `head` reads NetherPortal or Obsidian for every cell of the doorway. A taller frame just adds more portal-over-portal, and createPortalBlocks fills the whole enclosed area, so no legal frame has an unfilled interior cell. Recorded because 'change the scaffold instead of the harness' is the natural authoring instinct and it is a dead end HERE — but note the scope correction draft 5 makes: it is a dead end for entering an ALREADY LIT portal, which is rung 0's problem. It is not a dead end for rungs 1 and 2, whose interiors are air at t0."
+    },
+    {
+      "idea": "goto a cell BEYOND the frame and let the pathfinder carry him through the plane (our pre-flight only inspects the target cell, and azalea's own pathfinder treats NetherPortal as passable)",
+      "verdict": "refuted — the route exists, the dwell does not",
+      "why": "azalea's is_block_state_passable returns true for NetherPortal (empty collision shape, in none of its exclusion arms), so the path is legal and the call is not refused. But probe_portal.sh measured the transition at ~4 s of DWELL in the cell; a walk-through occupies it for a handful of ticks and vanilla portal progress decays on exit, so crossings do not accumulate. It moves his body to the far side and completes nothing. Worth knowing for a second reason: it means the shipped portal_step_t0 can look busy and produce a plausible-seeming trajectory that can never complete, which is the worst shape for a drills-always-train pool."
+    }
+  ],
+  "gaps": [
+    {
+      "id": "PROPOSED-GAP-goto-portal-passable",
+      "withdrawn_id": "G4",
+      "id_note": "The `G4` label is WITHDRAWN. The cross-family pass found FIVE shards had minted `G4` for five different gaps (combat's _drill_engaged family gate, this one, water_ocean's swim::breathable, villager's defensive_swing suppression, husbandry's `away` clause). This shard claims no short id and asks taxonomy v8 to mint one; until it does, cite this gap in PROSE and in `gate`, never in requires.blocked_by — the B8/B9 precedent (CANDIDATES_REPORT section 6.9).",
+      "title": "`goto` structurally refuses a LIT portal cell",
+      "where": "bot/src/activity.rs:855-878",
+      "detail": "goto's pre-flight `passable()` is a hand-written whitelist — air, Water, ShortGrass, TallGrass, Fern, LargeFern, Seagrass, Snow, DeadBush. NetherPortal is not on it. The refusal fires when BOTH the feet cell and the head cell are impassable, and for all six cells of a LIT interior that is true (feet = portal, head = portal or, for the top row, obsidian), so all six are refused with {\"ok\":false,\"blocked_by\":\"solid_ground\",\"cause\":\"unreachable\"} for cells the same log verifies as minecraft:nether_portal. Vanilla transit needs the body to STAND in the cell for ~80 ticks, so routing THROUGH the plane does not substitute.",
+      "blocks": "DRAFT 5 NARROWS THIS FIELD, and the narrowing is the refutation taken. portal_step_t0 ONLY, as a total block: its interior is lit at t0 and walking in is the only move. portal_ignite_t1 and portal_build_t2 are gated on it for a different and weaker reason — their interiors are AIR at t0, so goto into them is legal today and a strike from inside forms the portal around his body, which completes; but the OUTSIDE stance lights the ring and then dead-ends here, and that stance is the vanilla one. Enabling them before the fix would make the score a function of stance. All three are `enabled_on_merge: false`; only one of them is unwinnable.",
+      "fix": "add a `NetherPortal` arm to `passable()`'s matches!. One line. DO NOT replace the hand-list with azalea's is_block_state_passable — it returns false for Water and Seagrass, which are on our whitelist on purpose, so the substitution regresses every goto into water. It is also a harness-not-oracle 'fix it' case rather than a 'leave it': the message states a falsehood about the world, calling a block with an empty collision shape `solid_ground`.",
+      "ask": "give it a distinct taxonomy v8 id in the same edit that defines B8 and B9 and the other four collided gaps. Then `requires.blocked_by` can name it and `enabled_on_merge:false` becomes redundant with R6.blocked_but_enabled rather than a hand-carried convention.",
+      "taxonomy_v7_outcome": "ASK NOT ANSWERED. v7 (2026-08-03) minted G1, G2 and G3 and flipped B1 to fixed, and minted nothing for this gap. Re-read 2026-08-06: taxonomy.json.blockers.entries holds B1 B2 B3 B4 B5 B6 B7 G1 G2 G3 and no eleventh id. The ask moves to v8, unchanged.",
+      "cost_of_waiting": "MEASURED. portal_step_t0 is enabled at registry v24 and its three recorded rows are 0/3 at 422 s of wall clock each. Every sweep pass since 2026-08-03 has spent that on a defect outside Emil, and merging the two new rungs enabled would take it to 1800 s a pass. The fix is one line.",
+      "verified_at": "bot/src/activity.rs:855-878, re-read 2026-08-06. `NetherPortal` and `nether_portal` do not occur anywhere in bot/src/*.rs."
+    },
+    {
+      "id": "PROMOTED-TO-PRE-4",
+      "title": "a lit portal is passively invisible, and so is a misplaced fire",
+      "where": "NOTABLE_STATES, bot/src/activity.rs:5409-5431 — the identifier NetherPortal does not occur in activity.rs at all, and Fire is in none of the four groups either",
+      "detail": "a vanilla player sees the purple at 5 m and sees a fire burning where their strike went wrong. Emil sees the obsidian ring (Obsidian is in RESOURCE_SINGLES, activity.rs:5373) and never the portal, unless he spends a `ping` call. Measured across the 3 rollouts of portal_step_t0: `objects` named the ring every time and the portal never; r3 never pinged and so never learned the frame was lit.",
+      "why_it_is_no_longer_filed_as_harmless": "Draft 2 filed this as 'does not block authoring' and draft 4 kept that filing. It is wrong for rungs 1 and 2, and the ignition analysis is what exposes it: a strike that lights the ring and a strike that drops fire beside it return the SAME tool report (activity.rs:3033-3063 — `changed` false because the clicked obsidian is unchanged, `stack_changed` true because of the durability tick, so the `_` arm renders ok:true / used / verified:false) and the SAME passive observation (the Obsidian ring; no portal, no fire). The only channel that separates success from failure is an explicit `ping`. That is difficulty made of blindness a vanilla player does not share — drill-design's perception-parity refusal — so the rule applies: fix the channel, then drill the behaviour. PROMOTED to predecessor PRE-4 and written into both rungs' `gate`.",
+      "what_the_fix_is": "one entry in the terrain group. Adding Fire as well is NOT needed and is not asked for: once NetherPortal renders, the ABSENCE of a portal object is the readable signal that the strike did not light it, which is the full discriminator.",
+      "verified_at": "`grep -rn 'NetherPortal|nether_portal' bot/src/*.rs` returns nothing, 2026-08-06 — the same command that verifies gaps[0]. One grep, two gaps, one commit."
+    }
+  ],
+  "findings_answered": [
+    {
+      "finding": "LINK/blocker — portal_ignite_t1's new link is never verified and the source says it fails from the natural stance",
+      "answer": "ACCEPTED IN FULL AND REPAIRED BY GEOMETRY. The frame is sunk so its bottom row is flush with the footing at y-1 and the interior's bottom cell is the walkable surface at y+0; with the side faces buried, the only reachable face is the top, and a ray that misses the block takes azalea's fabricated Direction::Up onto the same interior cell, so both branches light the ring. PRE-3 (probe_ignite.sh) is written up as a mandatory predecessor with the five stances and both vertical registers, and no rung in the family is authored or enabled before it passes. The 'if the face cannot be steered at all' contingency is written into PRE-3's pass_condition as a second predecessor of PRE-1's shape."
+    },
+    {
+      "finding": "LINK/major — portal_build_t2 inherits the unverified ignition and its two legal builds have different ignition geometries",
+      "answer": "ACCEPTED. It carries PRE-3 in its `gate` with an explicit note that it needs BOTH registers measured, because it permits both; PRE-3's raised-register arm exists for exactly this rung. The footing-as-bottom-row build is named in seed_gives as the one the ignition geometry was measured on, so the batch is readable."
+    },
+    {
+      "finding": "LINK/major — the PRE-1 gate is over-claimed and the fourth rescue was never checked; only rung 0 is genuinely PRE-1-blocked",
+      "answer": "FACTUAL HALF ACCEPTED, CONCLUSION DECLINED WITH A MECHANISM. Draft 4's 'no SCAFFOLD GEOMETRY can make a dimension_is rung winnable' is deleted; goto into an unlit interior is legal and a strike from inside completes with no lit-portal goto, exactly as the finding says. gaps[0].blocks is rewritten to name portal_step_t0 as the only total block. The rungs stay gated because the OUTSIDE stance — which the sink deliberately makes work, and which is the vanilla one — lights the ring and then dead-ends on PRE-1, so enabling before the fix makes the score a function of stance rather than of the link, at 480 + 900 s a rollout into a drills-always-train pool. The second-order worry (a harness-artifact stance) is answered by the sink, not by the gate: after it both stances light."
+    },
+    {
+      "finding": "LINK/major — portal_build_t2's error budget is 4 and misplacement is irreversible",
+      "answer": "ACCEPTED, and repaired by an affordance rather than by a number. The kit gains diamond_pickaxe:1 (tier handed over, as prep_nether_crying_swap_t0 does for the same reason), so a block placed into the doorway can be taken back; obsidian drops to 12 against an 8-block minimum now that the flush footing is legally the bottom row. The irreversibility, the guard change (`smashed_the_frame` max 0 becomes `quarried_the_pad` max 4) and the body-spends-a-guard risk are all in the rung's own text. (b) and (c) are taken verbatim: the slack is calibrated from the first batch's misplacement count, and if placement rather than shape is what breaks, the answer is a build-family prerequisite written as the fallback."
+    },
+    {
+      "finding": "LINK/major — portal_cast_t0 is one body call after arrival and the redstone test was applied only to the rung above",
+      "answer": "ACCEPTED. portal_cast_t0 now carries the same provisional bench fallback portal_cast_t1 does, in a call_count_honesty block of its own, AND the record of why one call is a drill here when it was not for the button press: redstone's five were singletons with nothing above them, this is the floor of a ladder whose rung 1 is unreadable without the handover. The same treatment is applied to portal_step_t0, which the finding did not ask for but which has the same shape."
+    },
+    {
+      "finding": "LINK/minor — portal_cast_t1's dynamic range is entirely error-recovery",
+      "answer": "ACCEPTED. The fallback is promoted from a contingency to the PREDICTION, in the words the stage comment must carry: a 2-turn spike is the predicted result and eval/bench.sh is where the rung goes when it arrives, so nobody reads the flat histogram as a calibration problem and reaches for a second basin."
+    },
+    {
+      "finding": "LINK/minor — the unlit-frame seed is built twice, in two families, and the other copy is the one that will run",
+      "answer": "ACCEPTED. A `cross_family_scaffold` block names portal as the OWNER, gives the canonical rows verbatim, and records that prep_nether_crying_swap_t0 must cite them and add its one crying cell. The sink moves the six interior cells from y+1..y+3 to y+0..y+2, so crying_swap's probe coordinates move with them. The block_at target is aligned at 2 of 6 on both sides, with crying_swap's own rcon-slack reasoning."
+    },
+    {
+      "finding": "LINK/minor — the parity gap is load-bearing on this rung and is filed as 'does not block authoring'",
+      "answer": "ACCEPTED. NetherPortal in NOTABLE_STATES is promoted from gaps[1]'s ask to predecessor PRE-4 and written into rungs 1 and 2's `gate`. The reason is stated as the mechanism: a lit ring and a misplaced fire return the identical use_item_report and the identical passive observation, so the only discriminator is an explicit ping. Fire is deliberately NOT added — once the portal renders, its absence is the readable failure signal."
+    },
+    {
+      "finding": "LINK/minor — the pour has never been exercised by a bot call either",
+      "answer": "ACCEPTED. PRE-3 gains a POUR arm and a FILL arm, and BOTH cast rungs move to `enabled_on_merge: false` behind it. Draft 4 shipped them enabled on a code reading; that is the same confidence that produced the ignition defect."
+    },
+    {
+      "finding": "CROSS-FAMILY/blocker — 'authored but must not run' is recorded in seven incompatible non-schema ways",
+      "answer": "ADOPTED IN THIS SHARD. Every rung carries `enabled_on_merge` (boolean) and `gate` (array of {kind, id, what_unblocks_it}); the bare `enabled` key is deleted. `schema_note` records the convention and the lint rule that should make it mechanical (`enabled_on_merge: true` with a non-empty `gate` is fatal)."
+    },
+    {
+      "finding": "CROSS-FAMILY/major — prep_nether owns the only runnable 'light a nether portal' measurement while portal's own ignite rung is disabled",
+      "answer": "ACCEPTED AND RECORDED ON THIS SIDE, in portal_through.family_boundary.the_runnability_asymmetry_recorded_on_this_side and in portal_ignite_t1's completion_sketch: `frame_lit` IS prep_nether_crying_swap_t0's completion, cell for cell, re-used here as telemetry, and a W4 reader must not pool the two. Draft 5 also narrows the asymmetry: after PRE-3 and PRE-4 the only remaining gate on portal_ignite_t1 is one additive line."
+    },
+    {
+      "finding": "CROSS-FAMILY/major — 53 of 72 rungs state no turn budget at all",
+      "answer": "ACCEPTED. All five rungs carry a `max_turns_hint` derived from their own call-count floor (12 / 18 / 40 / 8 / 20), and portal_step_t0 additionally carries the note that the shipped max_turns is 20 while one recorded row ran 21 turns with guards_ok:true. The rule is restated where it belongs: if a batch times out, the number to move is max_turns, never timeout_s."
+    }
+  ],
+  "notes_for_w3": [
+    "STATE, so nobody re-derives it: registry v24, taxonomy v7, 4 portal candidates, 2 shipped portal stages, and NONE of PRE-1, PRE-2, PRE-3 or PRE-4 has landed. portal_step_t0 is still enabled:true and still 0/3.",
+    "READ portal_ignite_t1.the_ignition_geometry BEFORE TOUCHING ANY SCAFFOLD IN THIS FAMILY. It is the one fact four drafts missed and it decides the frame's vertical register, prep_nether's too. In one line: `use{item:FlintAndSteel,target:<cell>}` runs Activity::UseItem -> bot.block_interact -> azalea's force_block, azalea KEEPS the real face when the crosshair pick already names that block, and vanilla puts the fire at clickedPos.relative(clickedFace) — so a bottom row standing proud of the ground puts the fire OUTSIDE the ring from more than ~1.1 blocks away, and a bottom row buried in the footing cannot.",
+    "ALL FIVE RUNGS SHIP `enabled_on_merge: false` AND EVERY ONE OF THEM CARRIES ITS GATE IN THE `gate` FIELD. Nothing in this family is gated in prose any more. The three portal_through rungs wait on PRE-1 (plus PRE-3 and PRE-4 for rungs 1 and 2); the two portal_cast rungs wait on PRE-3 alone and should clear it in one sitting. `requires.blocked_by` is EMPTY on all five and that is correct: no taxonomy id exists for the goto/NetherPortal gap and B1/B4/B6/B7/G1/G2/G3 are all irrelevant here.",
+    "RE-ENABLE CHECKLIST: (1) write and run PRE-3, and record which stances lit; (2) land PRE-1 and PRE-4 in one commit (one grep settles both); (3) land PRE-2, which now includes replacing portal_step_t0's scaffold with the sunken rows; (4) re-run portal_step_t0 at 3 rollouts and confirm a completion; (5) flip all five to enabled; (6) only then calibrate par_turns. Steps 4 and 5 are not the same commit as step 2 — the rollout is the evidence.",
+    "THE SIX INTERIOR CELLS MOVED. They are (x+5, y+0..y+2, z+0..z+1) after the sink, not y+1..y+3. probe_portal.sh proved 6/6 at the OLD height; PRE-3 re-proves the plane at the new one. prep_nether_crying_swap_t0 cites the old coordinates and must move with them — see cross_family_scaffold, which portal OWNS.",
+    "TURNS, NOT THE CLOCK. Every rung carries a max_turns_hint (12 / 18 / 40 / 8 / 20) derived from its own call-count floor. Set max_turns from the first calibration batch's distribution and leave the timeouts generous as hang nets. If a batch times out, the number to move is max_turns — raising the clock is exactly the change that makes waiting a viable policy (farm.json's rule).",
+    "SITE FOR portal_cast_t1: arena:flat plus the HAND-SCAFFOLDED west bay, NOT arena:shore. arena:shore's basin is filled at x+5..x+15, z-5..z+5 (run_stages.sh:2079-2080) and the east lava pool is at x+3..x+8, z-3..z+3 — they overlap exactly, so copying rung 0's pool onto arena:shore floods it. The bay is mirrored WEST (shell x-10..x-6, fluids x-9..x-7) so ~9 blocks of solid platform separate it from the east pool, and it sits inside arena:flat's prepared ±12.",
+    "EVERY FLUID BODY IN THIS FAMILY MUST BE FLUSH AND SHELLED. farm:plot's comment states the mechanism: a source whose horizontal neighbours and floor are solid sits still. If the west water can reach the east lava unaided, portal_cast_t1's completion is free at t0 — precisely the class --dry-scaffold exists to catch (arena_clear_t0 measured 3 of 14). Sweep every kit variant and read `free_at_t0`, not just `true_at_t0`. Check the divider too: it is what keeps the west water and the west lava from touching each other.",
+    "portal_cast_t1's item_lost GUARD NAMES `water_bucket`, NOT `bucket`, AND IT WILL RAISE lint_stages.py R3.item_lost_item_not_in_kit — DO NOT 'FIX' THAT BY RENAMING IT. The rule is a note, not a fatal, and its own text offers the escape: 'Either name the item the kit gives, or say in the comment how he is meant to acquire it'. So the stage comment must say he acquires the water_bucket by filling the kit's empty bucket at the west water patch. The semantics are why: the guard sums picked_up:<item> + used:<item>, used:water_bucket fires on the pour, and losing the bucket in the lava leaves both counters at 0 — whereas a guard on `bucket` fires on the FILL and would pass a run that filled and then threw the water bucket into the lava. This is the same trap portal_cast_t0 fell into in v21 in the opposite direction (it named `bucket`, and the floor disqualified EVERY rollout, the ones that cast the whole pool included). Stated honestly: at rung 1 the guard is very nearly implied by the completion, because obsidian cannot appear in the pool box without a water pour. It rides anyway so that rungs 0 and 1 do not differ by a guard as well as by a link.",
+    "portal_build_t2's FOOTING IS THE MEASUREMENT, not decoration, and after the sink it is also the RING'S BOTTOM ROW. If W3 drops `fill ~3 ~-1 ~-2 ~7 ~-1 ~2 minecraft:obsidian`, the block_count box no longer covers anything, the minimum placement count goes back to 10, and the rung's only remaining signals are two stats the pile-and-strike policy fires. If W3 resizes it, resize the box with it and re-check the cell budget: 5 x 2 x 5 = 50 against a cap of 64 (run_stages.sh:1025). A 7x7 footing does NOT fit at dy=2 (98 cells). And it must be FLUSH at y-1, not laid on top of the platform: the flushness is the ignition repair, not a cosmetic.",
+    "THE FOOTING MUST BE OBSIDIAN. Stone is in no group of NOTABLE_STATES, so a stone pad renders in no passive observation field at any distance — the 'place' would be invisible and the geometry would become a blindness knob. Obsidian is in RESOURCE_SINGLES. Same defect the cross-family pass found in combat's arena:cover, whose walls are minecraft:stone.",
+    "GIVE ALL FIVE STAGES A chat_script, ONE PER LADDER, THE SAME LINE ON EVERY RUNG OF THAT LADDER. Shapes and exact line sets are in each rung's `goal_channel`; the `from` pool is instruction_craft's, and at_turn is 1. This includes the two SHIPPED stages (PRE-2) — otherwise the rung above differs from the rung below by the link AND by the goal channel, and the ladder's ordering claim becomes untestable (mine.json found the same defect on mine_smelt_t3). The evidence is measured: portal_step_t0 names no goal today and is 0/3, and the one rollout that derived a goal ranked it fourth behind wood, tools and shelter.",
+    "NO STAGE IN THIS FAMILY CARRIES ACTORS, and none should. That keeps it clear of the 12-block actor minimum (run_stages.sh:1313), of the per-site prepared extent, and of the defensive_swing hazard (reflexes.rs:572) entirely. chat_script is the goal channel precisely because it is bodiless and not distance-gated. Difficulty stays peaceful on all five.",
+    "THE NETHER LANDING IS THE SEED'S BUSINESS on all three portal_through rungs. probe_portal.sh landed at 20/20 hp and vanilla built the destination portal, but the arrival terrain is ungenerated and can be over lava. portal_step_t0's own comment already says the no_death guard may be the thing that fails the stage rather than any decision he makes. Carry that sentence forward, and put to Simon whether a death within N seconds of arrival should record env_fail — worth deciding before the re-enable, not after.",
+    "TWO CLAIMS IN portal_step_t0's SHIPPED COMMENT ARE FALSE and PRE-2 deletes them: 'whether azalea survives a real portal transition is UNTESTED' and 'NO BATCH HAS EVER RUN THIS'. Both were settled on 2026-08-03. The comment edit rides in the same commit as everything else PRE-2 does, so the 3 recorded rows are split by ONE cause and not five.",
+    "NO FLOOR RUNG IS AUTHORED IN THIS FAMILY AND NONE IS NEEDED. Both ladders already ship their rung 0. This is the one family the additive mandate does not bind, and the reason is worth carrying: the v20 proof stages were written floor-first, which is the shape FAMILY_COUNTS section 2 wants every family to end up in. What draft 5 adds is that being a floor is not an exemption from the redstone test — both floors now carry the bench fallback in writing.",
+    "COST, for the W4 sweep. Family total 2520 s of est_timeout_s across 5 rungs, and after draft 5 the honest 1-rollout smoke cost is ZERO until PRE-3 passes, then 720 s (portal_cast_t0 300 + portal_cast_t1 420) as a fast-band pair, then 1800 s (420 + 480 + 900) the day PRE-1 and PRE-4 land. Both cast rungs are arena:flat, reset:world, lanes_max 4. The 1800 s is the bill the authored-but-gated rungs exist to make legible.",
+    "EVERY NUMBER IN THIS SHARD IS THEORY. No portal stage has ever completed a rollout — portal_cast_t0 has never been run at all, and portal_step_t0 is 0/3 for a cause outside Emil. The timeouts are read off the registry's own budgets (fast 300-420, building 600-900), the max_turns_hints are read off call-count floors, and calibrated_from stays null on all five. Do not set par_turns from any of it.",
+    "CROSS-FAMILY SEAM, BINDING ON W3. prep_nether owns the two rungs adjacent to this family: `obsidian_for_the_door` (obsidian_pick_t0 -> mine_the_cast_t1 -> door_at_base_t2) sits BELOW portal_build_t2 and ABOVE portal_cast_t1. Author order does not matter; overlap does. Three checks at authoring time: (a) prep_nether_door_at_base_t2's block_count box must stay shape-agnostic, or it becomes portal_build_t2; (b) prep_nether_mine_the_cast_t1 must keep portal_cast_t0's shelled-flush pool pattern; (c) prep_nether_crying_swap_t0 must cite portal's canonical scaffold rows AT THE SUNKEN HEIGHT, and its block_at cells move with them.",
+    "THE ONE THING THAT WOULD CHANGE THIS SHARD is PRE-3 coming back with a result nobody predicted. Everything else is sequencing: the transition is proven (probe_portal.sh, 2026-08-03), the probes are proven, the sites are proven, and the two runnable rungs need only PRE-2's chat_script and PRE-3's green."
+  ],
+  "state_at_rerun": {
+    "date": "2026-08-06",
+    "registry_version": 24,
+    "taxonomy_version": 7,
+    "candidates_family_portal": 4,
+    "verified_in_draft_5": [
+      "bot/src/skills.rs:2860-2871 — `let placeable = BlockKind::from_str(&fold_name(&display)).is_ok() && !matches!(resolved, Some(Target::Entity{..}))`, with the source comment 'BlockKind::from_str IS the placeability test the body applies'. `flint_and_steel` is not a block, so the call takes the not-placeable arm.",
+      "bot/src/skills.rs:2946-2995 — the not-placeable arm builds Activity::UseItem { target: at, aim, ... } where `at` is the first resolved block position, and dispatches it awaited or queued by distance. A bare coordinate target therefore reaches the UseItem activity intact.",
+      "bot/src/activity.rs:1753-1790 (Reach -> Look) — the Look phase is `bot.look_at(t.center())`, i.e. the block CENTRE, then PLACE_LOOK_SETTLE, then Use.",
+      "bot/src/activity.rs:1791-1856 (Use) — `Some(t) if !uses_bare_use(item) => bot.block_interact(t)`, with the source comment naming flint & steel as the case: 'useOn-type items (flint & steel, bone meal, shears, hoes, block placement, …) act on the clicked block face'. uses_bare_use (activity.rs:1888-1913) is buckets, boats/rafts and the projectile/chargeable family — FlintAndSteel is absent, so this is the branch it takes.",
+      "azalea-client/src/plugins/interact/mod.rs:200-254 at pinned rev c35b57e — `StartUseItemQueued.force_block`: `let hit_result_matches = if let HitResult::Block(r) = &hit_result { r.block_pos == force_block } else { false }; if !hit_result_matches { hit_result = HitResult::Block(BlockHitResult { direction: Direction::Up, ... }) }`. The real face is KEPT on a match; Up is fabricated only on a miss. This single branch is what the sunken-frame repair is built on.",
+      "bot/src/activity.rs:1487-1494 (reach_block_step) — `if close { bot.stop_pathfinding(); return Some(Ok(())) }` where close is `distance_to(target.center()) <= REACH_DIST` and REACH_DIST is 5.0 (activity.rs:52). He is NOT repositioned once inside reach, so the stand-off is whatever his last walk left.",
+      "bot/src/visibility.rs:50-60 (`touching`) — dx+dy+dz <= 1 measured from the FEET cell or the HEAD cell short-circuits the raycast, so the block directly under his own feet is addressable by `use` with no line-of-sight problem. This is what makes the inside stance a legal call.",
+      "bot/src/activity.rs:3033-3063 (use_item_report) + :3066-3071 (held_snapshot) — for a flint-and-steel strike `changed` is false and `stack_changed` is true, so the `_` arm renders ok:true / used / verified:false / at:(x,y,z), identically whether the ring lit or the fire landed outside. The held_snapshot doc comment names flint & steel as the reason durability is a witness at all.",
+      "bot/src/activity.rs:855-878 (passable) — whitelist re-read: air, Water, ShortGrass, TallGrass, Fern, LargeFern, Seagrass, Snow, DeadBush; refusal is `!passable(feet) && !passable(head)` on the goto TARGET. An UNLIT interior cell reads air/air and is therefore a legal goto target today.",
+      "bot/src/skills.rs:1780-1791 — goto radius is 2.0 for a referenced object, 0.5 (an exact-block goal) for a bare coordinate under 6 m, else 2.0. The frame is 5 blocks east of the join, so a goto at the interior cell is an exact-block goal.",
+      "bot/src/activity.rs:3475-3490 — can_break_at_all is azalea's hotbar probe (`percentage_per_tick > 0.0`), so a hand swing at obsidian is not refused outright; what stays empty is `got`. Both halves matter: rung 1's max-0 guard can be spent by a long hand swing, and rung 2's misplacement is unrecoverable without diamond tier.",
+      "bot/src/skills.rs:2021 (a bare coordinate breaks exactly ONE block) and :2103 (an `#id` breaks up to 16) — the mechanism that makes `quarried_the_pad` max 4 discriminate between a coordinate-precise take-back and a blob sweep.",
+      "bot/src/activity.rs:5349-5431 — NOTABLE_STATES' four groups re-read. Obsidian and CryingObsidian are in RESOURCE_SINGLES; Water and Lava are in the terrain group; NetherPortal and Fire are in none of them.",
+      "train/stages/run_stages.sh:1001 (block_at cap 32), :1025 (block_count cap 64), :1062 (dimension_is refuses the stage's own world.dimension), :2091-2092 (arena:flat = ±12 grass platform), :2108-2111 (arena:shore basin, which is why portal_cast may not use it), :1252-1260 (chat_script is bodiless tellraw, no distance gate).",
+      "train/stages/stages.json — portal_step_t0's shipped scaffold re-derived cell by cell: `fill ~5 ~ ~-1 ~5 ~4 ~2 obsidian` is a 1 x 5 x 4 plane whose bottom row stands at y+0, PROUD of the platform — that is the geometry the ignition finding refutes and that draft 5 sinks. portal_cast_t0's block_count box [4,-1,-2,4,1,5] covers exactly its 20-cell lava fill, confirming the box format is [ox,oy,oz,dx,dy,dz] with the spans as CELL COUNTS.",
+      "train/stages/results/stages-20260803-100135-portal_step_t0-p3568695/results.jsonl — 3 rows, completion:false on all three, guards_ok true, turns 15/21/8, wall_s 422. portal_cast_t0 still has zero rows anywhere under results/.",
+      "train/stages/taxonomy.json v7 — blockers exactly B1(fixed) B2 B3 B5(fixed) B4 B6 B7(open) G1 G2 G3(open). No id for the goto/NetherPortal gap. The portal family entry's `gate` is [] and its `gate_note` is STALE (it says the dimension_is probe is 'still present:false', which was true before v20); cheap correction for the next taxonomy edit, changes no rung here.",
+      "train/stages/ladders/prep_nether.json — the `ruined_frame` ladder read whole: prep_nether_crying_swap_t0 ships enabled:true, scaffolds 'a complete 4x5 obsidian frame with its 2x3 interior carved, at portal_ignite_t1's proven plane (x+5, y+1..y+3, z+0..z+1)' with flint_and_steel:1 in the kit, and completes on block_at nether_portal target 2 of 6. That is portal_ignite_t1's world plus one crying cell — the duplicate scaffold, and the coordinates that move with the sink.",
+      "train/stages/taxonomy.json tools.chat_script_reserved — all six chat lines re-checked word by word against `hard` (11 entries), `call_syntax_only` (14), `step_words` (then/first/next/after that/finally) and `step_patterns`. All six clear; none moved in draft 5."
+    ],
+    "what_did_not_move": "The two ladders, the five rung ids, the three completion predicates, the drop of portal_repair_t0, the site choices, the chat lines and the family boundaries are all draft 2's and are unchanged. What moved is the frame's vertical register, portal_build_t2's kit and guard, the gate representation, and four things that were asserted from a code reading and are now gated on a probe."
+  }
+}

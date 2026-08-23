@@ -3,7 +3,7 @@
 their AUTHORED `why` fields.
 
 build_from_scenarios DELIBERATELY dropped each ideal_action's `why` ("imperative
-voice, not first-person model text") — so all 939 scenario examples trained on the
+voice, not first-person model text") — so scenario examples trained on the
 _fallback_think "Next: {action}" restatement (0% decision coverage), the exact
 "patterns not decisions" failure. But the `why` IS the decision reasoning, hand
 authored. This distills (situation + the opening move(s) + their why) into Emil's
@@ -20,6 +20,7 @@ authored-correct, so we distill rather than re-derive. Grounding + voice gates o
 Point --base at the UNTUNED base (voice consistency), never a finetune.
 """
 from __future__ import annotations
+
 import argparse
 import glob
 import json
@@ -30,8 +31,8 @@ import urllib.request
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_REPO, "train"))
-import build_dataset as bd          # render_situation_to_obs, _read_scenario_objects
-import synthesize_thinks as st      # reuse _post + deterministic gates
+import build_dataset as bd  # render_situation_to_obs, _read_scenario_objects
+import synthesize_thinks as st  # reuse _post + deterministic gates
 
 _SYSTEM = (
     "You ARE Emil, a person living in a Minecraft survival world — not an assistant. "
@@ -68,7 +69,7 @@ def distill(base: str, model: str, obs_s: str, moves: list[dict], temp: float) -
                          {"role": "user", "content": user}]}
     msg = st._post(base + "/chat/completions", body)["choices"][0]["message"]
     out = (msg.get("content") or msg.get("reasoning") or "").strip()
-    out = re.sub(r"<think>.*?</think>", "", out, flags=re.S)
+    out = re.sub(r"<think>.*?</think>", "", out, flags=re.DOTALL)
     return re.sub(r"\s+", " ", out).strip()
 
 

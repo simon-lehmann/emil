@@ -15,9 +15,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import TRAIN_DIR, run_standalone  # noqa: E402
-
-import build_dataset as bd  # noqa: E402
+import build_dataset as bd
+from _util import TRAIN_DIR, run_standalone
 
 DUMP_PATH = os.path.join(os.path.dirname(TRAIN_DIR), "data", "mc",
                          "tools_controls1.json")
@@ -59,15 +58,14 @@ def test_live_surface_constraints_pinned_by_hand():
     assert bd.TOOL_SCHEMAS["hit"]["ranges"]["count"] == (1, 16)
     assert bd.TOOL_SCHEMAS["use"]["required"] == ["intent"]
     assert bd.TOOL_SCHEMAS["use"]["enums"]["intent"] == ["hand", "focus"]
-    # `use` carries NO count. It used to take 1..8 for the pillar climb; the
-    # 2026-07-29 era cut made one call place one block, so that a climb is eight
+    # `use` carries NO count: one call places one block, so a climb is eight
     # decisions with eight observations rather than one call fanning out into
     # eight unobserved placements. This pin is the hand-written half of the
     # lockstep — it is here so the argument cannot quietly come back.
     assert "count" not in bd.TOOL_SCHEMAS["use"].get("ranges", {})
     assert "count" not in bd.TOOL_SCHEMAS["use"]["types"]
-    # wait v2 (DOJO_PLAN.md §2): body-side, conditioned. `seconds` is GAME
-    # seconds up to 600; `until` is the tiny closed condition vocabulary.
+    # wait is body-side, conditioned. `seconds` is GAME seconds up to 600;
+    # `until` is the tiny closed condition vocabulary.
     # NOTHING is required at the schema level — "exactly one of until/seconds"
     # is enforced in the tool (a oneOf would leave grammar-land).
     assert bd.TOOL_SCHEMAS["wait"]["ranges"]["seconds"] == (1, 600)

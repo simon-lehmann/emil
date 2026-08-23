@@ -187,6 +187,7 @@ const ALIASES: &[(&str, &str)] = &[("wheat_crop", "wheat")];
 ///   3. a hand-checked alias table for stale names (`WheatCrop` → `Wheat`);
 ///   4. bounded edit-distance: a unique ≤1-edit typo auto-corrects, a near miss
 ///      within a small cap becomes a suggestion, anything looser is a miss.
+///
 /// Pure — no ECS, no shared locks beyond the one-shot name-cache init — so it can
 /// never hang the turn or the tick thread.
 pub(crate) fn resolve_name<K: Named>(input: &str) -> NameHit<K> {
@@ -213,19 +214,17 @@ pub(crate) fn resolve_name<K: Named>(input: &str) -> NameHit<K> {
         }
         // -es plurals ("torches" → "torch"): only after plain -s missed, and
         // still parse-guarded so it can never invent a name.
-        if let Some(singular) = singular.strip_suffix('e') {
-            if let Some(k) = K::parse(singular) {
+        if let Some(singular) = singular.strip_suffix('e')
+            && let Some(k) = K::parse(singular) {
                 return NameHit::Kind(k, Some(RepairKind::Plural));
             }
-        }
     }
     // Stale/wrong-word aliases fuzzy can't reach.
     for &(from, to) in ALIASES {
-        if base == from {
-            if let Some(k) = K::parse(to) {
+        if base == from
+            && let Some(k) = K::parse(to) {
                 return NameHit::Kind(k, Some(RepairKind::Alias));
             }
-        }
     }
     // Bounded edit-distance fallback over the cached candidate set. A UNIQUE
     // one-edit typo auto-applies: at distance 1 with no tie the intended name is
@@ -403,9 +402,8 @@ const WOODEN_SLABS_FALLBACK: &[ItemKind] = &[
 /// furnace. Static fallback list, used only when the dump's own
 /// `non_flammable_wood` tag wasn't installed. Must cover EVERY nether member
 /// of the log/planks/slab families above — including stripped and hyphae
-/// forms, which the server's `#minecraft:logs` tag carries (the 2026-07-21
-/// tag-driven `is_log` widened the family; this exclusion list must stay as
-/// wide).
+/// forms, which the server's `#minecraft:logs` tag carries; this exclusion
+/// list must stay as wide as that family.
 pub(crate) const FIREPROOF_FALLBACK: &[ItemKind] = &[
     I::CrimsonStem,
     I::StrippedCrimsonStem,
@@ -480,12 +478,6 @@ fn wood_tags() -> &'static WoodTags {
 /// Any plank species (the `#minecraft:planks` family).
 pub(crate) fn is_planks(k: ItemKind) -> bool {
     wood_tags().planks.contains(&k)
-}
-
-/// The plank family itself, for probes that enumerate it (C13's
-/// `craftable_now` sweep) — tag-derived, static fallback otherwise.
-pub(crate) fn plank_kinds() -> &'static [ItemKind] {
-    &wood_tags().planks
 }
 
 /// Any log/stem species (the `#minecraft:logs` family — includes stripped and
@@ -596,11 +588,6 @@ fn table() -> &'static [Recipe] {
     TABLE.get_or_init(fallback_recipes)
 }
 
-/// First recipe producing `item` (existence check / primary shortage report).
-pub(crate) fn recipe_for(item: ItemKind) -> Option<&'static Recipe> {
-    table().iter().find(|r| r.output == item)
-}
-
 /// Every recipe producing `item`, grid recipes before smelts — the craft
 /// planner takes the first satisfiable grid recipe and falls back to the
 /// furnace path (an output like IronIngot has both nugget-craft and smelt).
@@ -706,73 +693,17 @@ pub(crate) fn plan_craft_chain(
     Ok(())
 }
 
-/// Logs needed to reach "crafting table + wooden pickaxe" from bare hands —
-/// derived by probing the chain planner against the loaded recipe table, so a
-/// server-version recipe change moves the number instead of rotting a literal.
-pub(crate) fn logs_for_wood_stage() -> u32 {
-    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        for n in 1..=8u32 {
-            let mut inv = std::collections::HashMap::from([(ItemKind::OakLog, n)]);
-            let mut steps = vec![];
-            if plan_craft_chain(ItemKind::CraftingTable, 1, &mut inv, 0, &mut steps).is_ok()
-                && plan_craft_chain(ItemKind::WoodenPickaxe, 1, &mut inv, 0, &mut steps).is_ok()
-            {
-                return n;
-            }
-        }
-        3
-    })
-}
-
-/// Cobblestone needed for "furnace + stone pickaxe" (sticks assumed on hand) —
-/// same dump-derived probe as `logs_for_wood_stage`.
-pub(crate) fn cobble_for_stone_stage() -> u32 {
-    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        for n in 1..=16u32 {
-            let mut inv = std::collections::HashMap::from([
-                (ItemKind::Cobblestone, n),
-                (ItemKind::Stick, 8),
-            ]);
-            let mut steps = vec![];
-            if plan_craft_chain(ItemKind::Furnace, 1, &mut inv, 0, &mut steps).is_ok()
-                && plan_craft_chain(ItemKind::StonePickaxe, 1, &mut inv, 0, &mut steps).is_ok()
-            {
-                return n;
-            }
-        }
-        11
-    })
-}
-
 /// Snapshot inventory (`Debug`-name strings) → kind-keyed counts for the chain
 /// planner. Unknown names (shouldn't happen) are skipped.
 pub(crate) fn inv_by_kind(inv: &[(String, i32)]) -> std::collections::HashMap<ItemKind, u32> {
     let mut m = std::collections::HashMap::new();
     for (name, n) in inv {
-        if *n > 0 {
-            if let Ok(k) = ItemKind::from_str(&fold_name(name)) {
+        if *n > 0
+            && let Ok(k) = ItemKind::from_str(&fold_name(name)) {
                 *m.entry(k).or_insert(0) += *n as u32;
             }
-        }
     }
     m
-}
-
-/// A block Emil is actually carrying. An item counts when its name also names
-/// a block — that is exactly the placeability test the body applies.
-///
-/// A message must never name an item the bot does not hold. The occlusion hint
-/// used to hardcode a Dirt placement; the model obeyed it literally and the s4
-/// bench stage recorded seven consecutive `you don't have any Dirt` errors
-/// (2026-07-25). Prefers the largest stack so the answer survives a few metres
-/// of climbing.
-pub(crate) fn placeable_in_inventory(inv: &[(String, i32)]) -> Option<String> {
-    inv.iter()
-        .filter(|(name, n)| *n > 0 && BlockKind::from_str(&fold_name(name)).is_ok())
-        .max_by_key(|(_, n)| *n)
-        .map(|(name, _)| name.clone())
 }
 
 /// Curated emergency fallback — the load-bearing beat-the-game set, used ONLY
@@ -856,7 +787,7 @@ pub(crate) fn fallback_recipes() -> Vec<Recipe> {
         r(I::CookedPorkchop, 1, F, vec![o(I::Porkchop)]),
     ];
     // Planks: one entry per wood species (species-exact — a birch log makes
-    // birch planks, live regression 2026-07-21).
+    // birch planks).
     for &(log, planks, yield_) in LOG_TO_PLANKS {
         v.push(r(planks, yield_, S2, vec![o(log), n(), n(), n()]));
     }
@@ -943,8 +874,8 @@ impl SkillCx {
 /// The single boundary where a body outcome becomes a tool result.
 ///
 /// EVERY result the model reads is JSON, without exception — a turn that shows
-/// two shapes is the mixed-signal problem `CONTROLS_OVERHAUL.md` §1e is about,
-/// and "mostly JSON" is the worst of both. Outcomes that already built a
+/// two shapes is a mixed signal, and "mostly JSON" is the worst of both.
+/// Outcomes that already built a
 /// `controls::Outcome` pass through untouched; the activities that still speak
 /// prose are wrapped as `{"ok":…,"note":"…"}`.
 ///
@@ -954,7 +885,10 @@ impl SkillCx {
 /// per-family change instead of a flag day, because the shape stops moving now
 /// and only the contents get richer.
 pub(crate) fn as_result(msg: String, is_error: bool) -> ToolResult {
-    let body = if msg.starts_with('{') && msg.ends_with('}') && msg.contains("\"ok\":") {
+    let body = if msg.starts_with('{')
+        && msg.ends_with('}')
+        && (msg.contains("\"ok\":") || msg.contains("\"ack\":"))
+    {
         msg
     } else {
         let out = if is_error {
@@ -969,25 +903,22 @@ pub(crate) fn as_result(msg: String, is_error: bool) -> ToolResult {
 }
 
 /// The queue ack as facts (C11). An ack is NOT an outcome, and the shape says
-/// so: `queued`/`already_running`/`already_queued` rather than `ok:true` with
-/// world facts — the model's standing failure mode was reading "queued: mining
-/// #3" as "I have the logs" and crafting from an empty inventory in the same
-/// response, so the first field says nothing has happened yet. The old hints
-/// asserted PRE-fix restart behavior ("re-issuing it restarts it from
-/// scratch") that `enqueue`'s adopt-and-acknowledge path had already made
-/// false, plus turn-management orders; both were the harness coaching.
+/// so structurally: `{"ack":"<kind>","task":…}` with NO `ok` field — the
+/// model's standing failure mode was reading the ack's `ok:true` as the
+/// outcome, so the success token is gone from the shape entirely.
 fn ack_outcome(ack: Result<activity::Ack, &'static str>, label: String) -> controls::Outcome {
     match ack {
-        Ok(activity::Ack::Queued(n)) => controls::Outcome::ok()
-            .fact("queued", label)
-            .fact("position", n as i64)
-            .note("nothing has happened yet; the result arrives when it finishes"),
-        Ok(activity::Ack::AlreadyRunning(secs)) => controls::Outcome::ok()
-            .fact("already_running", label)
-            .fact("seconds_in", secs as i64),
-        Ok(activity::Ack::AlreadyQueued) => {
-            controls::Outcome::ok().fact("already_queued", label)
+        // The slim shape the prompt documents: `{"ack":"queued","task":…}`.
+        // `position` survives only when it carries information: the task
+        // queued BEHIND something.
+        Ok(activity::Ack::Queued(0)) => controls::Outcome::ack("queued", label),
+        Ok(activity::Ack::Queued(n)) => {
+            controls::Outcome::ack("queued", label).fact("position", n as i64)
         }
+        Ok(activity::Ack::AlreadyRunning(secs)) => {
+            controls::Outcome::ack("already_running", label).fact("seconds_in", secs as i64)
+        }
+        Ok(activity::Ack::AlreadyQueued) => controls::Outcome::ack("already_queued", label),
         Err(e) => controls::Outcome::unclassified_failure().note(e),
     }
 }
@@ -1040,12 +971,10 @@ fn no_target_err(e: String) -> ToolResult {
 }
 
 /// The bare-coordinate form of a `goto` call: all three of x/y/z, as integers
-/// (C16). A missing y used to be silently `unwrap_or(64)` — the harness
-/// INVENTING a height, which at the bench start pit put the goal inside a hill
-/// and ground the pathfinder against ground the model never asked for. The
-/// brain task cannot read the world to resolve a surface height (world access
-/// is tick-thread-only), so an underspecified destination is refused as
-/// `bad_call`: the model reads heights off its own observation.
+/// (C16). The brain task cannot read the world to resolve a surface height
+/// (world access is tick-thread-only), so an underspecified destination is
+/// refused as `bad_call` rather than invented: the model reads heights off
+/// its own observation.
 fn goto_coords(input: &Value) -> Result<(f64, f64, f64), ToolResult> {
     let axis = |k: &str| -> Result<f64, ToolResult> {
         match input.get(k).map(|v| v.as_i64()) {
@@ -1073,7 +1002,7 @@ fn goto_timeout_s(dist: Option<f64>, cap_s: u64) -> u64 {
 
 /// The NPC's full action vocabulary, as lc-core tools for the agent loop.
 ///
-/// **Controls, not nouns** (CONTROLS_OVERHAUL.md §4). `hit` is left-click and
+/// **Controls, not nouns.** `hit` is left-click and
 /// `use` is right-click, so a new interactable block in the game can never imply
 /// a new tool — the surface went from 24 tools, nine of them variants of
 /// right-click-something, to 16. The body macros below are deliberately NOT
@@ -1094,7 +1023,6 @@ pub fn all(cx: &SkillCx, writer: Arc<dyn MemoryWriter>) -> Vec<Box<dyn Tool>> {
         g(Box::new(Equip(cx.clone()))),
         g(Box::new(Drop(cx.clone()))),
         g(Box::new(Transfer(cx.clone()))),
-        g(Box::new(Ping(cx.clone()))),
         g(Box::new(Sneak(cx.clone()))),
         // --- body macros ---
         g(Box::new(Goto(cx.clone()))),
@@ -1108,6 +1036,7 @@ pub fn all(cx: &SkillCx, writer: Arc<dyn MemoryWriter>) -> Vec<Box<dyn Tool>> {
         Box::new(Remember(writer)),
         Box::new(SetPlan(cx.clone())),
         Box::new(PlanStepDone(cx.clone())),
+        Box::new(PlanStepImpossible(cx.clone())),
         Box::new(EndTurn),
     ];
     // EVERY result the model reads is JSON, enforced in one place rather than at
@@ -1139,7 +1068,7 @@ impl Tool for Shaped {
 /// already failed ≥3 times with the bot's position and inventory unchanged
 /// since the last failure, instead of executing it again. The safe-turn plan
 /// escalation can't fire during unsafe (night/combat) turns — this breaker is
-/// what stops a 485-call identical-failure loop at the source (live, 2026-07-22).
+/// what stops an identical-failure loop at the source.
 struct Guarded {
     inner: Box<dyn Tool>,
     shared: Shared,
@@ -1191,8 +1120,7 @@ impl Tool for SetPlan {
             "set_plan",
             "Replace your standing plan: up to 10 concrete steps toward your current goal. Each \
              step names its completion evidence (done_when); the step is marked [done] the moment \
-             that evidence holds in the world. The plan appears in every observation — rewrite \
-             when priorities shift or the plan runs dry.",
+             that evidence holds in the world. The plan appears in every observation.",
             json!({"type":"object","properties":{
                 "steps":{"type":"array","minItems":1,"maxItems":10,
                     "description":"the full new plan, in order",
@@ -1261,8 +1189,7 @@ impl Tool for SetPlan {
         // is guaranteed dead on arrival — and it then drives act turns into
         // the missing-materials error loop AND pulls later-stage docs into
         // recall. Bounce it with the concrete alternative instead of storing
-        // it (bench-20260723-160952: 'craft sticks' as step 1 while owning
-        // nothing, with a mineable SpruceLog 2 m away).
+        // it.
         {
             let inv_empty = {
                 let snap = self.0.shared.snapshot.lock();
@@ -1281,8 +1208,7 @@ impl Tool for SetPlan {
                 .any(|v| step1.contains(v));
             if inv_empty && possessive && !gathers {
                 // The refusal is the feedback; the message is the two facts it
-                // rests on. The old version went on to prescribe the fix and
-                // named a deleted tool (`mine_block`) doing it (C-O1/C-O2).
+                // rests on.
                 return ToolResult::err(
                     "not stored: step 1 needs items and your inventory is empty",
                 );
@@ -1364,9 +1290,8 @@ impl Tool for PlanStepDone {
     fn spec(&self) -> ToolSpec {
         spec(
             "plan_step_done",
-            "Mark ONE numbered step of your standing plan as done. Much cheaper than rewriting \
-             the whole plan with set_plan — use it the moment a step completes. The next open \
-             step shows as [next] in your observation.",
+            "Mark ONE numbered step of your standing plan as done. The next open step shows \
+             as [next] in your observation.",
             json!({"type":"object","properties":{
                 "step":{"type":"integer","description":"the step number to check off"}
             },"required":["step"]}),
@@ -1387,11 +1312,51 @@ impl Tool for PlanStepDone {
     }
 }
 
+/// Abandon one numbered plan step. The counterpart to `plan_step_done`: a step
+/// can end because it was finished OR because the world refuted its premise,
+/// and until this existed only the first could be said. Without it a refuted
+/// step leaves the plan only via a full `set_plan` rewrite, which re-derives
+/// from the same memories and puts the step straight back.
+struct PlanStepImpossible(SkillCx);
+
+#[async_trait]
+impl Tool for PlanStepImpossible {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "plan_step_impossible",
+            "Drop ONE numbered step of your standing plan that you cannot complete. It stops \
+             being [next] and shows as [dropped] with your reason. The steps after it are \
+             unaffected.",
+            json!({"type":"object","properties":{
+                "step":{"type":"integer","description":"the step number to drop"},
+                "why":{"type":"string","description":"why it can't be completed"}
+            },"required":["step","why"]}),
+        )
+    }
+
+    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
+        let Some(step) = input["step"].as_u64().and_then(|s| u32::try_from(s).ok()) else {
+            return ToolResult::err("no step number given");
+        };
+        let why = input["why"].as_str().unwrap_or_default().trim();
+        if why.is_empty() {
+            return ToolResult::err("say why the step can't be completed");
+        }
+        match self.0.shared.mark_plan_step_impossible(step, why) {
+            Ok(Some(next)) => ToolResult::ok(format!("step {step} dropped — next: {next}")),
+            Ok(None) => {
+                ToolResult::ok(format!("step {step} dropped — no open steps left in the plan"))
+            }
+            Err(e) => ToolResult::err(e),
+        }
+    }
+}
+
 /// Collapse literal backslash-escape runs into the characters they mean.
 /// The model sometimes writes "\n" as literal backslash-n inside the plan
 /// string; the stored plan then shows the backslashes in the observation, the
-/// next rewrite re-escapes them, and the plan snowballs (16 backslashes deep
-/// by live 2026-07-23, blowing the arg budget → "set_plan truncated" errors).
+/// next rewrite re-escapes them, and the plan snowballs, blowing the arg
+/// budget into "set_plan truncated" errors.
 /// Any run of backslashes followed by 'n' becomes one newline; runs before
 /// '"' or '\\' collapse to the bare character.
 fn unescape_plan(s: &str) -> String {
@@ -1425,9 +1390,8 @@ fn unescape_plan(s: &str) -> String {
 /// `[done]`/`[next]` status prefixes and the `(plan set …)` provenance line that
 /// `Shared::plan_rendered` adds for the observation. Re-sending the plan it just
 /// read is the model's most natural way to rewrite it, and every round-trip
-/// baked another stamp line into the stored plan — four of them stacked inside
-/// one plan, contradicting each other about when and where it was written (live
-/// 2026-07-26), all of it re-rendered into every future observation.
+/// would otherwise bake another stamp line into the stored plan, re-rendered
+/// into every future observation.
 fn strip_plan_render(plan: &str) -> String {
     let lines: Vec<&str> = plan
         .lines()
@@ -1514,8 +1478,13 @@ impl Tool for Chat {
     fn spec(&self) -> ToolSpec {
         spec(
             "chat",
-            "Say something in game chat. Short, casual player-style messages.",
-            json!({"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}),
+            "Say something in game chat. Short, casual player-style messages. To answer a \
+             message waiting in your observation's `chat` list, pass its id as reply_to — \
+             answering clears it from the list.",
+            json!({"type":"object","properties":{
+                "message":{"type":"string"},
+                "reply_to":{"type":"string","description":"id of the chat message this answers, e.g. c3"}
+            },"required":["message"]}),
         )
     }
 
@@ -1524,16 +1493,51 @@ impl Tool for Chat {
         if msg.is_empty() {
             return ToolResult::err("empty message");
         }
+        // Resolve the reply target BEFORE the repeat guard: answering a dead
+        // id is its own fact, and a refused send must not clear anything.
+        let reply_to = match input.get("reply_to").and_then(|v| v.as_str()) {
+            Some(s) => match parse_msg_id(s) {
+                Some(id) => Some(id),
+                None => {
+                    return ToolResult::err(format!(
+                        "reply_to {s:?} is not a message id (they look like c3)"
+                    ));
+                }
+            },
+            None => None,
+        };
         if self.0.shared.is_repeat_chat(msg) {
-            // The fact and nothing else — the old tail ("stay quiet or go act
-            // on your plan instead") was the harness giving orders (C-O2).
+            // The fact and nothing else — no harness-issued orders (C-O2).
             return ToolResult::err(
                 "not sent — nearly identical to something you just said",
             );
         }
+        if let Some(id) = reply_to {
+            // Clearing is the reply's effect on his own view, so it happens
+            // exactly when the send happens — never on a refused call.
+            if !self.0.shared.clear_inbox_msg(id) {
+                return ToolResult::err(format!(
+                    "no message c{id} is waiting (already answered, or it scrolled off)"
+                ));
+            }
+            self.0.bot.chat(msg);
+            return ToolResult::ok(format!("said it — answered c{id}"));
+        }
         self.0.bot.chat(msg);
         ToolResult::ok("said it")
     }
+}
+
+/// Parse the id of a chat-inbox message from the forms the model actually
+/// writes back: `c3`, `#c3`, `[c3]`, or the bare `3` — the decorations are
+/// ours (the rendered line starts `[c3]`), so they must all resolve.
+fn parse_msg_id(s: &str) -> Option<u64> {
+    let t = s.trim().trim_start_matches(['[', '#']).trim_end_matches(']');
+    let t = t.strip_prefix(['c', 'C']).unwrap_or(t);
+    if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    t.parse().ok()
 }
 
 /// Chase and fight, until it dies, escapes, or Emil is in danger. A body macro,
@@ -1586,11 +1590,10 @@ impl Tool for Hunt {
         }
         match resolve_hit_target(&self.0, &raw, Some(1)) {
             Ok(Target::Entity { entity, display }) => {
-                // Combat engine (EMIL_COMBAT_ENGINE, STAGE_PLAN.md P8): `hunt`
-                // at a HOSTILE mob is the same engagement order `hit` gives —
-                // by the surface's own semantics hunt is the verb for a target
-                // beyond reach, and the stage rollouts (2026-07-30) showed it
-                // is the verb the model reaches for at distance. Same verified
+                // Combat engine (EMIL_COMBAT_ENGINE): `hunt` at a HOSTILE mob
+                // is the same engagement order `hit` gives — by the surface's
+                // own semantics hunt is the verb for a target beyond reach,
+                // and it is the verb the model reaches for at distance. Same verified
                 // start before the ack, same `engaging` ack shape, same
                 // BodyDone completion — attributed to THIS call, tool name
                 // "hunt", since that is the call the model made. Animals
@@ -1611,6 +1614,24 @@ impl Tool for Hunt {
                         return SkillCx::await_outcome(rx).await;
                     }
                 }
+                // Same standing fact as `hit`: the body keeps blast
+                // distance from creepers, so a pursuit of one cannot be
+                // walked (the engine branch above still fights them in
+                // drills — its flinch owns the spacing there).
+                let is_creeper = {
+                    let snap = self.0.shared.snapshot.lock();
+                    snap.monsters.iter().any(|m| {
+                        m.entity == entity
+                            && matches!(m.kind, azalea::registry::builtin::EntityKind::Creeper)
+                    })
+                };
+                if is_creeper {
+                    let (json, _) = controls::Outcome::fail(controls::Cause::Unreachable)
+                        .fact("target", display)
+                        .note("the body keeps blast distance from a creeper")
+                        .render();
+                    return ToolResult::err(json);
+                }
                 let label = format!("hunting the {display}");
                 self.0.enqueue_body(
                     Activity::HuntMob {
@@ -1625,6 +1646,8 @@ impl Tool for Hunt {
                         kill_at: None,
                         // Pursuit-until-dead: no swing cap, no hit bound.
                         max_swings: None,
+                        approach_from: None,
+                        crit_jump_at: None,
                     },
                     "hunt",
                     label,
@@ -1652,7 +1675,7 @@ impl Tool for Goto {
              re-issuing the same destination is acknowledged, not restarted. Only reaches \
              places you could walk to.",
             json!({"type":"object","properties":{
-                "target":{"type":"string","description":"where to walk: \"#3\" | \"x,y,z\" | a player name you can see"},
+                "target":{"type":"string","description":"where to walk: \"#3\" | a `see` cell like \"G2u-24.20\" | \"x,y,z\" | a player name you can see"},
                 "x":{"type":"integer"},
                 "y":{"type":"integer","description":"required with x/z — the height is part of the destination"},
                 "z":{"type":"integer"},
@@ -1662,11 +1685,9 @@ impl Tool for Goto {
     }
 
     async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        // ONE target syntax across the whole surface. `goto` used to run its own
-        // reference-only resolver while hit/use/hunt/transfer took `"#3"`,
-        // `"x,y,z"` and names — so `goto{target:"-16,53,22"}` failed live on
-        // 2026-07-26 for no reason the model could see. A model that learns a
-        // syntax from one tool will use it on the next one.
+        // ONE target syntax across the whole surface: `"#3"`, `"x,y,z"`, and
+        // names all resolve the same way for hit/use/hunt/transfer/goto. A
+        // model that learns a syntax from one tool will use it on the next one.
         let mut referenced: Option<crate::percept::Object> = None;
         let (x, y, z) = match input["target"].as_str().filter(|s| !s.trim().is_empty()) {
             Some(raw) => match resolve_hit_target(&self.0, raw, Some(1)) {
@@ -1681,12 +1702,9 @@ impl Tool for Goto {
                 // Walking to a creature is a moving target: take its position
                 // now and let the walk end where it stood, exactly as
                 // `follow` does. Chasing is `hunt`. The position comes from
-                // the SAME unified lookup that resolved the entity (C4
-                // residue, re-review 2026-07-27): a private players/monsters/
-                // animals re-search here dropped villagers and vehicles, so
-                // `goto {target:"Villager"}` resolved fine and then claimed
-                // "lost sight of Villager" against an observation rendering
-                // the villager in plain view.
+                // the SAME unified lookup that resolved the entity (C4) — a
+                // private re-search here can drop entity kinds the unified
+                // lookup covers, desyncing "resolved" from "still visible".
                 Ok(Target::Entity { entity, display }) => {
                     let at = {
                         let snap = self.0.shared.snapshot.lock();
@@ -1715,15 +1733,20 @@ impl Tool for Goto {
         // report "arrived" having done nothing — say so now and save the turn.
         // Threshold is ~one block: a 2-block sidestep is a legitimate
         // repositioning move (line of sight past an edge), not a no-op.
-        if dist.is_some_and(|d| d <= 1.2) {
+        //
+        // The note carries the DISTANCE, because "you're already at (57,42,16)"
+        // alone was answered 391 times in one episode by re-issuing the same
+        // walk: it names the destination he asked for, and says nothing about
+        // the target being under his own feet.
+        if let Some(d) = dist.filter(|d| *d <= activity::ARRIVED_DIST) {
             return ToolResult::ok(format!(
-                "you're already at ({}, {}, {})",
-                x as i64, y as i64, z as i64
+                "({}, {}, {}) is {:.1} m away — you are already standing there",
+                x as i64, y as i64, z as i64, d
             ));
         }
         // Same destination already walking/queued: re-issuing restarts the
         // pathfinder from scratch — the observed back-and-forth oscillation
-        // that never arrives (live, 2026-07-22). Acknowledge and keep walking.
+        // that never arrives. Acknowledge and keep walking.
         if walk_already_going(&self.0.shared, pos) {
             return ToolResult::ok(format!(
                 "already walking to ({}, {}, {})",
@@ -1770,15 +1793,45 @@ impl Tool for Goto {
 
 struct Follow(SkillCx);
 
+/// How `follow` finds its target: the visible players list first (sight has
+/// the freshest fix), else the locator channel — the bar keeps a non-sneaking
+/// player addressable through walls (`Snapshot::locator`), which is exactly
+/// what lets a follow continue around a corner instead of bouncing on
+/// `no_target`. Combat stays sight-only on purpose: you can't swing at what
+/// you can't see, so `hit`/`hunt` resolution (`named_entity_in`) is untouched.
+///
+/// Returns the walk goal and, when the own position is known, the distance.
+/// A far-range locator entry (chunk/azimuth transmission) carries no exact
+/// position — nothing concrete to walk to, stated as the miss it is.
+pub(crate) fn follow_target(
+    snap: &crate::types::Snapshot,
+    name: &str,
+) -> Result<(Vec3, Option<f64>), String> {
+    if let Some(p) = snap.players.iter().find(|p| p.name == name) {
+        return Ok((p.pos, snap.pos.map(|me| me.distance_to(p.pos))));
+    }
+    if let Some(l) = snap.locator.iter().find(|l| l.name == name) {
+        return match l.pos {
+            Some(p) => Ok((p, snap.pos.map(|me| me.distance_to(p)))),
+            None => Err(format!(
+                "your locator shows {name} {} but no closer fix",
+                crate::percept::heard_where(&l.dir)
+            )),
+        };
+    }
+    Err(format!("no player named {name} in sight or on your locator"))
+}
+
 #[async_trait]
 impl Tool for Follow {
     fn spec(&self) -> ToolSpec {
         spec(
             "follow",
-            "Walk to a player you can see and stand near them (the walk keeps aiming at them \
-             while they move; ends on arrival — call again to keep following).",
+            "Walk to a player and stand near them — someone you can see, or someone on your \
+             locator (the walk keeps aiming at them while they move; ends on arrival — call \
+             again to keep following).",
             json!({"type":"object","properties":{
-                "target":{"type":"string","description":"a player name you can see"}
+                "target":{"type":"string","description":"a player name — in sight or on your locator"}
             },"required":["target"]}),
         )
     }
@@ -1793,13 +1846,12 @@ impl Tool for Follow {
         if name.is_empty() {
             return no_target_err("no target given".into());
         }
-        let (target, dist) = {
+        let (pos, dist) = {
             let snap = self.0.shared.snapshot.lock();
-            let at = snap.players.iter().find(|p| p.name == name).map(|p| p.pos);
-            (at, at.and_then(|t| snap.pos.map(|me| me.distance_to(t))))
-        };
-        let Some(pos) = target else {
-            return no_target_err(format!("can't see any player named {name}"));
+            match follow_target(&snap, name) {
+                Ok(t) => t,
+                Err(e) => return no_target_err(e),
+            }
         };
         if dist.is_some_and(|d| d <= 2.5) {
             return ToolResult::ok(format!("you're already next to {name}"));
@@ -1919,7 +1971,7 @@ pub(crate) enum Target {
 ///   `"12,68,-4"`  — bare coordinates: ONE cell, named by where it is.
 ///   `"Zombie"` / `"Simon"` — a mob kind or player name the observation listed.
 ///
-/// There is no word for "down" here, and that is deliberate (2026-07-29). The
+/// There is no word for "down" here, and that is deliberate. The
 /// old `"underfoot"` form was the only target that named a DIRECTION rather
 /// than a place, and it was also the only one that fanned a single call out
 /// into a column of up to sixteen cells. Both properties pushed the same way:
@@ -1931,9 +1983,8 @@ pub(crate) enum Target {
 /// direction is his to hold, not a token the surface hands him.
 ///
 /// `Err` carries what IS in view, which is information rather than a failed
-/// search: 359 of npc-v10's 657 suite-v2 errors were `duplicate call`, because a
-/// by-name query refused against a positive observation leaves asking again as
-/// the only move.
+/// search: a by-name query refused against a positive observation otherwise
+/// leaves asking again as the only move.
 pub(crate) fn resolve_hit_target(
     cx: &SkillCx,
     raw: &str,
@@ -1953,7 +2004,28 @@ pub(crate) fn resolve_hit_target(
             display: String::new(),
             label: format!("({},{},{})", at.x, at.y, at.z),
         }),
+        TargetSyntax::Pano => resolve_pano(cx, raw.trim()),
         TargetSyntax::Name => resolve_named_entity(cx, raw.trim()),
+    }
+}
+
+/// A `see` cell token, resolved against the frame the observation actually
+/// rendered (`Shared::pano_rendered`) — never against a fresher sweep, so the
+/// id keeps meaning the block he read. The kind check lives in
+/// `PanoFrame::resolve`: a token whose kind code doesn't match its cell
+/// refuses rather than hitting a different block.
+fn resolve_pano(cx: &SkillCx, raw: &str) -> Result<Target, String> {
+    let frame = cx.shared.pano_rendered.lock().clone();
+    let Some(frame) = frame else {
+        return Err(format!("{raw} isn't in view"));
+    };
+    match frame.resolve(raw) {
+        Some((pos, kind)) => Ok(Target::Blocks {
+            positions: vec![pos],
+            display: format!("{kind:?}"),
+            label: format!("{raw} ({kind:?})"),
+        }),
+        None => Err(format!("{raw} isn't in view")),
     }
 }
 
@@ -1967,6 +2039,9 @@ pub(crate) enum TargetSyntax {
     /// `"#3"` or a bare `"3"` — the model drops the hash sooner or later.
     Object,
     Coords(BlockPos),
+    /// `"T8sw-6.15"` / `"6.15"` / `"up"` / `"down"` — a cell of the `see`
+    /// panorama, resolved against the frame the observation rendered.
+    Pano,
     /// A mob kind or player name the observation listed.
     Name,
 }
@@ -2000,6 +2075,12 @@ pub(crate) fn target_syntax(raw: &str) -> TargetSyntax {
             return TargetSyntax::Object;
         }
     }
+    // A `see` cell token: `"T8sw-6.15"`, bare `"6.15"`, `"up"`/`"down"`.
+    // After Object (a bare "3" stays an object ref — no '.'), and its own
+    // syntax can't collide with coordinates (no ',') or names (no '.').
+    if crate::pano::is_cell_token(raw) {
+        return TargetSyntax::Pano;
+    }
     TargetSyntax::Name
 }
 
@@ -2007,7 +2088,7 @@ pub(crate) fn target_syntax(raw: &str) -> TargetSyntax {
 /// aimed HERE is a pillar move — there is no way to put a block where you are
 /// standing without leaving the cell first — so the body owes it a jump. This
 /// is read off the coordinate, not off a keyword: the surface names places,
-/// and the technique follows from the geometry (2026-07-29).
+/// and the technique follows from the geometry.
 pub(crate) fn feet_cell(cx: &SkillCx) -> Option<BlockPos> {
     cx.shared.snapshot.lock().pos.map(BlockPos::from)
 }
@@ -2016,10 +2097,9 @@ pub(crate) fn feet_cell(cx: &SkillCx) -> Option<BlockPos> {
 /// the SAME visibility pass the model read.
 fn resolve_object(cx: &SkillCx, raw: &str, count: Option<usize>) -> Result<Target, String> {
     let snap = cx.shared.snapshot.lock();
-    // A miss states the miss and stops. It used to append "In view now: #1 …",
-    // which is the harness volunteering perception — if he wants to know what
-    // is around him he looks, and looking is `ping`. Listing it here also made
-    // the refusal a substitute for perceiving, which is the dependency this
+    // A miss states the miss and stops — listing what IS in view would be the
+    // harness volunteering perception; looking is `ping`'s job. That would
+    // also make the refusal a substitute for perceiving, the dependency this
     // harness is trying not to train (.claude/skills/harness-not-oracle).
     let Some(o) = snap.visible.object_by_ref(raw) else {
         return Err(format!("{raw} isn't in view"));
@@ -2049,13 +2129,30 @@ fn resolve_named_entity(cx: &SkillCx, raw: &str) -> Result<Target, String> {
 /// Pure core of `resolve_named_entity`: ONE lookup over every entity list the
 /// snapshot carries — players (exact name), then monsters, animals, villagers
 /// and vehicles by kind. The observation renders all five lists, so a name it
-/// showed must resolve from any of them: the old monsters+animals-only search
-/// refused "Villager" and "OakBoat" against a positive observation (D-trade),
-/// and never gave `hit`/`hunt` a Cow to swing at.
+/// showed must resolve from any of them (D-trade).
 pub(crate) fn named_entity_in(snap: &crate::types::Snapshot, raw: &str) -> Result<Target, String> {
     if let Some(p) = snap.players.iter().find(|p| p.name == raw) {
         return Ok(Target::Entity { entity: p.entity, display: p.name.clone() });
     }
+    // `Sheep#2` names THIS animal, not the nearest of its kind — the handle
+    // the animals percept renders (H-P). Only a non-empty kind prefix takes
+    // this path: a bare "#3" is an object ref and never reaches here.
+    if let Some((kind_raw, num)) = raw.rsplit_once('#')
+        && !kind_raw.trim().is_empty()
+            && let Ok(h) = num.trim().parse::<u32>() {
+                let kf = fold_name(kind_raw.trim());
+                for group in [&snap.animals, &snap.villagers, &snap.vehicles] {
+                    if let Some(a) = group.iter().find(|a| {
+                        a.handle == Some(h) && fold_name(&format!("{:?}", a.kind)) == kf
+                    }) {
+                        return Ok(Target::Entity {
+                            entity: a.entity,
+                            display: format!("{:?}#{h}", a.kind),
+                        });
+                    }
+                }
+                return Err(format!("no '{raw}' in sight"));
+            }
     let folded = fold_name(raw);
     let same = |k: &EntityKind| fold_name(&format!("{k:?}")) == folded;
     if let Some(m) = snap.monsters.iter().find(|m| same(&m.kind)) {
@@ -2081,17 +2178,21 @@ impl Tool for Hit {
         spec(
             "hit",
             "Left-click: break a block, or strike a mob/player. Say WHAT to hit — \
-             target=\"#3\" for a numbered object in your observation (best: it's the exact \
-             thing you're looking at), target=\"12,68,-4\" for one specific block by its \
-             coordinates, or a name you can see like target=\"Zombie\". A coordinate breaks \
+             target=\"#3\" for a numbered object in your observation (\"#3\" means exactly \
+             the object the observation numbered), target=\"T8sw-6.15\" for a cell of your \
+             `see` panorama (the token as shown; it names exactly that block), \
+             target=\"12,68,-4\" for one specific block by its \
+             coordinates, or a name you can see like target=\"Zombie\". A cell or coordinate breaks \
              THAT ONE block and reports back, so you see what is behind it before you swing \
              again. The body equips the best tool you are CARRYING (backpack included) before \
              swinging and picks up what drops. On a mob or player it lands `count` swings \
-             (default 1) and only steps in from within ~6 m — farther is out_of_reach; \
-             chasing is hunt. \
+             (default 1), walking in first when the target is beyond arm's reach — the call \
+             queues then, like any other walk. A target that flees beyond where it stood ends \
+             the hit with out_of_reach and the swings that landed; running one down until it \
+             dies is hunt. \
              One call is enough — it continues after your turn ends; wait for the result.",
             json!({"type":"object","properties":{
-                "target":{"type":"string","description":"\"#3\" | \"x,y,z\" | a mob kind or player name you can see"},
+                "target":{"type":"string","description":"\"#3\" | a `see` cell like \"T8sw-6.15\" | \"x,y,z\" | a mob kind or player name you can see"},
                 "count":{"type":"integer","minimum":1,"maximum":16,"description":"how much of a \"#3\" object to take, or swings to land on a mob/player (cap 16); default: the whole object, or 1 swing. A coordinate is always one block."}
             },"required":["target"]}),
         )
@@ -2141,10 +2242,15 @@ impl Tool for Hit {
                     dig_started: None,
                     dig_starts: 0,
                     cap_ms,
-                    // Bare coordinates are the one form that did NOT come
-                    // out of the visibility pass — they must pass the same
-                    // sight gate `use` runs (C9).
-                    require_los: matches!(target_syntax(raw), TargetSyntax::Coords(_)),
+                    // Bare coordinates never came out of the visibility pass,
+                    // and a panorama cell may be a turn stale (the body moves
+                    // between render and act) — both must pass the same sight
+                    // gate `use` runs (C9).
+                    require_los: matches!(
+                        target_syntax(raw),
+                        TargetSyntax::Coords(_) | TargetSyntax::Pano
+                    ),
+                    deferred: 0,
                 };
                 match dispatch_for(farthest, activity::REACH_DIST) {
                     Dispatch::Awaited => self.0.run_activity(act).await,
@@ -2154,7 +2260,7 @@ impl Tool for Hit {
                 }
             }
             Target::Entity { entity, display } => {
-                // Combat engine (EMIL_COMBAT_ENGINE, STAGE_PLAN.md P8): with
+                // Combat engine (EMIL_COMBAT_ENGINE): with
                 // the engine on, `hit` at a HOSTILE mob is an engagement order
                 // — the body sustains the whole fight at reflex timescale
                 // (cooldown-timed swings, spacing, the creeper flinch) until
@@ -2180,40 +2286,60 @@ impl Tool for Hit {
                         return SkillCx::await_outcome(rx).await;
                     }
                 }
-                // A swing at something already in reach is a swing; chasing it
-                // across the map is `hunt`, a body macro. The boundary is real
-                // (D-hitent): beyond the short hit bound the call refuses, and
-                // within it the body lands exactly `count` swings.
-                let dist = {
+                // Entities fall under the ONE movement rule (2026-08-10, the
+                // goto parity fix): in reach the swings settle within the
+                // turn (C10); farther, the call QUEUES and the body walks in
+                // to a swing position first — beyond-the-bound used to refuse
+                // outright, and blind combat spent whole single-call turns on
+                // those refusals while the mob closed. What stays `hunt`'s
+                // alone is pursuit: a target that flees beyond where it stood
+                // ends the hit (`activity::hit_bail_bound`).
+                let (dist, is_creeper) = {
                     let snap = self.0.shared.snapshot.lock();
-                    activity::snap_entity_pos(&snap, entity).map(|(_, d)| d)
+                    (
+                        activity::snap_entity_pos(&snap, entity).map(|(_, d)| d),
+                        snap.monsters.iter().any(|m| {
+                            m.entity == entity
+                                && matches!(m.kind, azalea::registry::builtin::EntityKind::Creeper)
+                        }),
+                    )
                 };
                 let Some(dist) = dist else {
                     return no_target_err(format!("no {display} in sight"));
                 };
-                if dist > activity::HIT_ENTITY_BOUND {
-                    let (json, _) = activity::out_of_reach(dist, activity::ENTITY_REACH)
+                // The body keeps blast distance from creepers (the
+                // `creeper_distance` reflex): an order to close on one would
+                // be walked right back out, so it is refused with the
+                // standing fact instead of churning.
+                if is_creeper {
+                    let (json, _) = controls::Outcome::fail(controls::Cause::Unreachable)
                         .fact("target", display)
+                        .fact("dist_m", dist.round() as i64)
+                        .note("the body keeps blast distance from a creeper")
                         .render();
                     return ToolResult::err(json);
                 }
-                // In the bound = in reach for the entity family: the swings
-                // settle within the turn (C10) — a bounded hit is seconds, and
-                // its result is what the model plans the next move from.
-                self.0
-                    .run_activity(Activity::HuntMob {
-                        target: entity,
-                        kind_display: display,
-                        last_seen: Instant::now(),
-                        last_goto: None,
-                        swings: 0,
-                        last_dist: f64::MAX,
-                        last_pos: None,
-                        inv_before: None,
-                        kill_at: None,
-                        max_swings: Some(count.unwrap_or(1) as u32),
-                    })
-                    .await
+                let act = |approach_from: Option<f64>| Activity::HuntMob {
+                    target: entity,
+                    kind_display: display.clone(),
+                    last_seen: Instant::now(),
+                    last_goto: None,
+                    swings: 0,
+                    last_dist: f64::MAX,
+                    last_pos: None,
+                    inv_before: None,
+                    kill_at: None,
+                    max_swings: Some(count.unwrap_or(1) as u32),
+                    approach_from,
+                    crit_jump_at: None,
+                };
+                match dispatch_for(Some(dist), activity::HIT_ENTITY_BOUND) {
+                    Dispatch::Awaited => self.0.run_activity(act(None)).await,
+                    Dispatch::Queued => {
+                        let label = format!("moving in to hit the {display}");
+                        self.0.enqueue_body(act(Some(dist)), "hit", label, &input)
+                    }
+                }
             }
         }
     }
@@ -2254,7 +2380,7 @@ impl Craft {
 }
 
 /// The furnace verb the model keeps reaching for (unknown-tool 'smelt' +
-/// "Charcoal must be smelted" errors, live 2026-07-23). Same planner as craft —
+/// "Charcoal must be smelted" errors). Same planner as craft —
 /// the recipe table routes by station — under the name that matches the
 /// model's prior for the action.
 struct Smelt(SkillCx);
@@ -2311,7 +2437,7 @@ fn craft_activity(kind: ItemKind, wanted: u32, station: Station) -> Activity {
 /// the caller keeps its original teaching error.
 async fn place_station_nearby(cx: &SkillCx, station: ItemKind) -> Option<String> {
     let inv = cx.shared.snapshot.lock().inventory.clone();
-    let mut have = inv_by_kind(&inv);
+    let have = inv_by_kind(&inv);
     if have.get(&station).copied().unwrap_or(0) == 0 {
         // Not held — derivable from inventory? (table from planks/logs,
         // furnace from held cobblestone; the chain never gathers).
@@ -2413,14 +2539,13 @@ async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
         };
         let wanted = input["count"].as_i64().unwrap_or(1).clamp(1, 64) as u32;
 
-        // Prerequisite chain (dump-derived; Config::craft_chain, installed on
-        // Shared at startup so the knob rides in the episode header): the
-        // recipe book's auto-fill as a body skill. "craft WoodenPickaxe" with
-        // only logs held runs logs→planks→sticks first and says so. The chain
-        // only converts held items; a truly-missing base falls through to the
-        // single-craft path and its teaching error.
+        // Prerequisite chain (dump-derived): the recipe book's auto-fill as a
+        // body skill. "craft WoodenPickaxe" with only logs held runs
+        // logs→planks→sticks first and says so. The chain only converts held
+        // items; a truly-missing base falls through to the single-craft path
+        // and its teaching error.
         let mut chain_note = String::new();
-        if cx.shared.craft_chain() {
+        {
             let inv = cx.shared.snapshot.lock().inventory.clone();
             let mut have = inv_by_kind(&inv);
             let mut steps = vec![];
@@ -2445,11 +2570,7 @@ async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
                     // WHAT THE STEP COST, not just what it produced. The chain
                     // spends materials the model never named — the terminal
                     // craft reports its own inputs, and these silent ones must
-                    // too. Live 2026-07-27: after a death took his tools, six
-                    // `craft CraftingTable` calls each reported "(first crafted
-                    // 4x BirchPlanks)" and every one of them quietly ate one of
-                    // his last four logs. Reading only the results, the run
-                    // that stranded him was five consecutive successes.
+                    // too.
                     made.push(craft_step_cost(step_recipe, k, n));
                 }
                 if !made.is_empty() {
@@ -2462,14 +2583,12 @@ async fn craft_impl(cx: &SkillCx, input: Value, tool: &str) -> ToolResult {
         // Station bootstrap: the craft is blocked only on a station that the
         // inventory (or the chain) can provide — place it beside us and retry
         // once. Mirrors what any player does; the model still chose the craft.
-        if res.is_error {
-            if let Some(si) = missing_station_of(&res.content) {
-                if let Some(pnote) = place_station_nearby(cx, si).await {
+        if res.is_error
+            && let Some(si) = missing_station_of(&res.content)
+                && let Some(pnote) = place_station_nearby(cx, si).await {
                     res = cx.run_action(craft_activity(kind, wanted, recipe.station)).await;
                     res = with_plain_note(res, &pnote);
                 }
-            }
-        }
         if !chain_note.is_empty() {
             res = with_plain_note(res, &chain_note);
         }
@@ -2602,7 +2721,7 @@ impl Tool for Use {
             json!({"type":"object","properties":{
                 "intent":{"type":"string","enum":["hand","focus"],"description":"\"hand\" = use the held item; \"focus\" = operate the thing you're aimed at"},
                 "item":{"type":"string","description":"hand intent only; defaults to what you're already holding"},
-                "target":{"type":"string","description":"\"#3\" | \"x,y,z\" | a mob/player name; default: whatever is in focus"}
+                "target":{"type":"string","description":"\"#3\" | a `see` cell like \"S9w-13.16\" | \"x,y,z\" | a mob/player name; default: whatever is in focus"}
             },"required":["intent"]}),
         )
     }
@@ -2620,7 +2739,7 @@ impl Tool for Use {
         // A target may be named, or left to the ambient focus.
         let raw_target = input["target"].as_str().filter(|s| !s.trim().is_empty());
         // A right-click lands on ONE cell, always — `count` left with the
-        // pillar it used to serve (2026-07-29).
+        // pillar it used to serve.
         let resolved = match raw_target {
             Some(raw) => match resolve_hit_target(&self.0, raw, Some(1)) {
                 Ok(t) => Some(t),
@@ -2679,8 +2798,8 @@ impl Use {
                 // reading of "operate this" for plain stone, so nothing can be
                 // nudged into place and guessing would invent an action.
                 let kind = BlockKind::from_str(&fold_name(&display)).ok();
-                if let Some(k) = kind {
-                    if !controls::intercepts_hand_use(k) {
+                if let Some(k) = kind
+                    && !controls::intercepts_hand_use(k) {
                         // The cause and the block are the whole answer; the old
                         // hint went on to name the verbs to use instead (C-O2).
                         let (msg, _) = controls::Outcome::fail_phrased(controls::Cause::FocusMismatch)
@@ -2689,7 +2808,6 @@ impl Use {
                             .render();
                         return ToolResult::err(msg);
                     }
-                }
                 let dist = {
                     let snap = self.0.shared.snapshot.lock();
                     snap.pos.map(|p| p.distance_to(pos.center()))
@@ -2707,7 +2825,7 @@ impl Use {
                 // now if it is at arm's length, queue the walk if not.
                 match dispatch_for(dist, activity::REACH_DIST) {
                     Dispatch::Awaited => self.0.run_activity(act).await,
-                    Dispatch::Queued => self.0.enqueue_body(act, "use", label, &input),
+                    Dispatch::Queued => self.0.enqueue_body(act, "use", label, input),
                 }
             }
             Target::Entity { display, .. } => {
@@ -2777,7 +2895,7 @@ impl Use {
         // interaction, it eats the item use. Sneak suppresses it — vanilla's own
         // mechanism, and exactly what a player does to place a block against a
         // chest. Logged as a repair so the flywheel teaches the aim rather than
-        // leaving Emil dependent on the harness (CONTROLS_OVERHAUL.md §6).
+        // leaving Emil dependent on the harness.
         let intercepted = would_intercept(&self.0, at);
         if let Some(k) = intercepted {
             self.0.log.repair("use", &format!("focus={k:?}"), Some("sneak"), "nudge", true);
@@ -2788,18 +2906,49 @@ impl Use {
         // item being applied. `BlockKind::from_str` IS the placeability test the
         // body applies, so this branch cannot claim something is placeable that
         // the body would then refuse.
-        let placeable = BlockKind::from_str(&fold_name(&display)).is_ok();
+        //
+        // AN ITEM AIMED AT A CREATURE IS NEVER A PLACEMENT, however placeable it
+        // is as a block. Half the food livestock wants is also a crop block —
+        // `Wheat`, `Carrot`, `Potato` all parse as `BlockKind` — so without this
+        // guard the placement branch would swallow the call and then find no
+        // COORDINATE in a target that was an animal.
+        let placeable = BlockKind::from_str(&fold_name(&display)).is_ok()
+            && !matches!(resolved, Some(Target::Entity { .. }));
         if placeable {
+            let feet = feet_cell(&self.0);
+            // A `see` cell token names a BLOCK and the faces of it he can see —
+            // air is never rendered, so a token can never be the empty cell a
+            // block goes into. Placing against a face is the vanilla
+            // right-click, and the panorama has been showing those faces all
+            // along: the new block lands on the far side of one. Coordinates
+            // keep naming the destination cell itself; the two syntaxes stay
+            // unambiguous because only one of them can name air.
+            let at = match (input["target"].as_str(), at) {
+                (Some(raw), Some(anchor)) if matches!(target_syntax(raw), TargetSyntax::Pano) => {
+                    match crate::pano::place_cell(raw, anchor, feet) {
+                        Some(cell) => Some(cell),
+                        None => {
+                            let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
+                                .intent("hand")
+                                .fact("item", display)
+                                .fact("target", raw)
+                                .note("that cell shows no face to place against")
+                                .render();
+                            return ToolResult::err(msg);
+                        }
+                    }
+                }
+                (_, at) => at,
+            };
             // A placement aimed at the cell he is STANDING IN is a pillar move,
             // and the geometry says so on its own: you cannot put a block where
             // your own body is without leaving first, so the body jumps. Read
             // off the coordinate rather than a keyword — the surface names
-            // places, and the technique follows (2026-07-29). One block per
-            // call: the old `count` climbed up to eight cells on one decision.
-            let pillar = at.is_some() && at == feet_cell(&self.0);
+            // places, and the technique follows. One block per call.
+            let pillar = at.is_some() && at == feet;
             if pillar {
-                // The old `pillar_up`, with the jump timing still owned by the
-                // body: climbing is a technique, not a tool.
+                // The jump timing is owned by the body: climbing is a
+                // technique, not a tool.
                 let res = self
                     .0
                     .run_activity(Activity::PlaceBlock {
@@ -2824,7 +2973,8 @@ impl Use {
             }
             // Placing against a named object means the free cell above the
             // member the eye is closest to — the one unambiguous face of an
-            // arbitrary blob. Bare coordinates name the cell itself.
+            // arbitrary blob. Bare coordinates name the cell itself; a `see`
+            // token already became the cell on the far side of its face above.
             let target = match (&resolved, input["target"].as_str()) {
                 (Some(Target::Blocks { positions, label, .. }), Some(raw))
                     if raw.trim().starts_with('#') =>
@@ -2832,8 +2982,7 @@ impl Use {
                     let _ = label;
                     positions.first().map(|p| BlockPos::new(p.x, p.y + 1, p.z))
                 }
-                (Some(Target::Blocks { positions, .. }), _) => positions.first().copied(),
-                _ => None,
+                _ => at,
             };
             let Some(target) = target else {
                 let (msg, _) = controls::Outcome::fail(controls::Cause::NoTarget)
@@ -2872,9 +3021,17 @@ impl Use {
             Some(Target::Entity { entity, .. }) => Some(*entity),
             _ => None,
         };
-        let res = self
-            .0
-            .run_activity(Activity::UseItem {
+        // Where that creature stands right now — read once, for the dispatch
+        // decision only (the body re-reads it every tick as it walks).
+        let aim_pos = aim.and_then(|e| {
+            let ecs = self.0.bot.ecs.write();
+            ecs.get::<azalea::entity::Position>(e).map(|p| **p)
+        });
+        let label = match at {
+            Some(p) => format!("using {display} at ({},{},{})", p.x, p.y, p.z),
+            None => format!("using {display}"),
+        };
+        let act = Activity::UseItem {
                 item,
                 display,
                 target: at,
@@ -2893,10 +3050,41 @@ impl Use {
                 phase: UseItemPhase::Plan,
                 phase_start: Instant::now(),
                 acted: false,
+                started_nav: false,
                 state_before: None,
                 held_before: None,
-            })
-            .await;
+        };
+        // Same movement policy as every other verb (C10): apply it now if the
+        // block is at arm's length, queue the walk if it is not. An entity aim
+        // (feeding, a drawn bow) and a bare use have no block to walk to —
+        // `dispatch_for` reads a MISSING distance as "far", so they have to be
+        // held out of the queue explicitly or the click never lands at all.
+        let res = match at {
+            // Entity aim: the body may have to walk over, so it yields the turn
+            // like any other walk; a bare use (eating, drinking) is instant and
+            // stays awaited.
+            None if aim.is_some() => {
+                let dist = {
+                    let snap = self.0.shared.snapshot.lock();
+                    match (snap.pos, aim_pos) {
+                        (Some(b), Some(t)) => Some(b.distance_to(t)),
+                        _ => None,
+                    }
+                };
+                match dispatch_for(dist, activity::ENTITY_REACH) {
+                    Dispatch::Awaited => self.0.run_activity(act).await,
+                    Dispatch::Queued => self.0.enqueue_body(act, "use", label, &input),
+                }
+            }
+            None => self.0.run_activity(act).await,
+            Some(p) => {
+                let dist = self.0.shared.snapshot.lock().pos.map(|b| b.distance_to(p.center()));
+                match dispatch_for(dist, activity::REACH_DIST) {
+                    Dispatch::Awaited => self.0.run_activity(act).await,
+                    Dispatch::Queued => self.0.enqueue_body(act, "use", label, &input),
+                }
+            }
+        };
         with_note(res, note)
     }
 }
@@ -2946,7 +3134,7 @@ impl Tool for Transfer {
              empty (just looking reports the contents). Both together is one trip. Reports what \
              moved and what the container holds.",
             json!({"type":"object","properties":{
-                "target":{"type":"string","description":"the container: \"#3\" | \"x,y,z\"; default: whatever is in focus"},
+                "target":{"type":"string","description":"the container: \"#3\" | a `see` cell | \"x,y,z\"; default: whatever is in focus"},
                 "put":{"type":"array","items":{"type":"object","properties":{
                     "item":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":2304,"description":"items to move (default: every one)"}},"required":["item"]}},
                 "take":{"type":"array","items":{"type":"object","properties":{
@@ -3021,44 +3209,6 @@ impl Tool for Transfer {
     }
 }
 
-/// Look around, properly: one sonar sweep of the surroundings.
-///
-/// NOT queued, and that is the point — this gathers the evidence a queue gets
-/// planned from, so it has to answer inside the turn or it is useless. It is
-/// also the only honest way Emil learns what is out of sight: it reports
-/// SURFACES, so what is buried behind them stays his to discover.
-// The probe path needs no client — the tick thread answers it — but the tool
-// is constructed like every other one; the ctx stays for uniformity.
-struct Ping(#[allow(dead_code)] SkillCx);
-
-#[async_trait]
-impl Tool for Ping {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "ping",
-            "Sweep your surroundings and report what is out there. Rays go out in every \
-             direction and stop at the first solid thing, so you learn what SURFACES are around \
-             you — not what is hidden behind or beneath them. Leaves, water and glass let the \
-             sweep pass and are reported too. Use it when you need something you cannot \
-             currently see; then act on what comes back. Costs nothing but the call.",
-            json!({"type":"object","properties":{
-                "radius":{"type":"integer","minimum":1,"maximum":100,"description":"how far to sweep, in blocks (default 48). Farther is coarser — small things slip between the rays at long range."}
-            }}),
-        )
-    }
-
-    async fn run(&self, input: Value, _cx: &ToolCx) -> ToolResult {
-        let radius = input["radius"]
-            .as_f64()
-            .unwrap_or(crate::ping::DEFAULT_RADIUS)
-            .clamp(1.0, crate::ping::MAX_RADIUS);
-        // A look is not a body action (C21): the probe is answered on the next
-        // tick WITHOUT touching the activity slot, so a walk in progress keeps
-        // walking and its clocks keep running — the spec's "costs nothing but
-        // the call" is true by construction instead of by omission.
-        SkillCx::await_outcome(activity::request_ping(radius)).await
-    }
-}
 
 /// The shift key as a control. No activity and no ECS: the tool flips
 /// `Shared::sneak_held` (the brain task must never touch the ECS) and
@@ -3154,7 +3304,7 @@ impl Tool for Remember {
     fn spec(&self) -> ToolSpec {
         spec(
             "remember",
-            "Your memory of what HAPPENED, so you still have it later: what you tried and what the world did, what a player told you, what you found and where. Not plans, not intentions — those go in `plan`. `op` picks what to do with the memory called `name`: \"save\" stores a new one (default), \"replace\" overwrites the one you already have under that name — use it when you learn the old one was wrong — and \"forget\" drops it. Comes back to you when it is relevant.",
+            "Your memory of what HAPPENED, so you still have it later: what you tried and what the world did, what a player told you, what you found and where. Not plans, not intentions — those go in `plan`. `op` picks what to do with the memory called `name`: \"save\" stores a new one (default), \"replace\" overwrites the one you already have under that name, and \"forget\" drops it. Comes back to you when it is relevant. Memories never expire on their own: each comes back independently, so one that has stopped being true keeps coming back beside whatever was saved about it later, until it is replaced or forgotten.",
             json!({"type":"object","properties":{
                 "name":{"type":"string","description":"short title, e.g. 'Simon's tower location'"},
                 "body":{"type":"string","description":"the memory itself, 1-3 sentences. Not needed to forget."},
@@ -3206,12 +3356,11 @@ impl Tool for Remember {
         };
         match self.0.remember(m) {
             Some(id) => {
-                // A duplicate absorbed by the near-duplicate guard used to be
-                // answered exactly like a fresh write, so a model writing the
-                // same memory twice got no signal that the second call stored
-                // nothing (live 2026-07-26: two identical writes 55s apart,
-                // both "remembered"). The id is unchanged on a dedupe, which is
-                // what `already` reports.
+                // A duplicate absorbed by the near-duplicate guard must not be
+                // answered exactly like a fresh write, or a model writing the
+                // same memory twice gets no signal that the second call stored
+                // nothing. The id is unchanged on a dedupe, which is what
+                // `already` reports.
                 if id.starts_with("dup:") {
                     ToolResult::ok(format!(
                         "already remembered \"{name}\" — nothing new stored"
@@ -3227,15 +3376,23 @@ impl Tool for Remember {
 
 #[cfg(test)]
 mod tests {
+
+    /// First recipe producing `item` (existence check / primary shortage
+    /// report). Test-only, so it lives here — a mid-file `#[cfg(test)]`
+    /// truncates the taxonomy wiring scan in controls.rs, which cuts each
+    /// file at its FIRST test marker.
+    fn recipe_for(item: ItemKind) -> Option<&'static super::Recipe> {
+        super::table().iter().find(|r| r.output == item)
+    }
     use super::goto_timeout_s;
     use super::fold_name;
     use super::{canon, resolve_name, NameHit, RepairKind};
-    use super::{craft_step_cost, fallback_recipes, recipe_for, recipes_for, Ingredient};
+    use super::{craft_step_cost, fallback_recipes, recipes_for, Ingredient};
     use crate::types::Station;
     use azalea::registry::builtin::{BlockKind, EntityKind, ItemKind};
     use std::str::FromStr;
 
-    /// The live tool surface as request bytes (HARNESS_FIXPLAN T0): specs from
+    /// The live tool surface as request bytes (T0): specs from
     /// `all()`, in the order lc-agent sends them (its tool registry is a
     /// BTreeMap keyed by spec name, so requests carry specs name-sorted, not in
     /// registration order), serialized by lc-provider's own `tools_json` — the
@@ -3298,6 +3455,18 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/mc/tools_controls1.json")
     }
 
+    /// `reply_to` resolves every decoration the model plausibly copies back
+    /// from the rendered `[c3]` — and nothing that isn't an id.
+    #[test]
+    fn reply_to_ids_parse_from_every_rendered_decoration() {
+        for form in ["c3", "C3", "#c3", "[c3]", "3", " c3 "] {
+            assert_eq!(super::parse_msg_id(form), Some(3), "{form:?}");
+        }
+        for junk in ["", "c", "bob", "c3 tree", "3rd", "[c3] <bob> hi"] {
+            assert_eq!(super::parse_msg_id(junk), None, "{junk:?}");
+        }
+    }
+
     /// T0: regenerates `data/mc/tools_controls1.json` when EMIL_DUMP_TOOLS=1
     /// (never by default — a silent rewrite would let the lockstep test below
     /// pass through any surface change unnoticed) and pins that regeneration
@@ -3337,12 +3506,10 @@ mod tests {
     /// by hand into a corpus sheet survives every refactor as a lie that is
     /// retrieved and believed.
     ///
-    /// This is not hypothetical. `vertical-movement-escape.md` told him
+    /// This is not hypothetical: `vertical-movement-escape.md` once told him
     /// `place_block{item: Dirt, under_self: true, count: N}` was "the tool call"
-    /// for climbing out of a hole. `place_block` was deleted in the 2026-07-26
-    /// controls overhaul; the sheet was recalled into 3318 of 6287 turns of the
-    /// 2026-07-28 real-server run — including the hours he spent sealed in a shaft
-    /// trying to climb out (see bot/TOOLS.md §Amendment 2026-07-29).
+    /// for climbing out of a hole, long after `place_block` was deleted —
+    /// and he spent hours sealed in a shaft trying to use it.
     ///
     /// So the rule is total rather than a denylist of names already dead: a
     /// sheet may describe the TECHNIQUE ("jump and place a block in the cell
@@ -3422,7 +3589,7 @@ mod tests {
         assert_eq!(target_syntax(""), T::Empty);
         assert_eq!(target_syntax("   "), T::Empty);
 
-        // The direction words are NOT a target form any more (2026-07-29).
+        // The direction words are NOT a target form.
         // They fall through to `Name`, which refuses honestly ("no 'down' in
         // sight") and — unlike an `ok:true` — is visible to the repeat breaker.
         // A word for "down" is a word for a direction, and every other target
@@ -3442,10 +3609,16 @@ mod tests {
         assert_eq!(target_syntax("12 68 -4"), T::Coords(BlockPos::new(12, 68, -4)));
         assert_eq!(target_syntax(" -1, 0 , 5 "), T::Coords(BlockPos::new(-1, 0, 5)));
 
+        // `see` panorama cells — the token as rendered, or its bare dotted id.
+        // A bare "3" stays an object ref (no dot), a bare "down" stays prose.
+        assert_eq!(target_syntax("T8sw-6.15"), T::Pano);
+        assert_eq!(target_syntax("13.16"), T::Pano);
+        assert_eq!(target_syntax("L5swd/T8sw-6.11"), T::Pano);
+        assert_eq!(target_syntax("G1u-down"), T::Pano);
+        assert_eq!(target_syntax("S9w-13.16:w"), T::Pano);
+
         // The whole rendered line, copied back verbatim — the most natural
-        // thing for a model to do with a list it was just shown. Refusing it
-        // produced the absurd "#1 CraftingTable isn't in view any more … In
-        // view now: #1 CraftingTable" (live, 2026-07-26).
+        // thing for a model to do with a list it was just shown.
         assert_eq!(target_syntax("#1 CraftingTable"), T::Object);
         assert_eq!(target_syntax("#3 BirchTree (28,70,-5) 5m NW"), T::Object);
         assert_eq!(target_syntax("3 SpruceTree"), T::Object);
@@ -3473,7 +3646,7 @@ mod tests {
     }
 
     /// ONE COORDINATE, ONE BLOCK, ONE DECISION — the property that replaced
-    /// `underfoot` (2026-07-29).
+    /// `underfoot`.
     ///
     /// The deleted form fanned one call out into a column of up to sixteen
     /// cells, and nothing was observed between them: he could break through
@@ -3643,8 +3816,8 @@ mod tests {
 
         let mut world = azalea::ecs::world::World::new();
         let mut spawn = || world.spawn_empty().id();
-        let (cow, villager, boat, zombie, simon) =
-            (spawn(), spawn(), spawn(), spawn(), spawn());
+        let (cow, villager, boat, zombie, simon, sheep_near, sheep_far) =
+            (spawn(), spawn(), spawn(), spawn(), spawn(), spawn(), spawn());
 
         let at = |d: f64| Vec3::new(d, 64.0, 0.0);
         let mut snap = Snapshot::default();
@@ -3665,18 +3838,27 @@ mod tests {
             vel: Vec3::default(),
             swelling: false,
         });
-        snap.animals.push(AnimalSnap { entity: cow, kind: EntityKind::Cow, pos: at(3.0), dist: 3.0 });
+        snap.animals.push(AnimalSnap { entity: cow, kind: EntityKind::Cow, pos: at(3.0), dist: 3.0, handle: None });
         snap.villagers.push(AnimalSnap {
             entity: villager,
             kind: EntityKind::Villager,
             pos: at(4.0),
-            dist: 4.0,
+            dist: 4.0, handle: None,
         });
         snap.vehicles.push(AnimalSnap {
             entity: boat,
             kind: EntityKind::OakBoat,
             pos: at(5.0),
-            dist: 5.0,
+            dist: 5.0, handle: None,
+        });
+        // Two sheep for the H-P handle cases below: nearest carries handle 1.
+        snap.animals.push(AnimalSnap {
+            entity: sheep_near, kind: EntityKind::Sheep, pos: at(2.0), dist: 2.0,
+            handle: Some(1),
+        });
+        snap.animals.push(AnimalSnap {
+            entity: sheep_far, kind: EntityKind::Sheep, pos: at(9.0), dist: 9.0,
+            handle: Some(2),
         });
 
         let resolve = |raw: &str| match named_entity_in(&snap, raw) {
@@ -3692,7 +3874,18 @@ mod tests {
         // The miss is still the whole answer.
         assert_eq!(resolve("Creeper"), Err("no 'Creeper' in sight".into()));
 
-        // C4 residue (re-review 2026-07-27): goto's entity branch is the
+        // H-P: a handle names THIS animal, not the nearest of its kind. The
+        // farther sheep carries handle 2 — "Sheep#2" must land on it while
+        // bare "Sheep" keeps resolving nearest-first.
+        assert_eq!(resolve("Sheep"), Ok((sheep_near, "Sheep".into())));
+        assert_eq!(resolve("Sheep#2"), Ok((sheep_far, "Sheep#2".into())));
+        // A handle that matches nothing is a miss, never a nearest-of-kind
+        // fallback — falling back would silently swap the animal he named.
+        assert_eq!(resolve("Sheep#9"), Err("no 'Sheep#9' in sight".into()));
+        // Kind and handle must agree: Cow#2 is not sheep 2.
+        assert_eq!(resolve("Cow#2"), Err("no 'Cow#2' in sight".into()));
+
+        // C4 residue: goto's entity branch is the
         // composition resolve → snap_entity_pos. Its old private lookup
         // covered players/monsters/animals only, so a RESOLVED villager or
         // vehicle "lost sight" while rendered in plain view — the position
@@ -3711,6 +3904,62 @@ mod tests {
                 .unwrap_or_else(|| panic!("goto would report 'lost sight of {display}'"));
             assert_eq!(pos, want_pos, "{raw}");
         }
+    }
+
+    /// `follow` accepts a locator-known unseen player (perception parity —
+    /// the vanilla bar keeps a non-sneaking player addressable through
+    /// walls): sight wins when both channels carry the name, a far
+    /// direction-only transmission is a stated miss, an unknown name names
+    /// both channels, and combat resolution never reads the locator — you
+    /// can't attack what you can't see.
+    #[test]
+    fn follow_resolves_a_locator_known_unseen_player_combat_does_not() {
+        use super::{follow_target, named_entity_in};
+        use crate::types::{LocatorSnap, PlayerSnap, Snapshot};
+        use azalea::Vec3;
+        let mut snap = Snapshot { pos: Some(Vec3::new(0.5, 64.0, 0.5)), ..Default::default() };
+        snap.locator.push(LocatorSnap {
+            name: "Simon".into(),
+            dir: "NE".into(),
+            dy: None,
+            pos: Some(Vec3::new(20.5, 64.0, -20.5)),
+        });
+        snap.locator.push(LocatorSnap {
+            name: "farhild".into(),
+            dir: "S".into(),
+            dy: None,
+            pos: None, // far range: the server transmitted a direction only
+        });
+
+        let (pos, dist) = follow_target(&snap, "Simon").expect("locator-known resolves");
+        assert_eq!(pos, Vec3::new(20.5, 64.0, -20.5));
+        assert!(dist.is_some_and(|d| (d - 29.0).abs() < 0.01), "{dist:?}");
+
+        // Sight outranks the locator when both carry the name.
+        let mut world = azalea::ecs::world::World::new();
+        let ent = world.spawn_empty().id();
+        snap.players.push(PlayerSnap {
+            name: "Simon".into(),
+            entity: ent,
+            pos: Vec3::new(3.5, 64.0, 0.5),
+            dist: 3.0,
+            alive: true,
+            vel: None,
+            yaw: None,
+        });
+        let (pos, _) = follow_target(&snap, "Simon").unwrap();
+        assert_eq!(pos, Vec3::new(3.5, 64.0, 0.5), "the seen fix wins");
+
+        // A direction-only entry is a miss that states the facts it has.
+        let err = follow_target(&snap, "farhild").unwrap_err();
+        assert!(err.contains("to the S") && err.contains("no closer fix"), "{err}");
+        // Unknown to both channels: the miss names both.
+        let err = follow_target(&snap, "walter").unwrap_err();
+        assert!(err.contains("in sight or on your locator"), "{err}");
+
+        // hit/hunt stay sight-only: the locator-known unseen farhild is not
+        // an addressable entity target.
+        assert_eq!(named_entity_in(&snap, "farhild").err(), Some("no 'farhild' in sight".into()));
     }
 
     /// C10: ONE movement policy across hit / use / transfer / goto / follow —
@@ -3735,15 +3984,16 @@ mod tests {
             ("follow: the player beside you", 4.0, REACH_DIST, Dispatch::Awaited),
             ("follow: a player far off", 30.0, REACH_DIST, Dispatch::Queued),
             ("hit: a mob inside the bound", 5.5, HIT_ENTITY_BOUND, Dispatch::Awaited),
+            ("hit: a mob across the yard", 12.0, HIT_ENTITY_BOUND, Dispatch::Queued),
         ];
         for (what, d, reach, want) in rows {
             assert_eq!(dispatch_for(Some(*d), *reach), *want, "{what}");
         }
         // Unknown distance never blocks the turn on a blind walk.
         assert_eq!(dispatch_for(None, REACH_DIST), Dispatch::Queued);
-        // The entity family's third row — beyond the bound is REFUSED, not
-        // queued — is pinned in activity's bound test; here only the envelope.
-        assert!(ENTITY_REACH < HIT_ENTITY_BOUND);
+        // Beyond the bound the hit QUEUES a walk-in (2026-08-10); its give-up
+        // line against a fleeing target is pinned in activity's bound test.
+        const { assert!(ENTITY_REACH < HIT_ENTITY_BOUND) };
 
         // follow dedupes exactly like goto: same helper, same 1.5 m identity.
         let shared = Shared::default();
@@ -3788,10 +4038,9 @@ mod tests {
     }
 
     /// C11: the queue acks are facts about the queue — label, position,
-    /// seconds in — with no restart claims (the pre-fix ack asserted
-    /// "re-issuing restarts it from scratch", which `enqueue`'s
-    /// adopt-and-acknowledge path had made false) and no turn-management
-    /// orders riding along.
+    /// seconds in — with no restart claims and no turn-management orders
+    /// riding along. They carry no `ok`: the verdict slot is `ack`, so there
+    /// is no success token to misread as the outcome.
     #[test]
     fn queue_acks_state_facts_not_restart_claims() {
         use super::ack_outcome;
@@ -3800,28 +4049,30 @@ mod tests {
         let (json, err) = ack_outcome(Ok(Ack::Queued(0)), "breaking #3".into()).render();
         assert!(!err);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(v["queued"], "breaking #3");
-        assert_eq!(v["position"], 0);
-        assert_eq!(v["note"], "nothing has happened yet; the result arrives when it finishes");
-        // Exact bytes: train/build_dataset.py::_queue_ack mirrors this shape
-        // for scenario synthesis — a byte drift here silently trains a result
-        // string the serve never produced (re-review 2026-07-27).
-        assert_eq!(
-            json,
-            r#"{"ok":true,"queued":"breaking #3","position":0,"note":"nothing has happened yet; the result arrives when it finishes"}"#
-        );
+        assert_eq!(v["ack"], "queued");
+        assert_eq!(v["task"], "breaking #3");
+        assert!(v.get("ok").is_none(), "an ack must not carry a success token: {json}");
+        // Slim shape: no `note` and no `position` at 0 — the shape the
+        // prompt's own example documents. Exact bytes:
+        // train/build_dataset.py::_queue_ack mirrors this shape for scenario
+        // synthesis — a byte drift here silently trains a result string the
+        // serve never produced.
+        assert_eq!(json, r#"{"ack":"queued","task":"breaking #3"}"#);
+        // Queued BEHIND something: the position is information and stays.
+        let (json, _) = ack_outcome(Ok(Ack::Queued(2)), "breaking #3".into()).render();
+        assert_eq!(json, r#"{"ack":"queued","task":"breaking #3","position":2}"#);
 
         let (json, err) =
             ack_outcome(Ok(Ack::AlreadyRunning(12)), "walking to (3, 64, 9)".into()).render();
         assert!(!err);
         assert_eq!(
             json,
-            r#"{"ok":true,"already_running":"walking to (3, 64, 9)","seconds_in":12}"#
+            r#"{"ack":"already_running","task":"walking to (3, 64, 9)","seconds_in":12}"#
         );
 
         let (json, err) = ack_outcome(Ok(Ack::AlreadyQueued), "breaking #3".into()).render();
         assert!(!err);
-        assert_eq!(json, r#"{"ok":true,"already_queued":"breaking #3"}"#);
+        assert_eq!(json, r#"{"ack":"already_queued","task":"breaking #3"}"#);
 
         for ack in
             [Ok(Ack::Queued(0)), Ok(Ack::Queued(2)), Ok(Ack::AlreadyRunning(5)), Ok(Ack::AlreadyQueued)]
@@ -3953,18 +4204,9 @@ mod tests {
     }
 
     #[test]
-    fn stage_cost_probes_match_vanilla() {
-        // Dump-derived hint numbers: vanilla says 3 logs to table+pickaxe and
-        // 11 cobblestone to furnace+stone pickaxe. If a server version shifts
-        // a recipe these move WITH it — this test pins today's expectation.
-        assert_eq!(super::logs_for_wood_stage(), 3);
-        assert_eq!(super::cobble_for_stone_stage(), 11);
-    }
-
-    #[test]
     fn unescape_plan_collapses_backslash_runs() {
         use super::unescape_plan;
-        // The live 2026-07-23 failure shape: each rewrite doubled the run.
+        // A rewrite that doesn't collapse this doubles the run each time.
         assert_eq!(unescape_plan("1. mine\\n2. craft"), "1. mine\n2. craft");
         assert_eq!(unescape_plan("1. mine\\\\\\\\n2. craft"), "1. mine\n2. craft");
         // Escaped quotes collapse to the bare character.
@@ -3981,7 +4223,7 @@ mod tests {
     #[test]
     fn strip_plan_render_drops_stamps_and_status_markers() {
         use super::strip_plan_render;
-        // The live 2026-07-26 shape: the model re-sends what it read, stamp and all.
+        // The model re-sends what it read, stamp and all.
         let echoed = "[done] 1. Mine BirchLogs\n[next] 2. Craft Planks\n3. Craft Sticks\n\
                       (plan set 10m ago, at (36,62,-1))";
         assert_eq!(
@@ -4043,8 +4285,7 @@ mod tests {
             resolve_name::<ItemKind>("SprucePlank"),
             NameHit::Kind(ItemKind::SprucePlanks, Some(RepairKind::Plural))
         ));
-        // -es plural ("Torches" — 8 unknown-item craft errors in one night,
-        // live 2026-07-22).
+        // -es plural ("Torches").
         assert!(matches!(
             resolve_name::<ItemKind>("Torches"),
             NameHit::Kind(ItemKind::Torch, Some(RepairKind::Plural))
@@ -4097,13 +4338,11 @@ mod tests {
         ));
     }
 
-    /// The documented Edit1 hazard, actually pinned (HARNESS_FIXPLAN D6: the
-    /// old body accepted Kind/DidYouMean/Miss alike, so the name overclaimed).
-    /// Measured 2026-07-27: `coal` is an ItemKind, not a BlockKind; no block
-    /// name is within one edit (`coral` alone is not a registry entry), and
-    /// the nearest block within the cap is `clay` at distance 2 — a
-    /// suggestion, never a silent auto-repair. A registry bump that moves any
-    /// of that fails here loudly.
+    /// The documented Edit1 hazard, actually pinned (D6): `coal` is an
+    /// ItemKind, not a BlockKind; no block name is within one edit (`coral`
+    /// alone is not a registry entry), and the nearest block within the cap
+    /// is `clay` at distance 2 — a suggestion, never a silent auto-repair. A
+    /// registry bump that moves any of that fails here loudly.
     #[test]
     fn resolve_coal_vs_coral_edge_is_pinned() {
         match resolve_name::<BlockKind>("Coal") {
@@ -4153,9 +4392,7 @@ mod tests {
 
     #[test]
     fn every_wood_species_has_a_planks_recipe() {
-        // Live 2026-07-21: Emil spawned in a birch forest and "craft
-        // BirchPlanks" answered "no recipe known" — the table was oak-only,
-        // walling off the whole tech tree in any non-oak biome.
+        // An oak-only table walls off the whole tech tree in any non-oak biome.
         use super::{is_log, is_planks};
         for (log, planks) in [
             (ItemKind::OakLog, ItemKind::OakPlanks),
@@ -4246,10 +4483,9 @@ mod tests {
         assert!(recipe_for(ItemKind::Diamond).is_none());
     }
 
-    /// An auto-chained step states what it SPENT, not only what it produced.
-    /// The 2026-07-27 run turned four birch logs into five crafting tables and
-    /// reported "(first crafted 4x BirchPlanks)" every time — true, and silent
-    /// about the log each call consumed. He never got a pickaxe again.
+    /// An auto-chained step states what it SPENT, not only what it produced —
+    /// otherwise "(first crafted 4x BirchPlanks)" is true and silent about the
+    /// log each call consumed.
     #[test]
     fn a_chained_craft_step_is_priced_not_just_named() {
         let planks = recipes_for(ItemKind::BirchPlanks)
@@ -4320,71 +4556,6 @@ mod tests {
         }
     }
 
-    /// C21: a ping is a look, not a body action. The REAL run path — the Ping
-    /// tool itself — must hand off through the probe cell and leave the
-    /// activity slot and body queue exactly as they were, so a walk in
-    /// progress keeps walking. The test stands in for the tick with
-    /// `take_ping_probe` (the tick's own entry point): if `Ping::run` ever
-    /// reverts to `install_action`, the probe never appears (the wait below
-    /// fails) AND the Goto is pushed back to the queue (the slot assertions
-    /// fail). Replaces a tautological pin that called `request_ping` directly
-    /// and asserted state `request_ping` cannot reach.
-    #[tokio::test]
-    async fn ping_run_answers_via_the_probe_and_leaves_the_walk_untouched() {
-        use crate::types::{Activity, ActivityRun};
-        use lc_core::Tool as _;
-
-        let cx = headless_cx("ping-probe-test");
-        let shared = cx.shared.clone();
-        *shared.activity.lock() = Some(ActivityRun {
-            kind: Activity::Goto {
-                pos: azalea::Vec3::new(10.5, 64.0, -3.5),
-                radius: 2.0,
-                started_nav: true,
-                timeout_s: 60,
-                allow_break: true,
-                saw_partial: false,
-                progress: None,
-                track_player: None,
-            },
-            started: std::time::Instant::now(),
-            done: None,
-            is_movement: true,
-            from_queue: Some(("goto", 1)),
-            queue_label: Some("walking to (10, 64, -4)".into()),
-            queue_args: None,
-        });
-
-        let ping = super::Ping(cx);
-        let tool_cx = lc_core::ToolCx { cwd: std::env::temp_dir() };
-        let task = tokio::spawn(async move { ping.run(serde_json::json!({"radius": 8}), &tool_cx).await });
-
-        // Serve the probe as the tick would. Bounded: on the install_action
-        // regression nothing ever reaches the probe cell.
-        let mut probe = None;
-        for _ in 0..1000 {
-            probe = crate::activity::take_ping_probe();
-            if probe.is_some() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        let (radius, tx) = probe.expect("Ping::run must hand off through the probe cell");
-        assert_eq!(radius, 8.0);
-
-        // The walk never left the slot and nothing was pushed back to the queue.
-        {
-            let slot = shared.activity.lock();
-            let run = slot.as_ref().expect("the walk is still in the slot");
-            assert!(matches!(run.kind, Activity::Goto { started_nav: true, .. }));
-            assert_eq!(run.from_queue, Some(("goto", 1)));
-        }
-        assert!(shared.body_queue.lock().is_empty(), "nothing was pushed back to the queue");
-
-        tx.send((r#"{"ok":true}"#.into(), false)).unwrap();
-        let res = task.await.unwrap();
-        assert!(!res.is_error, "the served probe resolves the tool call: {}", res.content);
-    }
 
     /// `wait{until:"morning"}` in daylight is `no_effect`, the `sneak`
     /// precedent: a call that changed nothing may not claim it did. The old
@@ -4424,7 +4595,7 @@ mod tests {
         );
     }
 
-    /// Hunt routing (2026-07-30): with the combat engine ON, `hunt` at a
+    /// Hunt routing: with the combat engine ON, `hunt` at a
     /// hostile in the monster snapshot is an engagement order — the REAL run
     /// path, through `Hunt::run` and the tick thread's verified start. The ack
     /// is the engine's `engaging` shape, recognised as an ACK by the breaker
@@ -4468,12 +4639,12 @@ mod tests {
         let res = task.await.unwrap();
         assert!(!res.is_error, "the verified start acks: {}", res.content);
         assert!(
-            res.content.contains(r#""engaging":"Zombie""#),
+            res.content.contains(r#""ack":"engaging","task":"Zombie""#),
             "the ack is the engine's engaging shape: {}",
             res.content
         );
         // Breaker protection: the engaging ack is an ACK, never an outcome —
-        // it must not clear a failure streak (the queued-ack hole, 2026-07-29).
+        // it must not clear a failure streak (the queued-ack hole).
         assert!(
             crate::controls::is_queue_ack(&res.content),
             "the hunt engage ack must read as an ack to the breaker: {}",
@@ -4504,7 +4675,7 @@ mod tests {
                 entity: cow,
                 kind: EntityKind::Cow,
                 pos: azalea::Vec3::new(8.0, 64.0, 0.0),
-                dist: 8.0,
+                dist: 8.0, handle: None,
             });
             *shared.snapshot.lock() = snap;
             shared.set_combat_engine(engine);

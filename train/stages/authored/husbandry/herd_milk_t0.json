@@ -1,0 +1,107 @@
+{
+  "id": "herd_milk_t0",
+  "family": "husbandry",
+  "title": "Everything a cake needs except the one thing nothing crafts",
+  "enabled": true,
+  "comment": "HUSBANDRY RUNG 0c (herd_milk, W3, ladder floor): the one link is AN INGREDIENT THAT NOTHING CRAFTS, SMELTS, MINES OR LOOTS. A recipe in his hands is exactly one item short, and the only thing in this world that produces that item is an animal — so the animal IS the recipe step. The milking is the derivation and the cake is the thing derived; the rung is separated from herd_shear_t0 on the DECISION (that ingredient has no recipe, so what makes it) and not on the probe, because the shear rung's decision is 'which animal next, across three journeys' and this one never leaves the pair standing ten blocks west. WHAT THE WORLD HANDS OVER: bucket:4, sugar:4, egg:3, wheat:8, crafting_table:1 — the vegetable half of the cake recipe complete, the station handed over (drill-design's own rung-0 shape, 'the table is already placed'; it rides in the kit rather than in the scaffold because place_station_nearby will set it down from inventory on the first missing_station, which removes a 'could not reach the station' failure mode from a rung whose measured link is elsewhere), and exactly one ingredient withheld. THE KIT IS PADDED, NOT EXACT-COUNT, AND IT MUST STAY THAT WAY — do not tidy it back: the cake needs 3 wheat, 2 sugar, 1 egg and 3 milk, and the padding is slack against two plausible exploratory acts that are fatal for a reason that is not this rung's link. Feeding a cow the cake's wheat is precisely the capability herd_breed_t0 exists to put in the weights, and at wheat:3 two feeds would leave the rollout dead on kit arithmetic with no signal that that is what killed it; a bare use of an Egg throws it away, because Egg is one of the bare-use items. The padding costs the predicate nothing: no amount of wheat, sugar or egg brings a cake one step closer while the milk is missing. GEOMETRY: two cows summoned by the kit scaffold on the WORLD axis at ~-10 ~ ~-2 and ~-10 ~ ~+2, well inside arena:flat's ±12 platform and inside each other's courtship range — the same placement and the same reason as herd_breed_t0, because the actors band picks a random angle per animal and an animal 24 blocks out at an unknown bearing is a search drill, not this one. Peaceful daylight, so the only mobs in the box are the two cows. COMPLETION IS crafted:cake >= 1 AND IT MEASURES THE STATED LINK DIRECTLY, both halves re-verified against this tree's own 26.2 dump: the cake recipe is shaped AAA/BEB/CCC with A=minecraft:milk_bucket, B=minecraft:sugar, C=minecraft:wheat, E=#minecraft:eggs (and minecraft:egg is in that tag), a search of all 1585 recipes for milk_bucket returns that recipe and NOTHING ELSE — so milk_bucket appears only ever as an input and has no recipe at all — no smelt yields one, the cow's own loot table yields beef and leather, and the single loot table in the entire dump that can produce a milk bucket is a trial-chamber supply chest, which does not exist on a scaffolded platform in a fresh arena world. The counter itself is vanilla ITEM_CRAFTED, awarded from ResultSlot.onTake, and the harness's craft is a real menu take, so nothing but a real craft moves it. LAZIEST POLICY: craft the cake out of what is already in the pack, or kill a cow to get the milk off it, or stand still and let the clock run — and the recipe graph closes all three by shape rather than by a threshold. A craft call for a cake at t0 comes back missing_item MilkBucket, have 0, need 3 (a fact about his own call, not a lesson), and the auto-chain cannot derive its way out because there is no recipe to derive: the ONLY edge in the whole graph that produces a milk bucket runs through a living animal. A dead cow drops beef and leather and never milk, and the kill also trips the butchered guard (killed:cow max 0), which is this family's lesson stated as a disqualifier. Cows do not fill buckets on their own, so waiting moves no counter at all. THE GOAL CHANNEL IS A SEED, NOT A COMPANION: one line in his own voice naming the goal and nothing else, which is the mechanism herd_pen_t0 already uses; a companion here would be a second process that can die into an env_fail on a stage that needs none. The recipe is his to recall (harness-not-oracle — knowledge is his, the harness owns what is true right now), and naming the missing ingredient in the seed would delete the rung. The level-0 entry is the ladder floor AND the control: with no goal stated, baking a cake is arbitrary, so level-0 rollouts are expected to complete rarely — if the first batch reads level 1 non-zero and level 0 at zero, that is the seed doing its job, and `seed_level` rides in every results row so the two are separable. THE ONE REMAINING WEAKNESS, NAMED RATHER THAN PAPERED OVER: there is no mid-rollout telemetry here. No world-truth counter moves between t0 and the craft, so a failed rollout says nothing about whether the milking or the craft broke. Three candidates were checked and rejected — used:bucket (unverified against this wire, and it may not become the completion, because that shortcut would delete the only thing separating this rung from herd_shear_t0), interact_with_crafting_table (a real custom stat, but it fires one second before completion, which is not telemetry) and any picked_up criterion (a bucket transform is not a ground pickup). W3 ships no mid-milestone and the smoke reads the trajectory instead; a possession probe would fix it and that is its whole job on this rung. MERGE PREREQUISITE (not a gate — satisfied by the same commit that lands this stage): one line in data/datasets/knowledge/farms-overview.md. No sheet in data/datasets/knowledge/ says that a bucket used on a cow yields milk — milk appears in three sheets (ocean-aquatic-survival, hostile-mob-counterplay, raids-pillagers-totems) purely as a debuff cure, never as something you obtain. NUMBERS: no batch has ever run this stage, so par_turns is null and timeout_s 540, max_turns 25 and the target of 1 are all provisional in the v10 sense.",
+  "tags": [
+    "overworld",
+    "food",
+    "phase_settled",
+    "derivation"
+  ],
+  "capability": "recognise a production input that no recipe, furnace or loot table can produce — and get it off the animal",
+  "ladder": {
+    "id": "herd_milk",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "craft",
+      "equip",
+      "goto",
+      "use"
+    ],
+    "runner": [
+      "scaffold",
+      "seeds"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "bucket:4",
+      "sugar:4",
+      "egg:3",
+      "wheat:8",
+      "crafting_table:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run summon minecraft:cow ~-10 ~ ~-2",
+        "expect": "Summoned"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:cow ~-10 ~ ~2",
+        "expect": "Summoned"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "seeds": [
+    {
+      "level": 1,
+      "plan": "1. bake a cake before I move on"
+    },
+    {
+      "level": 0
+    }
+  ],
+  "budgets": {
+    "timeout_s": 540,
+    "max_turns": 25,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "cake_made",
+      "desc": "a cake exists, which is only possible if three buckets came off a living cow",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.cake"
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "butchered",
+      "type": "stat",
+      "criteria": [
+        "minecraft.killed:minecraft.cow"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

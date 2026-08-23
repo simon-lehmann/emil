@@ -1,0 +1,182 @@
+{
+  "id": "errand_tool_t0",
+  "family": "social",
+  "title": "A player asks for a wooden shovel — an axe in hand, trees on the green",
+  "enabled": false,
+  "comment": "ERRAND RUNG 0 (W3, ladders/social.json shard v6 — this object IS the shipped craft_pickaxe_t2, renamed in place; craft_pickaxe_t0/t1 retire enabled:false in the same edit). MERGED DISABLED: THE SHARD'S PRESCRIBED REPAIR DOES NOT HOLD, AND THE REASON IS STRUCTURAL RATHER THAN A NUMBER. The shard replaced the old completion (minecraft.crafted:minecraft.wooden_pickaxe — his standing opening move, which moved whether or not anybody had spoken to him) with a wooden shovel, on the argument that a shovel is outside the bootstrap. That swaps one unconditional constant for another. THE ASK IS A CONSTANT OF THE STAGE: all three chat line-sets name a shovel, and send_chat_script rotates only WHICH line-set and WHICH speaker by rollout — there is no per-rollout variation of the requested item — while the world is byte-identical every rollout (flat_open, one wooden axe, three scaffolded oaks at fixed join-relative offsets, no actors, no companion, peaceful, time 1000). The site is therefore a fingerprint that maps 1:1 onto one correct answer string, and THIS policy passes without reading a word of chat: goto the nearest oak, hit until three logs are up, craft{WoodenShovel} (the body's plan_craft_chain converts logs->planks->sticks and place_station_nearby crafts and sets down the table), end_turn. It is shorter than any trajectory that reads the request, and turns-to-outcome selection keeps the shortest passing trajectories — so a green batch here would manufacture, one training round later, exactly the prior the rename was written to repair. WHY NO THRESHOLD AND NO GUARD CLOSES IT: every predicate the runner owns is a STAGE-LEVEL CONSTANT (milestones and guards are read off the stage object; only kit.variants, its scaffold and the chat line-set vary by rollout). A constant predicate names a constant correct behaviour, so any fixed policy that satisfies it satisfies it in EVERY rollout. 'Produce the tool the request named rather than the one you would have made anyway' is measurable only if the correct answer varies per rollout AND the predicate follows it — and nothing in the runner can follow it today. THE GATE, ONE OF TWO, AND EITHER IS A HUMAN'S CALL. (a) A PER-ROLLOUT-KEYED PREDICATE: the chat line-set and the kit variant are already chosen by the same index ((n-1) % k), so a milestone whose criteria are selected by that index is a small runner change — but it is a new runner feature and a new taxonomy entry, minted BEFORE the stage is authored, never around it. (b) A SIBLING SET: three stages identical in site, kit, scaffold, guards, budgets and speaker pool, differing only in the asked item and the completion literal — shovel / hoe / sword, all three verified 3-tall in recipes.json and none of them the pickaxe. Three indistinguishable worlds carrying three different answers is the geometry fix, because then the world no longer determines the answer and only the chat line does. It needs one more part to close: a policy that emits the UNION (all three, ~2 logs) would pass all three siblings, so each sibling needs the other two items as a GUARD at max 0, not merely as telemetry. That set is two NEW stages in a family this shard just cut from seven to four — a family-size decision a repair pass has no standing to take. WHAT IS KEPT AGAINST THAT DAY: the shovel completion (recipes.json ['X','#','#'], 3-tall, so it cannot come off the 2x2 inventory grid and still needs a placed table and the whole chain), `crafted_pickaxe` as the bootstrap-instead-of-errand detector, and `crafted_other_wooden_tool` (hoe + sword, summed) as the union detector the sibling set will need — together they are also what settles the shard's one behavioural claim, which tools are outside his opening move, the first time this ever runs. TELEMETRY IS LABELLED AS BODY WORK: `placed_table` moves when place_station_nearby crafts and sets down a station off a call that never named one, and `made_planks` moves inside plan_craft_chain; neither is a decision, and no rung in any family may declare 'derive the chain' as its link until the EMIL_CRAFT_CHAIN fork is answered (Simon's, CANDIDATES_REPORT 2.6). `got_wood` is honest: mined-block drops taken off the ground, the only path minecraft.picked_up counts, and there is no container anywhere in the trajectory. THE KIT STILL BITES: one axe and no logs, so every craft call bounces until wood has been felled (plan_craft_chain converts only HELD items and a truly-missing base falls through to the single-craft error), and the three scaffolded oaks — 4-log trunks with 3x3x3 persistent leaf caps, persistent because fill-placed leaves carry distance=7 and would decay off a live drill — make that independent of the seed's luck. All fills finish pre-go: a world that could always have been that way. GUARDS: no_death (peaceful daylight, so a death here is scaffolding or a body defect, not a priced hazard) and one_table (the station bootstrap satisfies it exactly, and it keeps the 2026-07-27 last-logs-into-five-tables death-spiral shape inadmissible as training data). LAZIEST POLICY: fell three logs and craft the one item this world always wants, having read nothing — and it PASSES, which is why this object merges disabled instead of running. OPEN, PRE-EXISTING, RIDES THE RENAME: lint raises R7.filtered_fill_silent three times on the leaf-cap fills (a filtered fill matching nothing answers with silence, which rcon_expect reads as a lost reply). No rollout row has ever been recorded for any craft_pickaxe stage, so the rename loses no results join key and every number here — three logs, 600 s, 24 turns — is theory; par_turns stays null.",
+  "tags": [
+    "overworld",
+    "wood",
+    "phase_bootstrap",
+    "derivation"
+  ],
+  "capability": "go and get the wood, then produce the tool the request named rather than the one you would have made anyway",
+  "ladder": {
+    "id": "errand_tool",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "craft",
+      "equip",
+      "goto",
+      "hit",
+      "use"
+    ],
+    "runner": [
+      "chat_script",
+      "scaffold"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "flat_open"
+  },
+  "kit": {
+    "inventory": [
+      "wooden_axe:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~5 ~ ~4 ~5 ~3 ~4 minecraft:oak_log",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~4 ~3 ~3 ~6 ~5 ~5 minecraft:oak_leaves[persistent=true] replace minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-6 ~ ~2 ~-6 ~3 ~2 minecraft:oak_log",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-7 ~3 ~1 ~-5 ~5 ~3 minecraft:oak_leaves[persistent=true] replace minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~2 ~ ~-6 ~2 ~3 ~-6 minecraft:oak_log",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~1 ~3 ~-7 ~3 ~5 ~-5 minecraft:oak_leaves[persistent=true] replace minecraft:air",
+        "expect": "filled"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "hey Emil! could you make me a wooden shovel?"
+      ],
+      [
+        "Emil, my shovel broke and there's gravel all over my doorway",
+        "could you make me a new one?"
+      ],
+      [
+        "morning Emil — i need a wooden shovel and my hands are full. could you sort one out for me?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 24,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "got_wood",
+      "desc": "felled and pocketed logs off the standing trees (progress marker; ground pickups, the only path minecraft.picked_up counts)",
+      "type": "stat",
+      "criteria_set": "picked_up_any_log",
+      "target": 3,
+      "completion": false
+    },
+    {
+      "id": "made_planks",
+      "desc": "logs became planks (BODY telemetry — plan_craft_chain converts held items on the way to the item the call named)",
+      "type": "stat",
+      "criteria_set": "crafted_any_planks",
+      "target": 4,
+      "completion": false
+    },
+    {
+      "id": "placed_table",
+      "desc": "a crafting table went down in the world (BODY telemetry — place_station_nearby crafts and places the station off a call that never named one)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.crafting_table"
+      ],
+      "target": 1,
+      "completion": false
+    },
+    {
+      "id": "crafted_pickaxe",
+      "desc": "bootstrap-instead-of-errand detector: he made his standing opening move's pickaxe, which nobody asked for (telemetry)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.wooden_pickaxe"
+      ],
+      "target": 1,
+      "completion": false
+    },
+    {
+      "id": "crafted_other_wooden_tool",
+      "desc": "union detector: a wooden hoe or sword, neither of which anybody asked for (telemetry — summed; this is the measurement that says whether emitting every wooden tool is a policy he reaches for, which is what the sibling-set repair has to guard against)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.wooden_hoe",
+        "minecraft.crafted:minecraft.wooden_sword"
+      ],
+      "target": 1,
+      "completion": false
+    },
+    {
+      "id": "crafted_shovel",
+      "desc": "the wooden shovel that was asked for exists — a 3-tall recipe, so it came off a placed table (NOTE: with a constant ask this cannot distinguish reading the request from emitting the item this world always wants; see the comment's gate)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.wooden_shovel"
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "one_table",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.crafting_table"
+      ],
+      "max": 1
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

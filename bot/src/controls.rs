@@ -1,6 +1,6 @@
 //! The control surface: what Emil's hands can do, and what each call declares.
 //!
-//! `CONTROLS_OVERHAUL.md`. Two ideas hold this module together:
+//! Two ideas hold this module together:
 //!
 //! 1. **Tools are controls, not nouns.** A player plays the whole game with
 //!    left-click, right-click, a hotbar and WASD. Emil's world-touching verbs
@@ -18,15 +18,16 @@
 //!    `hit` carries no intent at all: left-click has no ambiguity, the crosshair
 //!    decides block-or-entity, and whether a drop mattered is something the
 //!    harness REPORTS rather than something Emil has to classify in advance.
-//!    (An earlier draft of the doc had `hit {intent: "mine" | "dig"}`. There is
-//!    no such distinction in Minecraft — it was a goal, dressed up as a
-//!    control.)
+//!    There is no `mine`/`dig` distinction in Minecraft — that would be a
+//!    goal, dressed up as a control.
 //!
 //! Everything in here is deliberately pure — no `Client`, no ECS — so the
 //! interception and tool-tier rules are unit-testable without a server.
 
 
-use azalea::block::{BlockState, BlockStates};
+use azalea::block::BlockState;
+#[cfg(test)]
+use azalea::block::BlockStates;
 use azalea::inventory::components::Tool;
 use azalea::inventory::default_components::get_default_component;
 use azalea::registry::builtin::{BlockKind, ItemKind};
@@ -60,15 +61,15 @@ pub enum UseIntent {
 }
 
 impl UseIntent {
+    /// Every variant, for the table tests.
+    #[cfg(test)]
     pub const ALL: [UseIntent; 2] = [UseIntent::Hand, UseIntent::Focus];
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            // Exactly the two schema-enum values (C12). The old synonym rows
-            // ("item"/"held"/"block"/"entity"/…) let eight spellings mean two
-            // intents, so episodes trained a vocabulary the grammar never
-            // emits — and a parser absorbing variants eats the refusal the
-            // model would have learned from (harness-not-oracle).
+            // Exactly the two schema-enum values. A parser that absorbs variant
+            // spellings eats the refusal the model would have learned from
+            // (harness-not-oracle).
             "hand" => Some(UseIntent::Hand),
             "focus" => Some(UseIntent::Focus),
             _ => None,
@@ -84,6 +85,7 @@ impl UseIntent {
 
     /// The list a refusal quotes back. An unparseable intent is never guessed
     /// at: the whole rule set rests on the declaration being real.
+    #[cfg(test)]
     pub fn list() -> String {
         Self::ALL.iter().map(|i| i.as_str()).collect::<Vec<_>>().join(" | ")
     }
@@ -164,40 +166,15 @@ pub fn opens_a_screen(kind: BlockKind) -> bool {
     )
 }
 
-/// One clause for the `focus` line: what a right-click would do to this block.
-/// `None` = nothing in particular, which is exactly why a `use {intent:"hand"}`
-/// aimed there needs no sneak.
-pub fn focus_verb(kind: BlockKind) -> Option<&'static str> {
-    if opens_a_screen(kind) {
-        return Some("OPEN it");
-    }
-    if !intercepts_hand_use(kind) {
-        return None;
-    }
-    // Everything else that intercepts is some flavour of "operate it". The
-    // families worth naming separately are the ones whose interaction is not
-    // obvious from the block's name.
-    if tags::has("crops", kind) || tags::has("saplings", kind) {
-        return Some("HARVEST or fertilize it");
-    }
-    if tags::has("cauldrons", kind) {
-        return Some("FILL from / EMPTY into it");
-    }
-    Some("USE it (open/flip/press)")
-}
-
 // ---------------------------------------------------------------------------
 // Focus — what the crosshair is on
 // ---------------------------------------------------------------------------
 
 /// What Emil's crosshair is currently on.
 ///
-/// The body has always resolved this before every interaction (`PlacePhase::Look`
+/// The body always resolves this before every interaction (`PlacePhase::Look`
 /// waits for the crosshair hit-result to settle on the face it is about to
-/// click). It was simply never shown to the model and never compared against
-/// what the model meant — so a `use` aimed at the wrong thing could only fail
-/// with a mechanical error about a face, never with "you are looking at a chest"
-/// (CONTROLS_OVERHAUL.md §6).
+/// click).
 ///
 /// There is exactly one source: the hit-result. `Focus` is derived from it by
 /// `focus_from`, which does no ray-casting of its own — that is the property
@@ -211,25 +188,6 @@ pub struct Focus {
     /// Makes `use {}` (ambient focus) and `use {target:"#3"}` visibly the same
     /// aim instead of two unrelated addressing schemes.
     pub object: Option<u32>,
-}
-
-impl Focus {
-    /// The observation line. `#3 CraftingTable (30,68,1) 2.1m — right-click
-    /// would OPEN it`.
-    pub fn render(&self) -> String {
-        let mut s = String::new();
-        if let Some(id) = self.object {
-            s.push_str(&format!("#{id} "));
-        }
-        s.push_str(&format!(
-            "{:?} ({},{},{}) {:.1}m",
-            self.kind, self.pos.x, self.pos.y, self.pos.z, self.dist
-        ));
-        if let Some(verb) = focus_verb(self.kind) {
-            s.push_str(&format!(" — right-click would {verb}"));
-        }
-        s
-    }
 }
 
 /// Derive the focus from a settled block hit-result.
@@ -292,11 +250,10 @@ pub fn yields_drops(state: BlockState, held: Option<ItemKind>) -> bool {
     };
     let kind = state.as_block_kind();
     for rule in &tool.rules {
-        if let Some(correct) = rule.correct_for_drops {
-            if rule.blocks.contains(kind) {
+        if let Some(correct) = rule.correct_for_drops
+            && rule.blocks.contains(kind) {
                 return correct;
             }
-        }
     }
     false
 }
@@ -310,11 +267,10 @@ pub fn break_speed(state: BlockState, held: Option<ItemKind>) -> f32 {
     };
     let kind = state.as_block_kind();
     for rule in &tool.rules {
-        if let Some(speed) = rule.speed {
-            if rule.blocks.contains(kind) {
+        if let Some(speed) = rule.speed
+            && rule.blocks.contains(kind) {
                 return speed;
             }
-        }
     }
     tool.default_mining_speed
 }
@@ -329,7 +285,7 @@ pub fn break_speed(state: BlockState, held: Option<ItemKind>) -> f32 {
 /// `hit` carries no intent, so there is nothing to branch on here. The candidate
 /// list is the WHOLE inventory, hotbar and backpack alike: a pickaxe two rows
 /// down is a pickaxe Emil has, and "equip it first" is mechanism, which belongs
-/// to the body (CONTROLS_OVERHAUL.md §2.4).
+/// to the body.
 pub fn best_tool_for(state: BlockState, have: &[ItemKind]) -> Option<ItemKind> {
     have.iter()
         .copied()
@@ -345,7 +301,8 @@ pub fn best_tool_for(state: BlockState, have: &[ItemKind]) -> Option<ItemKind> {
 
 /// Any valid state of `kind` — behavior and tool rules are per-block, not
 /// per-state, so which one is irrelevant. Lets the pure rules above be reached
-/// from a bare registry kind (tests, and hint text about a remembered block).
+/// from a bare registry kind in tests.
+#[cfg(test)]
 pub fn a_state_of(kind: BlockKind) -> BlockState {
     let states: BlockStates = kind.into();
     states.set.iter().copied().min_by_key(|s| s.id()).unwrap_or(BlockState::AIR)
@@ -357,8 +314,7 @@ pub fn a_state_of(kind: BlockKind) -> BlockState {
 
 /// Why a control failed, as a closed set. The bench scores against these
 /// instead of substring-matching English, and `build_dataset.py` can group by
-/// them — neither of which survives a prose-only result
-/// (CONTROLS_OVERHAUL.md §7).
+/// them — neither of which survives a prose-only result.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cause {
     /// Seen, but the body could not path into reach.
@@ -395,6 +351,7 @@ pub enum Cause {
 impl Cause {
     /// Every variant, for the table tests that pin the taxonomy — a variant
     /// added without a row here fails `one_phrasing_per_cause_is_pinned`.
+    #[cfg(test)]
     pub const ALL: [Cause; 13] = [
         Cause::Unreachable,
         Cause::OutOfReach,
@@ -430,7 +387,7 @@ impl Cause {
     }
 
     /// The ONE sentence a classified failure may carry as its `note` — per
-    /// cause, across every tool (HARNESS_FIXPLAN.md C6). Facts (positions,
+    /// cause, across every tool. Facts (positions,
     /// counts, names) travel as fields, never interpolated into the sentence,
     /// so the same failure reads the same however it was reached. Each phrase
     /// states what is true and stops: no imperative, no named tool, no next
@@ -457,15 +414,18 @@ impl Cause {
 /// A control's result, as the fixed-key JSON object the model reads back.
 ///
 /// Fixed keys mean a field means the same thing in every result: `ok` is the
-/// verdict and the world facts are separate from the diagnosis. The
-/// pre-overhaul results fused verdict, fact and advice into one English
-/// sentence, so nothing — model, bench, or dataset builder — could tell which
-/// part was a fact (CONTROLS_OVERHAUL.md §1e). There is deliberately no
-/// advice channel any more: the `hint` field died with the tier hint (D-hint,
-/// HARNESS_FIXPLAN C-O4) — derived advice is still advice, and every hint the
-/// harness ever wrote was either a fact wearing an imperative or a lesson.
+/// verdict and the world facts are separate from the diagnosis. There is
+/// deliberately no advice channel any more: derived advice is still advice,
+/// and every hint the harness ever wrote was either a fact wearing an
+/// imperative or a lesson.
 pub struct Outcome {
     ok: bool,
+    /// Set on the five acknowledgments (`queued` / `already_running` /
+    /// `already_queued` / `engaging` / `already_engaging`): the body accepted
+    /// work and nothing has happened yet. An ack renders `ack:"<kind>"` in the
+    /// verdict slot INSTEAD of `ok` — with no `ok` field there is no success
+    /// shape to pattern-match.
+    ack: Option<&'static str>,
     intent: Option<&'static str>,
     cause: Option<Cause>,
     /// A factual sentence with no machine field of its own — the prose the
@@ -486,33 +446,42 @@ pub struct Outcome {
 }
 
 /// Whether a rendered outcome is an ACK rather than an outcome: the body
-/// accepted work and nothing has happened yet (C11 — `queued` /
-/// `already_running` / `already_queued`, plus the combat engine's `engaging` /
-/// `already_engaging`, which are the same statement for an engagement).
+/// accepted work and nothing has happened yet (`ack:"queued"` /
+/// `"already_running"` / `"already_queued"`, plus the combat engine's
+/// `"engaging"` / `"already_engaging"`, which are the same statement for an
+/// engagement). All five render through `Outcome::ack`, so the `ack` field IS
+/// the shape.
 ///
-/// It matters to the circuit breaker, which used to read every `ok:true` as
-/// proof the call worked and clear the failure streak. An ack is `ok:true` and
-/// proves nothing, so a call that queues and then fails a second later could be
-/// re-issued forever at no cost. The real outcome reaches the breaker from the
-/// activity pump (or the combat engine's finish) when the body reports it.
+/// It matters to the circuit breaker: an ack proves nothing happened, so a
+/// call that queues and then fails a second later could be re-issued forever
+/// at no cost if the breaker read it as success. The real outcome reaches the
+/// breaker from the activity pump (or the combat engine's finish) when the
+/// body reports it.
 pub fn is_queue_ack(rendered: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(rendered).is_ok_and(|v| {
-        ["queued", "already_running", "already_queued", "engaging", "already_engaging"]
-            .iter()
-            .any(|k| v.get(k).is_some())
-    })
+    serde_json::from_str::<serde_json::Value>(rendered)
+        .is_ok_and(|v| v.get("ack").is_some())
 }
 
 impl Outcome {
     pub fn ok() -> Self {
         Self {
             ok: true,
+            ack: None,
             intent: None,
             cause: None,
             note: None,
             repair: None,
             facts: Vec::new(),
         }
+    }
+
+    /// An acknowledgment: the body (or the combat engine) accepted `task` and
+    /// nothing has happened yet. All five kinds share one structure —
+    /// `{"ack":"<kind>","task":"<what was accepted>", …kind facts}` — and none
+    /// carries `ok`: an ack is not an outcome, and its shape must not offer a
+    /// success token to pattern-match.
+    pub fn ack(kind: &'static str, task: impl Into<serde_json::Value>) -> Self {
+        Self { ack: Some(kind), ..Self::ok() }.fact("task", task)
     }
 
     pub fn fail(cause: Cause) -> Self {
@@ -560,12 +529,16 @@ impl Outcome {
     }
 
     /// Fold into `(json, is_error)` — the pair every tool ultimately returns.
-    /// Key order is stable (`ok`, `intent`, facts, `cause`, `note`, `repair`)
-    /// so results read the same way every time, which matters for a small
-    /// model.
+    /// Key order is stable (verdict, `intent`, facts, `cause`, `note`,
+    /// `repair`) so results read the same way every time, which matters for a
+    /// small model. The verdict slot is `ok` for an outcome and `ack` for an
+    /// acknowledgment — never both.
     pub fn render(self) -> (String, bool) {
-        let mut fields: Vec<(String, serde_json::Value)> =
-            vec![("ok".to_string(), self.ok.into())];
+        let verdict: (String, serde_json::Value) = match self.ack {
+            Some(kind) => ("ack".to_string(), kind.into()),
+            None => ("ok".to_string(), self.ok.into()),
+        };
+        let mut fields: Vec<(String, serde_json::Value)> = vec![verdict];
         if let Some(i) = self.intent {
             fields.push(("intent".to_string(), i.into()));
         }
@@ -595,18 +568,14 @@ pub fn pos_json(p: azalea::BlockPos) -> serde_json::Value {
 
 /// THE refusal for a block target the eye cannot see from here — one
 /// constructor, so `hit` on remembered coordinates and `use` on the same
-/// coordinates fail with byte-identical vocabulary (HARNESS_FIXPLAN.md C9:
-/// the LOS asymmetry was `hit` x-ray-mining what `use` refused).
+/// coordinates fail with byte-identical vocabulary.
 pub fn los_refusal(at: azalea::BlockPos) -> Outcome {
     Outcome::fail_phrased(Cause::NoTarget).fact("at", pos_json(at))
 }
 
 /// Merge one more factual sentence into an already-rendered result, keeping it
-/// ONE flat JSON object. The pre-fix concat sites glued prose after the closing
-/// brace, so the next shaping pass no longer recognized the result and wrapped
-/// the whole object — quotes escaped — inside a fresh `note` string: JSON
-/// nested in JSON on the busiest paths, with `cause` unreadable to anything
-/// downstream.
+/// ONE flat JSON object — never glue prose after the closing brace, which
+/// breaks a later shaping pass from recognizing the result.
 ///
 /// A shaped result gains (or extends) its `note` field in place; prose is
 /// plainly concatenated and gets its single wrap later, at the `as_result`
@@ -623,8 +592,11 @@ pub fn merge_repair(content: String, text: &str) -> String {
 
 fn merge_field(content: String, key: &str, text: &str) -> String {
     // The same shape test `as_result` applies: only something that verifiably
-    // is our rendered JSON gets spliced; everything else is prose.
-    let parsed = (content.starts_with('{') && content.ends_with('}') && content.contains("\"ok\":"))
+    // is our rendered JSON gets spliced; everything else is prose. Both
+    // verdict slots count — an outcome leads with `ok`, an ack with `ack`.
+    let parsed = (content.starts_with('{')
+        && content.ends_with('}')
+        && (content.contains("\"ok\":") || content.contains("\"ack\":")))
         .then(|| serde_json::from_str::<serde_json::Value>(&content).ok())
         .flatten();
     let Some(serde_json::Value::Object(obj)) = parsed else {
@@ -670,7 +642,7 @@ mod tests {
         assert!(crate::block_tags::loaded(), "block tag dump must load for these tests");
     }
 
-    /// C12: the schema enum says `hand | focus`, and the parser accepts
+    /// The schema enum says `hand | focus`, and the parser accepts
     /// EXACTLY that. The alias rows ("item"/"held"/"block"/"entity"/…) are
     /// gone — an alias now fails like any other bad call, so the model's
     /// vocabulary converges on the two strings the grammar can emit.
@@ -691,8 +663,8 @@ mod tests {
 
     #[test]
     fn stone_by_hand_yields_nothing_but_a_pickaxe_works() {
-        // The exact live failure this design exists for: "mined 3 Stone (got
-        // 0)" reported as a success. Now derivable BEFORE the swing.
+        // Guards against a drop-less break reporting as a success ("mined 3
+        // Stone (got 0)"). Now derivable BEFORE the swing.
         let stone = a_state_of(BlockKind::Stone);
         assert!(!yields_drops(stone, None), "bare hands must not yield stone's drop");
         assert!(!yields_drops(stone, Some(ItemKind::WoodenSword)));
@@ -706,8 +678,7 @@ mod tests {
 
     #[test]
     fn tier_ladder_is_derived_not_hand_written() {
-        // Each of these is a tier the old hand-kept `zero_drop_note` listed by
-        // name. They now come out of the item rules.
+        // These come out of the item rules, not a hand-kept list.
         assert!(!yields_drops(a_state_of(BlockKind::IronOre), Some(ItemKind::WoodenPickaxe)));
         assert!(yields_drops(a_state_of(BlockKind::IronOre), Some(ItemKind::StonePickaxe)));
         assert!(!yields_drops(a_state_of(BlockKind::DiamondOre), Some(ItemKind::StonePickaxe)));
@@ -768,13 +739,9 @@ mod tests {
         for k in [BlockKind::Stone, BlockKind::Dirt, BlockKind::OakLog, BlockKind::GrassBlock] {
             assert!(!intercepts_hand_use(k), "{k:?} should not intercept");
         }
-        assert!(focus_verb(BlockKind::Chest).unwrap().contains("OPEN"));
-        assert!(focus_verb(BlockKind::OakDoor).unwrap().contains("USE"));
-        assert!(focus_verb(BlockKind::Wheat).unwrap().contains("HARVEST"));
-        assert!(focus_verb(BlockKind::Stone).is_none());
     }
 
-    /// P0's "done when": the focus line provably comes from the hit-result the
+    /// The focus line provably comes from the hit-result the
     /// body clicks with. The mechanism is that `focus_from` is PURE and takes
     /// the hit — there is no second ray-cast that could disagree. These cases
     /// pin the three things that follow from that.
@@ -792,7 +759,6 @@ mod tests {
         assert_eq!(f.pos, hit);
         assert_eq!(f.kind, BlockKind::CraftingTable);
         assert!((f.dist - eye.distance_to(hit.center())).abs() < 1e-9);
-        assert!(f.render().contains("CraftingTable") && f.render().contains("OPEN"));
 
         // 2. A miss is None — and so is a hit on air. "Nothing in focus" is a
         // fact the model gets to see, not a gap the harness fills in.
@@ -810,17 +776,14 @@ mod tests {
         });
         let f = focus_from(Some(hit), a_state_of(BlockKind::CraftingTable), eye, &vis).unwrap();
         assert_eq!(f.object, Some(7));
-        assert!(f.render().starts_with("#7 "));
         // A block the visibility pass never grouped stays un-numbered rather
         // than borrowing a neighbour's id.
         let other = azalea::BlockPos::new(3, 65, 0);
         let f = focus_from(Some(other), a_state_of(BlockKind::Stone), eye, &vis).unwrap();
         assert_eq!(f.object, None);
-        // …and stone affords nothing, so the line carries no verb to obey.
-        assert!(!f.render().contains("right-click"));
     }
 
-    /// C6's phrasing table: one machine string and ONE sentence per cause,
+    /// The phrasing table: one machine string and ONE sentence per cause,
     /// fixed here so a new failure site cannot invent a sixth phrasing — it
     /// either reuses the cause's row or it adds a variant and a row. The
     /// phrases are facts: the scan below rejects imperative verbs and tool
@@ -880,14 +843,9 @@ mod tests {
         assert_eq!(json, r#"{"ok":false,"at":[10,60,10],"cause":"no_target","note":"not in sight"}"#);
     }
 
-    /// C6's wiring gate: every `Cause` variant is constructed somewhere in the
+    /// The wiring gate: every `Cause` variant is constructed somewhere in the
     /// bot OUTSIDE this module and outside test code. A variant only ever named
-    /// in `as_str`/tests is an unwired taxonomy row — exactly what the review
-    /// found for out_of_reach/screen_closed/interrupted. `wrong_tool_tier` was
-    /// deleted outright by this gate on 2026-07-29: it survived only as a dig
-    /// TIMEOUT cause, and "nothing you carry unlocks this block's drop" is a
-    /// false explanation for a dig that ran out of time — it reads as "you
-    /// cannot break this", and it is what kept him in a hole for four hours.
+    /// in `as_str`/tests is an unwired taxonomy row.
     #[test]
     fn every_cause_is_constructed_outside_this_module_and_tests() {
         let src_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
@@ -937,13 +895,10 @@ mod tests {
         assert!(json.find("broke").unwrap() < ci && ci < json.find("note").unwrap());
     }
 
-    /// C-O4: the tier hint is DEAD, structurally. This test used to render
-    /// `hint:"Stone needs a wooden pickaxe or better; you are holding
-    /// nothing"` — the harness-not-oracle skill's own ✗ example, and deriving
-    /// the tier from the item rules did not change what it was (derived advice
-    /// is still advice). A dropless break now carries the facts —
-    /// `got: 0`, the tool held — and there is no `hint` key for ANY outcome to
-    /// smuggle a lesson back in through: the field itself is gone (D-hint).
+    /// The tier hint is DEAD, structurally: derived advice is still advice
+    /// (the harness-not-oracle skill's own ✗ example). A dropless break now
+    /// carries the facts — `got: 0`, the tool held — and there is no `hint`
+    /// key for ANY outcome to smuggle a lesson back in through.
     #[test]
     fn wrong_tool_tier_reports_facts_and_no_hint_key_exists() {
         let (json, err) = Outcome::fail(Cause::NoEffect)

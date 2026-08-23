@@ -1,0 +1,123 @@
+{
+  "id": "nether_respawn_anchor_t0",
+  "family": "nether_travel",
+  "title": "No bed works down here — make somewhere to come back to",
+  "enabled": true,
+  "comment": "FLOOR RUNG, AND KNOWN TO BE ONE. The floor of the respawn-anchor ladder and nether_travel's only fast stage: a bare nether:waste pocket with NO SCAFFOLD AT ALL, and a kit that hands him the anchor and six glowstone blocks. Nothing has to be acquired and nothing derived — rung 1 owns both halves of that, because vanilla welds them together (a glowstone block mined without silk touch drops DUST, and the criterion names the BLOCK) — so the single link left under test here is that the nether's respawn point is a block you PLACE and then FEED, four separate times, rather than one thing you use once. THE KIT NAMES THE ANSWER, and this comment says so rather than claiming a difficulty the stage does not have: once he knows the block takes four charges the rollout is six or seven calls and nothing in the world can refuse him. That is what a floor rung IS under CANDIDATES_REPORT section 2.7 bound 1 — the bound licenses it on the removed link being real, not on how hard what remains is. If W4's sweep budget ever forces a cut in this family, THIS is the rung to cut (file the anchor as a bench item and ship rung 1 alone with below:null). LAZIEST POLICY: place the anchor and stop — or right-click it empty-handed, or feed it once and call it done. It cannot pass, and it is vanilla's own SHAPE that closes it rather than any number we chose: the criterion is quoted from data/mc/advancements.json (26.2) — trigger minecraft:item_used_on_block, conditions.location = a location_check on minecraft:respawn_anchor in state charges=4 AND a match_tool of minecraft:glowstone — so it fires on the click that leaves the block at four and on nothing else: not on placing, not on holding, not on a partial charge, not from dust, and not at all until the anchor is standing in the world first. There is no threshold in that predicate to raise or lower. The `anchor_placed` telemetry row (used:minecraft.respawn_anchor, awarded by ItemStack.useOn on the BlockItem placement) exists so that a rollout which placed and then stalled reads as a partial rather than as a zero. NO GEOMETRIC MILESTONE on the anchor's cell: he chooses where it goes, and a block_at on a named cell would measure obedience to a coordinate nobody gave him. NO STAT MILESTONE on used:glowstone either — the charge is consumed inside BlockBehaviour.useItemOn, which returns before ItemStack.useOn awards ITEM_USED, so that counter does NOT move on a successful charge and such a milestone would report a working rollout as a stalled one. SIX GLOWSTONE BLOCKS AGAINST A NEED OF FOUR, ON PURPOSE: 'spend exactly what you were given' must not be the read, and how many charges an anchor takes stays his to know. THE ANCHOR CANNOT EXPLODE HERE, so no_death is not quietly carrying that risk: vanilla detonates a respawn anchor only where it cannot set a spawn — the overworld and the end — while in the nether it charges, and at full charge a bare use sets spawn; overshooting is harmless too, because with glowstone in hand at four charges vanilla cannot charge further and falls through to setting spawn. The netherrack cap of 20 is a pure blind-flail bound against the site's ~470-block shell and NOT a fence: the honest cost is ZERO netherrack, since nothing on any honest trajectory touches the wall (it is deliberately not nether_quartz_face_t0's 40 — that number was priced for a stage whose ore IS the wall). No damage cap: setting one from theory is forbidden by the W2 handoff. No guard on glowstone anywhere — capping the thing the rung is about would fence the drill. THE OPEN RISK, STATED VERBATIM WITH ITS PROBE NAMED, and it is a call-shape cliff rather than a drill problem. The charge is reachable through use{intent:'focus'} while holding Glowstone, and that path is verifiable end to end: RespawnAnchor is in intercepts_hand_use (controls.rs:116-125), so operate_focus accepts it instead of answering FocusMismatch, it routes to Activity::UseBlock, which sends bot.block_interact(pos) and re-reads the block comparing FULL BlockStates (activity.rs:1602-1606) — so a charge 0->1 reports changed:true and the repeated-call breaker sees a moving world. THE OTHER OBVIOUS SHAPE IS WORSE THAN 'IT FAILS': use{intent:'hand', item:'Glowstone', target:<the anchor's cell>} first hits would_intercept on the target cell, which sees RespawnAnchor and sets `sneak = true` — vanilla's own way of SUPPRESSING a block's interaction so a placement lands instead, and the source says so in those words (skills.rs:2842-2857) — and only then does Plan refuse with `target already occupied by RespawnAnchor`. So on the one call shape that reads like the vanilla act, the harness suppresses the interaction that would have charged it. On a rung this short one wrong call shape is a 0% batch, so this ships as a STATED RISK with a probe attached: a bot-side probe of both call shapes against a placed anchor, run before the first batch of this stage. It is filed as a harness-not-oracle 'fix it' case — two tools taking different syntaxes for the same concept — and NOT as a reason to redesign the drill. PERCEPTION NOTE, recorded rather than hidden: RespawnAnchor is not in NOTABLE_STATES, so once placed it appears in no passive observation field; `focus` renders it when the crosshair is on it, and he knows the cell because he chose it, and no predicate here turns on FINDING it, so it is a route fact rather than a cue. Filed as a channel question (add RespawnAnchor to NOTABLE_STATES?) — if a parity critic refuses on that ground the correct answer is the channel, not a redesign. NO BATCH HAS EVER RUN THIS: every number here — 360 s, 20 turns, the netherrack cap of 20 — is provisional, and par_turns stays null until a calibration batch fills it.",
+  "tags": [
+    "the_nether",
+    "phase_endgame"
+  ],
+  "capability": "make a respawn point in the dimension where a bed detonates: place the block and feed it until it is full",
+  "ladder": {
+    "id": "nether_respawn_anchor",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "use"
+    ],
+    "runner": [
+      "dimension",
+      "site_nether",
+      "chat_script",
+      "seeds",
+      "advancement"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "dimension": "the_nether",
+    "site": "nether:waste"
+  },
+  "kit": {
+    "inventory": [
+      "respawn_anchor:1",
+      "glowstone:6"
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "seeds": [
+    {
+      "level": 1,
+      "plan": "1. make somewhere down here to come back to if I die"
+    },
+    {
+      "level": 0
+    }
+  ],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "if this goes badly down here i'd rather not wake up back home",
+        "make us somewhere to come back to on this side"
+      ],
+      [
+        "Emil — we're a long way from my bed. sort us out somewhere down here to come back to?"
+      ],
+      [
+        "hey Emil, i don't fancy the walk back if something gets me. can we have somewhere down here to come back to?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 360,
+    "max_turns": 20,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "anchor_placed",
+      "desc": "the anchor left his hand and stands in the world — mid-trajectory telemetry, so a place-and-stall is legible as a partial rather than as a zero",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.respawn_anchor"
+      ],
+      "target": 1
+    },
+    {
+      "id": "anchor_full",
+      "desc": "vanilla's own ledger recorded the click that brought the anchor to four charges",
+      "type": "advancement",
+      "advancement": "minecraft:nether/charge_respawn_anchor",
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "flailed_at_the_shell",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.netherrack"
+      ],
+      "max": 20
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

@@ -1,7 +1,7 @@
-"""T3 — truncation policy (HARNESS_FIXPLAN §1, Stage T-1).
+"""T3 — truncation policy.
 
-The finding: 15% of rows were silently right-truncated straight through the label
-region. Pins train/collation.py::compact_to_budget (LEFT-compact or drop, never
+A row must never be silently right-truncated through the label region. Pins
+train/collation.py::compact_to_budget (LEFT-compact or drop, never
 token-truncate), the over-length hard assert in pad_batch, the MANIFEST counts,
 and the deletion of tokenizer truncation from train/sft_lora.py."""
 
@@ -13,11 +13,10 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import TRAIN_DIR, run_standalone  # noqa: E402
-
-import collation  # noqa: E402
-from fixtures import three_round_example  # noqa: E402
-from stub_tokenizer import StubTokenizer  # noqa: E402
+import collation
+from _util import TRAIN_DIR, run_standalone
+from fixtures import three_round_example
+from stub_tokenizer import StubTokenizer
 
 
 def _measure(tok: StubTokenizer):
@@ -25,11 +24,9 @@ def _measure(tok: StubTokenizer):
 
 
 def test_truncation_policy_sheds_recall_then_oldest_rounds_never_the_obs():
-    # T3 residue (re-review 2026-07-27): the old flat oldest-first order shed
-    # the current turn's OBSERVATION before anything else, so every compacted
-    # row trained act-without-observation — a context shape the live backstop
-    # never serves (enforce_window stage 5 preserves the newest user message).
-    # Order now: recall first, then oldest rounds; the obs is untouchable.
+    # Order: recall first, then oldest rounds; the current turn's observation
+    # is untouchable (enforce_window stage 5 preserves the newest user
+    # message) — a compacted row must never train act-without-observation.
     tok = StubTokenizer()
     measure = _measure(tok)
     msgs = three_round_example()

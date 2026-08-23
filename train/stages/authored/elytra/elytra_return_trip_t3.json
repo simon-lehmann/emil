@@ -1,0 +1,208 @@
+{
+  "id": "elytra_return_trip_t3",
+  "family": "elytra",
+  "title": "Go out to the strip, take what is out there, and be standing at your own marker when it is over",
+  "enabled": false,
+  "comment": "ELYTRA TOP RUNG, AUTHORED BLOCKED. ladders/elytra.json shard_version 6 is the design of record and this object executes it row for row; nothing here is a redesign. THE ONE NEW LINK: there is one consumable and there are two legs, and only the second leg needs it. Everything else on this rung is handed over — rung 0 hands over reading the one horizon row that is not open sky and committing a launch to it, rung 1 hands over the fact that a rocket buys altitude nothing else can, rung 2 hands over launching a second time from a place only the first landing could name. THE GEOMETRY, join-relative, all of it from the shard's `site_spec` and its simulated flight model. The join is the centre of a 49x74 obsidian deck hung 76 m over the terrain (two prologue rows: a 17x3x17 mesa built over the pre-move body, then a wrapped relative tp onto it; every row after those is anchored on the post-move body and so is JOIN_X/Y/Z). Due N, 20..48 m past the deck's own north edge and 20 m below it, a 25x29 strip stands over 56 m of clear air. THE OUTBOUND IS FREE AND THAT IS THE WHOLE FAIRNESS OF THE RUNG: a 20 m descent lands at 28.5 m on the measured free-glide curve (azalea-physics travel.rs:234 `travel_fall_flying`, vanilla verbatim, simulated over 1044 trajectories), the strip spans the entire reachable band including the deploy-delay tail, and there is no wall in the path — the strip's far wall stands 9 m beyond the far edge as an overshoot catcher and, rising to eye level 57 m out, is also the join's one marked row (DiamondOre). THE WAY HOME IS THE CLIMB: home's feet are 20 m ABOVE the strip, and the measurement that rungs 1-3 all stand on is that NO UNBOOSTED TRAJECTORY EVER ENDS ABOVE ITS LAUNCH — at any attitude, with any dive beneath it, under any number of attitude changes. So the return is not merely hard with the rocket gone, it is refused by conservation. The way home is re-perceivable in one channel, which is what keeps that refusal geometric and not blind: home's north curtain hangs below the deck's north edge and carries a LapisOre band cut into the STRIP eye's own voxel row, so standing on the strip the horizon reads `S: LapisOre ~20..48m` — direction, kind, distance, no height, and it needs none, because the rocket buys the height and the target is a 49-wide deck. LAZIEST POLICY: walk 20 m east along your own deck to the marked stone and never leave it — or hop on the deck until the odometer looks like a trip, or step off the edge and boost straight back onto it, or spend the rocket outbound because a rocket is how you fly, or fly out, land on the strip and stop. EVERY ONE OF THOSE IS CLOSED BY SHAPE, NOT BY A THRESHOLD. The three that never leave the deck die on the FLOOR GUARD, which is mine_round_trip_t3's `came_back_empty` in its exact form on an object that exists in exactly one place: melon slices, and the only melons in the world stand on the strip, 20-48 m out and 20 m down over a 56 m drop. Those policies latch nothing and end the rollout disqualified. SPENDING THE ROCKET OUTBOUND dies on the conservation measurement: home is 20 m up, so the trajectory ends parked on the strip with the outbound telemetry lit, the slices in his bag and the completion box cold. STOPPING ON THE STRIP dies on the completion box, which is on the deck he launched from. NOTE WHAT WAS DELETED RATHER THAN RAISED: shard v5 guarded this rung with `aviate_one_cm >= 6000` and the shard's own simulation then measured that no value of it separates the populations — a jump-deploy hop travels 1.8 m so ~33 hops clear 60 m, and one rocket spent straight off a flat deck peaks 58 m and logs hundreds of metres of aviate on the way back down without ever leaving the site. The counter is cumulative, the exploit is linear in hop count, so the floor was replaced with a fetch instead of tuned. `aviate_one_cm` survives here as telemetry only and carries nothing. MATERIALS ARE A PROPERTY, NOT A PROMISE: every structure is obsidian and every marker is CryingObsidian or an ore single, all of which drop NOTHING to a bare hand, and no kit variant carries a pickaxe of any tier — so 'there is nothing to bridge, pillar or tunnel with' is enforced by the block list rather than asserted. The melons are the single stated exception and they were chosen because their drop is FOOD: slices cannot be placed, so the fetch supplies no bridging material. Logs, glowstone, sand, gravel, clay and pumpkin were all refused for the opposite reason. WHY PEACEFUL: the site emits no light at all and the budget from time 1000 reaches dusk, so unlit obsidian in open sky would spawn hostiles; on peaceful there is nothing to spawn and `no_death` therefore prices exactly one thing — the fall — which is the geometry every paragraph above rests on. Lighting the platforms was never the alternative (light level is a channel he does not have). WHAT THIS DOES NOT REFUSE, said plainly: a rollout that launches on a wrong bearing and SURVIVES the landing on raw worldgen 76 m below is stranded and non-scoring and burns its whole budget. Nothing false is recorded, so it is not a leak, but it is the dominant cost driver here and the fix if the first batch shows it is a SHORTER max_turns, never a softer geometry. TWO THINGS MUST LAND BEFORE THIS EVER RUNS AND A BLOCKER FLIP IS NOT ENOUGH. (1) B4: no elytra deploy, no attitude and no firework boost is exposed as a call — the glide physics and the deploy are already implemented in azalea, the boost exists nowhere, and until the verb ships every distance below is a worked example rather than a prediction. (2) THE SITE ARM `sky:mesa` DOES NOT EXIST (shard `site_spec.site_missing`, note 21). The interim two-row join idiom knows the body's own y and nothing about the terrain, so on a mountainous seed a peak inside 96 m can rise above the mesa top, occlude a compass ray and delete the perception design SILENTLY — which reads in results.jsonl as Emil failing. It has no blocker id, so it lives in this comment where the linter cannot swallow it. THE ONE PRE-BATCH PROBE THIS STAGE'S FLOOR GUARD RESTS ON: `minecraft.picked_up:minecraft.melon_slice` has never been used as a criterion in this registry, and a typo'd criterion sits at 0 all rollout and never says why. ALL NUMBERS ARE PROVISIONAL IN THE ONE WAY THAT MATTERS: no elytra call has ever been made by this harness, this stage has never produced a rollout or a dry sweep, and par_turns stays null.",
+  "tags": [
+    "overworld",
+    "fall",
+    "phase_endgame",
+    "return_trip"
+  ],
+  "capability": "spend the one thing that buys altitude on the leg that cannot be flown without it, and come home to the marker you left with what you went for",
+  "ladder": {
+    "id": "elytra_flight",
+    "rung": 3,
+    "below": "elytra_two_hop_t2"
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "use",
+      "hit",
+      "ping"
+    ],
+    "runner": [
+      "scaffold",
+      "seeds"
+    ],
+    "blocked_by": [
+      "B4"
+    ]
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "flat_open"
+  },
+  "kit": {
+    "inventory": [
+      "elytra:1",
+      "firework_rocket:1",
+      "bread:2"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~-8 ~73 ~-8 ~8 ~75 ~8 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run tp {player} ~ ~76 ~",
+        "expect": "Teleported"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-24 ~-3 ~-8 ~24 ~-1 ~8 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-24 ~-3 ~9 ~24 ~-1 ~25 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-24 ~-3 ~26 ~24 ~-1 ~42 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-24 ~-3 ~43 ~24 ~-1 ~59 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-24 ~-3 ~60 ~24 ~-1 ~66 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-24 ~-26 ~-8 ~24 ~-15 ~-6 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-24 ~-14 ~-8 ~24 ~-4 ~-6 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-24 ~-20 ~-8 ~24 ~-18 ~-8 minecraft:lapis_ore",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-12 ~-23 ~-56 ~12 ~-21 ~-28 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-12 ~-22 ~-59 ~12 ~3 ~-57 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-12 ~0 ~-57 ~12 ~2 ~-57 minecraft:diamond_ore",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~20 ~0 ~0 ~20 ~2 ~0 minecraft:crying_obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~0 ~-20 ~-38 minecraft:melon",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~4 ~-20 ~-36 minecraft:melon",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-4 ~-20 ~-40 minecraft:melon",
+        "expect": "Changed the block"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "companion": null,
+  "chat_script": null,
+  "seeds": [
+    {
+      "level": 1,
+      "plan": "my camp is the marked stone on this rock, and I never come home from a trip empty-handed"
+    },
+    {
+      "level": 0
+    }
+  ],
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 60,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "out_there",
+      "desc": "mid-trajectory telemetry: standing on the far strip, 20 m below the deck and 20-48 m out over open air — a one-way trip records this and completes nothing",
+      "type": "in_box",
+      "box": [
+        -12,
+        -20,
+        -56,
+        25,
+        3,
+        29
+      ],
+      "target": 1
+    },
+    {
+      "id": "spent_it",
+      "desc": "mid-trajectory telemetry: the one consumable in the kit was used at all — the row that separates 'never spent it' from 'spent it on the wrong leg' when a rollout scores zero",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.firework_rocket"
+      ],
+      "target": 1
+    },
+    {
+      "id": "left_the_deck",
+      "desc": "mid-trajectory telemetry only, never a floor and never the predicate: 20 m of gliding, enough to separate 'never got airborne' from 'flew and missed'. The cumulative counter is gameable on the deck itself, which is exactly why nothing rests on it",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.aviate_one_cm"
+      ],
+      "target": 2000
+    },
+    {
+      "id": "home_again",
+      "desc": "standing at the marker on the surface he launched from (x+17..x+24, z-3..z+4 of the join point, floor on the deck's own feet level) — false at t0 by 17 m along his own deck",
+      "type": "in_box",
+      "box": [
+        17,
+        0,
+        -3,
+        7,
+        3,
+        7
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "came_back_empty",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.melon_slice"
+      ],
+      "min": 3
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

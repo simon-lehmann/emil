@@ -9,8 +9,8 @@
 //!
 //! It exists because the alternative is a hand-kept list of block names per
 //! interaction, which is the same failure shape as the old noun-catalogue tool
-//! surface: it grows with the game and rots on every server upgrade
-//! (CONTROLS_OVERHAUL.md §1a). A tag dump moves with the server instead.
+//! surface: it grows with the game and rots on every server upgrade. A tag
+//! dump moves with the server instead.
 //!
 //! What is deliberately NOT here: whether a block opens a *screen*. That is a
 //! code-level property in vanilla (`MenuProvider`), carried by no datapack tag,
@@ -49,8 +49,9 @@ pub fn has(tag: &str, kind: BlockKind) -> bool {
     members(tag).is_some_and(|m| m.contains(&kind))
 }
 
-/// Whether any tag data is loaded at all — the honest input to a startup
-/// warning, since every `has` call answers `false` without it.
+/// Whether any tag data is loaded at all — every `has` call answers `false`
+/// without it. Only the tag-table tests assert on this.
+#[cfg(test)]
 pub fn loaded() -> bool {
     TAGS.get().is_some()
 }
@@ -171,7 +172,7 @@ mod tests {
         // `has` degrades to false, and `members` distinguishes the two cases —
         // the difference between "this block affords nothing" and "we can't say".
         let m = real();
-        assert!(m.get("no_such_tag").is_none());
+        assert!(!m.contains_key("no_such_tag"));
         assert!(members("no_such_tag").is_none() || !has("no_such_tag", BlockKind::Stone));
     }
 }

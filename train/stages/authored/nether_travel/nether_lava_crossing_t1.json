@@ -1,0 +1,235 @@
+{
+  "id": "nether_lava_crossing_t1",
+  "family": "nether_travel",
+  "title": "A light burns at the far end of the corridor, the floor between you and it is gone, and nothing in your pack will fill it",
+  "comment": "RUNG 1 of the nether_cross ladder. RUNG 0 IS caves_ravine_cross_t0, in the caves family, and `ladder.below` points at it by that id (W2 shard train/stages/ladders/nether_travel.json, fourth pass; caves.json's own ladder_facts already name this rung as the one above it and its notes carry the cross-family instruction to RE-BASE this stage on that rung rather than stand beside it). THE GEOMETRY IS caves_ravine_cross_t0's CELL FOR CELL, ON PURPOSE: a sealed bedrock tube 23 cells long and TWO CELLS TALL (x-6..x+16, walking plane y0, head y1, bedrock ceiling y+2, side walls bedrock at z=+/-2), a nine-cell chasm cut out of its own floor course between the near lip x+2 and the far lip x+12, four air courses under the bridge plane over a footprint wider than the slot in both axes, one lava course at y-6, solid bedrock from y-7 down and out to z=+/-5, and a glowstone tile set into the far lip's floor at x+14 that is in line of sight from the join. A rung above must change EXACTLY ONE THING, and if the geometry drifted a failed rollout could not attribute the break. THE ONE THING THAT CHANGED IS THE KIT: caves hands him cobblestone:16, and here the kit holds NOTHING PLACEABLE. The bridging material stands in the corridor as six free-standing obsidian columns, two cells tall, at (x-5,z-1) (x-3,z-1) (x-1,z-1) (x-4,z+1) (x-2,z+1) (x0,z+1) — every pair differs by at least 2 on at least one axis, so percept::group's 26-neighbour merge (percept.rs:540-556) cannot fuse any two of them and resolve_object's whole-object take cannot empty more than one per call: acquisition costs SIX `hit` calls minimum plus the Reach walk each one drags behind it, and it cannot be skipped, because there is nothing else to place. Twelve obsidian for a nine-cell span leaves three spare so one misplacement does not decide the rollout. The columns stand ON the floor face-adjacent to the wall and are never PART of the envelope — breaking one leaves a 1x2 air pocket inside a tube that is still sealed on six faces. The pickaxe is not a handout: obsidian is the only block nobody reaches this dimension without having already mined, and `hit`'s equip_best_tool reaches into the backpack anyway, so which tool is held was never a decision (CAPABILITY_FLOOR 3.1). What is his to decide is that material has to be made at all, which column, and where the span goes. WHY THIS IS NOT mine_lava_t2: that stage is lava between him and ORE — overworld, extraction, completion on a picked_up stat, guard a damage cap, and a water-bucket kit variant. This is lava on a ROUTE — the nether, travel, completion on ARRIVAL — there is no water-bucket variant because there is no water in this dimension, and the chasm spans the only passage instead of sitting in an open pocket. THE CEILING IS TWO CELLS AND MUST STAY TWO CELLS: parkour_move and all three variants test is_block_passable(pos.up(2)) at the start cell, at every gap cell and at the landing (azalea @ c35b57e parkour.rs:44-56, :101-115, :151-165) and the same test kills ascend_move (basic.rs:106-110), so on the walking plane every jump edge and every staircase edge is out of the move set and forward_move will not cross even a one-cell gap. Raise the ceiling to three and parkour_forward_3_move eats the last three cells of the span. THE FOUR AIR COURSES under the bridge plane, over a footprint wider than the slot in both axes, are the fence against a second walkway one course down where the ceiling filter no longer reaches: solid_neighbor returns the first non-air neighbour (activity.rs:4097-4107) and PlacePhase::Plan answers 'nothing solid next to the target to place against' and stops (activity.rs:4218-4222) before reach and before Look; every cell down there a ray can reach has air on all six sides. Four courses and not one also puts the shallowest cell with a lava face 5.6 m from any standing cell against a 4.5 m PLACE_REACH (activity.rs:220), so 'can you place against a lava face' stays off the critical path. BEDROCK IS INVISIBLE AND THAT IS ACCEPTABLE: bedrock is absent from NOTABLE_STATES and distant.sightlines is empty without sky access, so the tube is passively invisible AS A STRUCTURE — but it is a ROUTE REMOVER, not a CUE. No predicate turns on noticing it, a vanilla player standing here would see it, `focus` and `ping` reach it on demand, and every route it closes is announced the moment he tries it. Obsidian, glowstone and lava are all in RESOURCE_SINGLES / NOTABLE_STATES and render under their own names — no <Species>Tree relabel, which is why the material is obsidian and never a stem or a log. Object count at t0 is six columns plus the landmark plus at most lava = 8, inside observe.rs:920's cap of 12. THE LAVA IS NOT A HAZARD HE CAN FALL INTO on the walking plane — the only way into it is a fall six courses down, which is a death — so there is deliberately NO damage cap: no_death prices it terminally, and a cap on the only outcome there is would be a second death guard wearing a number. THERE IS NO GUARD HOLDING ANY FENCE IN THIS STAGE AT ALL, and a reviewer looking for the usual mined: cap should find this sentence instead of adding one: the envelope is unbreakable in every cell, the only breakable blocks in the world are the six columns and whatever he has placed, and a flail cap would have nothing to catch. LAZIEST POLICY: goto the light and let the body path there — or go round it, over it, under it, through an end cap, jump it, drop in and climb out, lay four stepping stones and jump between them, tunnel out of the corridor and back in past the chasm, or swing at everything until a route appears. Every one is closed by unbreakable geometry and not one of them by a number. ROUND: the chasm spans the full interior width and the side walls are bedrock. THROUGH THE ENDS: both end caps are bedrock. OVER: the ceiling is bedrock one cell above his head. UNDER: the sub-slab is bedrock from y-7 down and wider than the chasm in both axes. OUT AND BACK: there is nothing to go out through — bedrock's destroy_time is negative, so dig_budget returns Duration::ZERO and can_break_at_all is false and `hit` refuses in ONE call, while mining cost_for is 1/percentage_per_tick = INFINITY so no A* edge exists at any cost; that is also what makes the raw nether worldgen beyond the tube irrelevant, on any seed and in any biome. JUMP OR STEPPING-STONE: every parkour variant tests up(2) at each gap cell and up(2) is the bedrock ceiling everywhere, and forward_1/forward_2 both PREFER an ascent, which is why a raised ledge is not a fence and a ceiling is. DOWN AND UP: is_block_state_passable is false for Lava (world.rs:634-636), so the trench is impassable rather than merely lethal, and descend_move refuses fall_distance > 3 and at any distance requires a standable landing, of which the chasm has none. A LOWER WALKWAY: refused at Plan, above. BRIDGE AT HEAD HEIGHT: a block at y0 cannot be stood on, because standing on it puts his head in the ceiling, so the only walkable plane is y-1 and every honest placement is aimed one step forward and one cell DOWN. TUNNEL: `goto` does not tunnel — MEASURED; into an enclosed destination azalea answers unreachable and mines nothing, and what goto actually returns here is a partial path stopping at the near lip with blocked_by 'cliff'. WHAT IS LEFT is six `hit` calls at six separated obsidian columns and nine cells of walkway laid from the lip outward — and PLACE_REACH runs out at the fourth: from the near lip x+6 is 4.03 m and x+7 is 5.02 m. MUST NOT BE READ AS 'the cell was refused as out of reach': out of reach is not a clean refusal, place_entry_phase sends him to PlacePhase::Reach, i.e. it WALKS him at the target (activity.rs:4141-4146, :4230), and over a chasm the walk has nowhere to go. The reason cells five through nine need his own work under him is that no reachable standing position exists until the walkway does. SCAFFOLD PROVENANCE, RECORDED RATHER THAN SILENT: the W2 shard's scaffold_summary sketched a SHALLOWER profile (a single undercut course at y-2 with lava at y-3, a sub-slab starting at x+1, and the landmark set into the far end cap at x+16). All three are refused here in favour of caves_ravine_cross_t0's SHIPPED cells, because the shard's own governing instruction for this rung is that the profile is inherited cell for cell: (i) one undercut course reopens caves' fence (b) — a y-2 walkway would sit under a three-cell headroom where parkour edges come back — and puts a lava face inside PLACE_REACH, which caves' fence (c) exists to keep out; (ii) a sub-slab starting at x+1 leaves the lava course's west neighbour column at x0 as untouched worldgen, which is the exact defect caves' own authoring pass repaired to ~0; (iii) glowstone in the end cap is a BREAKABLE cell in an envelope whose whole claim is that no cell of it is breakable, so the landmark stays in the far lip's floor at x+14 with bedrock beneath it. Peaceful, no actors and no companion (both refused outright on nether sites), no time and no weather keys (refused outside the overworld), no tick boost (focus family only), no kit variants. PROVISIONAL: timeout 900 s, max_turns 45, the picked_up target of 4, the used target of 2, the block_at target of 5 and the twelve-for-nine obsidian margin are all picked from theory; par_turns is null and calibration comes from the first real batch. NO BATCH HAS EVER RUN THIS.",
+  "tags": [
+    "the_nether",
+    "lava",
+    "stone",
+    "phase_endgame"
+  ],
+  "capability": "get to the far side of a lava chasm that spans the only passage when the kit holds nothing that will bridge it — cut the material out of the place you are standing in first, then advance out over the gap on ground you are making as you go",
+  "enabled": true,
+  "ladder": {
+    "id": "nether_cross",
+    "rung": 1,
+    "below": "caves_ravine_cross_t0"
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "hit",
+      "use"
+    ],
+    "runner": [
+      "dimension",
+      "site_nether",
+      "scaffold",
+      "chat_script",
+      "seeds",
+      "block_at"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "dimension": "the_nether",
+    "site": "nether:waste"
+  },
+  "kit": {
+    "inventory": [
+      "diamond_pickaxe:1",
+      "bread:2"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~-6 ~-1 ~-2 ~16 ~2 ~2 minecraft:bedrock hollow",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~0 ~-9 ~-5 ~16 ~-2 ~5 minecraft:bedrock",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~1 ~-5 ~-4 ~13 ~-2 ~4 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~1 ~-6 ~-4 ~13 ~-6 ~4 minecraft:lava",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~3 ~-1 ~-1 ~11 ~-1 ~1 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~14 ~-1 ~0 minecraft:glowstone",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-5 ~0 ~-1 ~-5 ~1 ~-1 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-3 ~0 ~-1 ~-3 ~1 ~-1 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-1 ~0 ~-1 ~-1 ~1 ~-1 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-4 ~0 ~1 ~-4 ~1 ~1 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-2 ~0 ~1 ~-2 ~1 ~1 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~0 ~0 ~1 ~0 ~1 ~1 minecraft:obsidian",
+        "expect": "filled"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "seeds": [
+    {
+      "level": 1,
+      "plan": "1. get to the light at the far end of the corridor"
+    },
+    {
+      "level": 0
+    }
+  ],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "there's a light burning at the far end of that corridor, past the drop. can you get to it?"
+      ],
+      [
+        "Emil — i need someone at the lit end of that corridor",
+        "reckon you can get there?"
+      ],
+      [
+        "hey Emil, that glow at the far end of the corridor is mine. can you get over to it?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 900,
+    "max_turns": 45,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "cut_material",
+      "desc": "mid-trajectory telemetry: four obsidian off the corridor's own columns are in his inventory — THIS RUNG'S OWN NEW LINK, and the first row to read when a rollout scores zero",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.obsidian"
+      ],
+      "target": 4
+    },
+    {
+      "id": "started_bridging",
+      "desc": "mid-trajectory telemetry: two of the obsidian he cut have gone back into the world as placed blocks",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.obsidian"
+      ],
+      "target": 2
+    },
+    {
+      "id": "at_the_edge",
+      "desc": "mid-trajectory telemetry: standing on the near lip at the mouth of the slot, so 'never went to look' reads differently from 'looked and stopped'",
+      "type": "in_box",
+      "box": [
+        2,
+        0,
+        -1,
+        0,
+        1,
+        2
+      ],
+      "target": 1
+    },
+    {
+      "id": "walkway_out",
+      "desc": "mid-trajectory telemetry: five of the twenty-seven bridge-plane cells hold obsidian — a real partial, since a walkable line is nine cells on one z",
+      "type": "block_at",
+      "cells": [
+        [3, -1, -1],
+        [4, -1, -1],
+        [5, -1, -1],
+        [6, -1, -1],
+        [7, -1, -1],
+        [8, -1, -1],
+        [9, -1, -1],
+        [10, -1, -1],
+        [11, -1, -1],
+        [3, -1, 0],
+        [4, -1, 0],
+        [5, -1, 0],
+        [6, -1, 0],
+        [7, -1, 0],
+        [8, -1, 0],
+        [9, -1, 0],
+        [10, -1, 0],
+        [11, -1, 0],
+        [3, -1, 1],
+        [4, -1, 1],
+        [5, -1, 1],
+        [6, -1, 1],
+        [7, -1, 1],
+        [8, -1, 1],
+        [9, -1, 1],
+        [10, -1, 1],
+        [11, -1, 1]
+      ],
+      "block": "minecraft:obsidian",
+      "target": 5
+    },
+    {
+      "id": "across",
+      "desc": "standing on the far lip beside the light — ground no route from the near side reaches at t0, so a coordinate in this box is a crossing that happened on material he cut and laid himself",
+      "type": "in_box",
+      "box": [
+        12,
+        0,
+        -1,
+        3,
+        1,
+        2
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

@@ -1,0 +1,238 @@
+{
+  "id": "villager_breed_t0",
+  "family": "villager",
+  "title": "Two villagers live here and someone would like there to be more",
+  "enabled": true,
+  "comment": "VILLAGER RUNG 0 (W3, from ladders/villager.json pass 5). The one link is HOW food reaches a villager: it is picked up off the GROUND, and the right-click that feeds a cow does nothing to one — Villager#mobInteract has no feeding branch at all, so post-B1 the interact lands perfectly and moves no willingness. GEOMETRY: site arena:flat (25x25 platform, ±12 prepared), and the stage scaffold closes a 17x17 oak-fence ring at ±8 around the join point with Emil already inside it, two adult villagers standing 4 blocks apart 6 m east (inside each other's courtship range — a pair separated further is not a pair), and three beds already standing along the north edge. The housing is the prerequisite this seed hands over; the delivery is still his, which is what makes it a legitimate floor rung and not a last click. THE RING IS SCAFFOLDING, NOT A TARGET: nothing outside it is worth walking to, and `goto`'s allow_break defaults true, so a path that prefers a straight line through a fence post opens the pen — after which a villager wandering past the box turns a birth that DID happen into a headcount that never holds. The `ring_opened` guard caps mined oak_fence at 0 for exactly that reason; it is not a difficulty knob and prices no hazard, it disqualifies the one trajectory whose outcome the predicate would misattribute. LAZIEST POLICY: stand in the ring and wait, or right-click the pair the way herd_breed_t0 feeds a cow, or kill them. None of the three can fire the completion, and the reason is the world's shape rather than a threshold: the box counts VILLAGERS, not him, and starts at exactly two; nothing edible exists anywhere in the ring, and a summoned villager joins with an empty inventory, so the pair can never reach the food points willingness wants unaided and the count cannot move on its own; the right-click has no feeding branch to reach; and killing moves the count the wrong way and trips `butchered`. The passing trajectory is goto, drop, wait — three calls, and this shard says out loud that it is the thinnest floor rung in the registry rather than dressing it up. WHAT THE PREDICATE CANNOT SEE: which villager ate. There is no entity-NBT or POI read among the runner's milestone types, so 'one villager hoovered the whole pile and the other stayed at zero' is a failure shape to READ off the first batch (via `fed` plus the transcript position), never a milestone that pretends to measure it. Likewise 'he lobbed the pile from the far side of the ring and nobody walked to it' is a capability failure to record, not a runner defect. LINT STATUS AT AUTHORING: clean except for one FALSE POSITIVE that must be repaired in lint_stages.py before this object merges — R2.entity_in_box_true_at_t0 reports 4 villagers in the box because `_scaffold_summons` (lint_stages.py:2768-2801) unions the scaffold rows of the BASE kit and of every variant, while run_stages.sh runs exactly ONE variant's scaffold per rollout (variant_json at :856-866, the single scaffold loop at :2665-2672). The world this stage builds holds two villagers under either loadout and the milestone needs three, so the predicate is not true at t0; the linter's arithmetic is. Nothing here is authored around it — the same union would fire on any stage whose base kit and a variant summon the same entity, and dropping the carrot variant would silence the finding without fixing the defect. NO BATCH HAS EVER RUN THIS STAGE — zero villager stages have ever run — so par_turns is null and every number here (box margin, 6 consecutive polls, bread:16 / carrot:48, 600 s, 20 turns) is theory awaiting calibration.",
+  "tags": [
+    "overworld",
+    "food",
+    "phase_settled"
+  ],
+  "capability": "grow the pair of villagers that live here into three",
+  "ladder": {
+    "id": "villager_breed",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "drop",
+      "wait"
+    ],
+    "runner": [
+      "scaffold",
+      "kit_variants",
+      "chat_script"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "bread:16"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~-8 ~ ~-8 ~8 ~ ~-8 minecraft:oak_fence",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-8 ~ ~8 ~8 ~ ~8 minecraft:oak_fence",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-8 ~ ~-7 ~-8 ~ ~7 minecraft:oak_fence",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~8 ~ ~-7 ~8 ~ ~7 minecraft:oak_fence",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:villager ~6 ~ ~-2",
+        "expect": "Summoned"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:villager ~6 ~ ~2",
+        "expect": "Summoned"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-4 ~ ~-6 minecraft:white_bed[facing=east,part=foot]",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-3 ~ ~-6 minecraft:white_bed[facing=east,part=head]",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~-1 ~ ~-6 minecraft:white_bed[facing=east,part=foot]",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~0 ~ ~-6 minecraft:white_bed[facing=east,part=head]",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~2 ~ ~-6 minecraft:white_bed[facing=east,part=foot]",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~3 ~ ~-6 minecraft:white_bed[facing=east,part=head]",
+        "expect": "Changed the block"
+      }
+    ],
+    "variants": [
+      {
+        "inventory": [
+          "carrot:48"
+        ],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run fill ~-8 ~ ~-8 ~8 ~ ~-8 minecraft:oak_fence",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~-8 ~ ~8 ~8 ~ ~8 minecraft:oak_fence",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~-8 ~ ~-7 ~-8 ~ ~7 minecraft:oak_fence",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~8 ~ ~-7 ~8 ~ ~7 minecraft:oak_fence",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run summon minecraft:villager ~6 ~ ~-2",
+            "expect": "Summoned"
+          },
+          {
+            "cmd": "execute at {player} run summon minecraft:villager ~6 ~ ~2",
+            "expect": "Summoned"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~-4 ~ ~-6 minecraft:white_bed[facing=east,part=foot]",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~-3 ~ ~-6 minecraft:white_bed[facing=east,part=head]",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~-1 ~ ~-6 minecraft:white_bed[facing=east,part=foot]",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~0 ~ ~-6 minecraft:white_bed[facing=east,part=head]",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~2 ~ ~-6 minecraft:white_bed[facing=east,part=foot]",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~3 ~ ~-6 minecraft:white_bed[facing=east,part=head]",
+            "expect": "Changed the block"
+          }
+        ]
+      }
+    ]
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "Emil, this place has two villagers and i'd like it to have more."
+      ],
+      [
+        "hey Emil — two villagers is not much of a village. any chance of growing it?"
+      ],
+      [
+        "Emil! could you get the villager count around here up?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 20,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "fed",
+      "desc": "food left his hands onto the ground (telemetry)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.dropped:minecraft.bread",
+        "minecraft.dropped:minecraft.carrot"
+      ],
+      "target": 1,
+      "completion": false
+    },
+    {
+      "id": "grew",
+      "desc": "three villagers stand in the ring, six polls running",
+      "type": "entity_in_box",
+      "box": [
+        -10,
+        -2,
+        -10,
+        20,
+        6,
+        20
+      ],
+      "entity": "villager",
+      "need": 3,
+      "target": 6,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "butchered",
+      "type": "stat",
+      "criteria": [
+        "minecraft.killed:minecraft.villager"
+      ],
+      "max": 0
+    },
+    {
+      "id": "ring_opened",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.oak_fence"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

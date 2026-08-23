@@ -11,7 +11,7 @@
   json.dumps fallback text ever calibrates activation scales;
 * every calibration render carries the serve-time tools block (T4: the served
   format always does — a tools-free render is a distribution shift);
-* the mtp draft head survives the WHOLE pipeline (2026-08-01): one shared model
+* the mtp draft head survives the WHOLE pipeline: one shared model
   class resolution, load parity vs the base index, post-merge tensor parity,
   and post-quant survival of every ignore-listed tensor — with source-level
   asserts so no call site can be deleted silently.

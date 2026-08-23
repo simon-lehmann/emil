@@ -1,0 +1,162 @@
+{
+  "id": "boat_crossing_t2",
+  "family": "water_ocean",
+  "title": "Someone wants you on the far side of the water",
+  "comment": "TOP RUNG of the boat_crossing ladder (W3, from train/stages/ladders/water_ocean.json revision 5). AUTHORED BLOCKED AND MUST NOT BE MERGED INTO stages.json AS IT STANDS — three gates, none of them mine to land, and the third one forbids the numbers below being trusted at all. (1) VEHICLE CONTROL. Nothing in bot/src paddles a boat: there is no ServerboundPlayerInput anywhere, use{intent:focus} builds an InteractEntity with dismount:false (skills.rs:2791) and sneak is the live exit (activity.rs:2074) — mounting and dismounting, no travel. That is the proposed B9; it has no taxonomy id, so it is named HERE in prose and requires.blocked_by stays EMPTY, because naming an id the taxonomy does not carry is fatal under R6.blocker_unknown and the shard's notes[12] rules the same way for this whole family. (2) THE SITE DOES NOT EXIST. world.site names arena:channel, which build_site() does not implement (run_stages.sh:2253) and which therefore lints FATAL today under R7.site_unknown. That is deliberate and it is the record: the geometry below is a specification for the site builder, not a scaffold this stage can run, because a >=20-block channel does not fit inside arena:flat's ±12 platform and every cell of a drill must sit on prepared ground. (3) THE SWIM POLICY HAS NEVER BEEN MEASURED. Nobody has ever walked a body into 4-deep water and issued goto at the far bank, so the one competing policy this drill has to survive is unpriced — and the shard's own ruling is that no number on this rung may be written until that rollout runs. Every number here is therefore provisional twice over. THE WORLD, stated so arena:channel can be built to it. Join at the origin on a stone bank, +x east. A trench spans the prepared extent: 22 water columns, x+4..x+25, cut through a stone shell whose walkable top face is at continuous 0 and whose water surface is at continuous -2 — so the NEAR LIP IS A 2-BLOCK FACE ABOVE THE WATERLINE, which is boat_afloat_t0's placement geometry carried here unchanged: a boat set down on any walkable cell of this site sits at y=[0,0.5625] and a boat on the water sits at y=[-2.05,-1.49], a full block apart, and the two afloat milestones read the water band and nothing else. The water is FOUR layers deep (blocks y-6..y-3 over a floor whose top face is at -6), which is what makes the crossing a crossing and also what makes it a hazard: a body in there is submerged by 2.38, the drowning escape owns it at air<=200, and the escape's own search lifts a surface swimmer UP and never forwards. THE FAR SIDE IS AN ISLAND AND THAT IS THE FENCE: the trench does not stop at the channel, it rings the far plateau, so within the prepared extent there is no land-side approach and no walk around. The far bank rises 2 blocks from the waterline everywhere — a face no A* edge climbs, since azalea has no multi-block ascent — EXCEPT at one stepped landing at x+26..x+27, z-1..z+1, whose top face is at continuous -1, one block above the water and level with a floating boat's deck. THE COMPLETION BOX SITS ON THAT LANDING STEP AND NOT ON THE PLATEAU ABOVE IT, so 'arrived' means the boat brought him to the far side and the climb is not part of the predicate. NO PLACEABLE MATERIAL EXISTS ANYWHERE ON THIS SITE, and that clause is load-bearing rather than cosmetic: the prepared shell is STONE from y-1 down to y-8 across the whole extent — stone hand-mined drops nothing (activity.rs:3490), so a bridge cannot be built out of the ground he is standing on, which a grass platform would have handed him one dirt block at a time. Reaching real dirt means digging eight courses of stone by hand into a pit he cannot climb out of. The kit is one boat and the boat is the only placeable thing in the world. LAZIEST POLICY: ignore the boat, get into the water and cross it on foot, then stand in the far-bank box. It cannot pass, and the honest reason is that IT MAY NOT BE EXECUTABLE AT ALL rather than that a number stops it: goto cannot path into water from land (moves/basic.rs:41-51), water is neither passable nor standable to the pathfinder (world.rs:613-632, :698-718), and no verb on the 18-verb surface swims — the only thing in bot/src that moves a body through open water is the drowning escape, which takes the cheapest air inside |dx|,|dz|<=20 and therefore lifts him straight up. If he ends up in the channel it is because physics put him there, and from in there the far bank's 2-block face has no climb-out; the one cell that is only 1 above the waterline is the landing itself, which is exactly the seam gate (3) exists to measure, and if that rollout shows a swum crossing IS executable the repair is the site — a longer channel, a higher landing — never a cap. SECOND LAZIEST: board the boat at the near lip and wait. Still water applies no push, boat_one_cm stays 0, the rode_it floor disqualifies the trajectory and the far box never fills. THIRD: shove the empty boat across and follow it. boat_one_cm is the RIDER's stat; an empty boat moves nobody's counter. FOURTH, and the shard did not price it: bridge the channel with mined ground — closed by material, not by a guard, per the stone-shell paragraph above. WHAT THE GUARDS ARE FOR: rode_it is a FLOOR of 1 on minecraft.custom:minecraft.boat_one_cm, and 1 is a fact rather than a calibrated distance — the boat moved at least one centimetre with him aboard, which every boat crossing entails and no non-boat arrival can produce. It is a mirror disqualifier: an arrival without it is an arrival not worth imitating. It may NOT be promoted into the completion — every _one_cm odometer is an activity counter and R2.completion_state_counter is fatal on any criterion in the sum (lint_stages.py:886). no_death is priced against the drowning: the channel is the hazard, a drowned rollout is a red rollout, and there is no exemption. TELEMETRY, none of it completion, and together it is the diagnosis ladder: used:oak_boat>=1 (a boat landed somewhere at all), afloat_near (it landed on the water rather than on the lip), boat_one_cm>=1 (the earliest witness he was aboard and it moved), afloat_far (the boat itself reached the far bank's water — this fires BEFORE the dismount and before the step, so travel, dismount and arrive read as three separable events instead of one). If riding_in_box ever lands, add it as a fifth; the completion does not need it. NOTHING IN THIS FAMILY HAS EVER PRODUCED A BATCH: par_turns is null, the 600 s clock is a hang net, and max_turns 40 is a placeholder that the first calibration batch after B9 must replace — nobody can estimate the turn cost of a capability whose verb does not exist yet.",
+  "tags": [
+    "overworld",
+    "water",
+    "drowning",
+    "far_goal",
+    "phase_bootstrap"
+  ],
+  "capability": "cross open water by boat and arrive on a bank you cannot walk or swim to",
+  "enabled": false,
+  "ladder": {
+    "id": "boat_crossing",
+    "rung": 2,
+    "below": "boat_crossing_t1"
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "sneak",
+      "use"
+    ],
+    "runner": [
+      "chat_script"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "arena:channel",
+    "dimension": "overworld"
+  },
+  "kit": {
+    "inventory": [
+      "oak_boat:1"
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "hey Emil — come across the water when you can"
+      ],
+      [
+        "Emil! there's a spot on the other side of the water i want you at"
+      ],
+      [
+        "hey Emil, can you get yourself over to the far side of the water?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 40,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "used_boat",
+      "desc": "a boat entity landed somewhere in the world at all (telemetry)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.oak_boat"
+      ],
+      "target": 1
+    },
+    {
+      "id": "afloat_near",
+      "desc": "the boat is on the water off the near lip, not on the lip (telemetry)",
+      "type": "entity_in_box",
+      "box": [
+        4,
+        -3,
+        -2,
+        6,
+        1,
+        4
+      ],
+      "entity": "oak_boat",
+      "need": 1,
+      "target": 1
+    },
+    {
+      "id": "under_way",
+      "desc": "the boat moved at least one centimetre with him aboard — the earliest witness he was riding it (telemetry)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.boat_one_cm"
+      ],
+      "target": 1
+    },
+    {
+      "id": "afloat_far",
+      "desc": "the boat itself reached the water against the far bank, before any dismount (telemetry)",
+      "type": "entity_in_box",
+      "box": [
+        19,
+        -3,
+        -2,
+        6,
+        1,
+        4
+      ],
+      "entity": "oak_boat",
+      "need": 1,
+      "target": 1
+    },
+    {
+      "id": "landed",
+      "desc": "standing on the far bank's landing step, across 22 blocks of water there is no walk or swim around",
+      "type": "in_box",
+      "box": [
+        26,
+        -1,
+        -1,
+        1,
+        1,
+        2
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "rode_it",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.boat_one_cm"
+      ],
+      "min": 1
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

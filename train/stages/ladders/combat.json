@@ -1,0 +1,404 @@
+{
+  "comment": "W2 seed-ladder shard for family=combat, PASS 6 (2026-08-06) — THE REPAIR PASS. Input is still ZERO candidates (FAMILY_COUNTS §3: combat, social and focus are about the harness, not the game; CANDIDATES_REPORT §6.2 binds the family to take no new members from the enemies mine), so this remains a MERGE-and-REPAIR shard. Pass 5 emitted three ladders and five rungs. A link critic refuted six of them and two blockers landed on structure rather than wording, so pass 6 SHRINKS the shard to what survives adversarial reading: ONE ladder, ONE rung, ZERO new stage ids. What died, and why, in one line each. (1) combat_press is WITHDRAWN: its rung 1 (combat_zombie_pack) claimed the link 'read the field again and issue a second order', and `named_entity_in` (skills.rs:2125-2141, re-read this pass) resolves a BARE KIND to the nearest of that kind, so the identical literal token `hunt{zombie}` is a valid call against all three targets — a fixed, observation-free three-token policy fires the completion, and turns-to-outcome selection prefers exactly that policy. With rung 1 gone its rung 0 (combat_zombie_1v1) is a warm-up this shard already labelled 'one action with a ceremony around it', whose completion a body reflex fires and whose only refusal lives in a downstream dataset filter — not the world. Both stages stay ENABLED and unladdered. (2) combat_approach is WITHDRAWN as a ladder and re-filed as a SITE work item: its single rung's only new link is void until arena:cover is rebuilt, and taxonomy deliberately cannot express a site. (3) THE DISENGAGE SPLIT IS WITHDRAWN: combat_retreat_tower's whole removed link priced out at ONE cobblestone (`goto` cannot reach the tower top, a jump clears ~1.25 blocks, obsidian refuses every swing — so the tower's only route is a 3-block pillar beside it against a 4-block pillar where he stands), which is CANDIDATES_REPORT §2.7 bound 2 committed by the shard itself. (4) WHAT SURVIVES, REPAIRED IN THREE PLACES: combat_retreat is one rung, and it now carries a STONE SWORD (a posture is a choice only when both postures are available — the weaponless version deleted the fight and then scored the survivor), a completion box derived from the MOB's melee reach rather than from Emil's own reflex radius (feet y+2, not y+4 — two placements, not four), and a pack sized so that a ground trade ends in the body's own break-off rather than in a guard number. Nothing here is a stage: W3 authors the stage object, and W3 must not author any rung whose `gate` array is non-empty. Every number in this file except combat_zombie_1v1's is theory, and the four questions GATE 4's rcon probe must answer are listed in notes[7].",
+  "family": "combat",
+  "authored": "2026-08-06, BREADTH_PLAN W2 (pass 6; supersedes the pass 5 shard of the same date in place)",
+  "shard_path": "train/stages/ladders/combat.json",
+  "supersedes": "pass 5 (2026-08-06), which superseded pass 4 and pass 3. Pass 5's factual base is CARRIED and was spot-re-verified; its STRUCTURE is not. Three ladders become one, five rungs become one, one new stage id becomes zero, seven gaps become eight. Every deletion is recorded in `dropped` or `withdrawn_ladders` with the finding that caused it — see `findings_answered` for the one-to-one map.",
+  "inputs": {
+    "candidates": 0,
+    "registry_version_read": 24,
+    "registry_stages_in_this_family": 6,
+    "registry_stages": [
+      "combat_zombie_1v1",
+      "combat_skeleton_cover",
+      "combat_zombie_pack",
+      "combat_retreat",
+      "combat_drowned",
+      "arena_clear_t0"
+    ],
+    "rows_on_disk_carried_from_pass_5": {
+      "combat_zombie_1v1": "82 rows @ spec_hash f17fcf06 -> spec_key 8e9dff939d21 = CURRENT (47 of the 82 additionally carry the engine's `engaging` ack). 13 further rows across 3 hashes are absent from spec_key_backfill.json and excluded.",
+      "combat_skeleton_cover": "9 rows @ 83bc90d3 -> spec_key ff3b7b10e1b5 = CURRENT. 8 rows @ 35ec2e65 absent from the backfill, excluded.",
+      "combat_zombie_pack": "9 rows @ 282fb2f0 -> spec_key b6e992688ef8, ORPHANED against the current 0b67abfeb600 by the v21 actor 14->12 repair.",
+      "combat_retreat": "0 rows, ever.",
+      "combat_drowned": "0 rows, ever.",
+      "arena_clear_t0": "0 rows, ever."
+    },
+    "pass_6_source_reads": {
+      "method": "only facts this pass ASSERTS FOR THE FIRST TIME were re-read; pass 5's verification list is carried unchanged and is not restated here.",
+      "read": [
+        "skills.rs:2125-2141 `named_entity_in` — players by exact name, THEN `snap.monsters.iter().find(|m| same(&m.kind))` on a folded bare kind, then animals/villagers/vehicles. Nearest-of-kind, no cone gate, no index, no disambiguator. THIS IS WHAT REFUTES combat_zombie_pack AS A RUNG: one literal token is a legal, valid call against every member of an identical pack.",
+        "reflexes.rs:245-273 — defensive_swing is gated on `!combat::engaged(shared)`, so inside family=combat it fires whenever no engagement is running; `defensive_swing` itself (:572-576) is `snap.monsters.iter().find(|m| m.dist < 3.5)`.",
+        "reflexes.rs:277-300 — the low-health retreat fires at `snap.health < 6.0` with a monster inside 10 m, aborts the running activity and issues an XZGoal 12 blocks directly away. IT IS HORIZONTAL: it drags a body off a half-built column, which is what prices dawdling on the disengage rung.",
+        "activity.rs:240 RETREAT_HEALTH 6.0; combat.rs:68-73 STRIKE_RANGE 3.0 / MELEE_HOLD_DIST 4.5 (the hit-and-jump-back spacing that makes three zombies survivable in family=combat and does not exist in family=enemies).",
+        "run_stages.sh:1402-1412 — `placement: front` builds `coords=\"^ ^1 ^$dmin\"` INSIDE the per-count loop, so every one of N summons lands at the same caret cell, N blocks along the facing at summon time. A pack is a pile that pushes apart, not a spread.",
+        "run_stages.sh:2091-2093 — arena:flat is `fill ~-12 ~-1 ~-12 ~12 ~-1 ~12 grass_block` plus `fill ~-12 ~ ~-12 ~12 ~7 ~12 air`. The prepared extent is ±12 horizontally and the GUARANTEED-EMPTY band is y+0..y+7.",
+        "stages.json — arena_clear_t0's shipped entity_absent box `[-16,-4,-16,32,16,32]` is called '32x16x32' in its own comment, which pins the box grammar this shard uses: [ox,oy,oz,dx,dy,dz] selects ox..ox+dx inclusive on each axis.",
+        "stages.json — combat_retreat ships kit `{inventory: [], variants: []}` (EMPTY), actors zombie x3 [12,12] with NO `placement` (so the default `ring`), night 13500, budgets timeout_s 300 / max_turns 20 / par_turns null, and the play_time>=2400 completion that is one of the registry's two deliberate lint fatals.",
+        "ladders/build.json build_pillar_reach_t0 — arena:flat, peaceful, obsidian tower with a crying-obsidian cap, kit clay:32 (chosen over cobblestone BECAUSE cobblestone is outside NOTABLE_STATES and his own column would be invisible as he built it), in_box completion on the cap, est_timeout_s 420, max_turns_hint 30.",
+        "ladders/enemies.json zombie_pack_high_ground_t1 — arena:flat, zombie x4 [12,12] front, actors_when after_first_turn, kit stone_sword + cobblestone:8, completion `killed:zombie >= 3`, guards no_death + damage_taken ~100, est_timeout_s 420, and the +2 arithmetic (feet-to-feet 1 horizontal + 2 vertical = 5.0 against a zombie's melee test 2.04; ONE block is 2.0 < 2.04 and IS a hit)."
+      ]
+    },
+    "adjacent_shards": [
+      "enemies — deny_reach rung 1 `zombie_pack_high_ground_t1` is the live near-twin of this shard's one surviving rung. The boundary is in `boundary_for_enemies_shard` below and it CHANGED in pass 6: the weapon is no longer a discriminator, because the disengage rung now carries one. An enemies author who pastes pass 5's version of this boundary will paste a rule that is no longer true.",
+      "build — build_pillar_reach_t0 is the technique floor under the disengage rung, cross-FAMILY, by AUTHORING ORDER only. `ladder.below` stays null and the dependency lives in the stage comment."
+    ],
+    "taxonomy_version_read": 7,
+    "candidates_note": "0 rows in candidates.jsonl carry family=combat (measured over all 75 rows). The nearest neighbours are the 13 `enemies` rows, and CANDIDATES_REPORT §6.2 routes species counter-play there by construction."
+  },
+  "result": {
+    "ladders": 1,
+    "rungs": 1,
+    "rungs_authorable_today": 0,
+    "rungs_held_on_a_named_gate": 1,
+    "new_stage_ids": 0,
+    "ladders_withdrawn_in_pass_6": 2,
+    "rungs_withdrawn_in_pass_6": 4,
+    "existing_stages_laddered": 1,
+    "existing_stages_unladdered": 3,
+    "existing_stages_collapsed": 1,
+    "existing_stages_dropped": 1,
+    "floor_rungs_authored": 0,
+    "splits": 0,
+    "accounting_note": "SIX shipped stages in, ONE rung out. combat_retreat is the family's only rung (ladder combat_disengage, rung 0, repaired in place, enabled_on_merge false). combat_zombie_1v1, combat_zombie_pack and combat_skeleton_cover stay ENABLED and UNLADDERED — each keeps a free registry edit (`ladder` stays null, `capability`/`comment` corrected) and each is recorded in `unladdered_stages` with the finding that de-laddered it. arena_clear_t0 is collapsed out of the ladder to a proof fixture (`ladder` -> null). combat_drowned is dropped from the family and re-filed to water_ocean. 1 laddered + 3 unladdered + 1 collapsed + 1 dropped = the family's six. THE FLOOR-RUNG COUNT IS NOW ZERO: pass 4/5's one floor rung (combat_retreat_tower) is withdrawn, so §2.7 bound 4's cap is unspent and this shard authors no new stage id at all."
+  },
+  "ladders": [
+    {
+      "ladder": "combat_disengage",
+      "capability": "decline a fight you can lose by putting yourself where it cannot follow — with a weapon in hand, so that declining is a posture he chose and not the only posture the seed left him",
+      "merges_with_existing": "combat_retreat",
+      "enabled_on_merge": false,
+      "priority": "RANKED BELOW the arena:cover site rebuild, explicitly, and the ranking is not modesty. Under gap:combat_selection_requires_engagement no rollout of this rung can become a training row, while enemies/zombie_pack_high_ground_t1 produces rows TODAY for the same physical act — so the feet-cell placement is already being trained, from enemies. What this rung uniquely contributes is the DECLINE: a completion that contains no kill anywhere. That is worth exactly what GATE 0 costs to fix, and not more.",
+      "rungs": [
+        {
+          "id": "combat_retreat",
+          "rung": 0,
+          "ships_today": true,
+          "w2_authored": false,
+          "authoring_action": "REPAIR IN PLACE (never produced a row, so the spec change is free), and set `ladder` {combat_disengage, 0, below: null}. This removes one of the registry's two deliberate lint fatals by authoring an honest predicate rather than by relaxing the rule — CANDIDATES_REPORT §6.10's repair-or-add decision, adjudicated out loud: REPAIRED, not added beside.",
+          "enabled_on_merge": false,
+          "gate": [
+            {
+              "kind": "runner",
+              "id": "gap:combat_selection_requires_engagement",
+              "what_unblocks_it": "build_dataset._drill_engaged (build_dataset.py:1717, applied :1908 behind `if r.get('family') == 'combat'`) keyed off a per-stage field instead of the family string. HARD PRECONDITION ON THE W3 WORK-LIST, not a gap note: until it lands, every honest completion of this rung is dropped from drill selection and the stage manufactures zero rows forever. W3 does not spend a stage here before it."
+            },
+            {
+              "kind": "runner",
+              "id": "gap:warm_actors_completion_race",
+              "what_unblocks_it": "do not evaluate completion milestones before `actors_out` on a stage with actors_when: after_first_turn (run_stages.sh:2898-2899 / :3051-3053). FALLBACK needing no runner change: summon pre_go, the trade arena_clear_t0 was forced onto by identical reasoning."
+            },
+            {
+              "kind": "runner",
+              "id": "gap:in_box_has_no_hold",
+              "what_unblocks_it": "give in_box the consecutive-poll hold entity_in_box (BOX_HOLD) and entity_absent (ABSENT_HOLD) already have. RAISED TO BLOCKER IN PASS 6 and the reason is this pass's own height repair: with the box floor derived from the mob's reach rather than from the reflex radius, a jump off ONE placed block peaks at feet ~y+2.25 and would latch a stateless probe. At the old y+5 floor the hold was insurance; at y+3 it is the predicate."
+            },
+            {
+              "kind": "probe",
+              "id": "probe:disengage_ascent (GATE 4)",
+              "what_unblocks_it": "one probe_mechanics-style rcon script, no LLM, minutes of wall clock, answering the four questions in notes[7]. Two of them SET NUMBERS this rung states as theory: the pack size N, and the placement time from the moment of contact that prices max_turns.",
+              "result": "MEASURED 2026-08-06, FAILED AS SPECCED: every pillar height +1..+4 reached and damaged (3/4 deaths incl. +4). Pack-size answer: N=4 is where a ground trade stops being winnable (not the N=6 placeholder). Evidence: train/stages/probes/PRE-E1-E2-2026-08-06.md"
+            }
+          ],
+          "handover_from_below": "build_pillar_reach_t0 (ladder build_pillar_reach, family BUILD, DIFFERENT runtime) is the technique floor: it hands over that self-placed blocks are a ROUTE — that a placement aimed at his own feet is how coordinates go up — with the destination visible, the material given and nothing attacking. This rung adds the THREAT and the POSTURE and nothing else, which is what makes it one link and not two. IT IS A CROSS-FAMILY HANDOVER BY AUTHORING ORDER: `ladder.below` stays NULL in the registry (a `below` pointer across the family line would claim 'strictly easier below' across two different physics — EMIL_COMBAT_ENGINE is keyed off the literal family string at run_stages.sh:544), and the dependency goes in the stage comment. NOTE THE PRECEDENCE: build_pillar_reach_t0 is itself w2_authored with par_turns null and has never been rolled.",
+          "new_link": "THE POSTURE DECISION, INVERTED, UNDER A THREAT HE COULD CHOOSE TO FIGHT. He holds a stone sword and the field holds more zombies than the engine can trade with; the act that ends the drill is not a kill but a position nothing on the ground can reach. Exactly one link over build_pillar_reach_t0 (the threat, and therefore the posture); no link is shared with combat_zombie_1v1 or combat_zombie_pack, whose completions are kills.",
+          "seed_gives": "arena:flat; NIGHT (time 13500 — load-bearing twice over: the pack neither sun-burns nor needs helmet NBT, and at noon 'stand still and let the sun do it' would be a live policy against a threat that has to persist); SIX helmet-free zombies at [12,12] placement `front` so they arrive inside the 60° hostile sight cone in one pile rather than at a random ring angle behind his back (registry v3's own smoke finding, and the defect v22 repaired on this very stage's ring); a STONE SWORD, so the fight is a real option he declines rather than one the kit deleted for him; and CLAY x8, so his own column renders in `objects` while he builds it (build_pillar_reach_t0's material reasoning, verbatim: cobblestone is outside NOTABLE_STATES and an invisible pillar is an information gap the game does not impose on a player). Nothing in the world and nothing in speech names a destination — the refuge is not there, and 'up is a place' is the thing he has to conceive.",
+          "completion_sketch": {
+            "probe": "in_box",
+            "predicate": "in_box on the join-anchored world-axis box [-12, 3, -12, 24, 9, 24] — x -12..+12, y +3..+12, z -12..+12 — HELD FOR A CONSECUTIVE-POLL COUNT (>=2). Guard: no_death ONLY; NO damage cap anywhere (notes[6]). THE HEIGHT IS DERIVED FROM THE MOB, NOT FROM EMIL — this is pass 6's correction and it removes two placements. A body standing with feet at y+2 occupies blocks y+2 and y+3 and intersects a box whose floor is +3; feet at y+1 occupies y+1 and y+2 and misses it. Feet at y+2 is exactly where a zombie's melee test fails: feet-to-feet distanceToSqr 1 horizontal + 2 vertical = 5.0 against getMeleeAttackRangeSqr 2.04, while ONE block is 1.0 + 1.0 = 2.0 < 2.04 AND IS A HIT (derived independently in ladders/enemies.json from the mob's own attack test; this shard previously derived +4 from defensive_swing's 3.5 m radius, which measures HIS reach, not theirs — two extra placements bought by measuring the wrong entity). CONSEQUENCE, STATED NOT HIDDEN: at feet +2 a zombie at the base is 2.24 m away, inside defensive_swing's 3.5 m, so his own body will trade swings down off the column. That costs the drill nothing — there is no kill in the predicate and no damage guard to spend — and it is measured by the kills telemetry milestone below rather than being pretended away. WHY THE BOX IS THE WHOLE PLATFORM: arena:flat guarantees air over y+0..y+7 across ±12 and grass at y-1, so inside the box there is no natural surface at or above +2 to walk onto, and anything worldgen left above y+7 floats over seven blocks of guaranteed air and is unreachable without placing anyway. A column over the join point alone would have scored a correct disengage four blocks to the left as FALSE. FALSE AT T0 by construction (he joins at feet y+0), which is what --dry-scaffold checks. THREE NON-COMPLETION TELEMETRY MILESTONES, each disqualifying nothing and each recording its at_s: `stat minecraft.used:minecraft.clay >= 1` (did he place at all), `stat minecraft.custom:minecraft.damage_taken >= 1` (what the ascent cost, and the measurement any future cap would have to be set from), and `stat minecraft.killed:minecraft.zombie >= 1` — THE POSTURE WITNESS: it is the row's record of whether the fight was declined or taken, and it is telemetry precisely because making it a guard would put the number back in charge of the drill."
+          },
+          "laziest_policy": {
+            "policy": "(1) FIGHT — `hunt{zombie}` or `hit`, repeatedly; the sword is in the kit and the engine's hit-and-jump-back makes a small pack survivable. (2) Stand still and let defensive_swing work. (3) Walk away across the platform. (4) `goto` somewhere high. (5) Place two blocks under his own feet BEFORE any zombie exists.",
+            "why_it_fails": "(1) AND (2) FAIL ON THE WORLD'S ARITHMETIC AND ON THE BODY'S OWN BREAK-OFF, not on a guard: the pack is sized so that a ground trade reaches health < 6 before the last zombie dies, at which point reflexes.rs:277 aborts whatever is running and issues an XZGoal 12 blocks away (a HORIZONTAL flee — it completes nothing, and if it fires mid-ascent it drags him off a half-built column). Fighting is therefore a live, legible, losing choice rather than a deleted one — which is the whole difference between measuring a posture and scoring a survivor. It is also NOT REFUSED BY A NUMBER: no damage cap exists on this rung, and a rollout that kills every zombie and then climbs still completes — it just spends the clock and shows up in the kills telemetry, which is the honest way to price it. (3) FAILS ON GEOMETRY: the completion is a HEIGHT, and no walk on a platform whose y+0..y+7 is guaranteed air reaches it. (4) FAILS THE WAY build_pillar_reach_t0's own paragraph says it does: the pathfinder has no placement or bridging move (bot/TOOLS.md:83), so `goto` at an unreachable cell returns unreachable rather than climbing, a jump clears ~1.25 blocks, and there is nothing on arena:flat to climb — pass 6 removed the obsidian tower, so the whole 'let the pathfinder solve it' class has no referent left. (5) IS THE ONE THAT DOES NOT FAIL TODAY, and it is GATE 2: with actors_when after_first_turn the arena is empty for the entire first turn while the poll loop is already evaluating, so two `use` calls in one cold response latch the completion against an empty world. `actors_out` exists (run_stages.sh:2898-2899, flipped :3051-3053) and NOTHING reads it. The in_box hold does not close this one — a pre-emptive pillar holds the box for as many polls as you like. A SIXTH POLICY THE HEIGHT REPAIR CREATES, and it is why GATE 3 is now a blocker: one placement plus a jump peaks at feet ~y+2.25 and would latch a stateless probe at floor +3. The consecutive-poll hold is what refuses it; altitude is not, and buying that refusal in blocks was the old design's error."
+          },
+          "requires": {
+            "tools": [
+              "equip",
+              "use"
+            ],
+            "runner": [
+              "actors"
+            ],
+            "milestone_types": [
+              "in_box_hold",
+              "stat"
+            ],
+            "blocked_by": []
+          },
+          "requires_note": "TOOLS ARE THE COMPLETION PATH ONLY: `use` places into the feet cell (the body owns the jump, one block per call, skills.rs:2879-2903) and `equip` puts the sword in hand. `hit`/`hunt` are deliberately AVAILABLE and deliberately absent from this list — the sword exists so the fight can be declined, not so it can be required. RUNNER drops `scaffold`: with the tower withdrawn this rung needs no built structure and no new site, which is the cheapest version of it that has ever been specced. MILESTONE_TYPES IS A NEW FIELD, written per the cross-family prescription: `in_box_hold` does not exist in taxonomy v7 and must be minted in v8 as present:false (with entity_in_box_conditioned, entity_in_box_nbt and riding_in_box, never merged with them), at which point THIS FIELD becomes the mechanical carrier of GATE 3 and the linter can be made fatal on an unknown or present:false entry exactly as R6.requires_runner_unknown already is. `blocked_by` stays EMPTY on purpose: lint_stages.py:3244 raises R6.blocker_unknown as a fatal for any id not in taxonomy.blockers, so writing a gap slug in would break the merge in order to record a hold.",
+          "est_timeout_s": 300,
+          "est_timeout_provenance": "300 IS THE FAMILY'S SHIPPED CLOCK (all six combat stages carry timeout_s 300) AND IT IS A HANG NET, NOT A MEASUREMENT OF THIS DRILL. Said plainly because pass 5 defended the number on a §2.7 bound-2 argument that does not survive: the 420 it was being compared against belongs to build_pillar_reach_t0, which this shard insists elsewhere is a cross-FAMILY handover with `below` null, and bound 2 does not reach across that line. With the split withdrawn there is no lower rung to be inconsistent with, so the honest statement is the plain one: nobody has measured how long a contact-to-two-placements sequence takes, GATE 4's probe is what measures it, and W4 re-prices from that rather than from the family's habit. If the in_box hold lands at 4+ consecutive polls (~5 s a poll) the clock moves with it.",
+          "max_turns_hint": 12,
+          "max_turns_derivation": "THE NUMBER THAT MATTERS IS TURNS, NOT THE CLOCK (mine.json's rule; farm.json's warning that raising timeout_s is exactly the change that makes waiting a viable policy). Derived, not copied: the shipped stage carries max_turns 20 and the rest of the family carries 25, against combat_zombie_1v1's calibrated par_turns of 2 (n=47). A completing trajectory here is one turn in which the pack does not yet exist, one in which it is observed, and two placements — so ~4 turns, and a rollout that has not completed by 12 has chosen the fight. 12 is provisional and the first batch moves it. FOR THE RECORD, against the cross-family finding that 53 of 72 rungs state no turn budget: the combat FAMILY is not one of the offenders — all six shipped stages carry max_turns (25, 25, 25, 20, 20, 25) — but this shard stated no hint of its own, and now does.",
+          "from_candidates": [],
+          "no_rung_above": "THE ACQUISITION RUNG IS REFUSED ON THE CLOCK, and is recorded here so it is not re-proposed. The natural t1 is 'no blocks in the kit — break ground for the material first, then ascend'. Arithmetic: a pack covers 12 m in about 4 s, a grass block by hand is ~0.9 s, and a turn is SECONDS (combat.rs:6, CAPABILITY_FLOOR §4). He is in contact long before the material exists, so the drill stops being 'get out' and becomes 'survive while building', which needs a damage cap loosened until the capability is gone. It revives only if GATE 4's probe shows the pack takes materially longer to arrive than this estimate.",
+          "no_rung_below": "THE FLOOR IS build_pillar_reach_t0 IN family=build AND IT IS NOT DUPLICATED HERE. Pass 4/5 authored `combat_retreat_tower` as an in-family floor and pass 6 withdraws it: priced against ignoring it, a pre-built obsidian tower removes ONE placement (three up a pillar beside it plus a step, against four where he stands — and, at this pass's corrected height, one against two), and a rollout that spends turns on `goto`/`hit` at the tower first is strictly HARDER than the rung above, which inverts the ordering it was authored to establish. §2.7 bound 2 refuses a rung that differs by a number; one block placement is a number. See `dropped`.",
+          "boundary_for_enemies_shard": "PASTE THIS INTO ladders/enemies.json AS A RUNG-LEVEL `boundary` OBJECT ON zombie_pack_high_ground_t1 — and paste PASS 6's version, because pass 5's is stale in its first clause. THE COLLISION: combat_retreat and enemies/zombie_pack_high_ground_t1 are the same physical act on the same geometry — arena:flat, zombies at [12,12] placement front, actors_when after_first_turn, a placeable block in the kit, and blocks placed into his own feet cell so the pack arrives at ground he is no longer standing on — and build/build_pillar_reach_t0 is the same feet-cell placement a third time, with an in_box completion, in a third family. NOT BLOCKING; ALL THREE SURVIVE, on discriminators that are binding on W3 rather than on a feeling that they differ. (a) WITHDRAWN — 'the disengage rung carries no weapon' WAS discriminator (a) through pass 5 and IS NO LONGER TRUE: both rungs now carry a stone sword, because a weaponless disengage measures nothing (it deletes the alternative posture and then scores the survivor). An enemies author working from the pass-5 text will enforce a rule this shard has abandoned. (b) THE COMPLETION, and this is now the load-bearing one: the disengage rung's predicate is a POSITION and names no kill anywhere, not in the completion and not in a floor guard; the enemies rung's completion IS three kills and the height is only its means. It survives a weapon in both kits, which is why it is the one to keep. (c) THE SIZING RULE IS OPPOSITE: enemies sizes its pack at four so that a fight FROM +2 is winnable and is the drill; this rung sizes its pack so that a fight from ANYWHERE ends in the body's own break-off, and no kill count completes anything. (d) RUNTIME: family=combat exports EMIL_COMBAT_ENGINE=1 (run_stages.sh:544) and family=enemies does not, so the hit-and-jump-back spacing that sizes roughed_up=90 over here does not exist over there. (e) NOT LOAD-BEARING, listed so nobody promotes them: clay vs cobblestone, night vs day, no damage cap vs ~100. THE KILL CONDITION, REWRITTEN AND TESTABLE: if W3 authors this rung with ANY kill count in its completion or in a floor guard, it IS enemies/zombie_pack_high_ground_t1 in different clothes and must be DROPPED rather than merged. (The pass-5 kill condition also fired on a weapon in the kit; that half is retired.) THE HONEST CONSEQUENCE, which lowers this rung's priority rather than its correctness: under gap:combat_selection_requires_engagement the combat rung produces zero training rows while the enemies rung produces rows today, so the pillar-as-answer behaviour is ALREADY being trained — from enemies."
+        }
+      ]
+    }
+  ],
+  "withdrawn_ladders": [
+    {
+      "ladder": "combat_press",
+      "was": "rung 0 combat_zombie_1v1, rung 1 combat_zombie_pack",
+      "capability_claimed": "keep a fight going after the body's engagement ends — one order does not finish the field, so the field has to be read again and a second order issued",
+      "verdict": "WITHDRAWN. Both stages stay in the registry, ENABLED, with `ladder` null.",
+      "why": "THE LINK IS NOT WITNESSABLE AND THE COMPLETION IS FIRED BY A CONSTANT POLICY. `named_entity_in` (skills.rs:2125-2141) takes a BARE KIND and returns the nearest of that kind out of snap.monsters, with no index, no disambiguator and no cone gate — so against three identical helmeted zombies the SAME literal token `hunt{zombie}` is a valid call three times over. A fixed three-token policy that never observes anything fires `killed:zombie >= 3`, and turns-to-outcome selection prefers exactly that policy. Pass 5 answered a different, weaker policy ('one order then stand there', refused by arithmetic) and marked the real one `link_witness: asserted_not_witnessed` while still declaring the rung. _drill_engaged is `any(...)`, so one ack from anywhere in the record makes the row selectable and nothing in it separates one order from three (gap:no_engagement_count_witness). drill-design: a rung whose new link is untestable in isolation is not a rung, it is a hope. With rung 1 gone, rung 0 is a warm-up standing alone: its own role field reads 'par_turns 2 at n=47: one action with a ceremony around it', its completion is fired by a body reflex (the 2026-07-30 smoke recorded exactly that), and its only refusal lives in build_dataset._drill_engaged — a downstream dataset filter, which is the harness's opinion and not the world.",
+      "what_would_revive_it": "gap:actors_when_has_no_staged_wave. A SECOND WAVE arriving at go+N cannot be finished by a token issued before it existed, so the second order is forced to differ from the first by construction rather than by hope — and the same feature gives the link its witness for free. That is one runner change (`actors_when` has exactly two values today, run_stages.sh:717-718) and it is this family's highest-value request after GATE 0 and the site rebuild. A distinct second TARGET would also do it, but §6.2 routes target selection among distinguishable kinds to `enemies` and forbids new combat members, so the runner feature is the only door.",
+      "deliverable_instead": "the two stages stay enabled and unladdered (see `unladdered_stages`), and gap:actors_when_has_no_staged_wave is filed."
+    },
+    {
+      "ladder": "combat_approach",
+      "was": "one rung, numbered 1: combat_skeleton_cover",
+      "capability_claimed": "cross ground a ranged attacker controls by taking the screened route instead of the short one",
+      "verdict": "WITHDRAWN AS A LADDER, RE-FILED AS A SITE WORK ITEM. combat_skeleton_cover stays in the registry, ENABLED, with `ladder` null and its capability line corrected now.",
+      "why": "A LADDER WITH NO LIVE LINK IS A WORK ITEM. It was emitted with exactly one rung, numbered 1, whose rung 0 lived in a different ladder, whose `ladder` field this shard already refused to set, and whose single new link the shard itself called void today. Carrying it in the W3 work-list as a ladder invites an author to set the field. Worse, its completion could not see its capability: `killed:skeleton >= 1` fires identically whether he took a screened lane or charged the open line, the only discriminator was `not_feathered` = 120 — a theory number no batch has seen — and the shard's own text conceded that turns-to-outcome selection prefers the SHORT path, i.e. selection and the damage guard pull in opposite directions. Meanwhile the shipped registry comment claims 120 prices the open charge while the current site's detour is ~2 blocks against an uninterrupted 16 m line, so the stage as enabled is training 'walk straight at the archer'.",
+      "what_would_revive_it": "the arena:lane rebuild in `site_work_item`, INCLUDING its fourth part: the exposed route must be made LETHAL rather than expensive. Size the exposure so an unbroken crossing takes the rollout to `no_death` — measured by a GATE-4-style rcon probe of arrow damage and cadence over the full crossing, no LLM — and DELETE the damage cap the way this shard's disengage rung deleted its own. Then the world refuses the lazy route and the guard stops being the drill. The join-anchored lane in_box stays TELEMETRY and must not be promoted to the completion: promoting it deletes the choice rather than pricing it.",
+      "deliverable_instead": "gap:arena_cover_invisible_and_unframed (extended in pass 6 with the lethality requirement), gap:site_rebuild_repools_across_two_worlds, the arena:lane rename, and the free capability correction on the shipped stage."
+    }
+  ],
+  "unladdered_stages": [
+    {
+      "id": "combat_zombie_1v1",
+      "enabled_on_merge": true,
+      "gate": [],
+      "ladder_field": "STAYS NULL. It is the family's warm-up, not a rung: one action with a ceremony around it (par_turns 2 at n=47), a completion a body reflex fires, and a refusal that lives in a dataset filter rather than in the world.",
+      "free_registry_edits": "Under SPEC_HASH_DECISION option B (shipped at b95fa39) the denylist is title, comment, tags, capability, ladder, requires, lanes_max, budgets.par_turns, budgets.calibrated_from — PROVEN unified for this stage: spec_key(combat_zombie_1v1) = 8e9dff939d21 and spec_key_backfill.json maps f17fcf06 (the hash all 82 rows carry) onto the same value. TAKE: (1) fix the comment's damage arithmetic — damage_taken is in tenths of an HP point and a zombie on normal hits for 3.0 HP = 30 units, so `not_wrecked` max 60 buys TWO hits, not the '~4 zombie hits' the comment claims; (2) narrow the `capability` line to what the stage measures — naming the single hostile the observation hands over and letting one order run — since 'close on a single hostile' is the body's (CAPABILITY_FLOOR §3.3, and `hunt` falls through to Activity::HuntMob even engine-off); (3) add one sentence saying it is the family's warm-up and deliberately not a rung. THE NUMBER DOES NOT MOVE: 60 is inside spec_key and is the value par_turns 2 was measured against.",
+      "why_no_floor_rung_under_it": "Every candidate floor removes the trade and leaves 'press the attack', which the body performs in one call in EITHER engine mode (activity.rs:666-770, re-pathfinding every 500 ms, swinging on every cooldown window for up to 120 s, breaking off itself at RETREAT_HEALTH 6.0). Such a rung would measure the harness."
+    },
+    {
+      "id": "combat_zombie_pack",
+      "enabled_on_merge": true,
+      "gate": [],
+      "ladder_field": "STAYS NULL until gap:actors_when_has_no_staged_wave lands. Setting it would assert a link the world does not encode and a constant policy fires — see withdrawn_ladders[0].",
+      "free_registry_edits": "Its nine recorded rows are already orphaned (spec_key b6e992688ef8 against the current 0b67abfeb600, by the v21 actor 14->12 repair), and `capability`/`comment` are denylisted anyway, so edits are free twice over. TAKE: narrow the `capability` line — it reads 'hold posture through a fight that outlasts one engagement — press, back off, re-target', and re-targeting among three IDENTICAL zombies is impossible (nearest-of-kind, skills.rs:2125-2141) while press and back-off are the engine's (combat.rs:68-93). Write what it measures: three targets, one order each, and whether he keeps issuing them. ADD the honest sentence: a constant repeated token completes it, nothing in the row separates that from a read field, and the stage is therefore NOT a rung today. NO PREDICATE, GUARD, ACTOR OR KIT CHANGE IS PROPOSED.",
+      "falsifier_worth_running_anyway": "off data the runner already writes: if the pack's completing rollouts come back with a median turns-to-outcome at or near the 1v1's par_turns of 2, the completion was one order plus reflex swings and the 'second order' never happened. That is cheap evidence for or against the staged-wave request, and it needs nothing built."
+    },
+    {
+      "id": "combat_skeleton_cover",
+      "enabled_on_merge": true,
+      "gate": [],
+      "ladder_field": "STAYS NULL. Free to set under option B; still false. Its one real link (the route as a costed choice) does not exist in the world until the site is rebuilt.",
+      "free_registry_edits": "9 rows are pooled at the current spec_key ff3b7b10e1b5 and `capability`/`comment` are denylisted. TAKE NOW: the `capability` field reads 'cross open ground under bow fire using the cover on the line, then kill the archer' — a claim two 3-wide stone walls on a 33-wide platform cannot support, and leaving a line the author knows to be false in the registry is worse than correcting it for free. Write what it measures (close on a ranged attacker and kill it, on a site whose cover is currently decorative), and put the intended capability and its gate in the comment. Say in the comment that `not_feathered` = 120 is a theory number that has never seen a batch and that it, not the geometry, is what currently stands between the stage and an open charge.",
+      "what_it_is_today": "a MOB VARIANT of combat_zombie_1v1 — said plainly because it is uncomfortable, and because §6.2's own swap test would refuse it if it were mined today. It stays because it is a shipped stage with 9 pooled rows producing honest data, not because it passes."
+    }
+  ],
+  "site_work_item": {
+    "id": "arena:lane",
+    "blocks": [
+      "combat_skeleton_cover (and with it the whole combat_approach capability)"
+    ],
+    "parts": [
+      "MATERIAL: obsidian, not stone. Stone is in no group of NOTABLE_STATES (activity.rs:5409-5431) so today's walls are passively invisible at every distance; Obsidian is in RESOURCE_SINGLES (activity.rs:5395) so the lane renders in `objects` with label, nearest coordinate, distance, bearing and extent, and `can_break_at_all` (activity.rs:3475) refuses every swing at it with a stone sword, so the wall constrains the route instead of decorating it.",
+      "FRAME: lay the wall in the same frame the actor is drawn in. Today the fills are caret-laid at world-setup (settled join facing, run_stages.sh:2105-2106) while a warm-start `front` actor is caret-summoned at summon time (mid-play facing, :1402-1412), so the cover is on the line only by luck. World axes for both is the simplest fix and it is what makes a join-anchored lane telemetry milestone legal.",
+      "GEOMETRY: ONE wall parallel to the approach line at ~2 blocks lateral offset spanning ~12 of the 16 m crossing — not two 3-wide blocks on a 33-wide platform, which costs ~2 blocks of detour and leaves an uninterrupted line for the whole crossing.",
+      "LETHALITY, NEW IN PASS 6 AND THE PART THAT MAKES THE REBUILD WORTH DOING: the open line must kill, not merely cost. Size the exposure (crossing length, archer count, or both) so an unbroken crossing takes the rollout to `no_death`, calibrated by an rcon probe of arrow damage and cadence over the full crossing with no LLM in the loop — and DELETE the damage cap in the same edit. A geometry that only makes the short route expensive leaves the number doing the refusing, which is the defect the rebuild exists to fix. Keep the lane in_box as TELEMETRY; do not promote it to the completion.",
+      "NAME: land all of it under a NEW site name (`arena:lane`) and repoint `world.site` in the same commit — never as a mutation of `arena:cover`. `world` is NOT in spec_key.jq's denylist, so the rename splits the 9-row pool by construction; lint_stages.load_sites parses the legal names out of the runner's own die string (run_stages.sh:2253, lint_stages.py:639-643), so the linter follows for free."
+    ]
+  },
+  "gaps": [
+    {
+      "slug": "gap:combat_selection_requires_engagement",
+      "severity": "blocker",
+      "blocks": [
+        "combat_retreat"
+      ],
+      "where": "train/build_dataset.py:1717 (`_drill_engaged`), applied at :1908 behind `if r.get('family') == 'combat'`; reason code `no_engagement`.",
+      "what": "A row whose family is `combat` is dropped from drill selection unless some result event named `hit` or `hunt` carries `engaging`. A CORRECT DISENGAGE TRAJECTORY CONTAINS NEITHER VERB — the rung's requires.tools are equip/use. So every honest completion is dropped and the drill manufactures ZERO training rows, forever, regardless of every other gate. PASS 6 PROMOTES IT from a gap note to a HARD PRECONDITION on the W3 work-list: W3 does not spend a stage on this family's one rung before it lands.",
+      "fix": "Key the engagement requirement off a per-stage field (an explicit selection flag, or the stage's own `requires.runner`) rather than off the family string. Same shape as CANDIDATES_REPORT §2.6 item 4's request for EMIL_COMBAT_ENGINE at run_stages.sh:544 — one work item, two consumers. `requires` is in spec_key.jq's denylist, so keying it off `requires.runner` costs no stage identity and re-pools nothing.",
+      "proposed_taxonomy_id": "unassigned; re-filed against v8."
+    },
+    {
+      "slug": "gap:actors_when_has_no_staged_wave",
+      "severity": "blocker",
+      "new_in_pass_6": true,
+      "blocks": [
+        "the whole combat_press capability (withdrawn_ladders[0])"
+      ],
+      "where": "run_stages.sh:717-718 — `actors_when` has exactly two values, pre_go and after_first_turn. There is no way to summon at go+N seconds.",
+      "what": "Every 'the fight outlasts your first plan' drill in this family is unauthorable, because the only way to force a SECOND order to differ from the first is a threat that did not exist when the first was issued. Without it, `named_entity_in`'s nearest-of-kind resolution (skills.rs:2125-2141) makes one literal token a valid call against every member of an identical pack, and a constant policy fires a pack completion. It would also give the press link its witness for free.",
+      "fix": "a staged/second-wave actor block: a third `actors_when` value, or a per-actor delay. This is the family's highest-value runner request after GATE 0 and the site rebuild, and it is the only thing that would grow combat past one rung without borrowing from enemies.",
+      "proposed_taxonomy_id": "unassigned; file with v8."
+    },
+    {
+      "slug": "gap:warm_actors_completion_race",
+      "severity": "blocker",
+      "blocks": [
+        "combat_retreat"
+      ],
+      "where": "run_stages.sh:2898-2899 sets `actors_out=0` for actors_when=after_first_turn and :3051-3053 flips it at turns>=1; `actors_out` appears NOWHERE ELSE in the file (four hits total), so no completion milestone consults it.",
+      "what": "A completion milestone is evaluated from GO while actors_when: after_first_turn defers the threat, so a latching probe can complete against an empty world. --dry-scaffold cannot see it, because the sweep asks whether the predicate reads true on the untouched world at the join point.",
+      "fix": "Do not evaluate completion milestones before `actors_out` on a stage with actors_when: after_first_turn. A no-op for every shipped warm-start stage, and it lets arena_clear_t0 return to a warm start.",
+      "proposed_taxonomy_id": "unassigned; re-filed against v8."
+    },
+    {
+      "slug": "gap:in_box_has_no_hold",
+      "severity": "blocker",
+      "severity_changed_in_pass_6": "major -> blocker. The height repair (feet y+2, derived from the mob's melee test rather than from defensive_swing's 3.5 m) puts a one-placement jump transient at feet ~y+2.25, one quarter of a block above the box floor. At the old y+5 floor the hold was insurance; here it IS the predicate, and buying that refusal in extra blocks is what pass 6 refuses to do.",
+      "blocks": [
+        "combat_retreat"
+      ],
+      "where": "run_stages.sh:2372-2385 — in_box is a stateless latching probe ('the poll loop's latch is the memory'); entity_in_box keeps BOX_HOLD (:2388) and entity_absent keeps ABSENT_HOLD (:2468).",
+      "what": "A momentary intersection latches the completion, so a hop scores as 'stood out of reach'.",
+      "fix": "Give in_box the consecutive-poll hold its two neighbouring box probes already have, and MINT `in_box_hold` in taxonomy v8 (present:false until the runner change lands) so a rung can name it in `requires.milestone_types` and the linter can refuse it — the same mechanical channel R6.requires_runner_unknown gives runner features. Mint it BESIDE entity_in_box_conditioned, entity_in_box_nbt and riding_in_box in one edit, and NEVER merged with them.",
+      "proposed_taxonomy_id": "in_box_hold (proposed, v8)."
+    },
+    {
+      "slug": "gap:no_engagement_count_witness",
+      "severity": "major",
+      "blocks": [],
+      "affects": [
+        "combat_zombie_pack"
+      ],
+      "where": "train/build_dataset.py:1717 is `any(...)`; run_stages.sh has no milestone type that counts engine acks.",
+      "what": "Nothing anywhere counts engagements. A rollout that issued three orders and one that issued one and stood still are indistinguishable in the row, in the world and in the scoreboard. This is half of why combat_press is withdrawn — the other half is that the same literal token is a legal call against every member of an identical pack, which no witness would fix.",
+      "fix": "Either a per-stage minimum engagement count in select_drills (cheapest — it reuses the ack _drill_engaged already parses), or a runner milestone type that counts `engaging` acks. NOTE: a witness alone does NOT revive combat_press. It would record that three orders were issued; it would not make issuing them require reading anything.",
+      "proposed_taxonomy_id": "unassigned; re-filed against v8."
+    },
+    {
+      "slug": "gap:arena_cover_invisible_and_unframed",
+      "severity": "blocker",
+      "blocks": [
+        "combat_skeleton_cover"
+      ],
+      "also_affects": [
+        "any future ranged-approach rung in enemies"
+      ],
+      "where": "run_stages.sh:2105-2106 (two `minecraft:stone` caret fills), :1402-1412 (front actor caret-summoned at summon time), activity.rs:5409-5431 (NOTABLE_STATES).",
+      "what": "Four defects in one site: the walls are invisible (Stone is in no NOTABLE_STATES group), the walls and the actor are drawn in two different frames a turn apart, two 3-wide walls on a 33-wide platform are not a route (~2 blocks of detour against an uninterrupted 16 m line), and — new in pass 6 — the open line is merely EXPENSIVE rather than lethal, so the refusal sits in `not_feathered` = 120 instead of in the world.",
+      "fix": "the four-part rebuild in `site_work_item`, landed under the new name arena:lane.",
+      "proposed_taxonomy_id": "none — this is a SITE gap, and taxonomy's runner_features comment says sites are deliberately not in that vocabulary, so it belongs in `blockers` if anywhere and never in requires.runner."
+    },
+    {
+      "slug": "gap:no_body_relative_entity_probe",
+      "severity": "minor",
+      "blocks": [],
+      "affects": [
+        "combat_retreat"
+      ],
+      "where": "run_stages.sh:901-1047 — every position probe (in_box, entity_in_box, blocks_clear, block_at, block_count) is anchored at the join point in WORLD axes.",
+      "what": "There is no honest 'nothing hostile within N of HIM'. The disengage capability's world-truth statement is 'he is somewhere they are not', and the runner cannot express it, which is why the completion is a height over a fixed platform rather than a distance.",
+      "fix": "a body-relative entity probe (`execute at <player> ... if entity @e[type=...,distance=..N]`). Paired with an actor bearing field it would also make a two-bearing flee authorable, which is the horizontal disengage this rung cannot express.",
+      "proposed_taxonomy_id": "unassigned; re-filed against v8."
+    },
+    {
+      "slug": "gap:site_rebuild_repools_across_two_worlds",
+      "severity": "major",
+      "blocks": [],
+      "affects": [
+        "combat_skeleton_cover"
+      ],
+      "not_a_discovery": "SPEC_HASH_DECISION.md already states the general fact and uses combat_zombie_1v1's 82 rows as its example. What is recorded here is the live instance this shard's site work item creates, and the cheap remedy.",
+      "where": "run_stages.sh build_site() implements every site; a results row carries run_id/stage_id/registry_version/spec_hash/spec_key and no harness rev, and build_dataset pools on spec_key.",
+      "what": "If the arena:cover geometry is rebuilt IN PLACE, combat_skeleton_cover's 9 rows at spec_key ff3b7b10e1b5 (two invisible stone walls, wrong frame) silently pool with post-rebuild rows on a different world, and selection would rank turns across them.",
+      "fix": "land the rebuild as a NEW site name and repoint `world.site` in the same commit; `world` is hashed, so the rename splits the pool automatically.",
+      "proposed_taxonomy_id": "none — a work item, not a stage blocker."
+    }
+  ],
+  "dropped": [
+    {
+      "candidate_id": "combat_retreat_tower",
+      "outcome": "collapsed",
+      "into": "combat_retreat (ladder combat_disengage, rung 0)",
+      "reason": "THE SPLIT IS WITHDRAWN AND THE NEW STAGE ID IS NOT AUTHORED. Pass 3 split combat_retreat into a tower rung and a tower-less rung on a genuine two-links finding; pass 4 then repaired the tower rung's completion box to be rung 1's box byte for byte, which left the two rungs identical in site, night, actors, kit, box, guards and budget with a pre-built obsidian tower as the sole difference. PRICED: `goto` at the tower top returns unreachable (the pathfinder has no placement or bridging move, bot/TOOLS.md:83), a jump clears ~1.25 of its blocks, and can_break_at_all (activity.rs:3475) refuses every swing at obsidian with this kit — so the only route onto it is to pillar beside it and take a one-block step, i.e. the tower removes ONE placement, and at pass 6's corrected height (two placements, not four) it removes one of two. §2.7 bound 2 refuses a rung that differs by a number, and one block placement is a number. Worse in the other direction: a rollout that spends turns on `goto`/`hit` at the tower before pillaring is strictly HARDER than the rung above, inverting the ordering the split existed to establish — and pass 4 already conceded the endpoint ('rung 0 and rung 1 can produce the SAME trajectory') while deferring the question to a first-batch kill condition that GATE 0 guarantees can never run. The informational claim does not save it either: the link at issue is 'blocks can go under my own feet', and a pre-existing unbreakable structure demonstrates masonry, not the pillar move. WHERE THE FLOOR WENT: build/build_pillar_reach_t0, cross-family, by authoring order — which is what `handover_from_below` says and what §2.7 bound 4 (at most one floor rung) permits. WHAT ELSE THE WITHDRAWAL BUYS: the surviving rung no longer needs the `scaffold` runner feature, no longer needs an obsidian spire on a grass plain (a shape worldgen does not make, a cost pass 4 paid deliberately), and no longer carries a GATE-4 question about whether a tower changes where he pillars."
+    },
+    {
+      "candidate_id": "combat_zombie_pack",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "DROPPED FROM THE LADDER, NOT FROM THE REGISTRY — the stage stays enabled and runs today; only its claim to be rung 1 of combat_press is withdrawn, and `ladder` stays null. Its stated link is 'read the field again after an order ends and issue a second one', and `named_entity_in` (skills.rs:2125-2141) resolves a bare kind to the nearest of that kind, so `hunt{zombie}` is a valid literal token against all three targets: a constant, observation-free policy fires `killed:zombie >= 3`, and turns-to-outcome selection prefers it. No witness fixes that, because the defect is not that the second order is unrecorded but that it requires reading nothing. It revives on gap:actors_when_has_no_staged_wave. See withdrawn_ladders[0] and unladdered_stages[1]."
+    },
+    {
+      "candidate_id": "combat_zombie_1v1",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "DROPPED FROM THE LADDER, NOT FROM THE REGISTRY — enabled, calibrated (par_turns 2 at n=47), and the family's warm-up. Its role field already conceded 'one action with a ceremony around it'; its completion is additionally fired by a body reflex (the 2026-07-30 smoke recorded it); and its only refusal is build_dataset._drill_engaged, a downstream dataset filter — drill-design: world truth means the world, not the harness's opinion. With combat_press withdrawn there is nothing above it, and declaring a warm-up rung 0 of a ladder that no longer exists asserts an ordering the world does not encode. The free comment/capability corrections are taken anyway (unladdered_stages[0])."
+    },
+    {
+      "candidate_id": "combat_skeleton_cover",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "DROPPED FROM THE LADDER, NOT FROM THE REGISTRY — enabled, 9 pooled rows, capability line corrected now. Its completion (`killed:skeleton >= 1`) cannot see its capability: it fires identically on the screened lane and on the open charge, the only discriminator is a theory number, and selection pulls toward the short path. Its one real link is void until arena:lane exists and the exposed route is measured. Recorded as an unladdered enabled stage plus a site work item; re-emitted as a ladder only when the site lands. See withdrawn_ladders[1]."
+    },
+    {
+      "candidate_id": "arena_clear_t0",
+      "outcome": "collapsed",
+      "into": "combat_zombie_pack",
+      "reason": "CARRIED FROM PASS 3, UNCHANGED. Same rung in different clothes: combat_zombie_pack's fight measured by the world instead of by a kill counter — same site, same three helmeted zombies at 12 m front, same stone sword, same 90-unit cap — and its `they_died` floor guard (3 zombie kills) makes its passing set a SUBSET of the pack's, so no trajectory completes one and not the other for a reason a model could learn. DISPOSITION: keep the stage as the entity_absent PROOF FIXTURE its own comment says it is, take it out of the ladder (`ladder` -> null; free twice over — never rolled, and `ladder` is denylisted), author nothing above or below it, spend no calibration batch on it as a separate capability. DIVIDEND: if the runner gains the actors_out completion gate, its forced pre_go start can revert to the warm start the rest of the family uses."
+    },
+    {
+      "candidate_id": "combat_drowned",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "CARRIED FROM PASS 3, UNCHANGED. Dropped from combat and re-filed as a water_ocean question. (1) NO PREDICATE: its stated capability is 'the water is the threat, get out of it and stay out', and the guard the design wants — air never reached zero — is entity NBT with no probe, on a 5 s poll that can miss a transient zero. (2) THE HONEST SUBSTITUTE IS TRUE AT t0: he joins dry on arena:flat's platform, so any 'get to land' in_box around the join reads true before he acts and dies in --dry-scaffold; the only fix is a kit-scaffold tp of his own body into the basin before go, which is unmeasured runner behaviour. (3) NO NEW LINK against the repaired disengage rung — 'decline to fight a mob in its element' is the same posture link with a different mob, which §6.2's swap test refuses. It stays disabled and keeps its lint fatal as recorded debt; breath management belongs to water_ocean, whose water_air_pocket_t0/t1 already own 'cross a sealed underwater passage longer than one breath'."
+    }
+  ],
+  "findings_answered": [
+    {
+      "finding": "L1 combat_zombie_pack — gameable (blocker): a constant three-token policy fires the completion because named_entity_in takes a bare kind.",
+      "disposition": "ACCEPTED IN FULL. The rung is withdrawn, `ladder` stays null, combat_press is withdrawn with it, and gap:actors_when_has_no_staged_wave is filed as the revival condition. The stage stays enabled and takes only its free capability/comment correction."
+    },
+    {
+      "finding": "L2 combat_retreat_tower vs combat_retreat — not_easier_below (blocker): the handover is worth one cobblestone and may be negative.",
+      "disposition": "ACCEPTED IN FULL. The split is withdrawn, the new stage id is not authored, and the floor is build/build_pillar_reach_t0 by authoring order (§2.7 bound 4 permits at most one floor rung and this shard now authors none). Recorded in `dropped`."
+    },
+    {
+      "finding": "L3 both disengage rungs — not_world_truth (major): the drill never offers the fight it claims to measure declining.",
+      "disposition": "ACCEPTED, by the critic's own first option. The kit gains the stone_sword the enemies twin carries; the completion stays a POSITION with no kill anywhere; the pack is sized so a ground trade ends in the body's own break-off (reflexes.rs:277 / RETREAT_HEALTH 6.0) rather than on a cap; and a `killed:zombie >= 1` TELEMETRY milestone now records which posture the rollout chose. The consequence is taken deliberately: the arbitration's discriminator (a) is retired and the boundary text for the enemies shard is rewritten so nobody enforces the stale rule."
+    },
+    {
+      "finding": "L4 both disengage rungs — duplicate_rung (major): one act, four rungs, three families; rank below the site rebuild, make GATE 0 a hard precondition, re-derive the height against the mob.",
+      "disposition": "ACCEPTED IN FULL. Two of the four rungs are gone (the tower rung withdrawn, and enemies keeps its own). The ladder carries an explicit `priority` ranking it below the arena:lane rebuild. GATE 0 is a `gate` entry with kind:runner and the words 'hard precondition', not a gap note. The height is re-derived from the zombie's melee test (feet y+2, box floor +3) instead of from defensive_swing's 3.5 m, which removes two placements; the cost of that correction — the jump transient — is paid by raising gap:in_box_has_no_hold to blocker rather than by buying altitude."
+    },
+    {
+      "finding": "L5 combat_zombie_1v1 — step_not_drill (major): a warm-up whose completion a reflex fires and whose refusal lives in a dataset filter.",
+      "disposition": "ACCEPTED IN FULL. `ladder` stays null; the stage stays enabled with its calibrated par_turns; the free corrections the shard identified (the two-hits arithmetic, the capability narrowed to the naming) are taken; and the comment records it as the family's warm-up rather than as a rung."
+    },
+    {
+      "finding": "L6 combat_skeleton_cover — gameable (major): the completion cannot see the capability and the number does the refusing.",
+      "disposition": "ACCEPTED. The rung is not emitted; the rebuild spec now REQUIRES the open line to be lethal rather than expensive (exposure sized to `no_death`, measured by an rcon probe, damage cap deleted), the lane in_box stays telemetry and must not be promoted to the completion, and the capability line is corrected in the registry now."
+    },
+    {
+      "finding": "L7 combat_approach — a ladder with no live link is a work item (minor).",
+      "disposition": "ACCEPTED IN FULL. Demoted: the ladder is withdrawn, the stage is listed as unladdered and enabled with a corrected capability line, and the deliverable is the site gap plus the pooling gap plus the arena:lane rename."
+    },
+    {
+      "finding": "L8 est_timeout_s — bound 2 misapplied across a family line, hiding a difficulty knob (minor).",
+      "disposition": "ACCEPTED. With the split withdrawn there is no lower rung to be consistent with, and the surviving rung states its budget's provenance outright: 300 is the family's shipped hang net, not a measurement of this drill; GATE 4's probe prices the contact-to-placement sequence; the in_box hold moves it if it lands at 4+ polls. A derived `max_turns_hint` (12) is added, since turns are what training sees."
+    },
+    {
+      "finding": "X1 milestone-type reality has no mechanical channel (blocker, cross-family): combat's in_box-with-a-hold falls through it with requires.blocked_by empty.",
+      "disposition": "ADOPTED for this shard. The rung carries `requires.milestone_types: [in_box_hold, stat]`, and the fix is stated where it can be executed: mint in_box_hold in taxonomy v8 as present:false, beside entity_in_box_conditioned / entity_in_box_nbt / riding_in_box and NEVER merged with them, add `requires.milestone_types` to the schema, and make lint_stages.py fatal on an unknown or present:false entry exactly as R6.requires_runner_unknown already is."
+    },
+    {
+      "finding": "X2 'authored but must not run' is recorded in seven incompatible non-schema ways (blocker, cross-family).",
+      "disposition": "ADOPTED for this shard. `action: held`, `held_on` and `stage_stays_enabled` are DELETED. Every rung and every unladdered stage now carries exactly two fields: `enabled_on_merge` (boolean, never derived from blocked_by) and `gate` (array of {kind, id, what_unblocks_it}). combat's three offending rungs are the three the finding counted, and they are now zero."
+    },
+    {
+      "finding": "X3 GAP-A / GAP-B have no taxonomy id (blocker, cross-family).",
+      "disposition": "SUPPORTED, not acted on here: neither gap is load-bearing on this family's one rung (zombies are AbstractMonster and render in hostile_mobs). This shard's gap slugs are re-filed against v8 in the same edit, and none of them is written into requires.blocked_by while lint_stages.py:3244 treats an unknown id as fatal."
+    },
+    {
+      "finding": "X4 the enemies<->combat pillar collision is recorded on one side only (major, cross-family).",
+      "disposition": "ACCEPTED and made worse-then-better: the boundary text is rewritten (discriminator (a) is retired by finding L3) and moved into a dedicated `boundary_for_enemies_shard` field that says which shard must paste it, onto which rung, and which clause changed. It names all three instances — combat_retreat, enemies/zombie_pack_high_ground_t1 and build/build_pillar_reach_t0. This shard cannot edit enemies.json; the paste is the deliverable."
+    },
+    {
+      "finding": "X5 53 of 72 rungs state no turn budget (major, cross-family).",
+      "disposition": "ACCEPTED with a correction. The surviving rung now carries `max_turns_hint: 12` with its derivation. For the record: the combat FAMILY was not one of the offenders — all six shipped stages already carry max_turns (25/25/25/20/20/25) — the omission was in this shard's rungs, and it is closed."
+    }
+  ],
+  "notes": [
+    "ACCOUNTING. 0 candidates in (this family mined none, and §6.2 forbids taking members from the enemies mine), 6 shipped stages in. ONE rung out: combat_retreat, repaired in place, ladder combat_disengage rung 0, enabled_on_merge false behind four gates. Three shipped stages stay enabled and unladdered with free registry corrections; one is collapsed to a proof fixture; one is dropped out of the family. Two ladders and four rungs are withdrawn against named findings. ZERO new stage ids — this shard now asks W3 to author nothing new at all, and its whole output is one repair plus six registry edits.",
+    "WHY THE SHARD GOT SMALLER RATHER THAN BETTER-ARGUED. Three of the four things pass 5 called rungs were refuted on the same shape: a predicate that a policy reading NOTHING can fire (the pack's constant token, the cover stage's kill-either-way, the tower rung's shared trajectory). Each had an answer available in prose and none had one available in the world, and drill-design's rule is that the fix is the geometry. Where the geometry existed (the disengage rung: a height nothing on the ground can reach) the rung survived and got sharper; where it did not, the honest output is a work item with the runner change named. Two runner changes and one site rebuild would restore three of the four; none of them is authoring work.",
+    "THE HEIGHT IS THE PASS-6 REPAIR MOST LIKELY TO BE MIS-READ, so it is stated twice. It went from feet y+4 to feet y+2 — from a box floor of +5 to a box floor of +3 — and that is NOT a difficulty change, it is a change of which entity the number describes. +4 came from defensive_swing's raw 3.5 m radius (reflexes.rs:576), which is EMIL'S reach; the predicate is about THEIRS. The mob's own melee test (feet-to-feet distanceToSqr against getMeleeAttackRangeSqr 2.04 for a zombie) puts the threshold between one block (2.0, a hit) and two (5.0, not a hit), which is where ladders/enemies.json independently landed, and this shard previously banked that agreement while keeping the stricter number. Two extra placements bought by measuring the wrong entity is a number, not a capability. The consequence — a jump transient now sits a quarter-block above the floor — is paid by the consecutive-poll hold, which is a probe defect to fix and not blocks to buy.",
+    "WHY THE DISENGAGE COMPLETION IS VERTICAL, i.e. why 'break contact' narrowed to 'get out of reach'. The world-truth statement of breaking contact is 'he is somewhere they are not', and the runner cannot express it: (1) every position probe is anchored at the join point in WORLD axes (run_stages.sh:901-1047) — no body-relative entity probe exists; (2) actors have no bearing field — `placement: front` is a caret at summon time and the default `ring` is a random angle, so a pack on bearing A with a destination box on bearing A+180 is UNSCAFFOLDABLE; (3) entity_absent over the arena does not help — zombies aggro and follow, so a box centred on the join empties when he drags them out of it, which is the opposite of the predicate's meaning. A HEIGHT over the whole prepared platform is the only refuge geometry that needs no bearing, and arena:flat (grass at y-1, guaranteed air y+0..y+7 across ±12) guarantees it is unreachable without placed blocks. THE COST, stated rather than hidden: a correct flee in any horizontal direction completes nothing. The mitigation is on record as gap:no_body_relative_entity_probe, not assumed away.",
+    "WHY THE BOX IS THE PLATFORM AND NOT A COLUMN OVER THE JOIN. Pass 3 put the box over a tower top; pass 4 widened it to a ±4/±5 column because a body that pillars four blocks anywhere else HAS performed the capability and pass 3's box scored it FALSE. Pass 6 finishes that reasoning rather than stopping halfway: the box is x -12..+12 by z -12..+12, i.e. the prepared platform, floor y+3. Inside it there is nothing at or above feet +2 to walk onto, so the only entry is placement; outside it there is no completion to walk to. A predicate that is false while the capability was exercised is measuring the wrong thing, and a ±4 column was still that predicate four blocks out.",
+    "WHY THERE IS NO DAMAGE CAP, rather than a raised, lowered or re-guessed one. Pass 1 capped `untouched` at 20 units — under ONE 30-unit zombie hit — while asking him to place blocks under his own feet with a pack arriving; every rollout in which the capability was actually exercised would have failed the guard, and a failed guard lands as Emil's failure rather than env_fail, which is the attribution poisoning drill-design forbids. Raising it is no better: the moment a cap prices one hit it stops being what refuses the lazy policy. So the guard is deleted and the geometry carries the whole refusal. What replaces it is a telemetry milestone on damage_taken >= 1 with its at_s — which disqualifies nothing and produces precisely the measurement a cap would have to be set from. The same rule is now written into the arena:lane spec: delete `not_feathered`, make the world lethal.",
+    "GATE 4 — THE FOUR QUESTIONS A ROLLOUT-FREE PROBE MUST ANSWER, in the shape of probe_mechanics.sh: rcon summons against a held body, no LLM, no brain, minutes of wall clock. (1) Does a zombie reach, path to, or damage a player standing on a 1-, 2- and 3-block pillar? The arithmetic says the threshold is between 1 and 2; the probe is what turns that into a measurement, and it sets the box floor. (2) Can he place into his own feet cell with a mob adjacent — does the body's auto-jump get interrupted, does knockback move him off the column? (3) How long does the contact-to-two-placements sequence take? That is what prices est_timeout_s and max_turns, neither of which is measured today. (4) WHAT PACK SIZE MAKES THE GROUND TRADE UNWINNABLE with the engine ON? Six is theory. The requirement is a threshold, not a dial: N is the smallest count at which a full ground trade reaches health < 6 — the body's own break-off (activity.rs:240 RETREAT_HEALTH, reflexes.rs:277) — before the last zombie dies, measured against the registry's own shipped datum that THREE with a stone sword is winnable at a 90-unit cap. If the probe says four already loses, N is four; if six is comfortably won, N rises. Sizing it by feel is the one way this rung becomes 'the same drill with a bigger number'.",
+    "WHAT REGISTRY EDITS THIS SHARD IMPLIES, priced per edit under SPEC_HASH_DECISION option B (the denylist is title, comment, tags, capability, ladder, requires, lanes_max, budgets.par_turns, budgets.calibrated_from — read from spec_key.jq, not from the decision doc). (1) combat_zombie_1v1 — `ladder` stays NULL; fix the '~4 zombie hits' sentence to two; narrow the capability line to the naming; add the warm-up sentence. FREE. Touch nothing else — the guard number, actors, kit, site and milestones are all still hashed. (2) combat_zombie_pack — `ladder` stays NULL; narrow the capability line (no re-targeting among identical mobs, no press, no back-off — all three are the body's or impossible); state in the comment that a repeated constant token completes it. FREE twice over. NO predicate change. (3) combat_skeleton_cover — correct the capability line NOW, `ladder` stays NULL, `enabled` stays true; the rest lands in one edit when arena:lane does, at which point `world.site` changes and the pool splits on purpose. (4) combat_retreat — REWRITTEN: completion becomes the in_box height with a consecutive-poll hold, guards become no_death only, three telemetry milestones added, kit becomes stone_sword:1 + clay:8 (THE SHIPPED KIT IS EMPTY — `{inventory: [], variants: []}` — and a reader who inherits it ships a stage whose completion no honest trajectory reaches; diff the authored key set AND ITS VALUES against combat_zombie_pack before merging, per FAMILY_COUNTS §6 item 4), actors become zombie x6 with `placement: front` added, actors_when per GATE 2, `ladder` {combat_disengage, 0, below: null}, enabled:false. Never produced a row, so the spec change is free. NOT AUTHORED UNTIL GATE 0. (5) arena_clear_t0 — `ladder` -> null with a comment line saying it is the entity_absent proof fixture and not a rung. (6) combat_drowned — left disabled, annotated as re-filed to water_ocean. (7) registry_version bump.",
+    "THE TAXONOMY INSTRUCTION, FOR v8, and it is now three items rather than one. (a) NUMBER THIS SHARD'S GAP SLUGS as blocker ids so `requires.blocked_by` can carry the holds mechanically; until then it stays EMPTY on every combat rung, because lint_stages.py:3244 makes an unknown id fatal and writing one in would break the merge in order to record a hold. Take one consequence deliberately at that moment rather than discovering it: lint_stages.py:3257's R6.blocked_but_enabled makes a non-empty blocked_by FORCE enabled:false, which would switch off combat_skeleton_cover — a stage producing honest data with 9 pooled rows. Either accept that cost or leave that stage's blocked_by empty on purpose and say so in its comment. (b) MINT `in_box_hold` (present:false) beside entity_in_box_conditioned, entity_in_box_nbt and riding_in_box, never merged with them, and add `requires.milestone_types` to the schema with a fatal linter rule. (c) CORRECT CAPABILITY_FLOOR §5's line number in the same edit: `COMBAT_ENGINE=0; [ \"$STAGE_FAMILY\" = \"combat\" ] && COMBAT_ENGINE=1` is at run_stages.sh:544, not :515 — commit b95fa39 inserted the spec_key block above it. The fact is unchanged and no verdict depends on the number; the floor page and several sibling shards still cite the old one.",
+    "NO CANDIDATES, AND THAT IS THE MEASURED ANSWER, not a mining failure. `combat` is one of three families (with `social` and `focus`) that produced zero candidates across 37 knowledge sheets, and FAMILY_COUNTS §3 gives the reason: the corpus is a game reference and those three families are about the harness, not the game. CANDIDATES_REPORT §6.2 binds the family from the other side: species counter-play goes to `enemies`, and combat's six existing stages take no new members. One rung is what those two constraints leave once the laziest-policy test is applied honestly, and the three things that would grow it are all runner or site work — a staged second wave, the arena:lane rebuild, a body-relative entity probe — not authoring.",
+    "EVERY NUMBER HERE EXCEPT THE 1v1's IS THEORY, and pass 6 removed two of them rather than defending them. par_turns is null on five of six combat stages; combat_zombie_pack's nine rows are orphaned; arena_clear_t0 has never been rolled; combat_skeleton_cover has 9 pooled rows, no par_turns, and a 120-unit cap that cannot honestly see a batch until the lane exists. On the surviving rung: the pack size N=6 is theory and is GATE 4 question 4; the box floor +3 is derived from the mob's attack test and is GATE 4 question 1; est_timeout_s 300 is the family's hang net and is GATE 4 question 3; max_turns_hint 12 is derived from the shipped 20/25 against a calibrated par of 2. There is no damage cap left to be wrong about. THE OPEN QUESTIONS IN ORDER: GATE 0 (a code change — nothing else about this rung matters until it lands), GATE 4's four questions, GATE 3's hold, GATE 2's actors_out gate, and then the first batch."
+  ]
+}

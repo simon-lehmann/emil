@@ -3,10 +3,8 @@
 the script; only observations issued after the dispatch (or hold expiry) do.
 Per-stage state is an explicit ScriptState object, not process-global.
 
-The old server matched "<tool> failed:/done:" against the newest user message
-of every request — rounds within a turn re-send the same observation, so one
-stale event advanced the cursor once per round, burning species fallbacks
-while the body was still walking.
+Rounds within a turn re-send the same observation, so a settled event must
+be consumed once, not once per round.
 """
 import json
 import pathlib
@@ -15,7 +13,7 @@ import sys
 EVAL = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(EVAL))
 
-import mock_llm  # noqa: E402
+import mock_llm
 
 STEPS = [
     {"tool": "mine_block", "args": {"kind": "SpruceLog", "count": 3}, "hold_s": 60},
@@ -37,7 +35,7 @@ def test_stale_event_in_issuance_observation_holds_the_cursor():
     assert mock_llm.next_step(state, stale, now=0.0)["tool"] == "mine_block"
 
     # Round 2 of the same turn re-sends the identical observation one second
-    # later. The old cursor advanced here off the stale event.
+    # later; it must not advance off the stale event.
     assert mock_llm.next_step(state, stale, now=1.0)["tool"] == "end_turn"
     assert state.cursor == 1
 

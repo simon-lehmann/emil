@@ -1,4 +1,4 @@
-"""Drill-episode SELECTION in the dataset builder (STAGE_PLAN.md §8).
+"""Drill-episode SELECTION in the dataset builder.
 
 Admission (episode_gate, DRILL_EPISODES) says a drill MAY train; these tests pin
 the layer above: DRILL_RESULTS joins the runner's world-truth result rows to the
@@ -82,20 +82,24 @@ def write_drill(dir_path: str, epoch: int, calls, result='{"ok":true}') -> str:
 
 def result_row(episode: str, rollout: int, *, completion=True, guards_ok=True,
                turns=5, par_turns=4, stage_id=STAGE_ID, registry_version=1,
-               spec_hash="cafe01") -> dict:
-    """A runner result row in the FIXED run_stages.sh contract shape."""
-    return {"stage_id": stage_id, "registry_version": registry_version,
-            "spec_hash": spec_hash, "rollout": rollout,
-            "seed": f"emil-stage-{rollout}", "variant": 0,
-            "completion": completion, "guards_ok": guards_ok, "turns": turns,
-            "par_turns": par_turns, "wall_s": 60, "episode": episode}
+               spec_hash="cafe01", spec_key="key-cafe01") -> dict:
+    """A runner result row in the FIXED run_stages.sh contract shape.
+    spec_key=None renders a legacy row (no field at all — those rows
+    resolve through the backfill map or drop as no_spec_key)."""
+    row = {"stage_id": stage_id, "registry_version": registry_version,
+           "spec_hash": spec_hash, "rollout": rollout,
+           "seed": f"emil-stage-{rollout}", "variant": 0,
+           "completion": completion, "guards_ok": guards_ok, "turns": turns,
+           "par_turns": par_turns, "wall_s": 60, "episode": episode}
+    if spec_key is not None:
+        row["spec_key"] = spec_key
+    return row
 
 
 def write_results(dir_path: str, rows: list) -> str:
     path = os.path.join(dir_path, "results.jsonl")
     with open(path, "w", encoding="utf-8") as fh:
-        for row in rows:
-            fh.write(json.dumps(row) + "\n")
+        fh.writelines(json.dumps(row) + "\n" for row in rows)
     return path
 
 
@@ -162,7 +166,8 @@ def test_selection_rule_completion_guards_and_par():
     assert sorted(ex.meta["drill_turns"] for ex in examples) == [3, 6]
     (st,) = meta["stages"]
     assert st["stage_id"] == STAGE_ID
-    assert st["registry_version"] == 1 and st["spec_hash"] == "cafe01"
+    assert st["registry_versions"] == [1] and st["spec_key"] == "key-cafe01"
+    assert st["spec_hashes"] == ["cafe01"]
     assert st["rollouts_seen"] == 5 and st["selected"] == 2
     assert st["dropped_by_reason"]["no_completion"] == 1
     assert st["dropped_by_reason"]["guard_tripped"] == 1
@@ -203,20 +208,124 @@ def test_null_par_fallback_selects_but_marks_the_stage_uncalibrated():
     assert st["dropped_by_reason"]["over_par"] == 0
 
 
-def test_mixed_registry_versions_for_one_stage_fail_the_build():
-    # stages.json rule: selection compares only within one registry_version.
+def test_mixed_registry_versions_at_one_spec_hash_are_one_population():
+    # The grouping key is the SPEC, not the registry version.
+    # run_stages.sh hashes the stage object alone, so a global registry_version
+    # bump leaves this stage's spec_hash untouched — its rows describe the same
+    # drill and must select together, or no batch ever accumulates across an
+    # authoring wave. The versions seen are recorded, not silently collapsed.
     bd.set_tool_surface("controls-1")
     with tempfile.TemporaryDirectory() as d:
         ep1 = write_drill(d, FIXTURE_EPOCH + 1, [CRAFT])
         ep2 = write_drill(d, FIXTURE_EPOCH + 2, [HIT])
-        rows = [result_row(ep1, 1, registry_version=1),
-                result_row(ep2, 2, registry_version=2)]
+        rows = [result_row(ep1, 1, registry_version=1, turns=5),
+                result_row(ep2, 2, registry_version=2, turns=3)]
+        selected, meta = bd.select_drills(rows, _gate(), k_eff=1.5,
+                                          max_per_stage=50)
+    assert sorted(r["rollout"] for r in selected) == [1, 2]
+    (st,) = meta["stages"]
+    assert st["rollouts_seen"] == 2 and st["selected"] == 2
+    assert st["spec_key"] == "key-cafe01"
+    assert st["registry_versions"] == [1, 2], \
+        "the stats must record BOTH versions — keeping only the first would " \
+        "hide the mixing selection now allows"
+    assert "registry_version" not in st, \
+        "the scalar field is gone: a population may span several versions"
+
+
+def test_mixed_spec_keys_for_one_stage_still_fail_the_build():
+    # The residual guard, and the reason B5 is a narrowing rather than a
+    # removal: a stage whose BEHAVIORAL spec changed is a different drill,
+    # and ranking turns-to-outcome across it compares two different tasks.
+    bd.set_tool_surface("controls-1")
+    with tempfile.TemporaryDirectory() as d:
+        ep1 = write_drill(d, FIXTURE_EPOCH + 1, [CRAFT])
+        ep2 = write_drill(d, FIXTURE_EPOCH + 2, [HIT])
+        rows = [result_row(ep1, 1, spec_key="key-cafe01"),
+                result_row(ep2, 2, spec_key="key-beef02")]
         try:
             bd.select_drills(rows, _gate(), k_eff=1.5, max_per_stage=50)
         except bd.DrillSelectionError as exc:
-            assert "registry_version" in str(exc)
+            assert "spec_key" in str(exc)
         else:
-            raise AssertionError("mixed registry versions must fail the build")
+            raise AssertionError("mixed spec keys must fail the build")
+
+
+def test_mixed_spec_hashes_at_one_spec_key_are_one_population():
+    # SPEC_HASH_DECISION §5: a descriptive edit (comment, lanes_max, a
+    # par_turns calibration) mints a new spec_hash but the same spec_key —
+    # exactly the 140-row orphaning the migration exists to stop. Both hashes
+    # ride into the stats; the population selects together.
+    bd.set_tool_surface("controls-1")
+    with tempfile.TemporaryDirectory() as d:
+        ep1 = write_drill(d, FIXTURE_EPOCH + 1, [CRAFT])
+        ep2 = write_drill(d, FIXTURE_EPOCH + 2, [HIT])
+        rows = [result_row(ep1, 1, spec_hash="cafe01", turns=5),
+                result_row(ep2, 2, spec_hash="beef02", turns=3)]
+        selected, meta = bd.select_drills(rows, _gate(), k_eff=1.5,
+                                          max_per_stage=50)
+    assert sorted(r["rollout"] for r in selected) == [1, 2]
+    (st,) = meta["stages"]
+    assert st["spec_key"] == "key-cafe01"
+    assert st["spec_hashes"] == ["beef02", "cafe01"], \
+        "both provenance hashes must stay visible in the stats"
+
+
+def test_old_rows_resolve_spec_key_through_the_backfill_map():
+    # Rows written before the field exists carry only spec_hash; the GENERATED
+    # map (spec_key_backfill.json) answers for every hash reproducible from a
+    # committed registry. An unmapped hash ran a spec nobody committed: the
+    # row is excluded and COUNTED — unauditable is unpoolable, never silent.
+    bd.set_tool_surface("controls-1")
+    backfill = {"cafe01": {"spec_key": "key-cafe01", "git_rev": "deadbeef"}}
+    with tempfile.TemporaryDirectory() as d:
+        ep1 = write_drill(d, FIXTURE_EPOCH + 1, [CRAFT])
+        ep2 = write_drill(d, FIXTURE_EPOCH + 2, [HIT])
+        rows = [result_row(ep1, 1, spec_key=None, spec_hash="cafe01", turns=3),
+                result_row(ep2, 2, spec_key=None, spec_hash="0ddba11")]
+        selected, meta = bd.select_drills(rows, _gate(), k_eff=1.5,
+                                          max_per_stage=50, backfill=backfill)
+    assert [r["rollout"] for r in selected] == [1], \
+        "the mapped row selects; the never-committed one may not"
+    (st,) = meta["stages"]
+    assert st["spec_key"] == "key-cafe01"
+    assert st["rollouts_seen"] == 2 and st["selected"] == 1
+    assert st["dropped_by_reason"]["no_spec_key"] == 1
+
+
+def test_a_runner_stamped_spec_key_outranks_the_backfill_map():
+    # The map exists only for rows with no field. A stamped row must never be
+    # re-answered by the map (the runner saw the registry; the map guesses
+    # from history).
+    bd.set_tool_surface("controls-1")
+    backfill = {"cafe01": {"spec_key": "key-WRONG", "git_rev": "deadbeef"}}
+    with tempfile.TemporaryDirectory() as d:
+        ep = write_drill(d, FIXTURE_EPOCH + 1, [CRAFT])
+        rows = [result_row(ep, 1, spec_hash="cafe01")]
+        _selected, meta = bd.select_drills(rows, _gate(), k_eff=1.5,
+                                           max_per_stage=50, backfill=backfill)
+    assert meta["stages"][0]["spec_key"] == "key-cafe01"
+
+
+def test_the_manifest_carries_the_registry_version_set_per_stage():
+    # End-to-end through build_from_drills: what select_drills records is what
+    # the MANIFEST `drills` block ships, since manifest["drills"] is that meta
+    # verbatim. Provenance, never a comparison key.
+    bd.set_tool_surface("controls-1")
+    with tempfile.TemporaryDirectory() as d:
+        ep1 = write_drill(d, FIXTURE_EPOCH + 1, [CRAFT])
+        ep2 = write_drill(d, FIXTURE_EPOCH + 2, [HIT])
+        ep3 = write_drill(d, FIXTURE_EPOCH + 3, [CRAFT, HIT])
+        rows = [result_row(ep1, 1, registry_version=12, turns=3),
+                result_row(ep2, 2, registry_version=9, turns=3),
+                result_row(ep3, 3, registry_version=12, turns=4)]
+        with drill_env(DRILL_EPISODES="1"):
+            examples, _drops, meta = bd.build_from_drills(rows, "SYS", 1.0)
+    assert len(examples) == 4, "all three trajectories select and render"
+    (st,) = meta["stages"]
+    # Deduped and sorted NUMERICALLY — a string sort would read [12, 9].
+    assert st["registry_versions"] == [9, 12]
+    assert st["selected"] == 3 and st["rollouts_seen"] == 3
 
 
 # --------------------------------------------------------------------------------------
@@ -321,8 +430,9 @@ def test_frac_cap_trims_drills_highest_turns_first_and_never_live_data():
             for _ in range(2)]
     slow = [ex("ep-200-Emil", "drills", stage=STAGE_ID, drill_turns=9)
             for _ in range(2)]
-    stages_meta = [{"stage_id": STAGE_ID, "registry_version": 1,
-                    "spec_hash": "cafe01", "rollouts_seen": 4, "selected": 2,
+    stages_meta = [{"stage_id": STAGE_ID, "registry_versions": [1],
+                    "spec_key": "key-cafe01", "spec_hashes": ["cafe01"],
+                    "rollouts_seen": 4, "selected": 2,
                     "dropped_by_reason": {k: 0 for k in bd.DRILL_DROP_REASONS}}]
     kept, stats = bd.apply_drill_frac_cap(live + fast + slow, stages_meta,
                                           max_frac=0.4)
@@ -444,7 +554,8 @@ def test_end_to_end_build_writes_drill_provenance_into_the_manifest():
         assert st["stage_id"] == STAGE_ID
         assert st["rollouts_seen"] == 3 and st["selected"] == 2
         assert st["dropped_by_reason"] == {
-            "no_completion": 1, "guard_tripped": 0, "over_par": 0,
+            "no_spec_key": 0, "no_completion": 1, "guard_tripped": 0,
+            "over_par": 0,
             "no_setback": 0, "gate_excluded": 0, "no_engagement": 0,
             "dedup": 0, "per_stage_cap": 0, "frac_cap": 0}
         assert d["frac_cap"]["max_frac"] == 0.9
@@ -469,9 +580,8 @@ def test_end_to_end_build_writes_drill_provenance_into_the_manifest():
 def test_drills_always_land_in_train_never_val():
     # The val split measures held-out ORGANIC play; drills are selection-gated
     # and evaluated by bench + the next rollout batch. With a handful of drill
-    # ids the id-hash split can strand most of a family in val (ds-ddc37584a816
-    # put 3 of 4 recovery completions there). val_frac 0.99 shoves every
-    # organic id into val — the drills must still train.
+    # ids the id-hash split can strand most of a family in val. val_frac 0.99
+    # shoves every organic id into val — the drills must still train.
     bd.set_tool_surface("controls-1")
     with tempfile.TemporaryDirectory() as root:
         epdir = os.path.join(root, "episodes"); os.makedirs(epdir)
@@ -590,9 +700,9 @@ def test_organic_near_dup_twin_of_a_drill_is_pinned_to_train():
 
 def test_combat_rows_require_an_engine_engagement():
     """A combat-family completion without the engine's `engaging` ack is an
-    incidental kill (2026-07-30 smoke: the defensive-swing reflex killed the
-    stage zombie while the brain looked for trees) and must not select; the
-    same trajectory WITH the ack selects. Rows without `family` predate the
+    incidental kill (e.g. the defensive-swing reflex killing the stage zombie
+    while the brain looked elsewhere) and must not select; the same
+    trajectory WITH the ack selects. Rows without `family` predate the
     field (pre-v3 runner) and skip the check."""
     bd.set_tool_surface("controls-1")
     engaging = '{"ok":true,"engaging":"Zombie","dist_m":11}'
@@ -615,8 +725,31 @@ def test_combat_rows_require_an_engine_engagement():
         assert [r["rollout"] for r in selected] == [3]
 
 
+def test_combat_stage_may_opt_out_of_the_engagement_ack():
+    """ENGAGE-SELECT: a retreat-shaped combat completion is
+    equip+use — no engagement verb — so the stage declares
+    selection.engage_ack_required: false and the runner stamps it into the
+    rollout's milestones.json. With the stamp the unengaged completion
+    selects; without the file (old runner, plain fixture) the default stays
+    True and the reflex-kill hole stays closed."""
+    bd.set_tool_surface("controls-1")
+    with tempfile.TemporaryDirectory() as d:
+        ep_dir = os.path.join(d, "rollout-001", "episodes")
+        os.makedirs(ep_dir)
+        retreat = write_drill(ep_dir, FIXTURE_EPOCH + 13, [CRAFT])
+        with open(os.path.join(d, "rollout-001", "milestones.json"),
+                  "w", encoding="utf-8") as fh:
+            json.dump({"milestones": [], "engage_ack_required": False}, fh)
+        rows = [{**result_row(retreat, 1), "family": "combat"}]
+        with drill_env(DRILL_EPISODES="1"):
+            selected, meta = bd.select_drills(rows, _gate())
+        assert [r["rollout"] for r in selected] == [1]
+        (st,) = meta["stages"]
+        assert st["dropped_by_reason"]["no_engagement"] == 0
+
+
 # --------------------------------------------------------------------------------------
-# K_rec recovery admission + variant-aware ranking (LOOP_PLAN P3)
+# K_rec recovery admission + variant-aware ranking
 # --------------------------------------------------------------------------------------
 def _obs_health(salt, health) -> str:
     obs = json.loads(FIXTURE_OBS)

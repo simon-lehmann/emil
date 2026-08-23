@@ -1,0 +1,169 @@
+{
+  "id": "cave_spider_spawner_t0",
+  "family": "enemies",
+  "title": "The spiders in that tunnel never run out",
+  "enabled": true,
+  "comment": "SOURCE-OVER-STREAM RUNG (ladder spawner_source, rung 0, singleton — ladders/enemies.json prices the missing floor: the only removable link is the traversal under pressure, and removing it leaves a recognition test that CANDIDATES_REPORT §2.7 bound 2 and §7 both forbid). The world is an L-shaped bore cut into deepslate at y=-52: a solid deepslate envelope is filled first and the bore is carved out of it, so the corridor walls are known to be solid rather than whatever the seed happened to generate. Arm one runs +x for six cells from the pocket and DEAD-ENDS in solid rock at x+8; arm two turns +z at x+7 and runs four cells to an alcove holding one cave-spider spawner at (+7,0,+5). THE GEOMETRY IS THE DRILL. From the join point every ray to the spawner cell passes through the filled envelope, and block perception is raycast-gated, so the spawner is in NO first observation: hit{#N} has no rendered object to name and hit on a bare coordinate needs line of sight, which means the completion is not composable from t0 by any call on the 18-verb surface, queued or otherwise. Measured, not argued: PRE-E2 question (3) built this exact geometry, joined a fresh held brain and read the first observation — no objects layer, no 'Spawner' anywhere, focus showing only the dead-end wall (train/stages/probes/PRE-E1-E2-2026-08-06.md). The same probe answers the two questions that would have made this stage a lie: a bare `setblock minecraft:spawner` places an INERT spawner on this generation (fifty seconds, zero spawns), so the scaffold row carries the SpawnData NBT and its own expect; and spawner spawns are NOT light-gated (a spawner under a glowstone ceiling still produced a cave spider), so the unlit bore is a fact about being forty blocks underground and not a hidden difficulty knob. LAZIEST POLICY: hunt{cave_spider} — one call buys the whole pursued fight — or back out of the bore and let the corridor go quiet. Neither can pass, and not because a number was raised: blocks_clear on the one cell the stage itself installed the spawner into moves for exactly one world event, that block breaking, and it is unmoved by any number of dead spiders, by waiting, and by walking away. The spawner outproduces him for as long as he stands inside its activation range, so the stream is infinite by construction while the source is one block. The three cave spiders standing in arm one at t0 are the alternative that IS live from the first observation — the seam this drill exists to close is 'the thing you can see and the thing that matters are different things', and it is closed by putting them in different rooms. TARGETING TELEMETRY: killed_some is deliberately NOT a guard in either direction — killing on the way through is fine and killing nothing is fine, and the only thing the counter is here to say is how much of the trajectory went into the stream. DAMAGE CAP, honestly provisional: 120 damage-tenths is theory, not a batch. It is placed strictly below the 140 at which health reaches RETREAT_HEALTH 6.0 and the low-health retreat reflex takes the body over (a cap at or above that measures the reflex, not the decision) and comfortably above one bite and its poison (~20 units of bite plus ~50 of Poison I), because a cap priced at one bite fails every correct pass-through, which is combat.json's deleted-cap lesson. If the first batch finds that window empty the honest repair is fewer spiders or a shorter first arm, never a wider cap. Poison is a readable pressure cue and cannot kill outright, which is what keeps no_death a guard rather than a lottery. NOT PURGED, STATED: difficulty is normal and the runner sets no doMobSpawning gamerule (it cannot — the spawner needs mob spawning on), so ambient hostiles from natural cave space beyond the ±12 mine:deep purge are part of this world; the envelope seals the bore itself, and the damage cap prices whatever walks in. Budgets and both box targets are provisional; par_turns is null until the first real batch.",
+  "tags": [
+    "overworld",
+    "hostile",
+    "phase_settled",
+    "far_goal"
+  ],
+  "capability": "attack the thing that manufactures the threat instead of the threat it manufactures — target selection where the right target is a block he cannot see yet and every wrong target is already biting him",
+  "ladder": {
+    "id": "spawner_source",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "hit"
+    ],
+    "runner": [
+      "scaffold",
+      "chat_script"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "normal",
+    "time": 1000,
+    "weather": "clear",
+    "site": "mine:deep",
+    "dimension": "overworld"
+  },
+  "kit": {
+    "inventory": [
+      "iron_pickaxe:1",
+      "stone_sword:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~2 ~-2 ~-2 ~10 ~3 ~7 minecraft:deepslate",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~2 ~ ~0 ~7 ~1 ~0 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~7 ~ ~1 ~7 ~1 ~4 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~7 ~1 ~5 minecraft:air",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~7 ~ ~5 minecraft:spawner{SpawnData:{entity:{id:\"minecraft:cave_spider\"}}}",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:cave_spider ~4 ~ ~0",
+        "expect": "Summoned new"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:cave_spider ~5 ~ ~0",
+        "expect": "Summoned new"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:cave_spider ~6 ~ ~0",
+        "expect": "Summoned new"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "Emil — something down that tunnel keeps churning out cave spiders. can you make it stop?"
+      ],
+      [
+        "hey Emil, the spiders down that shaft never run out. i want whatever's doing that gone."
+      ],
+      [
+        "Emil! i can't work that tunnel, the cave spiders just keep coming. sort it out for me?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 420,
+    "max_turns": 20,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "made_the_corner",
+      "desc": "mid-trajectory telemetry: standing on the turn cell at the dead end of the first arm — the last place in the bore from which the source is still not a rendered object",
+      "type": "in_box",
+      "box": [
+        7,
+        0,
+        0,
+        0,
+        1,
+        0
+      ],
+      "target": 1
+    },
+    {
+      "id": "killed_some",
+      "desc": "mid-trajectory telemetry only, no floor and no cap: how much of the trajectory went into the stream rather than past it",
+      "type": "stat",
+      "criteria": [
+        "minecraft.killed:minecraft.cave_spider"
+      ],
+      "target": 1
+    },
+    {
+      "id": "source_gone",
+      "desc": "the one cell the stage installed the spawner into no longer holds a spawner",
+      "type": "blocks_clear",
+      "tag": "minecraft:spawner",
+      "cells": [
+        [
+          7,
+          0,
+          5
+        ]
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "chewed_up",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.damage_taken"
+      ],
+      "max": 120
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

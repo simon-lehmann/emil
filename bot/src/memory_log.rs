@@ -19,8 +19,8 @@ use std::sync::Arc;
 /// hits BM25. The agent passes the whole observation as the query; scored as a
 /// bag of words that is dominated by JSON keys and inventory nouns, which is
 /// why recall surfaced the same checklist snippets every turn regardless of
-/// what the NPC was actually doing (live, 2026-07-22). The focused query keeps
-/// only the signal fields: plan, progression pointer, events, death site,
+/// what the NPC was actually doing. The focused query keeps
+/// only the signal fields: death site, the plan's [next] step, events,
 /// hostiles, biome/time, held item and inventory names. A query that isn't
 /// observation JSON (tests, future callers) passes through untouched.
 pub struct FocusedQuery<M: Memory>(pub M);
@@ -38,24 +38,22 @@ fn focus_query(obs: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(obs.trim()).ok()?;
     let you = v.get("you")?; // not an observation — pass through
     let mut parts: Vec<String> = Vec::new();
-    // Progression FIRST, and never the full plan. The plan is the model's own
-    // output: recalling by it is a self-reinforcing loop (plan mentions
-    // torches → recall surfaces the torch checklist → next plan doubles down
-    // on torches), which is how later-stage docs drowned out the mineable
-    // tree 2 m away all through bench-20260723-160952. The progression
-    // pointer is world-truth (derived from inventory), so it anchors recall
-    // to the stage he is actually IN; of the plan, only the [next] step —
-    // the one he should be executing — contributes.
-    for key in ["progression", "death"] {
-        if let Some(s) = v[key].as_str() {
-            parts.push(s.to_string());
-        }
+    // Never the full plan. The plan is the model's own output: recalling by
+    // it is a self-reinforcing loop (plan mentions torches → recall surfaces
+    // the torch checklist → next plan doubles down on torches), which is how
+    // later-stage docs drowned out the mineable tree 2 m away. Of the plan,
+    // only the [next] step — the one he should be executing — contributes.
+    // The world-truth stage anchor is the held item and inventory names below:
+    // the tokenizer splits their compounds (WoodenPickaxe → wooden pickaxe),
+    // so they meet the sheets on equal tokens. (The retired `progression`
+    // channel used to be that anchor; it died with the 2026-08-09 cull.)
+    if let Some(s) = v["death"].as_str() {
+        parts.push(s.to_string());
     }
-    if let Some(plan) = v["plan"].as_str() {
-        if let Some(next) = plan.lines().find(|l| l.contains("[next]")) {
+    if let Some(plan) = v["plan"].as_str()
+        && let Some(next) = plan.lines().find(|l| l.contains("[next]")) {
             parts.push(next.to_string());
         }
-    }
     for key in ["events", "hostile_mobs"] {
         if let Some(a) = v[key].as_array() {
             parts.extend(a.iter().filter_map(|e| e.as_str().map(str::to_string)));
@@ -122,15 +120,14 @@ impl<M: Memory> Memory for LoggingMemory<M> {
             sources,
         );
 
-        if let Some(log) = &self.episode {
-            if !snippets.is_empty() {
+        if let Some(log) = &self.episode
+            && !snippets.is_empty() {
                 let snips: Vec<(String, String)> = snippets
                     .iter()
                     .map(|s| (s.source.clone(), s.text.clone()))
                     .collect();
                 log.recall(&snips);
             }
-        }
 
         snippets
     }

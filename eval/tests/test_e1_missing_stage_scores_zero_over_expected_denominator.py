@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """E1: the suite denominator is meta.stages_expected, not surviving rows.
 
-A runner that crashed after four perfect stages used to score suite=1.0 —
-the missing stage simply shrank the denominator. Now the missing stage
-scores 0 with died:true, history.jsonl carries died_stages, and
-bench_trend.py flags the point instead of rendering it as a clean result.
+A missing stage scores 0 with died:true rather than shrinking the
+denominator; history.jsonl carries died_stages, and bench_trend.py flags
+the point instead of rendering it as a clean result.
 """
 import json
 import pathlib

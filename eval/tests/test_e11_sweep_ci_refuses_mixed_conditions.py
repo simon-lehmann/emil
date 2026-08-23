@@ -13,7 +13,7 @@ import tempfile
 EVAL = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(EVAL))
 
-import bench_ci  # noqa: E402
+import bench_ci
 
 STAGES = ["s1_wood", "s2_wooden_pickaxe"]
 

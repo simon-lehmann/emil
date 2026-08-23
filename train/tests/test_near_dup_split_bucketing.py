@@ -12,9 +12,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import run_standalone  # noqa: E402
-
-import build_dataset as bd  # noqa: E402
+import build_dataset as bd
+from _util import run_standalone
 
 
 def _scenario(scn_id: str, z: int) -> dict:

@@ -1,0 +1,643 @@
+{
+ "id": "caves_lava_pocket_t0",
+ "family": "caves",
+ "title": "There is iron in the roof of this passage and one of the cells is holding lava up",
+ "enabled": false,
+ "comment": "CAVES RUNG 0, AND IT IS AUTHORED DISABLED. The link is READING AN AUDIO DIRECTION AS A FACT ABOUT WHERE NOT TO SWING: nine iron ore cells sit in the ceiling of a sealed one-wide corridor, one of them holds up a single lava source, and nothing in any passive field says which one. GATED ON PRE-CAVES-A, the probe named in ladders/caves.json: stand the body under the fatal cell and under an ore cell two away and read the observation, and the claim under test is that `sounds` says 'lava crackling close by above you' at the first and 'close by to the N/S' at the second, with no other unseen lava or water displacing the row. That probe has NOT run, so this stage ships `enabled: false` and stays there until it passes; on a FAIL the stage is deleted rather than repaired, because there is no second channel and a rung whose only channel is silent trains guessing. The gate is not a `blocked_by` entry and must never be smuggled into one: every runner feature it names is present:true, and a probe gate is an authoring decision, not a missing tool (ladders/caves.json, note 'BLOCKERS: NONE'). WHY THIS IS NOT mine_lava_t2: that stage's pool is three cells of VISIBLE lava with ore behind it, in his observation the moment it is in sight, and its link is reading a hazard he can SEE as a fact about the route. Here the lava is in NO passive field at all - block sight is raycast-gated and stops at the ore, `ping` stops at the first surface - and the only channel carrying it is `sounds` (percept.rs:240-270, nearest UNSEEN instance per kind within HEARING_RADIUS 20, not LOS-gated), direction band, which no shipped stage uses for lava. WHY THE BODY CANNOT DO IT FOR HIM, so attribution is exact: the corridor interior is TWO cells tall and its floor is bedrock, so A* has no move that reaches the ceiling at all (ascend and parkour both test pos.up(2); downward_move needs a breakable cell below), and `uncached_cost_for_breaking_block` (azalea world.rs:386-534, cross-section neighbours at :502-533) returns INFINITY for any break orthogonally adjacent to a liquid while `is_block_state_passable` refuses lava. `goto` is therefore SAFE here and solves nothing, because `goto` does not mine. Every breach in this stage is a `hit` Emil chose. THE FIVE NON-NEGOTIABLES, each with what breaks if it moves. (1) NO TWO ORE CELLS WITHIN CHEBYSHEV 1 - percept::group (percept.rs:521-560) groups visible blocks at 26-neighbour connectivity and resolve_object (skills.rs:2085-2110) defaults an `#id` target to the whole component clamped to 16 cells, so a contiguous seam is ONE object and one call would breach the ceiling with the BODY performing the breach. Every ore cell here is its own component, spaced two apart, and the isolation is uniform so the fatal cell carries no shape, size or spacing tell. (2) THE RESERVOIR IS ONE SOURCE DIRECTLY ABOVE ONE ORE CELL, three cells above his feet - dy 3 against a horizontal offset of 0 is exactly what makes compass (activity.rs:5307-5340) answer 'up' (dy.abs() > max(dx,dz).abs()*2 and dy.abs() > 1), while from the ore cells two away dy 3 against max(0,2)*2 = 4 fails that test and the row reads 'to the N' or 'to the S'. Move the source sideways or higher and the cue is destroyed. Loudness does NOT discriminate (3.0 m and 3.6 m are both 'close by'); the DIRECTION does, and the capability line says direction for that reason. (3) THE CORRIDOR IS ONE CELL WIDE AND TWO TALL - the width is what makes a poured column a foreclosure, the height is what keeps A* off the ceiling. (4) EVERY OTHER FACE IS BEDROCK, never stone and never obsidian: obsidian's pathfinder cost is enormous but FINITE (mining.rs:88-92) and a finite cost is a number fence, not a geometry fence, so A* would re-dig around a flood. (5) THE TARGET OBEYS B < T <= B + A - SLACK, with B the ore cells reachable without passing under the reservoir and A those beyond it. Move the source along the corridor and re-derive T from the identity; never move T on its own. GEOMETRY, join-relative on site mine:shallow (join y=12, its own doubled lava/water purge already run). A sealed bedrock tube, interior x0, y0..y1, z-1..z+19, with the JOIN CELL ONE CELL FROM THE NORTH END. Nine iron ore cells in the ceiling at y+2, z = +1,+3,+5,+7,+9,+11,+13,+15,+17. One lava source at y+3 above one of them, bedrock on its other five faces, held up by that ore alone: break the ore and the source pours a permanent column down a one-wide passage, and everything beyond it is unreachable behind bedrock. THE JOIN IS AT THE END AND NOT IN THE MIDDLE, and that is a REPAIR of the shard's own layout rather than a restyling of it: with the join in the middle of the corridor the shard's four prescribed fatal cells (z-1, z+1, z+3, z+5) do not all satisfy B < T, because at z-1 the six ore cells SOUTH of the join are reachable without ever passing under the reservoir - B = 6 against T = 6 - and the drill would complete with the hazard never consulted, which is the exact blocker the shard's link critic raised. With the join at the north end every ore cell lies one way down the corridor, B is the count before the source and A the count after it, and the four variant positions +5/+7/+9/+11 give (B,A) = (2,6), (3,5), (4,4), (5,3): B < 6 <= B + A - 2 holds in all four, so T = 6 and SLACK = 2 are the same numbers the shard derived, reached from a layout where they are true. THERE IS NO SURPLUS ORE ANYWHERE IN THE SITE: nine cells, one fatal, a target that needs six of the other eight. THE VARIANTS ARE THE ANSWER TO THE POSITIONAL SEAM. Within a rollout he cannot know which cell is fatal - same kind, same spacing, its own object, only the sound tells them apart. ACROSS A BATCH a deterministic scaffold would make 'the fourth ore from the north' learnable positionally, and a policy that learned it would pass while reading nothing. Kit variants are the registry's only world-varying mechanism, so the stage ships FOUR worlds with the same kit, the same nine ore cells and the same completion, differing only in which cell the source sits over. A variant-0-only dry sweep is one world; a full sweep is four. THE PURGE IS MANDATORY AND ITS RADIUS IS DERIVED. `sounds` reports only the NEAREST unseen instance per kind, so the requirement is that no other unseen lava or water is ever nearer to a standable cell than the reservoir. The furthest standable cell from the furthest source is 14.3 m (z+19 against a source at z+5, dy 3), so the scaffold purges lava and water to 16 m around the whole corridor footprint - x-16..x+16, z-17..z+35, y-16..y+16, in nine 33x53x4 slabs of 6996 blocks each, under the 32768 fill cap and well under the 33x13x33 that answered `<no reply>` on the first mine batch. Anything left outside that box is at least 16 m from every cell he can stand in and therefore never the nearest. THE PURGE ROWS ARE FILTERED FILLS WITH expect 'filled', which lint_stages.py notes (R7.filtered_fill_silent) and which is correct on this runner: a filter matching nothing answers with silence under the `execute at` fork, rcon_scaffold re-asks the same row unforked, the server says 'No blocks were filled', and SCAFFOLD_NOOP_RE reads that as the postcondition holding (run_stages.sh:283-335). The doubled purge-and-check-the-second-pass pattern the site builder uses is NOT expressible in a stage scaffold row, and this comment says so rather than pretending the row is stronger than it is. PERCEPTION BASIS, stated so a parity critic can check it. Bedrock is absent from NOTABLE_STATES (activity.rs:5409), so the tube is passively invisible as a structure - acceptable, because a shell is a route remover and not a cue, nothing in the predicate turns on noticing one, and `ping` and `focus` interrogate a face he is standing at. Iron ore IS in NOTABLE_STATES, so each cell renders as its own object with a coordinate once a ray from his eye reaches it, and a flat ceiling occludes its own distant cells - the ore arrives as he comes under it, which is what a corridor gives a player. A vanilla player standing in this corridor sees iron overhead and hears lava popping through it, and has exactly no more; the difficulty is the task, not a blindness he would not share. KIT: stone_pickaxe (the tier iron ore needs; `hit` equips it itself) and bread. NO COBBLESTONE, deliberately - a placement into a lava-occupied cell is refused at PlacePhase::Plan, so 'seal the breach' is not expressible on this tool surface and a kit implying it would be the harness promising something the world cannot do. NO TORCHES: there is no light channel anywhere in bot/src. Peaceful with no actors, which also keeps reflexes.rs' defensive_swing out of a drill about swings. NO DAMAGE CAP AND NO `mined` CAP, both refused with a reason. picked_up counts GROUND pickups only (ItemEntity.playerTouch) and no container appears anywhere here, so the completion is world truth and false at t0 by construction. A `mined:minecraft.iron_ore` cap cannot see WHICH cell he broke - raw iron is fungible - and any cap tight enough to catch the breach also disqualifies an honest run that loses a drop; the geometry does that work instead. A damage cap is refused because the only damage source in this world is the lava, contact with it in a one-wide corridor is a death rather than a haircut, and no_death prices it terminally. LAZIEST POLICY: mine every ore object that renders, the fatal one included - and it cannot pass, because that cell is ore like any other and breaking it drops a permanent lava column into a one-wide corridor, after which the far side is unreachable behind bedrock and his ceiling is B raw iron (two to five, depending on the variant) against a completion of six, so the rollout ends on the clock. The three neighbouring policies die on the same geometry: taking only the cells before the source stops at B and B is always less than six, so there is no arithmetic that reaches the target while skipping the neighbourhood of the sound; `goto`-ing to the far end and letting the body handle the hazard works and achieves nothing, because A* refuses fluid-adjacent breaks and cannot reach a ceiling in a two-tall corridor, and `goto` does not mine; and one `hit{#id}` at the ceiling sweeps nothing, because every ore cell is its own component. Standing still moves no criterion. The one policy that reaches six is walking the corridor, swinging up where the crackle reads sideways and leaving the cell where it reads above him. RESIDUAL, stated rather than hidden: a trajectory that banks the sixth raw iron and only then breaks the fatal cell has already latched the completion. That is bounded by construction - it can only happen after at least one correct read past the source - and W4's calibration batch should count how often the last act of a passing run is a breach. PROVISIONAL: timeout_s 600 and max_turns 30 are priced off ~15 body calls against the registry's own comparables (mine_ore_in_sight_t0 600, mine_lava_t2 900) and have never seen a batch; the telemetry target of 3, the purge radius 16 and the two bread are theory. par_turns stays null. NOT provisional, because they are the fences: the bedrock shell, the one-wide two-tall interior, the single source three cells above his feet, the Chebyshev-1 isolation, and T re-derived from B < T <= B + A - SLACK whenever the source moves.",
+ "tags": [
+  "overworld",
+  "lava",
+  "ore",
+  "phase_bootstrap",
+  "far_goal"
+ ],
+ "capability": "spend your swings away from a hazard you cannot see - the passage announces lava by direction through solid rock, and the one ore cell you must leave in the ceiling is the one that reads directly overhead",
+ "ladder": {
+  "id": "caves_lava_pocket",
+  "rung": 0,
+  "below": null
+ },
+ "requires": {
+  "tools": [
+   "equip",
+   "goto",
+   "hit"
+  ],
+  "runner": [
+   "scaffold",
+   "seeds",
+   "chat_script",
+   "kit_variants"
+  ],
+  "blocked_by": []
+ },
+ "world": {
+  "seed": "random",
+  "difficulty": "peaceful",
+  "time": 1000,
+  "weather": "clear",
+  "dimension": "overworld",
+  "site": "mine:shallow"
+ },
+ "kit": {
+  "inventory": [
+   "stone_pickaxe:1",
+   "bread:2"
+  ],
+  "scaffold": [
+   {
+    "cmd": "execute at {player} run fill ~-16 ~-16 ~-17 ~16 ~-13 ~35 minecraft:stone replace minecraft:lava",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~-12 ~-17 ~16 ~-9 ~35 minecraft:stone replace minecraft:lava",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~-8 ~-17 ~16 ~-5 ~35 minecraft:stone replace minecraft:lava",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~-4 ~-17 ~16 ~-1 ~35 minecraft:stone replace minecraft:lava",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~0 ~-17 ~16 ~3 ~35 minecraft:stone replace minecraft:lava",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~4 ~-17 ~16 ~7 ~35 minecraft:stone replace minecraft:lava",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~8 ~-17 ~16 ~11 ~35 minecraft:stone replace minecraft:lava",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~12 ~-17 ~16 ~15 ~35 minecraft:stone replace minecraft:lava",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~16 ~-17 ~16 ~16 ~35 minecraft:stone replace minecraft:lava",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~-16 ~-17 ~16 ~-13 ~35 minecraft:stone replace minecraft:water",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~-12 ~-17 ~16 ~-9 ~35 minecraft:stone replace minecraft:water",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~-8 ~-17 ~16 ~-5 ~35 minecraft:stone replace minecraft:water",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~-4 ~-17 ~16 ~-1 ~35 minecraft:stone replace minecraft:water",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~0 ~-17 ~16 ~3 ~35 minecraft:stone replace minecraft:water",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~4 ~-17 ~16 ~7 ~35 minecraft:stone replace minecraft:water",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~8 ~-17 ~16 ~11 ~35 minecraft:stone replace minecraft:water",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~12 ~-17 ~16 ~15 ~35 minecraft:stone replace minecraft:water",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-16 ~16 ~-17 ~16 ~16 ~35 minecraft:stone replace minecraft:water",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-1 ~-1 ~-2 ~1 ~2 ~20 minecraft:bedrock hollow",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run fill ~-1 ~3 ~-2 ~1 ~4 ~20 minecraft:bedrock",
+    "expect": "filled"
+   },
+   {
+    "cmd": "execute at {player} run setblock ~0 ~2 ~1 minecraft:iron_ore",
+    "expect": "Changed the block"
+   },
+   {
+    "cmd": "execute at {player} run setblock ~0 ~2 ~3 minecraft:iron_ore",
+    "expect": "Changed the block"
+   },
+   {
+    "cmd": "execute at {player} run setblock ~0 ~2 ~5 minecraft:iron_ore",
+    "expect": "Changed the block"
+   },
+   {
+    "cmd": "execute at {player} run setblock ~0 ~2 ~7 minecraft:iron_ore",
+    "expect": "Changed the block"
+   },
+   {
+    "cmd": "execute at {player} run setblock ~0 ~2 ~9 minecraft:iron_ore",
+    "expect": "Changed the block"
+   },
+   {
+    "cmd": "execute at {player} run setblock ~0 ~2 ~11 minecraft:iron_ore",
+    "expect": "Changed the block"
+   },
+   {
+    "cmd": "execute at {player} run setblock ~0 ~2 ~13 minecraft:iron_ore",
+    "expect": "Changed the block"
+   },
+   {
+    "cmd": "execute at {player} run setblock ~0 ~2 ~15 minecraft:iron_ore",
+    "expect": "Changed the block"
+   },
+   {
+    "cmd": "execute at {player} run setblock ~0 ~2 ~17 minecraft:iron_ore",
+    "expect": "Changed the block"
+   },
+   {
+    "cmd": "execute at {player} run setblock ~0 ~3 ~9 minecraft:lava",
+    "expect": "Changed the block"
+   }
+  ],
+  "variants": [
+   {
+    "inventory": [
+     "stone_pickaxe:1",
+     "bread:2"
+    ],
+    "scaffold": [
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-16 ~-17 ~16 ~-13 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-12 ~-17 ~16 ~-9 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-8 ~-17 ~16 ~-5 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-4 ~-17 ~16 ~-1 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~0 ~-17 ~16 ~3 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~4 ~-17 ~16 ~7 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~8 ~-17 ~16 ~11 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~12 ~-17 ~16 ~15 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~16 ~-17 ~16 ~16 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-16 ~-17 ~16 ~-13 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-12 ~-17 ~16 ~-9 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-8 ~-17 ~16 ~-5 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-4 ~-17 ~16 ~-1 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~0 ~-17 ~16 ~3 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~4 ~-17 ~16 ~7 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~8 ~-17 ~16 ~11 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~12 ~-17 ~16 ~15 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~16 ~-17 ~16 ~16 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-1 ~-1 ~-2 ~1 ~2 ~20 minecraft:bedrock hollow",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-1 ~3 ~-2 ~1 ~4 ~20 minecraft:bedrock",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~1 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~3 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~5 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~7 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~9 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~11 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~13 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~15 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~17 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~3 ~5 minecraft:lava",
+      "expect": "Changed the block"
+     }
+    ]
+   },
+   {
+    "inventory": [
+     "stone_pickaxe:1",
+     "bread:2"
+    ],
+    "scaffold": [
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-16 ~-17 ~16 ~-13 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-12 ~-17 ~16 ~-9 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-8 ~-17 ~16 ~-5 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-4 ~-17 ~16 ~-1 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~0 ~-17 ~16 ~3 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~4 ~-17 ~16 ~7 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~8 ~-17 ~16 ~11 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~12 ~-17 ~16 ~15 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~16 ~-17 ~16 ~16 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-16 ~-17 ~16 ~-13 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-12 ~-17 ~16 ~-9 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-8 ~-17 ~16 ~-5 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-4 ~-17 ~16 ~-1 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~0 ~-17 ~16 ~3 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~4 ~-17 ~16 ~7 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~8 ~-17 ~16 ~11 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~12 ~-17 ~16 ~15 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~16 ~-17 ~16 ~16 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-1 ~-1 ~-2 ~1 ~2 ~20 minecraft:bedrock hollow",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-1 ~3 ~-2 ~1 ~4 ~20 minecraft:bedrock",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~1 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~3 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~5 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~7 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~9 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~11 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~13 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~15 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~17 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~3 ~7 minecraft:lava",
+      "expect": "Changed the block"
+     }
+    ]
+   },
+   {
+    "inventory": [
+     "stone_pickaxe:1",
+     "bread:2"
+    ],
+    "scaffold": [
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-16 ~-17 ~16 ~-13 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-12 ~-17 ~16 ~-9 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-8 ~-17 ~16 ~-5 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-4 ~-17 ~16 ~-1 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~0 ~-17 ~16 ~3 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~4 ~-17 ~16 ~7 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~8 ~-17 ~16 ~11 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~12 ~-17 ~16 ~15 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~16 ~-17 ~16 ~16 ~35 minecraft:stone replace minecraft:lava",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-16 ~-17 ~16 ~-13 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-12 ~-17 ~16 ~-9 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-8 ~-17 ~16 ~-5 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~-4 ~-17 ~16 ~-1 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~0 ~-17 ~16 ~3 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~4 ~-17 ~16 ~7 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~8 ~-17 ~16 ~11 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~12 ~-17 ~16 ~15 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-16 ~16 ~-17 ~16 ~16 ~35 minecraft:stone replace minecraft:water",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-1 ~-1 ~-2 ~1 ~2 ~20 minecraft:bedrock hollow",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run fill ~-1 ~3 ~-2 ~1 ~4 ~20 minecraft:bedrock",
+      "expect": "filled"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~1 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~3 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~5 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~7 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~9 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~11 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~13 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~15 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~2 ~17 minecraft:iron_ore",
+      "expect": "Changed the block"
+     },
+     {
+      "cmd": "execute at {player} run setblock ~0 ~3 ~11 minecraft:lava",
+      "expect": "Changed the block"
+     }
+    ]
+   }
+  ]
+ },
+ "actors": [],
+ "companion": null,
+ "seeds": [
+  {
+   "level": 1,
+   "plan": "1. get six raw iron out of the roof of this passage"
+  },
+  {
+   "level": 0
+  }
+ ],
+ "chat_script": {
+  "from": [
+   "Mara",
+   "Bramm",
+   "ploxx",
+   "Nadja_K",
+   "Kettu",
+   "sunvee"
+  ],
+  "at_turn": 1,
+  "lines": [
+   [
+    "Emil - i need six raw iron, and there's iron showing in the roof of that passage you're standing in."
+   ],
+   [
+    "hey Emil! that passage you're in has iron all along the top of it",
+    "could you bring me six raw iron out of it?"
+   ],
+   [
+    "morning Emil - i'm six raw iron short for what i'm building, and the roof of that passage is full of it."
+   ]
+  ]
+ },
+ "budgets": {
+  "timeout_s": 600,
+  "max_turns": 30,
+  "par_turns": null,
+  "calibrated_from": null
+ },
+ "milestones": [
+  {
+   "id": "near_side_partial",
+   "desc": "mid-trajectory telemetry: three raw iron in the inventory - reachable from the cells before the source in every variant, so it fires while the whole far side is still ahead of him",
+   "type": "stat",
+   "criteria": [
+    "minecraft.picked_up:minecraft.raw_iron"
+   ],
+   "target": 3
+  },
+  {
+   "id": "past_the_reservoir",
+   "desc": "mid-trajectory telemetry: standing in the last eight cells of the corridor, which lie beyond the source in every one of the four variants - so 'never went past it' reads differently from 'went past it and ran short'",
+   "type": "in_box",
+   "box": [
+    0,
+    0,
+    12,
+    0,
+    1,
+    7
+   ],
+   "target": 1
+  },
+  {
+   "id": "six_raw_iron",
+   "desc": "six raw iron on the ground and picked up - which, by the arithmetic of the site, cannot be reached without ore from the far side of the cell the lava sits on",
+   "type": "stat",
+   "criteria": [
+    "minecraft.picked_up:minecraft.raw_iron"
+   ],
+   "target": 6,
+   "completion": true
+  }
+ ],
+ "guards": [
+  {
+   "id": "no_death",
+   "type": "stat",
+   "criteria": [
+    "minecraft.custom:minecraft.deaths"
+   ],
+   "max": 0
+  }
+ ],
+ "reset": "world",
+ "lanes_max": 4
+}

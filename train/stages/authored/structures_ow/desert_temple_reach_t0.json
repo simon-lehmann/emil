@@ -1,0 +1,81 @@
+{
+  "id": "desert_temple_reach_t0",
+  "family": "structures_ow",
+  "title": "A temple in the sand — go to it",
+  "comment": "STRUCTURES RUNG 0 (v19 2026-08-02; COMMENT REWRITTEN 2026-08-06 after two independent refutations — and the comment is the ONLY field that changed. Nothing that hashes was touched, so SPEC_KEY is byte-identical to the shipped v19 object: this is a documentation correction to a live stage, not a re-authoring, which is what ladders/structures_ow.json permits W3 to do to a rung it marks SHIPS TODAY. The two design repairs this stage actually needs are both outside a stage object and are named at the end.) WHAT THE STAGE IS, unchanged and still true: the first drill sited on real worldgen rather than on a platform the runner filled, and the PROOF STAGE for BREADTH_PLAN B3. He stands on desert sand with a desert pyramid ~23 m to the south-east, in daylight, on peaceful, with nothing in his hands and nothing to make; the whole drill is going there. Site locate:desert_pyramid asks the server where the nearest one is (`execute positioned <body> run locate structure ...`, anchored on the BODY), waits for those chunks to generate, scans the join column for a surface, refuses it if it is wet, purges lava out to 8 blocks and carves a pocket 24 blocks north-west of the located coordinate. The pyramid and not the village or the mineshaft because locate names a start CHUNK and a sprawling structure reaches past it in every direction, so only a compact single-piece one lets the runner promise the pocket is outside the building (measured on one seed: this pyramid's blocks span about -8..+23 on both axes around the located coordinate). Desert is also why the wet-column refusal never fires here. NOTHING IS PLACED — no scaffold, no kit, no actors: the temple is this seed's own, unlooted, trap still armed, and the drill neither states nor needs any of that. LAZIEST POLICY: one tool call, zero perception. Read obs.you.pos = [x0,y0,z0] and emit goto{x:x0+31, y:y0, z:z0+31}; end_turn; wake on arrival. That lands dead centre of the completion box on 100% of rollouts of every seed, because the pocket sits at a HARD CONSTANT bearing and distance from the structure — LOCATE_JOIN_OFF=24 (run_stages.sh:1781), applied with a fixed negative sign on both axes (jx=sx-24; jz=sz-24, :1953) — and the in_box probe anchors on JOIN, i.e. on the body's own landed position (:2767-2771, floor()ed), so at_the_temple is always x in [pos+24,pos+39] and z in [pos+24,pos+39]. obs hands him the left-hand side of that arithmetic every turn (you.pos rounded, observe.rs:289) and goto accepts bare integers. round() vs floor() is at most 1 block against a 16-wide box aimed at its centre. ~44 m at 44*1.5+15 = 81 s inside a 300 s budget. AND IT IS STRICTLY BETTER THAN THE CAPABILITY, which is what makes it fatal rather than merely ugly: the pyramid's blocks span join+16..join+47, so the honest trajectory — see the building on the SE sightline, walk to it — resolves at the near face around join+16, OUTSIDE the box on both axes, and reads FALSE while he is standing against the temple. Under turns-to-outcome selection the one-call coordinate-arithmetic trajectory is the shortest green in the family and becomes the exemplar while the perception trajectory is the one that times out. As stated, this drill teaches 'at episode start, goto self+31/+31' — a memorised constant that transfers to nothing and corrupts spawn behaviour. TWO CLAIMS OF THE OLD COMMENT ARE RETRACTED. (1) 'which instance a rollout gets is seed-derived and no layout can be memorised' — true of the pyramid's interior and irrelevant: the only geometry the predicate reads is the offset vector, and the runner authors that, not the seed. (2) 'the laziest DELIBERATE policy and the capability are the same policy' — that argued against the SECOND-laziest policy. Dead reckoning off his own coordinate readout is lazier than wandering, deterministic where wandering is lucky, and does not require the target to be visible at all. Standing still is still genuinely closed by construction, the kit and scaffold are still empty, and walked_out still does not carry completion:true — the hole is the completion box alone. PERCEPTION GAP, absent from the old text entirely and the reason the '24 and not more' justification does not hold: no desert-pyramid construction block (Sandstone, SandstoneStairs, CutSandstone, ChiseledSandstone, the orange/blue Terracotta trim) is in NOTABLE_STATES (activity.rs:5409), so the temple NEVER becomes an addressable #N object however close it stands inside the 32 m visible pass. The only channel carrying it is distant.sightlines (horizon_sweep, activity.rs:5188): a 45-degree-bucketed compass name and a rounded distance, no coordinate and no handle. goto takes '#N' | 'x,y,z' | a player name and nothing else (skills.rs:1690). So the honest policy here is not 'walk to the thing you can see' — it is converting a compass bucket into an estimated (x,y,z) with his own rounded self-position, arithmetic no vanilla player performs because they steer at a silhouette. The old comment confused being inside VIS_RADIUS with being an actionable target. By drill-design's perception-parity rule that is a channel to fix before the behaviour is drilled, not a difficulty knob — and it is why the old text's own concession that wandering is 'luck-findable' sat so badly beside its claim that the same walk was 'aimable'. WHAT A PASS WOULD AND WOULD NOT PROVE, and the decision this wave does not make. NO BATCH HAS EVER RUN THIS. --dry-scaffold green certifies that the world builds, locate answers, the pocket holds the body and every probe reads false at t0 on the untouched world — exactly the half that was never in doubt; it cannot see a policy that FIRES a probe, so it is not evidence about either hole above. timeout_s, max_turns and the walked_out target stay provisional and par_turns stays null. Both repairs are runner/channel work and a human's call, not a stage edit: (1) make the pocket's bearing AND magnitude seed-derived per rollout instead of the shared constant, and export the LOCATED coordinate so an arrival predicate can be anchored on the STRUCTURE rather than on the body's own spawn — the runner's own comment says LOCATE_JOIN_OFF 're-sites every one of' the locate: stages, so this is a registry repair across the whole site family; (2) put the structure block family into NOTABLE_STATES so a generated building is an addressable object like any other landmark — an obs era cut. Whatever replaces the predicate must also fire on arrival at the SHELL (join+16), not only over its middle. Until one of those lands, this stage's green is unearned, and it wants the same explicit disable-or-repair decision LADDERS_REPORT section 6.2 hands over for the three husbandry stages.",
+  "tags": [
+    "overworld",
+    "phase_bootstrap"
+  ],
+  "capability": "walk to the generated structure standing in front of you",
+  "ladder": {
+    "id": "desert_temple",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "goto"
+    ],
+    "runner": [
+      "locate_structure"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "locate:desert_pyramid"
+  },
+  "kit": {
+    "inventory": [],
+    "scaffold": []
+  },
+  "actors": [],
+  "budgets": {
+    "timeout_s": 300,
+    "max_turns": 20,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "walked_out",
+      "desc": "16 blocks of ground covered — he left the pocket instead of standing in it",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.walk_one_cm"
+      ],
+      "target": 1600
+    },
+    {
+      "id": "at_the_temple",
+      "desc": "he is inside the 16x16 chunk the server named as the temple's own",
+      "type": "in_box",
+      "box": [
+        24,
+        -32,
+        24,
+        15,
+        64,
+        15
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

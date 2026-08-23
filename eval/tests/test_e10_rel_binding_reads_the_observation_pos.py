@@ -3,10 +3,10 @@
 exactly as `$object:` binds against `objects` — skip-if-unresolvable, never
 invented, never stale.
 
-The placeholder exists because `underfoot` left the target surface (TOOLS.md
-2026-07-29b): a scripted oracle digs down the way the model does, by reading
-its own coordinates and hitting `x,y-1,z`. The binding may only use what the
-model could read — the rounded rendered pos — and only from the newest
+The placeholder lets a scripted oracle dig down the way the model does, by
+reading its own coordinates and hitting `x,y-1,z` — there is no
+direction-named target for it. The binding may only use what the model
+could read — the rounded rendered pos — and only from the newest
 observation, because acting on an older one is the stale-obs desync class.
 """
 import json
@@ -16,7 +16,7 @@ import sys
 EVAL = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(EVAL))
 
-import mock_llm  # noqa: E402
+import mock_llm
 
 
 def _body(*observations):

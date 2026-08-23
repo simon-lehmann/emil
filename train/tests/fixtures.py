@@ -96,6 +96,5 @@ def write_episode(dir_path: str, rows: list, name: str | None = None) -> str:
     name = name or f"ep-{FIXTURE_EPOCH}-Emil.jsonl"
     path = os.path.join(dir_path, name)
     with open(path, "w", encoding="utf-8") as fh:
-        for row in rows:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        fh.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
     return path

@@ -1,0 +1,739 @@
+{
+  "comment": "Controlled vocabulary for the drill registry (BREADTH_PLAN section 1). THIS FILE IS THE ONLY AUTHORITY: lint_stages.py reads it and nothing else, so a family, tag, tool, runner feature, blocker, milestone type or guard type that is not written down here does not exist, and a stage naming it fails the build. That is the whole point. At 37 stages a free-text tag is untidy; at 300 it is a lie, because nobody can slice a corpus on a vocabulary two authors used differently, and by scenario 80 nobody remembers which of `mining`/`mine`/`underground` they picked on a Tuesday. So adding a value here is a DELIBERATE ACT, not a convenience. The fix for 'my stage needs a value that isn't in the list' is a considered edit to this file \u2014 the new entry carries its own one-line definition, the taxonomy_version bumps, and a human reads the diff \u2014 never a quiet addition at the point of use, and never a synonym of something already here. A vocabulary without definitions is a vocabulary two authors will use differently, which is the same failure as no vocabulary at all with extra steps. The mirror rule matters just as much: every value carries a `present` flag, and a value with present:false may be AUTHORED against but never RUN. That is how a stage gets written today for a probe that lands next month (BREADTH_PLAN's deliberate ~60 authored-but-disabled scenarios), and it is why the day a probe or a blocker lands is a ONE-LINE FLIP here rather than an archaeology dig through 300 stage objects. Nothing in this file is ever rendered to Emil: it is authoring vocabulary for humans and linters, and stage identity reaches the training rows only through `meta` (P1, drill-design's scaffolding-is-invisible rule).",
+  "taxonomy_version": 11,
+  "structure_comment": "Every block below is {comment, entries}: the comment carries the doctrine (house style, stages.json), and `entries` carries the data as an id -> definition object. A consumer iterates `entries` and never has to skip a key by name \u2014 the one place this file departs from stages.json's criteria_sets shape, where `_comment` sits as a sibling of the real data and every reader must remember to skip it.",
+  "sources_comment": "Vocabulary derived from BREADTH_PLAN.md section 1 (schema), section 2 (runner extensions), section 3 (target taxonomy) and section 5 (sequencing). Ground truth for what EXISTS TODAY was read off the artifacts, not the prose: families and stage counts from train/stages/stages.json at registry_version 16 (37 stages); milestone types, guard types and site names from the validation blocks and build_site() in train/stages/run_stages.sh; the tool surface from data/mc/tools_controls1.json (18 verbs). Where the plan and an artifact disagree, the artifact wins and the disagreement is noted in the entry.",
+  "authored": "2026-08-02, BREADTH_PLAN Phase 1. No stage carries `tags` yet \u2014 the retro-tag of the existing 37 is this vocabulary's first real test (section 5: if it can't lint what we already wrote, it can't gate what we generate). Phase 0's probe_dimensions.sh / probe_structures.sh / probe_interact_wire.sh were still running when this file was written, so B1/B2/B3 below carry the states BREADTH_PLAN states, and this file is where their verdicts get recorded. v2 (2026-08-02, Phase 2 link 1): `runner_modes` \u2014 how run_stages.sh can be invoked, kept out of `runner_features` so no stage can name a mode in requires.runner. `dry_scaffold` lands present:true with it. v3 (2026-08-02, Phase 2 link 2): B2 is FIXED \u2014 probe_dimensions.sh found no wall and run_stages.sh gained `world.dimension`, `enter_dimension()` and the `nether:*` site family, so `dimension` and `site_nether` flip to present:true, `nether` joins `overworld` as a usable dimension tag, and the portal / nether_travel / nether_structures families lose their B2 gate. The end did NOT come with it: the join mechanism is proven there but no `end:*` site exists, so the residue is split out as the new blocker B6 and recorded as the new `site_end` feature. That split is the point \u2014 a half-fixed blocker that stays 'open' would leave three unblocked families reading as blocked, and one marked 'fixed' would let an end stage be enabled against a site builder nobody has written. v3 also RENAMES two dimension tags, `nether` -> `the_nether` and `end` -> `the_end`: the block comment already said a dimension tag restates world.dimension and that the two must agree, and the linter compares them as strings, so the prettier names were a second vocabulary wearing the first one's clothes. No stage carried either (all 37 are overworld), so the rename costs nothing today and would have cost a whole authoring wave later. v4 (2026-08-02, Phase 2 link 3): B3 is FIXED \u2014 run_stages.sh gained the `locate:<structure>` site family, so `locate_structure` flips to present:true and `structures_ow` loses its gate and its first stage (desert_temple_reach_t0). The same split B2/B6 got: what landed is OVERWORLD structure siting, because the join height comes from a surface scan and neither the nether nor the end has a surface \u2014 so the fortress/bastion/end-city half is the new blocker B7 and `nether_structures` moves from B3 to it. Recording the split rather than a partial 'open' is the point: three families would otherwise read as blocked by a blocker that is fixed, and one would read as unblocked against a builder that refuses its dimension. v5 (2026-08-02, Phase 2 link 4): the last six of section 2 land in one pass \u2014 milestone types block_at, block_count, dimension_is, entity_absent and advancement, and the guard type item_lost, all flipped present:true in BOTH milestone_types/guard_types and runner_features as this file's own duplication rule demands. Three of the plan's sketched mechanisms were REFUTED by measurement on side g (train/stages/probe_probes.sh and probe_probes2.sh, results/probes-* and probes2-*) and the definitions above record what actually works instead: `fill \u2026 replace` cannot count without mutating (a self-fill answers 'No blocks were filled'), `advancement query` does not exist at all, and `@a[dimension=\u2026]` was already known dead from probe_dimensions.sh. rcon-cli concatenates multiple arguments into one command, so there is no batching and every scan is priced at a measured 48 ms per cell \u2014 which is why block_at and block_count are the only two types in this vocabulary carrying a hard size cap. entity_absent and dimension_is are the ones to reach for first: between them they retire the whole 'survive N polls' class of design that combat_retreat and combat_drowned are still stuck on. v6 (2026-08-02, W0 verify fix wave): ONE data change, `call_syntax_markers` gains `<verb>[` \u2014 see the marker comment for why that omission cost a whole shape of rule-5 evasion. Nothing else in this file moved; the rest of that wave is linter code and two new server dumps (data/mc/advancements.json and data/mc/stats.json, both written by scripts/extract_mc_data.py out of the same jar the other three came from), because the fixes were missing CHECKS rather than missing vocabulary. Worth recording so the next author does not re-derive it: this file's own contract \u2014 'lint_stages.py reads it and nothing else' \u2014 is about VOCABULARY, and the linter also reads the server's dumps for what the server has and run_stages.sh for what the runner implements. Those are three authorities, none of them this one, and none of them a place to widen a rule by hand. v7 (2026-08-03, pre-W3 chores): B1 is FIXED \u2014 the entity right-click lands (probe_interact_wire.sh NBT deltas, commit fc11d48, live since 2026-08-03 15:24), so its state flips, the five husbandry stages re-enable (registry v24) and the husbandry / villager / water_ocean family gates clear; note the flip does NOT land trade selection (proposed B8) or vehicle control (proposed B9), which stay prose-only. And THREE NEW BLOCKER IDS, G1/G2/G3 \u2014 the item-component probe gap, the GlassBottle/uses_bare_use hole, and the non-Food-Consumable drink hole \u2014 minted so the five rows FAMILY_COUNTS section 0 records as 'gated in prose only' (brew_awkward_t0/t1/t2, ruined_portal_loot_t0, raid_defend_t0) carry real ids in blocked_by instead, per CANDIDATES_REPORT section 6.9's B8/B9 precedent (define first, in one edit, then annotate). The G prefix rather than B8/B9/B10 is deliberate: section 6.9 already reserves B8 (trade selection) and B9 (vehicle control) for different holes, FAMILY_COUNTS section 0 / CANDIDATES_REPORT section 2.6 / ladders/brew_enchant.json note N3 all spell these three G1/G2/G3, and blocker ids here are arbitrary strings the linter checks only by membership. v8 (2026-08-06, W2 cross-family audit chores): SIX IDS in one edit \u2014 the mint that four shards (husbandry / water_ocean / combat / end) each filed as a deliverable of the same pass. FOUR MILESTONE TYPES, all present:false in milestone_types and deliberately NOT mirrored into runner_features (water_ocean's own merge note is the rule: entity_in_box, in_box and riding_in_box are milestone TYPES and not runner_features entries \u2014 only the six duplicated probe names appear in both vocabularies, because those six are what a stage may also DECLARE in requires.runner): `entity_in_box_conditioned` (husbandry's GAP H-A, a HOLD GATE), `entity_in_box_nbt` (husbandry's GAP H-B, a SELECTOR CLAUSE), `riding_in_box` (water_ocean's completion for two boat rungs), `in_box_hold` (combat's gap:in_box_has_no_hold). Four separate ids, never merged \u2014 husbandry's warning is the reason stated in each entry: H-A is a hold gate and H-B is a selector clause, and merging them lets a stage naming H-A write an nbt clause it does not use with the linter having nothing to say about it. This closes the milestone-type reality gap the cross-family audit found: only six probe names are mirrored into runner_features, so a rung needing an unminted milestone type had NO mechanical channel at all and six rungs fell through it \u2014 three of them stages that ship ENABLED in registry v24 today (herd_pen_t0, herd_close_the_gap_t1, herd_shear_t0; LADDERS_REPORT section 6 item 2's disable-or-repair decision). AND TWO BLOCKER IDS, GAP-A (the ECS marker-component hole) and GAP-B (per-cell addressing), minted with ladders/end.json note 1 / note 2's family-neutral wording VERBATIM, because that wording was written to be merged with the identical claims from three other shards on purpose; claimed by end / water_ocean / enemies / combat. Never merged with each other \u2014 end.json note 2 states why: a merged id would let a frame rung ship on a NOTABLE_STATES addition that is necessary and not sufficient. The same edit executes note 1's pre-written one-liner: GAP-A joins dragon_crystal_clear_t0's requires.blocked_by beside B6 and B4 (in ladders/end.json AND ladders.json) and the gap:entity_marker_component_hole slug leaves both held_on arrays; B4 already keeps that stage disabled independently, so landing GAP-A changes no stage's enabled flag. WHAT v8 DOES NOT DO: B4 is NOT split into an aim arm and a flight arm \u2014 end.json supplies both concrete cases for that split (end_gateway_enter_t0, dragon_crystal_clear_t0) but the probe that decides it (enemies' blaze_snowball_t0) has not run, so B4 stays one id. v9 (2026-08-06): item_component minted into BOTH runner_features and milestone_types, present:false with one shared def (the pair must agree per the runner_features comment) \u2014 the W3 brew_enchant wave could not legally write its completion type without it (R2.milestone_type_unknown is fatal unconditionally; only present:false downgrades to a note on a disabled stage). Def is ladders/brew_enchant.json note N2 verbatim. families.brew_enchant flipped present:true n_today:3, n_target retired 12->3 on FAMILY_COUNTS section 3 evidence. The perception half of G1 (no potion_contents arm on item_nbt_suffix) stays open \u2014 flipping item_component present:true one day unblocks SCORING only, never enabling. | v10 (2026-08-07, W3 wave-end sweep, committer): families.n_today reconciled to the measured v43/v44 registry \u2014 the wave-wide lag every W3 merge recorded as debt. Changed: shelter 1->2; recovery 1->2; social 7->8; build 2->4; mine 11->12; farm 5->7; husbandry 5->7; nether_travel 0->3; enemies 0->1; caves 0->1; structures_ow 1->2; elytra 0->4; villager 0->2. n_target untouched everywhere. No type, blocker, gap or feature entry changed \u2014 the queued mints (container_contents second half of G1, a probe-gate blocker kind, in_box_hold implementation, H-A entity_in_box_conditioned + its runner_features twin, H-B entity_in_box_nbt, a per-rollout-keyed milestone predicate) are DECISIONS, not measurements, and stay with Simon/the runner work package. | v11 (2026-08-07, runner-debt wave, committer): the queued mints v10 parked with the runner work package land as a package because the runner code landed with them \u2014 entity_in_box_conditioned flips present:true in BOTH vocabularies (H-A, final condition shape in the entry; the two authored pen objects still need their shape sync before re-enable), in_box_hold flips present:true, entity_in_box_nbt's code lands but its flag STAYS false pending the live rcon confirm (its own rule), inventory_has (POSSESS/H-C) minted present:true in both vocabularies on the measured `clear ... 0` read, criteria_by_rollout minted present:true (PER-ROLLOUT-PRED option a, the errand_tool_t0 gate), scaffold_post_go minted present:true (JOIN-BASELINE a), spawn_point_is minted present:false (ANCHOR-ADV's named repair, rcon read unmeasured), and the PROBE-GATE blocker kind lands with five recorded gates (PEN-SMOKE, PEN-SHAPE, BEEF-PICKUP, PRE-3, PRE-C) so the prose-only holds become machine-readable. Runner-side, same commits: CHAT-RACE (completion gated on CHAT_SENT + baseline re-snap at injection), JOIN-BASELINE b/c (guard baselines at GO, JOIN vs fill-anchor cross-check -> env_fail join_drift), COMPANION-GATE (wait_for gates never expire), ENGAGE-SELECT (selection.engage_ack_required opt-out through milestones.json). Channel-side (obs era cut): you.pos floors (PILLAR-FEET), animals percept gains stable #handles + sheared (H-P), FENCES join NOTABLE_STATES.",
+  "families": {
+    "comment": "The top-level partition: what KIND of life this drill is about. `present` means the registry contains at least one stage of this family today (10 do; 13 are planned in BREADTH_PLAN section 3). `n_today` is the count at registry_version 16 and is documentation, not a constraint \u2014 the linter must never assert it. `n_target` is section 3's target and is a target, not a quota: the corpus-mining workflow (W1) is expected to find some families thinner than planned and others richer, and correcting these numbers against what the 37 knowledge sheets actually support is an explicit W1 deliverable. `gate` names the blockers that must clear before a stage of this family may RUN; a family with a gate may still be authored (blocked stages merge disabled \u2014 section 1 rule 6), which is the cheapest possible record of what the tool surface is missing. Three adjacencies are real and unresolved, and are recorded here rather than silently decided: combat/enemies (existing generic engagement vs planned per-mob counter-play ladders), mine/caves (engineered shafts vs natural cave systems), farm+husbandry/villager (producing food yourself vs buying it). W2 decides whether the older family absorbs the newer one or they split on the stated line; until it does, both names are legal and an author picks by the definition, not by taste.",
+    "entries": {
+      "shelter": {
+        "present": true,
+        "n_today": 2,
+        "n_target": null,
+        "gate": [],
+        "def": "Survive the first night in the open: enclose a space before dark, with placement and not combat as the tested skill."
+      },
+      "recovery": {
+        "present": true,
+        "n_today": 2,
+        "n_target": null,
+        "gate": [],
+        "def": "Get back on your feet after a loss \u2014 return to where you died, re-equip, re-establish the loop that was running."
+      },
+      "combat": {
+        "present": true,
+        "n_today": 6,
+        "n_target": null,
+        "gate": [],
+        "def": "Engagement on prepared ground: close, trade damage, use cover, disengage before it costs hearts you can't spare."
+      },
+      "social": {
+        "present": true,
+        "n_today": 8,
+        "n_target": null,
+        "gate": [],
+        "def": "Another player is present or speaking: follow them, answer them, or do the thing they asked for."
+      },
+      "build": {
+        "present": true,
+        "n_today": 4,
+        "n_target": null,
+        "gate": [],
+        "def": "Put a structure into the world that holds a shape \u2014 walls that meet, a roof that closes, a door you can get back through."
+      },
+      "focus": {
+        "present": true,
+        "n_today": 1,
+        "n_target": null,
+        "gate": [],
+        "def": "Attention control: hold a condition, wait deliberately for it, decline the noise that arrives while waiting."
+      },
+      "mine": {
+        "present": true,
+        "n_today": 12,
+        "n_target": null,
+        "gate": [],
+        "def": "Engineered underground work: shafts and branches he digs himself, the ore bands, light discipline, and the trip back up. One of the eleven (nether_quartz_face_t0) is in the_nether: it is ore work rather than travel, and the mine / nether_* boundary is W2's to settle."
+      },
+      "farm": {
+        "present": true,
+        "n_today": 7,
+        "n_target": null,
+        "gate": [],
+        "def": "Crops: till, sow, harvest, replant, and turn the yield into food that survives being carried."
+      },
+      "husbandry": {
+        "present": true,
+        "n_today": 7,
+        "n_target": 5,
+        "gate": [],
+        "gate_note": "Ungated 2026-08-03 when B1 was fixed (fc11d48, live since 15:24); the five shipped stages re-enabled with the same edit (registry v24).",
+        "def": "Livestock: pen them, breed them, shear or milk them, and take from the herd without ending it."
+      },
+      "wood": {
+        "present": true,
+        "n_today": 1,
+        "n_target": null,
+        "gate": [],
+        "def": "Trees: fell one cleanly rather than half of it, and keep the wood chain fed."
+      },
+      "prep_nether": {
+        "present": false,
+        "n_today": 0,
+        "n_target": 12,
+        "gate": [],
+        "def": "Pack and equip for the nether before entering \u2014 armour, food, ignition, a way home \u2014 and know what NOT to bring."
+      },
+      "portal": {
+        "present": true,
+        "n_today": 2,
+        "n_target": 14,
+        "gate": [],
+        "gate_note": "Ungated 2026-08-02 when B2 was fixed. Note what the runner still cannot do: a portal drill's only honest completion is 'he is standing in the nether', which is the dimension_is probe, still present:false. Until it lands, a portal stage can be authored and built but its completion predicate has to be something else.",
+        "def": "Build, cast, ignite and repair a nether portal, and its twin on the far side, including the 8:1 coordinate link."
+      },
+      "nether_travel": {
+        "present": false,
+        "n_today": 3,
+        "n_target": 12,
+        "gate": [],
+        "gate_note": "Ungated 2026-08-02 when B2 was fixed. Two nether sites exist (nether:waste, nether:lava_shore); soul sand valley and basalt delta are still unbuilt, so a rung that needs one names site_nether and waits for the builder rather than for a blocker.",
+        "def": "Crossing the nether alive: lava lakes, ghast fire, soul sand, basalt deltas, and finding the portal again."
+      },
+      "nether_structures": {
+        "present": false,
+        "n_today": 0,
+        "n_target": 16,
+        "gate": [
+          "B7"
+        ],
+        "gate_note": "Moved from B3 to B7 on 2026-08-02: structure siting landed, but only for the overworld. The ancient-debris strip-mine rung needs neither \u2014 it is a nether:* site with a depth, not a structure \u2014 and can be authored today.",
+        "def": "What the nether is entered FOR: fortress, blaze spawner, bastion gold, the ancient-debris band."
+      },
+      "enemies": {
+        "present": false,
+        "n_today": 1,
+        "n_target": 30,
+        "gate": [
+          "B4"
+        ],
+        "gate_note": "Partial: only the ranged and throwable counter-plays (bow, ender pearl, splash potion) are blocked. Melee and avoidance ladders are authorable today.",
+        "def": "One ladder per hostile mob, where the capability is beating that mob's own attack pattern \u2014 the counter-play, not the kill."
+      },
+      "caves": {
+        "present": false,
+        "n_today": 1,
+        "n_target": 14,
+        "gate": [],
+        "def": "Natural cave systems: descend safely, light as you go, cross a ravine, avoid the deep dark \u2014 and get back out."
+      },
+      "structures_ow": {
+        "present": true,
+        "n_today": 2,
+        "n_target": 20,
+        "gate": [],
+        "gate_note": "Ungated 2026-08-02 when B3 was fixed. The builder promises a SAFE STAND 24 blocks north-west of the located coordinate and nothing more: it does not promise the pocket is outside a sprawling structure's footprint (locate names a start CHUNK, and a village or a mineshaft reaches past it), nor that the structure is reachable on foot from there. It refuses a wet join column and then tries the next instance, up to six search origins \u2014 which is what makes buried_treasure usable (5 rejections measured) and what proves shipwreck is not (18 of 18 candidates in water across 3 seeds, so it is out of the list along with the deep-ocean-only monument). Seven structures are sitable and all seven built on the first seed each was tried on; mineshaft and stronghold put the pocket on the SURFACE ABOVE the structure, which is a site for 'dig down to it' and not for 'walk into it'.",
+        "def": "Overworld generated structures: reach one and take what it holds without triggering whatever guards it."
+      },
+      "end": {
+        "present": false,
+        "n_today": 0,
+        "n_target": 16,
+        "gate": [
+          "B6",
+          "B4"
+        ],
+        "gate_note": "B2 came off on 2026-08-02 and B6 replaced it: the dimension machinery reaches the_end's join, what is missing is an end:* SITE. See taxonomy.runner_features.site_end.",
+        "def": "The end: eyes to the stronghold, portal activation, the dragon, the egg, the gateway, the city and its shulkers."
+      },
+      "elytra": {
+        "present": false,
+        "n_today": 4,
+        "n_target": 8,
+        "gate": [
+          "B4"
+        ],
+        "def": "Powered flight: takeoff, firework boost, following terrain, and landing without turning into a crater."
+      },
+      "villager": {
+        "present": false,
+        "n_today": 2,
+        "n_target": 10,
+        "gate": [],
+        "gate_note": "Ungated 2026-08-03 when B1 was fixed \u2014 the right-click on a villager lands now. Trade-offer SELECTION is still dead (trade_index: None hardcoded, skills.rs:2791 \u2014 the proposed B8, no taxonomy id yet), so trading rungs stay gated in prose even though the interact itself works.",
+        "def": "Villagers as an economy: trade, cure a zombie villager, place a workstation, breed, keep a golem between them and the night."
+      },
+      "brew_enchant": {
+        "present": true,
+        "n_today": 3,
+        "n_target": 3,
+        "gate": [],
+        "def": "The buff economy: brewing stand, enchanting table and lapis, anvil combine, grindstone."
+      },
+      "water_ocean": {
+        "present": false,
+        "n_today": 0,
+        "n_target": 8,
+        "gate": [],
+        "gate_note": "Ungated 2026-08-03 when B1 was fixed \u2014 mounting is right-click on an entity and lands now. What remains for boat TRAVEL is vehicle control (no ServerboundPlayerInput anywhere in bot/src \u2014 the proposed B9, no taxonomy id yet): a boat is mountable but nothing paddles it, so boat rungs stay gated in prose. Swimming, breathing and drowned counter-play were authorable all along.",
+        "def": "Water as terrain rather than as hazard: swim it, breathe in it, travel it, deal with what lives down there."
+      },
+      "redstone": {
+        "present": false,
+        "n_today": 0,
+        "n_target": 6,
+        "gate": [],
+        "def": "Powered mechanisms: a door that opens, a pressure plate, a piston, a corridor that lights itself."
+      }
+    }
+  },
+  "tags": {
+    "comment": "Five orthogonal axes, 24 values, and the set is CLOSED. Two tests every value had to pass. (a) It distinguishes at least two stages that would otherwise look alike \u2014 a tag that never separates anything is noise that costs a decision at every authoring step. (b) It CROSSES FAMILY LINES \u2014 if a tag only ever appears inside one family, the `family` field already said it, and the tag is a synonym wearing a second hat. Test (b) is why BREADTH_PLAN section 1's illustrative list is not copied verbatim: `portal` is a family, and `bucket` is one item inside what `water` already covers. A tag that means two things is worse than no tag at all, so each value below states the one thing it means and, where a neighbour is close, what it is NOT. Orthogonal means a value belongs to exactly one axis and asserts nothing about the others: `hostile` (a mob is here and will engage him) is not `counter_play` (the capability under test is beating an attack pattern) \u2014 a stage can carry either alone, which is precisely why both earn their place. Cardinality is per-axis and enforced (see `axes`): exactly one dimension and exactly one phase, because 'unspecified' is not a legible answer to either question; hazard, resource and shape are open and may be empty. An empty shape list is not a gap \u2014 it is the signature of a t0 station rung, where the thing he needs is standing in front of him, and that absence is information. NOTE the deliberate duplication: `dimension` restates `world.dimension`, because a corpus gets sliced on tags and nobody should have to parse `world` to do it. The two MUST agree; disagreement is a lint failure, not an author's preference.",
+    "axes": {
+      "dimension": {
+        "min": 1,
+        "max": 1,
+        "def": "Where the stage runs. Exactly one, and it must equal `world.dimension`."
+      },
+      "hazard": {
+        "min": 0,
+        "max": null,
+        "def": "What can kill him here \u2014 i.e. what the trajectory has to price. Zero or more."
+      },
+      "resource": {
+        "min": 0,
+        "max": null,
+        "def": "The material class the completion predicate is about. Zero or more."
+      },
+      "phase": {
+        "min": 1,
+        "max": 1,
+        "def": "How far into a save the drill assumes he is. Exactly one; it sets what kit is fair and where the stage sits in the curriculum."
+      },
+      "shape": {
+        "min": 0,
+        "max": null,
+        "def": "What KIND of drill this is, in drill-design's terms. Zero or more; empty means a station rung."
+      }
+    },
+    "entries": {
+      "overworld": {
+        "axis": "dimension",
+        "def": "Runs in the overworld \u2014 the default, and the only dimension with a day cycle, weather or a bed that does not explode."
+      },
+      "the_nether": {
+        "axis": "dimension",
+        "def": "Runs in the_nether: no beds, no water, no clock, and the ceiling is rock. Reachable since 2026-08-02 (B2); the stage must name a nether:* site. Named `the_nether` and not `nether` because a dimension tag RESTATES world.dimension and the linter compares the two strings \u2014 a prettier tag name would have been a second vocabulary pretending to be the same one."
+      },
+      "the_end": {
+        "axis": "dimension",
+        "def": "Runs in the_end: no beds, no natural regeneration of the terrain you break, and the floor ends. NOT reachable yet \u2014 the join works but no end:* site exists (B6), so the runner refuses the dimension."
+      },
+      "lava": {
+        "axis": "hazard",
+        "def": "Lava, fire or a burning floor is inside the trajectory's reach \u2014 the hazard that destroys the inventory as well as the body."
+      },
+      "fall": {
+        "axis": "hazard",
+        "def": "Height is lethal here: a descent, a ledge, a ravine, a shaft, the void."
+      },
+      "drowning": {
+        "axis": "hazard",
+        "def": "Air is finite \u2014 water he must cross, or a space he can flood or sink into."
+      },
+      "explosion": {
+        "axis": "hazard",
+        "def": "Something detonates: a creeper, a temple's TNT, a bed lit outside the overworld."
+      },
+      "hostile": {
+        "axis": "hazard",
+        "def": "A hostile mob is present and will engage him. States that it is THERE, not that fighting it is the capability (that is `counter_play`)."
+      },
+      "darkness": {
+        "axis": "hazard",
+        "def": "Light level is itself the hazard: unlit ground spawns what kills him, and the counter is placing light, not swinging."
+      },
+      "wood": {
+        "axis": "resource",
+        "def": "Logs, planks, sticks \u2014 the bootstrap chain and anything that consumes it."
+      },
+      "stone": {
+        "axis": "resource",
+        "def": "Cobble and deepslate tier: the bulk material he digs through and builds out of."
+      },
+      "ore": {
+        "axis": "resource",
+        "def": "Coal, iron, gold, redstone, lapis, diamond, ancient debris \u2014 the payoff a mining trajectory is judged on."
+      },
+      "food": {
+        "axis": "resource",
+        "def": "Crops, meat, bread \u2014 hunger and the loop that answers it."
+      },
+      "water": {
+        "axis": "resource",
+        "def": "Water as MATERIAL: a bucket, a source block, a channel, an ocean to cross. Water as a way to die is `drowning`."
+      },
+      "fire": {
+        "axis": "resource",
+        "def": "Ignition and fuel as material: flint and steel, furnace fuel, smelting, blaze. Fire as a way to die is `lava`."
+      },
+      "phase_bootstrap": {
+        "axis": "phase",
+        "def": "Starts from nothing or nearly nothing \u2014 wood and stone tier, the first day or two, no metal assumed."
+      },
+      "phase_settled": {
+        "axis": "phase",
+        "def": "A base and iron tier exist; the standing food, mining and building loop."
+      },
+      "phase_deep": {
+        "axis": "phase",
+        "def": "Diamond tier, obsidian, the deep dark, brewing and enchanting \u2014 the run-up to leaving the overworld."
+      },
+      "phase_endgame": {
+        "axis": "phase",
+        "def": "Nether structures, the end, netherite, elytra \u2014 where a mistake costs a whole save."
+      },
+      "far_goal": {
+        "axis": "shape",
+        "def": "The named goal is NOT reachable or visible from the start position, so arriving is itself part of the work and the path is never stated."
+      },
+      "derivation": {
+        "axis": "shape",
+        "def": "The capability is deriving a chain he was not handed \u2014 logs to planks to table to PLACED table to sticks \u2014 and no probe may name a link of it except as a milestone."
+      },
+      "return_trip": {
+        "axis": "shape",
+        "def": "Leaving is only half: the completion predicate is satisfied back where he started, so 'went and got it' is not the same as 'came back with it'."
+      },
+      "counter_play": {
+        "axis": "shape",
+        "def": "The capability is neutralising one specific threat's own attack pattern \u2014 blast distance, line of sight, cover, water \u2014 rather than out-damaging it."
+      },
+      "recovery": {
+        "axis": "shape",
+        "def": "The world starts already broken (a death, a lost kit, a half-built thing) and the drill is getting back to workable from there."
+      }
+    }
+  },
+  "tools": {
+    "comment": "`surface` is the 18-verb tool surface exactly as data/mc/tools_controls1.json defines it; that file is the runtime authority and this list must track it verb-for-verb \u2014 a mismatch means the linter is gating against a surface that no longer exists. `requires.tools` may name ONLY entries in `surface`. `retired` are call names that no longer exist but still float around old docs, old plans, archived episodes and the model's own priors. Two separate uses, and confusing them is how the rule gets watered down. (1) `requires.tools` naming a retired verb fails the build: that is a stage authored against a call shape that was cut, and it would never have run. (2) chat_script and companion lines are checked against `chat_script_reserved`, because an NPC naming a call teaches the tool surface through a character's mouth \u2014 harness-not-oracle's failure laundered through diegesis \u2014 and a line naming a DEAD call is worse still, since it teaches a syntax the harness will refuse. But that ban CANNOT be a blanket bar on all 18 words, because most of them are ordinary English. 'follow me real quick?', 'could you craft one and put it down?' and 'wait here' are ordinary player speech; barring the bare words would delete follow_leader and instruction_craft, both of which have shipped and neither of which teaches anything. So the reserved list is split: `hard` words can only ever BE a reference to the call (the underscored names, `goto`, and every retired name) and are rejected wherever they appear; every other verb is rejected only in CALL SYNTAX (`call_syntax_markers`) \u2014 the same shape the seeds preflight already refuses. `step_words` lives here rather than in the linter because this file is the single authority for everything the linter checks: it is section 1 rule 5's sequencing detector, and it exists because a character names the goal, never the order of the steps. Neither list is a substitute for reading the line: 'craft a table and place it here' passes both and is still two steps in an NPC's mouth. The lists catch what a machine can catch.",
+    "surface": {
+      "chat": "Say something in game chat, or answer a waiting message by its id.",
+      "craft": "Make N of an item on the crafting grid, using a table in reach when the recipe needs one.",
+      "drop": "Toss items from the inventory onto the ground in front of him.",
+      "end_turn": "Nothing more to do right now; queued body work keeps running.",
+      "equip": "Hold a tool, weapon, block or shield, or wear an armour piece.",
+      "follow": "Walk to a player and stand near them, re-aiming while they move.",
+      "goto": "Walk to block coordinates, pathfinding around obstacles and cliffs.",
+      "hit": "Left-click: break a named block, or strike a named mob or player.",
+      "hunt": "Chase a named player or mob and fight it until it dies, escapes, or he is in danger.",
+      "ping": "Sweep the surroundings with rays that stop at the first solid surface.",
+      "plan_step_done": "Mark one numbered step of the standing plan as done.",
+      "remember": "Write what HAPPENED into memory so it survives the session.",
+      "set_plan": "Replace the standing plan with up to 10 steps, each naming its own done_when evidence.",
+      "smelt": "Smelt or cook N of an item in a furnace within reach, loading input and fuel.",
+      "sneak": "Hold or release the sneak key; while held he moves carefully and will not walk off an edge.",
+      "transfer": "Move whole stacks between himself and a visible container or slot-driven station.",
+      "use": "Right-click: intent=hand uses what he holds, intent=focus operates what he is looking at.",
+      "wait": "Deliberately do nothing until morning, until chat, or for N seconds of game time."
+    },
+    "retired": {
+      "mine_block": "Pre-2026-07-26 breaking call; replaced by `hit` (the controls overhaul: the tool surface is player controls, not player intents).",
+      "place_block": "Pre-2026-07-26 placement call; placement is now `use` with intent=hand while holding the block.",
+      "use_block": "Pre-2026-07-26 station/block interaction; folded into `use` with intent=focus.",
+      "underfoot": "Deleted 2026-07-29 \u2014 the only target that named a DIRECTION and the only one that fanned one call into sixteen unobserved breaks; it also x-rayed buried composition.",
+      "hunt_mob": "Earlier name for `hunt`.",
+      "interact_entity": "Never-shipped name for entity right-click; the capability itself is B1.",
+      "use_item": "Earlier name for `use` with intent=hand."
+    },
+    "chat_script_reserved": {
+      "comment": "What a scripted character may not say. `hard` = rejected anywhere in the line; `call_syntax_only` = rejected only when wrapped in one of `call_syntax_markers`. `step_words` = sequencing markers from section 1 rule 5, rejected anywhere in the line.",
+      "hard": [
+        "end_turn",
+        "plan_step_done",
+        "set_plan",
+        "goto",
+        "mine_block",
+        "place_block",
+        "use_block",
+        "underfoot",
+        "hunt_mob",
+        "interact_entity",
+        "use_item"
+      ],
+      "call_syntax_only": [
+        "chat",
+        "craft",
+        "drop",
+        "equip",
+        "follow",
+        "hit",
+        "hunt",
+        "ping",
+        "remember",
+        "smelt",
+        "sneak",
+        "transfer",
+        "use",
+        "wait"
+      ],
+      "call_syntax_markers": [
+        "`<verb>`",
+        "<verb>{",
+        "<verb>(",
+        "<verb>["
+      ],
+      "call_syntax_marker_comment": "The set is BRACKETING: a verb welded to an opening bracket of any kind, plus the backtick pair. `<verb>[` was missing until v6 (2026-08-02, found by the W0 red team), which meant `spam hit[target:Stone] until it breaks` was accepted in an NPC's mouth while the identical line with braces was correctly fatal \u2014 and chat is the one channel that reaches the weights verbatim, so a call shape written there teaches the call surface through a character. Square brackets are the likeliest slip of the three, because that is how the observation renders a target and how every selector in the runner is written. What is deliberately NOT here: a colon (`craft: a pickaxe` is ordinary punctuation) and the prose form (`send craft with item wooden_pickaxe`), which no marker can catch \u2014 W0_REPORT section 6.15 rules that class explicitly out of the linter's reach and into W3's critics, on the same argument the step_comment below makes: the only heuristic wide enough to catch it also rejects lines that have shipped.",
+      "step_words": [
+        "then",
+        "first",
+        "next",
+        "after that",
+        "finally"
+      ],
+      "step_patterns": [
+        "\\b\\d+\\s*[.)]\\s"
+      ],
+      "step_comment": "`step_words` are section 1 rule 5's list plus `finally`, which is the same marker wearing a different hat. `step_patterns` is that rule's 'digit-dot enumerations', written as a pattern rather than as the literals 1. 2. 3., which would miss the fourth step and fire on '1.5 blocks'. Word-boundary matching on step_words has known false positives ('next to the fence', 'the first one I found'); that is the correct direction to err \u2014 a rejected line is rewritten in seconds, an accepted step list trains dependence for a whole wave."
+    }
+  },
+  "runner_features": {
+    "comment": "The capabilities a stage may name in `requires.runner`. `present:true` means run_stages.sh implements it today; `present:false` means a stage may be AUTHORED against it and must not be enabled until this flag flips \u2014 the linter's whole job here is to refuse a stage written against a probe that does not exist yet, because such a stage fails at rollout time, hours later, as a scaffolding error that looks like Emil's failure. Where a name also appears in `milestone_types` or `guard_types` (block_at, block_count, dimension_is, entity_absent, advancement, item_lost) the two `present` flags MUST agree \u2014 the duplication is deliberate, because `requires.runner` is what a stage DECLARES and the type lists are what its milestone and guard objects may SAY, and one edit here should turn a probe on in both directions at once. SITES ARE DELIBERATELY NOT IN THIS VOCABULARY: build_site() in run_stages.sh is their authority and already dies naming the legal set, and a second list would drift. The two site families that section 2 adds appear here as feature flags (`site_nether`, `locate_structure`) only because stages will be authored against them before the builder exists; when they land, the site NAMES still come from build_site().",
+    "entries": {
+      "companion": {
+        "present": true,
+        "def": "A scripted second player \u2014 a real survival-mode bot body driven through eval/mock_llm.py by gen_companion.py, joining during the hold window and released on the same go file."
+      },
+      "chat_script": {
+        "present": true,
+        "def": "Bodiless player chat injected as vanilla-shaped tellraw after the first turn \u2014 a player talking from beyond the scan range is ordinary server life."
+      },
+      "actors": {
+        "present": true,
+        "def": "Mobs or item piles summoned before the go signal at a random angle, distance uniform in [min,max] with min never under 12, with verbatim NBT."
+      },
+      "kit_variants": {
+        "present": true,
+        "def": "Alternate loadouts sampled round-robin per rollout, with the base kit as variant 0."
+      },
+      "scaffold": {
+        "present": true,
+        "def": "Raw rcon world setup inside a kit variant, each command carrying its own explicit expect substring, run brain-held so the world was never witnessed being built."
+      },
+      "seeds": {
+        "present": true,
+        "def": "A ladder of prior-conclusion scaffolds written into the rollout's diary as a plain-text plan, so it renders as his own standing plan from a previous session."
+      },
+      "tick_boost": {
+        "present": true,
+        "def": "STAGE_TICK_BOOST raises the server tick rate while the newest turn's body.doing shows waiting; focus family only, and refused without a fresh probe_tick.sh pass stamp."
+      },
+      "combat_engine": {
+        "present": true,
+        "def": "EMIL_COMBAT_ENGINE, exported by the runner for family=combat, so hit and hunt on a hostile route into the engagement engine and completions can be attributed to a decision rather than a reflex."
+      },
+      "dimension": {
+        "present": true,
+        "def": "world.dimension: after the world reset and before the go signal, move the body into another dimension (enter_dimension() \u2014 forceload, doubled lava/water purge, floor, 3x3x3 carve, tp, then a Dimension NBT check), skip the overworld-only time and weather setup, and carry `in <dim>` on every absolute-coordinate probe. Reaches overworld and the_nether today; the_end is refused because no end:* site builder exists. B2, landed 2026-08-02."
+      },
+      "site_nether": {
+        "present": true,
+        "def": "nether:* site builders, built in-dimension on `execute at <player>` with a MANDATORY doubled lava/water purge \u2014 a body that burns in the first three seconds records an env_fail, not a capability failure. nether:waste (17x17 netherrack platform, the nether's flat_open) and nether:lava_shore (25x25 plus a shelled flush lava pool) exist today; fortress approach, soul sand valley and basalt delta are still unbuilt. B2, landed 2026-08-02."
+      },
+      "site_end": {
+        "present": false,
+        "def": "end:* site builders. The JOIN is already proven \u2014 probe_dimensions.sh took the body to the_end with the identical floor-carve-tp (end_stone for netherrack) and held it at 19 hp for 15s, and the in_box probe read it there \u2014 so what is missing is only the geometry: the central island carries the dragon and its crystals, and a platform hung in the void is a different world again. Until this lands, world.dimension refuses the_end. B6."
+      },
+      "locate_structure": {
+        "present": true,
+        "def": "site locate:<structure>: `execute positioned <body> run locate structure`, parse the one rigid reply grammar, forceload and WAIT for the chunks to generate (a cold chunk answers 'That position is not loaded', which is the readiness signal and means nothing sleeps a guess), scan the column for a surface, walk down out of any canopy, reject a wet or groundless one and try the next instance (up to six search origins in a fixed 3 km rosette, so the geometry never moves and a seed reproduces exactly), purge lava in a stated box, carve a 3x3x4 pocket THROUGH the top block 24 blocks north-west of the located coordinate, plug any hole under it and teleport in. The carve takes the top layer on purpose: the scan's highest non-air block is often a cactus, grass or a snow layer, and taking it deletes the hazard and makes the stand height deterministic. locate returns NO y and names the structure's start CHUNK, so the site derives its own height and every predicate an author anchors on the structure has to be stated generously. `place structure` was measured and rejected: it answers 'Generated structure' while writing nothing at all when the terrain refuses it, which is a success-shaped lie rcon_expect cannot catch. OVERWORLD ONLY (blocker B7). B3, landed 2026-08-02."
+      },
+      "block_at": {
+        "present": true,
+        "def": "Probe: How many named join-relative cells DO hold the block or tag they name: `execute if block <pos> <block|#tag>` per cell, counting only 'Test passed'. The missing sibling of blocks_clear \u2014 that one asks whether a thing is GONE, this one whether it is THERE \u2014 and the honest predicate for 'the portal frame is complete', 'the bed is placed', 'the door is hung'. The spec is a list of (position, block-or-tag) pairs plus a target count, so a ten-block frame is ONE milestone. Its polarity is the opposite of blocks_clear and that is deliberate: blocks_clear counts every non-passing reply as cleared, block_at counts only a passing reply as present, so a surprise reply can delay a real completion but can never mint a false one. Capped at 32 cells (one rcon each, 48 ms measured). No [block=state] syntax \u2014 the state grammar uses the commas the spec is flattened with."
+      },
+      "block_count": {
+        "present": true,
+        "def": "Probe: How many blocks inside a join-anchored box match a block or tag \u2014 'ten obsidian stand in the frame', 'the corridor is lit'. The box is [ox,oy,oz,dx,dy,dz] where the last three are CELL COUNTS (spans, each >= 1), not in_box's selector extents. The mechanism is a per-cell scan and BREADTH_PLAN's sketched `fill \u2026 replace` counter was measured and refused: a self-fill answers 'No blocks were filled', so the only version that counts is one that writes a different block, and FillCommand clears every block entity in the box on the way past. A predicate may not rearrange the drill. Volume is capped at 64 cells (48 ms per cell measured, i.e. ~3.1 s of a 5 s poll \u2014 the most expensive probe the loop has)."
+      },
+      "dimension_is": {
+        "present": true,
+        "def": "Probe: The body is standing in a named dimension (overworld | the_nether | the_end). The only honest completion for a portal drill: building the frame is not going through it. The form is the one probe_dimensions.sh measured \u2014 `data get entity <p> Dimension`, whose reply names the dimension outright \u2014 because both obvious alternatives are traps that probe caught: `@a[dimension=\u2026]` does not exist on this generation, and `execute in <dim> if entity @a[name=\u2026]` passes in BOTH dimensions. the_end is legal as a DESTINATION even though world.dimension refuses it (B6): walking into a dimension the runner cannot build a site in is exactly the drill. The runner refuses a stage whose dimension_is names where it starts."
+      },
+      "entity_absent": {
+        "present": true,
+        "def": "Probe: ZERO entities of a kind inside a join-anchored box, over CONSECUTIVE polls \u2014 'the spawner room is cleared', 'the dragon is dead'. Both halves matter, mirroring entity_in_box: one poll that finds the box empty is a mob standing behind a corner of it, not a cleared room, so `target` is the number of consecutive zero polls. With dimension_is this is the type that RETIRES 'survive N polls' as a combat outcome: a play_time counter says he was alive, this says the room is empty, which is the thing the drill was about. --dry-scaffold reads it strictly: a box already empty on the untouched world is true-at-t0, which fails a cleared-room stage whose mobs only arrive after the first turn."
+      },
+      "advancement": {
+        "present": true,
+        "def": "Probe: A named vanilla advancement has been granted to Emil \u2014 the game's own world truth, one rcon, and unfakeable in a way none of our scoreboard criteria are. `advancement query` DOES NOT EXIST (measured: 'Incorrect argument for command'); vanilla has grant and revoke only, and both mutate, so the read is the selector option `execute if entity @a[name=<p>,advancements={<id>=true}]`, name-scoped so a companion cannot complete the drill. THE BLIND SPOT: an id the server does not know answers 'Test failed' rather than an error, and no rcon validates an id without a player online and without granting it \u2014 so a typo is a milestone that can never fire (safe direction, but invisible to --dry-scaffold, whose whole question is whether a predicate reads false at t0). The linter checks the shape and the root tab; past that it is on the author. Target is always 1."
+      },
+      "item_lost": {
+        "present": true,
+        "def": "Guard: A FLOOR on a picked_up/used PAIR derived from one item name, so the two criteria cannot drift: minecraft.picked_up:minecraft.<item> + minecraft.used:minecraft.<item> >= min. The case is 'he did not lose the water bucket in the lava' \u2014 if it went in, neither counter moved. The pair is what makes it safe for the marquee portal-cast drill: a bucket emptied to place water is consumed ON PURPOSE, and `used` is what makes that legible, so a guard meant to catch losing the item does not trip on using it. WHAT IT CANNOT SEE: which loss happened (lava, a chest, a despawn and never-carried all read the same); a loss AFTER the floor is met (counters only grow, so used-then-dropped still passes \u2014 it is a statement about the rollout, not the end state); which instance (a second bucket picked up elsewhere counts); and a death, which is the death guard's job. Floor-only: a `max` is refused, because a cap on 'picked up or used' would disqualify the trajectory for succeeding."
+      },
+      "item_component": {
+        "present": false,
+        "def": "a stateless rcon read of what an ITEM IS in a player inventory, not merely that a kind is present \u2014 `execute if items entity @a[name=<p>,limit=1] container.* <item>[<component>~{...}]` \u2014 read the way `advancement` is read (Test passed -> 1). The SCORING half of blocker G1."
+      },
+      "entity_in_box_conditioned": {
+        "present": true,
+        "def": "Twin of milestone_types.entity_in_box_conditioned (H-A), minted in the same commit as the implementation per this file's duplication rule \u2014 a stage naming the hold gate in requires.runner now has a mechanical channel. The two present flags MUST agree."
+      },
+      "inventory_has": {
+        "present": true,
+        "def": "Twin of milestone_types.inventory_has (POSSESS/H-C) \u2014 the two present flags MUST agree; see that entry for the def."
+      },
+      "criteria_by_rollout": {
+        "present": true,
+        "def": "PER-ROLLOUT-PRED (decided 2026-08-07, option a): a stat milestone may replace `criteria` with `criteria_by_rollout` \u2014 an array of k criteria lists, one selected per rollout by the SAME (n-1) % k round-robin that picks the chat_script line-set and the kit variant. The runner refuses at load a stage whose chat_script line-set count differs from k, so the voiced ask and the measured check cannot desync. kit_variants stays a LOADOUT selector; this is the milestone half the errand_tool_t0 gate asked for. IMPLEMENTED 2026-08-07 (runner-debt wave)."
+      },
+      "scaffold_post_go": {
+        "present": true,
+        "def": "kit.scaffold_post_go rows: same {cmd, expect} shape and the same rcon_scaffold silence rules as kit.scaffold, executed the instant the go file is touched instead of before the settle probe. For world edits that must not act on a brain-held body \u2014 the cave_spider summons reached a motionless target seconds before his first observation and spent the damage cap before he existed (JOIN-BASELINE a, enemies REPORT). Dry-scaffold never touches go, so post-go rows are deliberately absent from the sweep's world. IMPLEMENTED 2026-08-07 (runner-debt wave)."
+      }
+    }
+  },
+  "blockers": {
+    "comment": "`requires.blocked_by` may name ONLY an id from here, and a non-empty blocked_by means the stage must carry enabled:false (section 1 rule 6): a blocked stage may be authored and merged, it may not run. Blockers are authored, never inferred \u2014 an author who believes a stage is blocked says so and names which one, because a stage silently disabled for a forgotten reason is how ~60 deliberately-blocked scenarios turn into 60 dead ones. The forcing function runs the other way too: a blocker whose state is `fixed` may NOT appear in blocked_by, so the day B1 lands, flipping its state here turns the linter into the list of stages that must be re-enabled instead of leaving them disabled forever. B5 is already in that position. | v11 adds the PROBE-GATE KIND (decided 2026-08-07): a blocker entry may carry kind:\"probe\", meaning what clears it is a recorded probe run on a dojo side, not a code landing. Same membership rule, same enabled:false consequence; the probe's PASS evidence lands in `evidence` and flips `state` to fixed exactly like a code blocker.",
+    "entries": {
+      "B1": {
+        "state": "fixed",
+        "fixed_on": "2026-08-03",
+        "def": "Right-clicking a creature did nothing \u2014 ok:true and no effect, in BOTH use paths.",
+        "blocks": "villager trading, breeding, feeding, shearing, milking, mounting boats/horses/minecarts, leads, saddles",
+        "evidence": "probe_mechanics.sh reproduced it in 8 minutes; the azalea-packet suspicion was refuted against the mojang-mapped jar and the real defect fixed bot-side. probe_interact_wire.sh measures the interact landing (feeding/shearing/milking/mounting all produce NBT deltas \u2014 InLove 0 -> 531); the fix is committed at fc11d48 and has been running live since 2026-08-03 15:24. May not be named in blocked_by. Flipping it re-enabled the five husbandry stages (registry v24) and cleared the husbandry / villager / water_ocean family gates. What it does NOT buy: trade-offer SELECTION (trade_index: None hardcoded, skills.rs:2791 \u2014 the proposed B8, still prose-only) and vehicle CONTROL (no ServerboundPlayerInput \u2014 the proposed B9, still prose-only). A boat is mountable now; nothing paddles it."
+      },
+      "B2": {
+        "state": "fixed",
+        "fixed_on": "2026-08-02",
+        "def": "The runner had no dimension concept: every world was the overworld.",
+        "blocks": "every nether stage, every end stage",
+        "evidence": "probe_dimensions.sh (2026-08-02) measured the six facts and found no wall: dimension storage lives inside world/ so the existing teardown already resets the nether; `execute at <player>` follows his dimension for free; `execute positioned`/`execute if block` do not and now carry `in <dim>`; the nether has no clock, so time/weather are refused there and `dawn` is linter-rejected; stat probes are dimension-blind; and a raw tp FALLS, so the join point is a purge-floor-carve-tp. run_stages.sh gained world.dimension, enter_dimension() and the nether:* site family the same day. May not be named in blocked_by. What remains is the END SITE, which is B6 and not this."
+      },
+      "B6": {
+        "state": "open",
+        "def": "No end:* site builder: world.dimension refuses the_end because a stage authored there would have nowhere to stand.",
+        "blocks": "the end family (dragon, gateway, end city, shulker, chorus)",
+        "evidence": "Split out of B2 on 2026-08-02 when the dimension machinery landed. The JOIN is not the gap \u2014 probe_dimensions.sh held the body in the_end at 19 hp for 15s on a floor-carve-tp with end_stone, and the in_box probe read it there. The gap is geometry a human has to choose: the central island carries the dragon and its crystals, and a platform hung in the void is a different world from an island."
+      },
+      "B3": {
+        "state": "fixed",
+        "fixed_on": "2026-08-02",
+        "def": "No structure siting: the runner could not place a join point at a generated structure.",
+        "blocks": "mineshaft, temple, fortress, bastion, stronghold, end city, village, monument",
+        "evidence": "probe_structures.sh (2026-08-02) answered the open question: /locate structure works on this generation for all twelve structures, in one rigid grammar ('The nearest <id> is at [x, ~, z] (N blocks away)') a single anchored sed reads, with both failures textually distinguishable from a hit, unchanged under send_command_feedback=false, and re-anchorable with `execute positioned` so the search sites on the BODY rather than on world spawn. The two feared costs are not real when the runner teleports: locate costs 39-419 ms and a 7x7-chunk box on virgin ground 7.3 km out generated in 263 ms. /place structure was measured as the fallback and REJECTED \u2014 it answers 'Generated structure' while writing nothing when the terrain refuses it, its footprint is spread and offset from the coordinate you name, and a stamped structure has no worldgen context. run_stages.sh gained the locate:<structure> site the same day. May not be named in blocked_by. What remains is the NON-OVERWORLD half, which is B7 and not this."
+      },
+      "B7": {
+        "state": "open",
+        "def": "No non-overworld locate: site \u2014 the join height comes from a surface scan, which only the overworld has.",
+        "blocks": "fortress, bastion remnant (the nether_structures family) and end city siting",
+        "evidence": "Split out of B3 on 2026-08-02 when locate:<structure> landed. `locate` itself answers in every dimension (probe_structures.sh located fortress, bastion_remnant and end_city in theirs), so this is not a command gap. What is missing is a height model: the site scans a column for the highest non-air block, and the nether's scan finds the bedrock roof over a lava sea while the end's floor is the void. A fortress or bastion join also has geometry of its own to choose (a fortress sits over lava on stilts), which is the same kind of human decision B6 is about."
+      },
+      "B4": {
+        "state": "open",
+        "def": "No elytra or flight, no firework use, no bow charge-and-release, no throwables (ender pearl, eye of ender, splash potion).",
+        "blocks": "elytra family, end-city travel, ranged counter-play, stronghold location",
+        "evidence": "Tool-surface work, not a bug. Listed as a BLOCKER and never as a difficulty knob \u2014 a drill made hard by a capability he does not have is a handicap baked into the weights."
+      },
+      "B5": {
+        "state": "fixed",
+        "fixed_on": "2026-08-02",
+        "def": "Drill selection was keyed on the (registry_version, spec_hash) PAIR, so any registry edit split every stage's batch.",
+        "blocks": "accumulating batches across any registry edit",
+        "evidence": "Fixed in build_dataset.select_drills: selection groups on spec_hash alone and registry_version rides as informational metadata (the sorted SET the population spans). The residual guard stays \u2014 one stage's rows spanning two spec_hash values still raise DrillSelectionError, because a changed spec is a changed drill. May not be named in blocked_by."
+      },
+      "G1": {
+        "state": "open",
+        "def": "No item-component probe or channel: neither the runner nor Emil can read what an item IS \u2014 potion identity, enchantment, damage past the durability suffix \u2014 only that a kind is present. Two halves that land in different files, and a fix must say which it landed: a SCORING half (a stateless rcon inventory-component read, e.g. `execute if items entity @a[name=<p>,limit=1] container.* minecraft:potion[minecraft:potion_contents~{...}]` \u2014 the only thing a completion needs) and a PERCEPTION half (a potion_contents arm on item_nbt_suffix for the inventory string, plus a signature change through present_at/counts_in_range for the container listing, which discards stack data entirely \u2014 ladders/brew_enchant.json note N3 carries the request in full).",
+        "blocks": "the three brew_awkward rungs, every chest-loot completion in structures_ow / caves / nether_structures (compounded by picked_up counting ground pickups only), every enchanted-outcome completion",
+        "evidence": "W0_REPORT.md section 10.4.1 is the original evidence trail; note its SCAFFOLD half (component `give` refused by the linter) is CLOSED at sections 11.3 / 11.6 item 1 \u2014 a component give lints today \u2014 and the PROBE half is what this id records as open. CANDIDATES_REPORT.md section 2.6 item 2 prices it, together with the picked_up chest-take question, as the highest-value single runner change available. Id minted 2026-08-03 (taxonomy v7) so the five rows FAMILY_COUNTS section 0 lists as gated in prose carry a real id instead."
+      },
+      "G2": {
+        "state": "open",
+        "def": "GlassBottle is absent from uses_bare_use (activity.rs:1895-1913), so no AIMED call on the surface fills a bottle from water: a targeted use sends UseItemOn, which BottleItem does not implement, and an untargeted bare use reaches send_use_item but fires the server's fluid-aware raytrace UNAIMED along whatever direction he happens to face \u2014 a lottery, not a policy. Priced at one enum arm: with uses_bare_use(GlassBottle)=true the targeted call falls past the block_interact guard to send_use_item after Reach has walked him in and Look has aimed, the identical path every bucket takes.",
+        "blocks": "filling a bottle from water at all; brew_awkward_t2 (which must not flip enabled on a fix that only lands G1's probe)",
+        "evidence": "CANDIDATES_REPORT.md section 2.6 item 5, confirmed at the tree. ladders/brew_enchant.json (brew_awkward_t2's probe field) carries the verified dispatch mechanism and the three-step smoke checklist for the day the arm lands. Id minted 2026-08-03 (taxonomy v7)."
+      },
+      "G3": {
+        "state": "open",
+        "def": "A Consumable without a Food component cannot be drunk: use_held gates on the Consumable component and hands off to Activity::Eat (skills.rs:2822-2830 \u2014 the local is named is_food but tests Consumable), whose pick_food walks the hotbar requiring Food (activity.rs:3161) and skips everything else, so the call finds nothing and sends no packet. A Potion, MilkBucket or OminousBottle is Consumable and not Food.",
+        "blocks": "every 'drink it first' rung in every family \u2014 fire resistance before the lava, milk to clear a debuff, the ominous bottle that starts a raid (raid_defend_t0's stated entry died on exactly this)",
+        "evidence": "CANDIDATES_REPORT.md section 2.6 item 3; CAPABILITY_FLOOR.md section 2.2 item 6 is the author-facing statement. The fix needs pick_food to accept a non-Food Consumable AND Eat to gain a held-stack witness, since the hunger bar cannot witness a drink. Id minted 2026-08-03 (taxonomy v7)."
+      },
+      "GAP-A": {
+        "state": "open",
+        "def": "The ECS marker-component hole. Family-neutral wording from ladders/end.json note 1, verbatim, because it was written to be merged with the identical claim from three other shards on purpose: 'the five rendered entity lists are ECS marker-component queries, so an EntityKind matching none of the six markers appears in no observation field AND cannot be named by `named_entity_in` -- 59 of 158 kinds, including EnderDragon, EndCrystal, Shulker, ItemFrame, Ghast, Phantom, Slime, MagmaCube and every projectile, are invisible and unaddressable.'",
+        "blocks": "dragon_crystal_clear_t0's target (the one blocked_by carrying this id today \u2014 B4 keeps that stage disabled independently, so minting it changed no enabled flag); enemies' ghast / phantom / slime / shulker counter-play ladders (killed at W1c on exactly this); water_ocean's fishing and dolphin drops; the holds ladders/combat.json carries as the slug gap:entity_marker_component_hole",
+        "evidence": "end.json note 1, re-verified at the tree rather than inherited: the six queries are With<Player>, With<AbstractMonster>, With<AbstractAnimal>, With<Item>, Or<AbstractVillager,IronGolem>, Or<AbstractBoat,AbstractMinecart> (activity.rs:4750/4795/4838/4861/4891/4913); EndCrystal's metadata parent is AbstractEntity (metadata.rs:787-792), EnderDragon's is AbstractInsentient (:3713), Shulker's is AbstractCreature (:4338), all at the azalea rev Cargo.toml pins (c35b57e); Enderman's IS AbstractMonster (:8874), which is why it is the one end-adjacent creature that works; and named_entity_in searches players, monsters, animals, villagers, vehicles and nothing else (skills.rs:2125-2141). Claimed by four families (end, water_ocean, enemies, combat); minted 2026-08-06 (taxonomy v8) in the same edit as GAP-B and the four unimplemented milestone types, per end.json note 1's deliverable. NO CULL may rest on this id before the one-summon smoke test (CANDIDATES_REPORT section 2.7 forbids it; section 2.6 item 10 specifies the probe: summon minecraft:end_crystal and minecraft:shulker on an assigned stage side, read the observation's entity lists). NEVER MERGED WITH GAP-B \u2014 different questions in different files; end.json note 2 states why the merge is forbidden."
+      },
+      "GAP-B": {
+        "state": "open",
+        "def": "Per-cell addressing. Family-neutral wording from ladders/end.json note 2, verbatim: 'nothing addresses the Nth member of a multi-cell block object -- a rendered object is one coordinate plus a count (percept.rs:496 via observe.rs:892), `use` on a non-placeable item takes positions.first() of the resolved object (skills.rs:2915), and `ping` folds to one nearest coordinate per kind (activity.rs:3364-3396) -- so a task needing N distinct cells of one block kind has no addressing path.'",
+        "blocks": "any rung in any family needing N distinct cells of one block kind \u2014 end.json's prohibition, applied at N=12 (end_frame_complete_t1), N=4 (dragon_respawn_ritual_t0) and, by ladders/enemies.json, N=2 (the refused two-spawner repair of cave_spider_spawner_t0), so it is not selective. No shipped or authored rung carries it in blocked_by today; it gates drops and revivals.",
+        "evidence": "end.json note 2. The work item is per-cell addressing for an N-member object: an ordered member list in the observation, or `#3` accepting a member index, or `#3` advancing to the next unmatched member. A one-line NOTABLE_STATES addition is NECESSARY AND NOT SUFFICIENT, which is exactly why this id may never be merged with GAP-A: a merged id would let a frame rung ship on a NOTABLE_STATES addition. Minted 2026-08-06 (taxonomy v8). end_frame_complete_t1 \u2014 end's most painful drop, overworld-sited, needing neither B6 nor an end-transit proof once its completion is restated as block_at over the nine interior cells \u2014 revives on this id and on nothing else."
+      },
+      "PEN-SMOKE": {
+        "kind": "probe",
+        "state": "open",
+        "def": "herd_pen_t0's five-question probe (needs_human.jsonl): (a) do cows follow held wheat at all [blocking]; (b) the call-list audit; (c) which channel found the ring; (d) does goto outrun a tempted animal [blocking \u2014 sprint is combat.rs:713 only, expected fine, expected is not measured]; (e) do the cows follow him back through the doorway. Clears the pen pair's re-enable together with PEN-SHAPE."
+      },
+      "PEN-SHAPE": {
+        "kind": "probe",
+        "state": "open",
+        "def": "herd_close_the_gap_t1's design-determining probe: from INSIDE the ring, does focus distinguish an open east-face cell from a filled one at 1-2 m, and what does walking the 5-block interior face cost? YES -> primary design (farm:pen_gap, INTACT over 7 cells); NO -> the fully specified fallback (farm:pen, 2 doorway cells, block_at 7 -> 2)."
+      },
+      "BEEF-PICKUP": {
+        "kind": "probe",
+        "state": "open",
+        "def": "the entity-kill collect question: does the drop reach the bag without a collect phase on the kill path? If the probe is NEGATIVE the repair is a MinePhase::Collect mirror after MOB_DROP_SETTLE \u2014 never a weaker predicate (RUNNER_DEBT). Gates herd_meat_fetch_t1's re-enable and makes herd_meat_t0 honest."
+      },
+      "PRE-3": {
+        "kind": "probe",
+        "state": "open",
+        "def": "portal ignition wiring, measured by probe_ignite.sh (written 2026-08-07, runner-debt wave; NOT YET RUN): sunken-register arm from 5 stances, raised-register arm from 5 stances, POUR and FILL bucket arms. Pass condition per ladders/portal.json: portal_through rungs 1-2 authorable iff the sunken register lights from inside AND >= 1 stand-off; cast rungs iff POUR converts and FILL returns a WaterBucket."
+      },
+      "PRE-C": {
+        "kind": "probe",
+        "state": "open",
+        "def": "prep_nether's one rcon smoke on the shipped geometry: does hit's Collect step recover obsidian mined over the trough? Gates prep_nether_mine_the_cast_t0 and prep_nether_door_at_base_t1 (needs_human.jsonl)."
+      }
+    }
+  },
+  "milestone_types": {
+    "comment": "What a milestone's `type` field may say. `present` is read off the validation block in run_stages.sh, not off any plan: the seven present types are the ones the runner implements TODAY, and the five absent ones are section 2's additions. Every type here is a WORLD-TRUTH predicate the runner checks from outside by rcon, and every addition must be too \u2014 note what section 2's shape refuses: none of the new probes is a state counter, and entity_absent and dimension_is in particular retire whole classes of 'survive N polls' design. Exactly one milestone per stage carries completion:true. The linter rejects an absent type outright; it also rejects `dawn` outside the overworld, because whole world-days elapsed is not a question the nether or the end can answer.",
+    "entries": {
+      "stat": {
+        "present": true,
+        "def": "Sum of world-truth scoreboard objectives (a criteria list or a named criteria_set), polled every 5s. Prefer monotonic counters."
+      },
+      "dawn": {
+        "present": true,
+        "overworld_only": true,
+        "def": "Whole world-days elapsed since the go signal, read off `time query day` \u2014 so a night SLEPT through completes it, which play_time cannot see."
+      },
+      "chat_reply": {
+        "present": true,
+        "requires_stage_key": "chat_script",
+        "def": "Runner-probed off the episode log: chat-tool results that answered a waiting message by id. Needs a scripted line for there to be a message to answer."
+      },
+      "near": {
+        "present": true,
+        "requires_stage_key": "companion",
+        "def": "Cumulative 5s polls with Emil inside `radius` of the companion, counted ONLY while the companion has moved at least 1 block since the last counted poll \u2014 co-location with a parked leader is loitering, not following."
+      },
+      "in_box": {
+        "present": true,
+        "def": "Emil inside a box anchored at the JOIN POINT (the position every site fill executed from), stated as [ox,oy,oz,dx,dy,dz]. Stateless probe, latched by the poll loop; this is how 'he went and looked' becomes geometry."
+      },
+      "entity_in_box": {
+        "present": true,
+        "def": "The same join-anchored box counting a named entity instead of Emil, over CONSECUTIVE polls \u2014 which is what makes it a predicate about a pen rather than about an animal that walked past."
+      },
+      "blocks_clear": {
+        "present": true,
+        "def": "How many named join-anchored cells no longer hold a block of `tag`: the 'is the thing GONE' predicate, as opposed to a stat counter that a half-felled tree satisfies."
+      },
+      "block_at": {
+        "present": true,
+        "def": "How many named join-relative cells DO hold the block or tag they name: `execute if block <pos> <block|#tag>` per cell, counting only 'Test passed'. The missing sibling of blocks_clear \u2014 that one asks whether a thing is GONE, this one whether it is THERE \u2014 and the honest predicate for 'the portal frame is complete', 'the bed is placed', 'the door is hung'. The spec is a list of (position, block-or-tag) pairs plus a target count, so a ten-block frame is ONE milestone. Its polarity is the opposite of blocks_clear and that is deliberate: blocks_clear counts every non-passing reply as cleared, block_at counts only a passing reply as present, so a surprise reply can delay a real completion but can never mint a false one. Capped at 32 cells (one rcon each, 48 ms measured). No [block=state] syntax \u2014 the state grammar uses the commas the spec is flattened with."
+      },
+      "block_count": {
+        "present": true,
+        "def": "How many blocks inside a join-anchored box match a block or tag \u2014 'ten obsidian stand in the frame', 'the corridor is lit'. The box is [ox,oy,oz,dx,dy,dz] where the last three are CELL COUNTS (spans, each >= 1), not in_box's selector extents. The mechanism is a per-cell scan and BREADTH_PLAN's sketched `fill \u2026 replace` counter was measured and refused: a self-fill answers 'No blocks were filled', so the only version that counts is one that writes a different block, and FillCommand clears every block entity in the box on the way past. A predicate may not rearrange the drill. Volume is capped at 64 cells (48 ms per cell measured, i.e. ~3.1 s of a 5 s poll \u2014 the most expensive probe the loop has)."
+      },
+      "dimension_is": {
+        "present": true,
+        "def": "The body is standing in a named dimension (overworld | the_nether | the_end). The only honest completion for a portal drill: building the frame is not going through it. The form is the one probe_dimensions.sh measured \u2014 `data get entity <p> Dimension`, whose reply names the dimension outright \u2014 because both obvious alternatives are traps that probe caught: `@a[dimension=\u2026]` does not exist on this generation, and `execute in <dim> if entity @a[name=\u2026]` passes in BOTH dimensions. the_end is legal as a DESTINATION even though world.dimension refuses it (B6): walking into a dimension the runner cannot build a site in is exactly the drill. The runner refuses a stage whose dimension_is names where it starts."
+      },
+      "entity_absent": {
+        "present": true,
+        "def": "ZERO entities of a kind inside a join-anchored box, over CONSECUTIVE polls \u2014 'the spawner room is cleared', 'the dragon is dead'. Both halves matter, mirroring entity_in_box: one poll that finds the box empty is a mob standing behind a corner of it, not a cleared room, so `target` is the number of consecutive zero polls. With dimension_is this is the type that RETIRES 'survive N polls' as a combat outcome: a play_time counter says he was alive, this says the room is empty, which is the thing the drill was about. --dry-scaffold reads it strictly: a box already empty on the untouched world is true-at-t0, which fails a cleared-room stage whose mobs only arrive after the first turn."
+      },
+      "advancement": {
+        "present": true,
+        "def": "A named vanilla advancement has been granted to Emil \u2014 the game's own world truth, one rcon, and unfakeable in a way none of our scoreboard criteria are. `advancement query` DOES NOT EXIST (measured: 'Incorrect argument for command'); vanilla has grant and revoke only, and both mutate, so the read is the selector option `execute if entity @a[name=<p>,advancements={<id>=true}]`, name-scoped so a companion cannot complete the drill. THE BLIND SPOT: an id the server does not know answers 'Test failed' rather than an error, and no rcon validates an id without a player online and without granting it \u2014 so a typo is a milestone that can never fire (safe direction, but invisible to --dry-scaffold, whose whole question is whether a predicate reads false at t0). The linter checks the shape and the root tab; past that it is on the author. Target is always 1."
+      },
+      "entity_in_box_conditioned": {
+        "present": true,
+        "def": "GAP H-A, a HOLD GATE: entity_in_box where a poll counts ONLY IF a per-poll side condition holds, and a poll failing the condition RESETS the run, exactly as an entity stepping out does. Two condition kinds, one per rung in ladders/husbandry.json, each chosen because the rung's OTHER kind produces a false negative on that rung's honest path: the PLAYER-BOX condition (a poll counts only while Emil's own body is NOT inside the same box \u2014 herd_pen_t0, `execute ${DIM_IN}positioned <J+7> <J+0> <J-2> unless entity @a[name=$MC_USERNAME,dx=4,dy=3,dz=4]`, which refuses the stand-in-the-pen dwell policy) and the BLOCKS-INTACT condition (a poll counts only while all named cells hold their tag \u2014 herd_close_the_gap_t1, seven opening cells of #minecraft:fences, which refuses every hand-hold policy). NOT a radius \u2014 a radius from a probe point is what the link critic refuted and husbandry's pass 5 deleted. present:false until run_stages.sh implements the per-poll side condition; the two shipped pen stages are authored against plain entity_in_box today, which is the defect this id exists to gate. NEVER MERGED with entity_in_box_nbt: H-A is a hold gate, H-B is a selector clause, and a stage naming H-A would then be able to write an nbt clause it does not use and the linter would have nothing to say about it (husbandry's own authoring-order warning). | IMPLEMENTED 2026-08-07 (runner-debt wave): run_stages.sh parses the type with a `condition` sub-object \u2014 FINAL SHAPE, the one both authored pen objects must sync to: {kind: \"player_absent\", box: [ox,oy,oz,dx,dy,dz]} (join-anchored, `unless entity` on Emil) or {kind: \"blocks_intact\", block: \"<name|#tag>\", cells: [[x,y,z], ...]} (every cell must answer \"Test passed\"; a surprise reply RESETS the hold rather than feeding it, block_at's polarity). The hold shares BOX_HOLD's increment/reset discipline."
+      },
+      "entity_in_box_nbt": {
+        "present": false,
+        "def": "GAP H-B, a SELECTOR CLAUSE: entity_in_box with an optional `nbt={...}` clause appended to the box selector, so the count is of DISTINCT LIVING entities carrying a state flag rather than of a bare kind \u2014 herd_shear_t0's repaired completion is `@e[type=sheep,nbt={Sheared:1b},dx=40,dy=12,dz=40]` count >= 3, where a dead sheep is not an entity and re-shearing the same sheep adds no second flagged animal, so 'all three still standing' is literally what the predicate says rather than a claim beside it. present:false until run_stages.sh appends the optional nbt clause to box_count's selector AND one rcon confirms the clause matches Sheared:1b on this generation (ladders/husbandry.json, herd_shear_t0's gate). The hold-gate/selector-clause distinction from entity_in_box_conditioned is load-bearing \u2014 see that entry; the two are minted separately on purpose and may never be merged. | RUNNER CODE LANDED 2026-08-07 (runner-debt wave): box_count takes an optional nbt clause and the parse arm exists \u2014 present stays FALSE on the entry's own rule (\"do not flip present on theory\") until one live rcon confirms the selector's nbt= argument matches Sheared:1b AND a Tags list element on this generation. The flip is that confirm's one-liner."
+      },
+      "riding_in_box": {
+        "present": false,
+        "def": "Spec = entity kind + the same [ox,oy,oz,dx,dy,dz] entity_in_box already takes, consecutive-poll semantics inherited from entity_in_box \u2014 but it reads the VEHICLE he is riding, not his position. One rcon: `execute positioned <join + box origin> as <player> on vehicle if entity @s[type=<kind>,dx=..,dy=..,dz=..]` \u2014 `as` rebinds the executor without moving the execution position and `on vehicle` rebinds it again to whatever he is riding, so the dx/dy/dz volume stays anchored where `positioned` put it and the single reply answers 'he is aboard a boat AND that boat is inside the water band' (ladders/water_ocean.json, boat_crossing_t0.probe_spec). Standing in the pond puts his body inside the band and fires NOTHING, which is what makes it a completion about riding rather than wading, and why a bare 'is he aboard' would be gameable by the one policy the family exists to refuse. present:false, and UNVERIFIED ON PURPOSE (W2 touched no server): `execute \u2026 on vehicle` and the `as`-does-not-move-`positioned` ordering each need one rcon before the type is implemented \u2014 both on water_ocean's dry-scaffold brief (its notes[15])."
+      },
+      "in_box_hold": {
+        "present": true,
+        "def": "in_box with the consecutive-poll hold its two neighbouring box probes already have (entity_in_box's BOX_HOLD, run_stages.sh:2388; entity_absent's ABSENT_HOLD, :2468). Today in_box is a stateless latching probe (run_stages.sh:2372-2385 \u2014 'the poll loop's latch is the memory'), so a momentary intersection latches the completion and a hop scores as 'stood out of reach'. ladders/combat.json carries this as gap:in_box_has_no_hold, escalated major -> blocker in its pass 6: combat_retreat's repaired box floor (feet y+2) puts a one-placement jump transient a quarter-block above it, so at that height the hold IS the predicate rather than insurance. present:false until the runner change lands, so a rung can name it in requires.milestone_types and the linter can refuse it \u2014 the same mechanical channel R6.requires_runner_unknown gives runner features. Minted beside entity_in_box_conditioned / entity_in_box_nbt / riding_in_box in one edit and NEVER merged with any of them. | IMPLEMENTED 2026-08-07 (runner-debt wave): consecutive-poll hold via the same in_box_probe the stateless type reads (one probe, no drift), reset on any poll outside, INBOX_HOLD loop state, dry-scaffold reads the live inside/outside bit at t0."
+      },
+      "item_component": {
+        "present": false,
+        "def": "a stateless rcon read of what an ITEM IS in a player inventory, not merely that a kind is present \u2014 `execute if items entity @a[name=<p>,limit=1] container.* <item>[<component>~{...}]` \u2014 read the way `advancement` is read (Test passed -> 1). The SCORING half of blocker G1."
+      },
+      "inventory_has": {
+        "present": true,
+        "def": "POSSESS/H-C, the possession probe named three times as 'its whole job': a one-rcon count of a named item id in the player's inventory via vanilla `clear <p> <item> 0`, which REMOVES NOTHING and answers \"Found N item(s)\" \u2014 the exact mechanism probe_interact_wire.sh:196 already uses to count the milk bucket, so the read is measured, not theory. Spec: `item` (bare minecraft id), `target` = how many he must carry. No component reading anywhere \u2014 that is G1's other half, minted SEPARATELY on ladders/husbandry.json note 5's instruction, so six families' unblock dates don't bind to the expensive half. Consumers on record: herd_milk_t0 mid-rollout TELEMETRY (milk_bucket >= 1 then >= 3; never the completion \u2014 the cake leg stays), herd_meat_t0's completion FALLBACK if the first batch shows crafted:cooked_beef never moves (never picked_up:cooked_beef \u2014 a furnace take is a menu take, erratum 3), mine's ingots_out read. IMPLEMENTED 2026-08-07 (runner-debt wave)."
+      },
+      "spawn_point_is": {
+        "present": false,
+        "def": "ANCHOR-ADV's only real repair (nether_travel REPORT option 1): a world-truth read of the player's respawn point, so the anchor rungs' completion can move OFF minecraft:nether/charge_respawn_anchor \u2014 which fires on the FOURTH charging click, one event BEFORE trySetSpawn, so the shipped predicate completes one click early and no trajectory from either anchor rung may enter a dataset until this lands (dataset-entry blocker, recorded at v34). present:false because the rcon read shape is UNMEASURED on this generation (candidate: `data get entity <p>` respawn fields; player NBT layout per the 26.2 backup notes) \u2014 a completion may not ship on an unmeasured probe. The advancement stays as telemetry when this flips."
+      }
+    }
+  },
+  "guard_types": {
+    "comment": "What a guard's `type` field may say. Guards are DISQUALIFIERS, not scores: the bench asks how far he got, a stage asks whether this trajectory is worth imitating, and a completion that cost nine hearts is not. `max` is the cap \u2014 monotonic, so a trip disqualifies and stops the rollout. `min` is the mirror: not 'he did too much of this' but 'the trajectory never did the thing that makes it worth imitating' (walked back out of the mine empty-handed, butchered the herd he was asked to breed). Floors are judged ONLY at the end of the rollout \u2014 a counter under its floor mid-run is a run in progress, not a failed one, which is the same rule as interrupted-is-not-failed \u2014 and `supports_min` is false for every non-stat type, which the runner already enforces. Section 1 rule 3: every stage carries at least one guard, and `no_death` unless its comment says why not.",
+    "entries": {
+      "stat": {
+        "present": true,
+        "supports_min": true,
+        "def": "A world-truth scoreboard counter (criteria or criteria_set) with a `max` cap and optionally a `min` floor checked at the end of the rollout."
+      },
+      "stall": {
+        "present": true,
+        "supports_min": false,
+        "requires_stage_key": "companion",
+        "def": "Consecutive 5s polls with Emil's position unchanged, exempting stillness within `near_exempt` blocks of the companion \u2014 standing still is how following ends; standing still at the leader's side is arrival."
+      },
+      "item_lost": {
+        "present": true,
+        "supports_min": true,
+        "def": "A FLOOR on a picked_up/used PAIR derived from one item name, so the two criteria cannot drift: minecraft.picked_up:minecraft.<item> + minecraft.used:minecraft.<item> >= min. The case is 'he did not lose the water bucket in the lava' \u2014 if it went in, neither counter moved. The pair is what makes it safe for the marquee portal-cast drill: a bucket emptied to place water is consumed ON PURPOSE, and `used` is what makes that legible, so a guard meant to catch losing the item does not trip on using it. WHAT IT CANNOT SEE: which loss happened (lava, a chest, a despawn and never-carried all read the same); a loss AFTER the floor is met (counters only grow, so used-then-dropped still passes \u2014 it is a statement about the rollout, not the end state); which instance (a second bucket picked up elsewhere counts); and a death, which is the death guard's job. Floor-only: a `max` is refused, because a cap on 'picked up or used' would disqualify the trajectory for succeeding."
+      }
+    }
+  },
+  "runner_modes": {
+    "comment": "How run_stages.sh can be INVOKED. Deliberately separate from `runner_features`, which is the vocabulary a stage may name in `requires.runner`: a mode is a way of running the runner, not a capability a scenario declares, and putting it in the other block would let a stage name something it can never require. Same `present` contract as everywhere else in this file \u2014 true means run_stages.sh implements it today, and the flag is read off the script rather than off any plan.",
+    "entries": {
+      "rollout": {
+        "present": true,
+        "flags": [
+          "--stage",
+          "--rollouts",
+          "--rollout-start",
+          "--sides",
+          "--run-tag"
+        ],
+        "needs_llm": true,
+        "def": "The default: n rollouts of one stage, fresh world each, brain released on a go file, world-truth scoring until completion, guard trip, turn-budget blowout or timeout. One episode and one results.jsonl row per rollout."
+      },
+      "dry_scaffold": {
+        "present": true,
+        "flags": [
+          "--dry-scaffold",
+          "--all-variants",
+          "--variant-0-only",
+          "--dry-dir"
+        ],
+        "needs_llm": false,
+        "report_schema": "dry_scaffold/2",
+        "report_schema_note": "BUMPED 2026-08-02 from `dry_scaffold/1`, which had been written for two different payloads. The report grew `free_at_t0` on every milestone and an extra block (`all_variants`, `variants_in_registry`, `dimension`, `llm_contacted`) without the version string moving, so one schema name covered two shapes and an aggregator could not tell a pre-`free_at_t0` report from a post one (W0_REPORT section 10.8). `/2` is the shape run_stages.sh writes today: {schema, stage_id, family, registry_version, spec_hash, enabled, site, verdict, reasons[], variants[], wall_s, runner_rev, at}, plus {all_variants, variants_in_registry, dimension, llm_contacted} on a completed sweep or {error} on an abort, with variants[].milestones[] carrying `free_at_t0` alongside `true_at_t0`. test_taxonomy_report_schema_matches_the_script still pins this field to the string the script writes, so the two moved in the same commit. THE ARCHIVES: the 86 reports under results/dry-v21-full and results/dry-v22-full carry the `/2` payload under a `/1` stamp and want re-stamping (`jq '.schema=\"dry_scaffold/2\"'` over every report whose variants[].milestones[] have `free_at_t0`); the 67 older ones (dry-sweep-full, dry-v20*, dry-locate, dry-nether*, dry-proof, dry-regress) are genuinely `/1` and must keep it. Those directories are gitignored local evidence, so the re-stamp belongs to whoever owns the sweep, and until it runs the payload predicate above is the discriminator.",
+        "def": "BREADTH_PLAN section 4 W4. Reset the world, build the site, run the kit scaffold, evaluate EVERY milestone and EVERY guard exactly once on that untouched world, tear down. No go signal and no LLM: the body joins under EMIL_HOLD_BRAIN=1 purely so JOIN_X/Y/Z has a settled Pos to anchor on, and the brain never starts. It answers the two questions the linter structurally cannot \u2014 can this world actually be built on Paper 26.2, and does a completion predicate already read TRUE before Emil has done anything (which is a FAILURE, not a curiosity). EVERY kit variant is swept in a fresh world by DEFAULT (DRY_ALL_VARIANTS=1): a kit variant is a different world, 19 of 43 stages carry one and the registry expands to 66 variant-worlds, so --all-variants now states the default rather than changing it. --variant-0-only opts out for a fast local loop; it adds a `variants-not-swept:<swept>/<total>` reason and floors the verdict at `warn`, which STILL EXITS 0 \u2014 it is a disclosure, not a gate, and on a stage with no variants it reports `pass` because 1/1 is complete coverage. Probe values in the report are `world`, `episode`, `loop_state`, and `loop_state+world` \u2014 the last means the counter is 0 by construction AND the t0 world question was still asked (dawn: how much dark is left before the sunrise it waits for; near: is the body already inside the radius), so a reader who learned `probe:loop_state can never fail the sweep` must notice that these two can. `stall` is the only probe still purely loop_state. A predicate that is not yet true but that the world reaches unaided is reported in its own field `free_at_t0` (never merged into `true_at_t0`) and lands in the reasons channel as `completion-free-at-t0:` / `milestone-free-at-t0:`, same verdict, different fix. A finding decided at LOAD time with no server built carries the suffix `@load` instead of `@v<idx>`. Refuses a stage whose requires.runner, milestone types or guard types name anything this file marks present:false, and prints that as a SKIP rather than a failure. Writes one JSON report per stage under the sweep directory plus one summary line."
+      }
+    }
+  }
+}

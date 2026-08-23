@@ -1,5 +1,5 @@
 //! One visibility pass per observation — the single source of truth for what
-//! Emil can see (OBSERVATION_OVERHAUL.md §2 "one source of truth", P1/P2).
+//! Emil can see (P1/P2).
 //!
 //! Before this module there were two independent visibility computations: the
 //! tick thread's notable-block sweep (which fed `nearby_blocks` and every hint
@@ -8,7 +8,7 @@
 //! half a second and several blocks ago), different radii (24 vs 32) and
 //! different candidate budgets (96 vs 256), so the observation could say
 //! "a SpruceLog is 2m away" in the same turn the mine planner said "no
-//! SpruceLog in sight within 32 blocks". See `P0` in the plan.
+//! SpruceLog in sight within 32 blocks".
 //!
 //! Everything here hangs off ONE `VisiblePass`: one eye position, one occlusion
 //! predicate, one memo of per-block sight verdicts. The renderer, the object
@@ -38,11 +38,7 @@ pub const NOTABLE_BUDGET: usize = 256;
 /// whole notable budget (256 nearest all water; the forest behind the pond
 /// vanished from perception, P1). Fluids come in through their own channel.
 pub const FLUID_BUDGET: usize = 64;
-/// Half-extent of the surface grid: `2*SURFACE_HALF+1` columns per side.
-pub const SURFACE_HALF: i32 = 7;
 /// How far above/below the feet a surface column is probed for its top block.
-const SURFACE_UP: i32 = 6;
-const SURFACE_DOWN: i32 = 10;
 /// How far `sounds` listens. Hearing is not sight: it is not LOS-gated, which
 /// is exactly why it may only ever yield a direction and a loudness band.
 const HEARING_RADIUS: f64 = 20.0;
@@ -94,7 +90,7 @@ impl WorldView for LiveWorld<'_> {
         // Unloaded occludes: unknown terrain is not transparent terrain.
         self.0
             .get_block_state(bp)
-            .map_or(true, crate::visibility::state_occludes)
+            .is_none_or(crate::visibility::state_occludes)
     }
 
     fn find_kind(&self, origin: BlockPos, kind: BlockKind, budget: usize) -> Vec<BlockPos> {
@@ -191,45 +187,6 @@ impl<'w, W: WorldView + ?Sized> VisiblePass<'w, W> {
         Some(VisibleBlock { pos: bp, kind, dist: d, object: 0 })
     }
 
-    /// The top-down surface probe. One column probe per cell plus one sight
-    /// ray — `O(cells)`, ~225 rays once per pass.
-    ///
-    /// Not rendered (the passive map was cut 2026-08-01 — it consistently
-    /// misdirected the model; looking is `ping`). The probe survives because
-    /// sighting disproof (`surface_disproves`) needs it: it is what lets a
-    /// remembered block die when the eye resolves its column again.
-    pub fn surface(&mut self, half: i32) -> Surface {
-        let base: BlockPos = self.feet.into();
-        let mut cells = Vec::with_capacity(((2 * half + 1) * (2 * half + 1)) as usize);
-        for dz in -half..=half {
-            for dx in -half..=half {
-                cells.push(self.column(BlockPos::new(base.x + dx, base.y, base.z + dz)));
-            }
-        }
-        Surface { half, origin: base, cells }
-    }
-
-    /// Top non-air block of one column, and whether the eye can see it.
-    fn column(&mut self, at: BlockPos) -> Cell {
-        for dy in (-SURFACE_DOWN..=SURFACE_UP).rev() {
-            let bp = BlockPos::new(at.x, at.y + dy, at.z);
-            let Some(kind) = self.world.kind_at(bp) else {
-                // Unloaded occludes (module rule, P9): the probe cannot see
-                // into or past terrain we do not have, so the column is
-                // unknown — not whatever loaded block happens to sit below
-                // the gap.
-                return Cell { kind: None, dy: 0, seen: false };
-            };
-            if kind == BlockKind::Air {
-                continue;
-            }
-            let seen = self.sees(bp);
-            return Cell { kind: Some(kind), dy, seen };
-        }
-        // Nothing but air in the whole band — a void/overhang column. Honest
-        // answer is "unknown", not "flat ground".
-        Cell { kind: None, dy: 0, seen: false }
-    }
 
     /// The audio channel: what a player would *hear* without seeing it.
     ///
@@ -278,7 +235,7 @@ pub(crate) fn heard_where(dir: &str) -> String {
     match dir {
         "up" => "above you".to_string(),
         "down" => "below you".to_string(),
-        // `compass` returns this for the cell he is standing in (2026-07-29);
+        // `compass` returns this for the cell he is standing in;
         // "to the here" is not a sentence.
         "here" => "right where you are".to_string(),
         d => format!("to the {d}"),
@@ -317,7 +274,6 @@ pub struct VisibleSet {
     /// object it belongs to.
     pub blocks: Vec<VisibleBlock>,
     pub objects: Vec<Object>,
-    pub surface: Surface,
     pub sounds: Vec<String>,
 }
 
@@ -328,7 +284,6 @@ impl Default for VisibleSet {
             eye: Vec3::new(0.0, 0.0, 0.0),
             blocks: Vec::new(),
             objects: Vec::new(),
-            surface: Surface::default(),
             sounds: Vec::new(),
         }
     }
@@ -338,13 +293,11 @@ impl VisibleSet {
     /// Resolve a `"#3"` reference.
     ///
     /// Tolerant of the three forms the model actually produces: `"#3"`, a bare
-    /// `"3"` (it drops the hash sooner or later), and — the one that mattered
-    /// live on 2026-07-26 — `"#1 CraftingTable"`, the whole rendered line copied
-    /// back verbatim. That last one is the most natural thing for a model to do
-    /// with a list it was just shown, and refusing it produced the absurd
-    /// *"#1 CraftingTable isn't in view any more … In view now: #1
-    /// CraftingTable"*. Only the leading id is significant; anything after it is
-    /// the label we printed in the first place.
+    /// `"3"` (it drops the hash sooner or later), and the whole rendered line
+    /// copied back verbatim (e.g. `"#1 CraftingTable"`) — the most natural
+    /// thing for a model to do with a list it was just shown. Only the
+    /// leading id is significant; anything after it is the label we printed
+    /// in the first place.
     pub fn object_by_ref(&self, s: &str) -> Option<&Object> {
         let t = s.trim().trim_start_matches('#').trim_start();
         let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -371,10 +324,9 @@ pub fn build<W: WorldView + ?Sized>(
 ) -> VisibleSet {
     let mut pass = VisiblePass::new(world, feet);
     let mut blocks = pass.notable(VIS_RADIUS);
-    let objects = group(&mut blocks, feet, ids);
-    let surface = pass.surface(SURFACE_HALF);
+    let objects = group(&mut blocks, ids);
     let sounds = pass.sounds();
-    VisibleSet { feet, eye: pass.eye, blocks, objects, surface, sounds }
+    VisibleSet { feet, eye: pass.eye, blocks, objects, sounds }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -388,87 +340,6 @@ pub struct VisibleBlock {
 
 
 
-/// One column of the surface probe: the topmost block the probe found, how far
-/// above or below the feet it sits, and whether the eye actually reached it.
-///
-/// `seen: false` means the column is unknown, not empty — disproof never
-/// fires on a column the eye did not reach.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Cell {
-    pub kind: Option<BlockKind>,
-    /// Height of that block relative to the feet.
-    pub dy: i32,
-    /// Did the eye reach it? `false` = unknown, not empty.
-    pub seen: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Surface {
-    pub half: i32,
-    pub origin: BlockPos,
-    /// Row-major, `z` ascending (north at the top), `x` ascending (east right).
-    pub cells: Vec<Cell>,
-}
-
-impl Surface {
-    pub fn get(&self, dx: i32, dz: i32) -> Option<Cell> {
-        if dx.abs() > self.half || dz.abs() > self.half {
-            return None;
-        }
-        let w = 2 * self.half + 1;
-        let i = (dz + self.half) * w + (dx + self.half);
-        self.cells.get(i as usize).copied()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Disproof: when memory meets the eye again
-// ---------------------------------------------------------------------------
-
-/// Which remembered sightings this pass DISPROVED (P4): the eye resolved the
-/// position again and the remembered kind is no longer there — a visible
-/// block of a different kind sits exactly on it, or the position lies in the
-/// surface grid, its column was seen, and the remembered voxel turned out
-/// empty on the way down.
-///
-/// Everything else — occluded, out of range, above the probe band — is
-/// UNRESOLVED and keeps its memory: absence of evidence is not disproof. The
-/// caller applies the verdicts through `Shared::remove_block_sighting`; this
-/// function only decides (the perception pass owns the disproof decision,
-/// docs/INTERFACES.md §4).
-pub fn disproven_sightings(
-    set: &VisibleSet,
-    sightings: &[(BlockKind, BlockPos)],
-) -> Vec<(BlockKind, BlockPos)> {
-    sightings
-        .iter()
-        .copied()
-        .filter(|&(kind, pos)| match set.blocks.iter().find(|b| b.pos == pos) {
-            // Seen again: the same kind reconfirms, a different one disproves.
-            Some(b) => b.kind != kind,
-            None => surface_disproves(&set.surface, kind, pos),
-        })
-        .collect()
-}
-
-/// Did the surface probe resolve `pos` and find `kind` gone?
-fn surface_disproves(surface: &Surface, kind: BlockKind, pos: BlockPos) -> bool {
-    let (dx, dz) = (pos.x - surface.origin.x, pos.z - surface.origin.z);
-    let Some(cell) = surface.get(dx, dz) else { return false };
-    if !cell.seen || cell.kind.is_none() {
-        return false;
-    }
-    let top_y = surface.origin.y + cell.dy;
-    if pos.y == top_y {
-        // The eye saw this column's top block and it is something else.
-        return cell.kind != Some(kind);
-    }
-    // The probe walked down from the band top and found nothing above
-    // `top_y`, so a remembered block strictly inside (top_y, band top] held
-    // air. Exact: `column()` stops at unloaded voxels (P9), so a seen cell's
-    // walk really probed every voxel above its top.
-    pos.y > top_y && pos.y <= surface.origin.y + SURFACE_UP
-}
 
 // ---------------------------------------------------------------------------
 // Objects: connected components of the visible set
@@ -483,33 +354,7 @@ pub struct Object {
     /// The block a tool should act on first — nearest member to the eye.
     pub nearest: BlockPos,
     pub kind: BlockKind,
-    /// Visible member blocks. NOT the true size of the thing — the far side of
-    /// a trunk is not perceived, and the observation must not pretend it is.
-    pub count: u32,
-    /// Vertical extent of the visible members.
-    pub height: i32,
     pub dist: f64,
-    pub dir: String,
-}
-
-impl Object {
-    pub fn render(&self) -> String {
-        let (x, y, z) = (self.nearest.x, self.nearest.y, self.nearest.z);
-        let mut s = format!(
-            "#{} {} ({x},{y},{z}) {}m {}",
-            self.id,
-            self.label,
-            self.dist.round() as i32,
-            self.dir
-        );
-        if self.count > 1 {
-            s.push_str(&format!(" — {} visible", self.count));
-            if self.height > 1 {
-                s.push_str(&format!(", {} tall", self.height));
-            }
-        }
-        s
-    }
 }
 
 /// Group the visible blocks into connected components of the same family.
@@ -518,7 +363,7 @@ impl Object {
 /// trunk whose far side is hidden groups as the logs Emil can actually see.
 /// `ids` numbers all of one pass's components in a single call, matching them
 /// to the previous pass by member overlap (P2).
-pub fn group(blocks: &mut [VisibleBlock], feet: Vec3, ids: &mut dyn IdRegistry) -> Vec<Object> {
+pub fn group(blocks: &mut [VisibleBlock], ids: &mut dyn IdRegistry) -> Vec<Object> {
     let n = blocks.len();
     let mut seen = vec![false; n];
     let index: HashMap<BlockPos, usize> =
@@ -563,7 +408,6 @@ pub fn group(blocks: &mut [VisibleBlock], feet: Vec3, ids: &mut dyn IdRegistry) 
         .collect();
     let assigned = ids.assign(&inputs);
 
-    let feet_bp: BlockPos = feet.into();
     let mut objects: Vec<Object> = Vec::new();
     for ((fam, members), id) in comps.into_iter().zip(assigned) {
         let nearest_i = *members
@@ -571,9 +415,6 @@ pub fn group(blocks: &mut [VisibleBlock], feet: Vec3, ids: &mut dyn IdRegistry) 
             .min_by(|&&a, &&b| blocks[a].dist.total_cmp(&blocks[b].dist))
             .expect("a component has at least one member");
         let nearest = blocks[nearest_i].pos;
-        let (ymin, ymax) = members.iter().fold((i32::MAX, i32::MIN), |(lo, hi), &i| {
-            (lo.min(blocks[i].pos.y), hi.max(blocks[i].pos.y))
-        });
         for &i in &members {
             blocks[i].object = id;
         }
@@ -582,14 +423,7 @@ pub fn group(blocks: &mut [VisibleBlock], feet: Vec3, ids: &mut dyn IdRegistry) 
             label: fam,
             nearest,
             kind: blocks[nearest_i].kind,
-            count: members.len() as u32,
-            height: ymax - ymin + 1,
             dist: blocks[nearest_i].dist,
-            dir: crate::activity::compass(
-                nearest.x - feet_bp.x,
-                nearest.y - feet_bp.y,
-                nearest.z - feet_bp.z,
-            ),
         });
     }
     // Total order (P7): two objects at the same distance sort by label then
@@ -708,8 +542,8 @@ pub fn family(kind: BlockKind) -> String {
     name
 }
 
-/// Test-only since the glyph renderer died with the surface map (2026-08-01):
-/// the fake world's notable index keys on these.
+/// Test-only since the glyph renderer died with the surface map: the fake
+/// world's notable index keys on these.
 #[cfg(test)]
 fn is_tree(kind: BlockKind) -> bool {
     let name = format!("{kind:?}");
@@ -769,7 +603,10 @@ pub mod fake {
 
     fn opaque(kind: BlockKind) -> bool {
         let name = format!("{kind:?}");
-        !(kind == BlockKind::Air
+        // Every air the live world knows: `state_occludes` reads the block's
+        // collision shape, so cave air underground is as transparent as sky
+        // air. The double said otherwise, which made a fake tunnel solid.
+        !(matches!(kind, BlockKind::Air | BlockKind::CaveAir | BlockKind::VoidAir)
             || name.contains("Leaves")
             || name.contains("Glass")
             || name.contains("Water")
@@ -849,8 +686,7 @@ mod tests {
     /// `VisiblePass::resolve_kind` is gone with `mine_block{kind,radius}`, and
     /// every tool addresses blocks through `VisibleSet::blocks` — the very list
     /// the renderer prints. A tool and the observation cannot disagree about
-    /// what is visible because they read the same vector
-    /// (CONTROLS_OVERHAUL.md §8).
+    /// what is visible because they read the same vector.
     ///
     /// What is still worth pinning is the sight gate itself, which both used to
     /// share and the survivor still applies.
@@ -904,7 +740,7 @@ mod tests {
             "the pond is still perceived through the fluid channel"
         );
         let mut ids = Ids::default();
-        let objs = group(&mut blocks, feet, &mut ids);
+        let objs = group(&mut blocks, &mut ids);
         assert!(objs.iter().any(|o| o.label == "SpruceTree"), "{objs:?}");
     }
 
@@ -954,56 +790,24 @@ mod tests {
 
     // -- surface -----------------------------------------------------------
 
-    #[test]
-    fn surface_marks_what_the_eye_cannot_reach() {
-        let (mut w, feet) = forest();
-        w.wall_x(2, 64, 70, -7, 7);
-        let surf = VisiblePass::new(&w, feet).surface(SURFACE_HALF);
-        assert_eq!(surf.cells.len(), ((2 * SURFACE_HALF + 1) * (2 * SURFACE_HALF + 1)) as usize);
-        // Everything beyond the wall (dx > 2) must be unknown — this is the
-        // gate that keeps disproof from firing on columns the eye never saw.
-        for dz in -SURFACE_HALF..=SURFACE_HALF {
-            for dx in 3..=SURFACE_HALF {
-                let c = surf.get(dx, dz).unwrap();
-                assert!(!c.seen, "({dx},{dz}) is behind a wall but marked seen");
-            }
-        }
-        // In the open the probe does see.
-        assert!(surf.get(1, 0).unwrap().seen, "open ground next to the feet is seen");
-    }
 
-    /// P9: the surface probe obeys the module's occlusion rule — an unloaded
-    /// voxel makes the column UNKNOWN instead of being skipped so the probe
-    /// could report the loaded block underneath it.
-    #[test]
-    fn a_column_with_an_unloaded_voxel_is_unknown_not_probed_through() {
-        let (mut w, feet) = forest();
-        // Ground at y=63 is loaded, but a voxel above it in this column is not.
-        w.unloaded.insert(BlockPos::new(3, 66, 2));
-        let surf = VisiblePass::new(&w, feet).surface(SURFACE_HALF);
-        let c = surf.get(3, 2).unwrap();
-        assert_eq!(c.kind, None, "unknown terrain, not the grass under the gap");
-        assert!(!c.seen, "an unprobed column is never 'seen'");
-        // A neighbouring fully-loaded column still probes normally.
-        assert_eq!(surf.get(2, 2).unwrap().kind, Some(BlockKind::GrassBlock));
-    }
 
     // -- objects -----------------------------------------------------------
 
-    /// The live 2026-07-26 absurdity: the model copied the whole rendered line
-    /// back as the target and got "#1 CraftingTable isn't in view any more …
-    /// In view now: #1 CraftingTable". Copying what you were just shown is the
-    /// most natural reference a model can make, so it has to resolve.
+    /// The model has copied a whole line back as the target ("#1
+    /// CraftingTable …"). A leading-id string still has to resolve —
+    /// references written down in his memory outlive whatever surface once
+    /// showed them.
     #[test]
-    fn an_object_reference_tolerates_the_whole_rendered_line() {
+    fn an_object_reference_tolerates_a_whole_line() {
         let (w, feet) = forest();
         let mut ids = Ids::default();
         let set = build(&w, feet, &mut ids);
         let first = set.objects.first().expect("the trunk is an object");
         let id = first.id;
-        let rendered = first.render();
+        let line = format!("#{id} SpruceTree (5,64,0) 5m E");
 
-        for form in [format!("#{id}"), format!("{id}"), format!(" #{id} "), rendered.clone()] {
+        for form in [format!("#{id}"), format!("{id}"), format!(" #{id} "), line] {
             assert_eq!(
                 set.object_by_ref(&form).map(|o| o.id),
                 Some(id),
@@ -1023,14 +827,10 @@ mod tests {
         let mut pass = VisiblePass::new(&w, feet);
         let mut blocks = pass.notable(VIS_RADIUS);
         let mut ids = Ids::default();
-        let objs = group(&mut blocks, feet, &mut ids);
+        let objs = group(&mut blocks, &mut ids);
         assert_eq!(objs.len(), 1, "five stacked logs are one tree: {objs:?}");
         let o = &objs[0];
         assert_eq!(o.label, "SpruceTree");
-        assert_eq!(o.count, 5);
-        assert_eq!(o.height, 5);
-        assert_eq!(o.dir, "E");
-        assert!(o.render().starts_with("#1 SpruceTree"), "{}", o.render());
         assert!(blocks.iter().all(|b| b.object == o.id), "members carry the id");
     }
 
@@ -1040,12 +840,12 @@ mod tests {
         let mut ids = Ids::default();
         let first = {
             let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
-            group(&mut blocks, feet, &mut ids)[0].id
+            group(&mut blocks, &mut ids)[0].id
         };
         // A different vantage point, a later turn: same tree, same number.
         let feet2 = v(2.5, 64.0, 2.5);
         let mut blocks = VisiblePass::new(&w, feet2).notable(VIS_RADIUS);
-        let again = group(&mut blocks, feet2, &mut ids)[0].id;
+        let again = group(&mut blocks, &mut ids)[0].id;
         assert_eq!(first, again, "a reference the model wrote down must survive");
     }
 
@@ -1060,18 +860,17 @@ mod tests {
         let mut ids = Ids::default();
         let first = {
             let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
-            group(&mut blocks, feet, &mut ids)[0].id
+            group(&mut blocks, &mut ids)[0].id
         };
         let (mut w, feet) = forest();
         w.wall_x(3, 64, 66, -2, 2);
         let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
-        let objs = group(&mut blocks, feet, &mut ids);
+        let objs = group(&mut blocks, &mut ids);
         assert_eq!(objs.len(), 1, "{objs:?}");
         assert!(
             !blocks.iter().any(|b| b.pos == BlockPos::new(5, 64, 0)),
             "the fixture must actually hide the base: {blocks:?}"
         );
-        assert!(objs[0].count < 5, "…and shrink the visible member set: {objs:?}");
         assert_eq!(objs[0].id, first, "partial occlusion renumbered the tree");
     }
 
@@ -1083,7 +882,7 @@ mod tests {
         let mut ids = Ids::default();
         let first = {
             let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
-            group(&mut blocks, feet, &mut ids)[0].id
+            group(&mut blocks, &mut ids)[0].id
         };
         // The spruce is gone next pass; a different spruce stands elsewhere.
         let mut w2 = FakeWorld::new();
@@ -1092,7 +891,7 @@ mod tests {
             w2.set(BlockPos::new(-7, 64 + dy, 3), BlockKind::SpruceLog);
         }
         let mut blocks = VisiblePass::new(&w2, feet).notable(VIS_RADIUS);
-        let objs = group(&mut blocks, feet, &mut ids);
+        let objs = group(&mut blocks, &mut ids);
         assert_eq!(objs.len(), 1, "{objs:?}");
         assert_ne!(objs[0].id, first, "no shared member, no inheritance");
     }
@@ -1108,7 +907,7 @@ mod tests {
         let feet = v(0.5, 64.0, 0.5);
         let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
         let mut ids = Ids::default();
-        let objs = group(&mut blocks, feet, &mut ids);
+        let objs = group(&mut blocks, &mut ids);
         assert_eq!(objs.len(), 2);
         assert_eq!(objs[0].label, "SpruceTree", "nearest first: {objs:?}");
         assert_eq!(objs[1].label, "BirchTree");
@@ -1117,38 +916,6 @@ mod tests {
 
     // -- disproof ----------------------------------------------------------
 
-    /// P4: the decision rule. Disproof requires the eye to RESOLVE the
-    /// position — a seen column whose top is below the remembered block (the
-    /// voxel held air), a seen top of a different kind exactly there, or a
-    /// different visible block on the position. Occluded, out-of-grid and
-    /// above-band positions stay unresolved and keep their memory.
-    #[test]
-    fn disproof_requires_the_eye_to_resolve_the_position() {
-        let mut w = FakeWorld::new();
-        w.ground(63, 20, BlockKind::GrassBlock);
-        w.set(BlockPos::new(-3, 64, 1), BlockKind::IronOre);
-        w.wall_x(4, 64, 70, -3, 3);
-        let feet = v(0.5, 64.0, 0.5);
-        let mut ids = Ids::default();
-        let set = build(&w, feet, &mut ids);
-
-        let gone_in_grid = (BlockKind::BirchLog, BlockPos::new(2, 64, 1));
-        let swapped_for_ground = (BlockKind::BirchLog, BlockPos::new(2, 63, -1));
-        let replaced = (BlockKind::CoalOre, BlockPos::new(-3, 64, 1));
-        let reconfirmed = (BlockKind::IronOre, BlockPos::new(-3, 64, 1));
-        let occluded = (BlockKind::BirchLog, BlockPos::new(6, 64, 0));
-        let out_of_grid = (BlockKind::BirchLog, BlockPos::new(30, 64, 0));
-        let above_band = (BlockKind::BirchLog, BlockPos::new(1, 72, 0));
-        let verdicts = disproven_sightings(
-            &set,
-            &[gone_in_grid, swapped_for_ground, replaced, reconfirmed, occluded, out_of_grid, above_band],
-        );
-        assert_eq!(
-            verdicts,
-            vec![gone_in_grid, swapped_for_ground, replaced],
-            "resolved-and-gone only — unresolved memories survive"
-        );
-    }
 
     // -- audio -------------------------------------------------------------
 
@@ -1236,11 +1003,8 @@ mod tests {
                 s.push_str(&format!("{:?}@{:?}#{} ", b.kind, b.pos, b.object));
             }
             for o in &set.objects {
-                s.push_str(&o.render());
+                s.push_str(&format!("#{} {} {:?}@{:?} {:.1}", o.id, o.label, o.kind, o.nearest, o.dist));
                 s.push('|');
-            }
-            for c in &set.surface.cells {
-                s.push_str(&format!("{:?}/{}/{} ", c.kind, c.dy, c.seen));
             }
             s.push_str(&set.sounds.join(";"));
             s
@@ -1273,54 +1037,4 @@ mod perf {
     use super::fake::FakeWorld;
     use super::*;
 
-    /// The pass runs on the 20 Hz tick thread (throttled to ~2/s and on
-    /// movement), so its cost is a real budget, not a detail. ~225 surface
-    /// columns plus the notable sweep — the plan's estimate was "cheaper than
-    /// the LOS sweep activity.rs already runs per plan".
-    #[test]
-    fn one_pass_is_cheap_enough_for_the_tick_thread() {
-        let mut w = FakeWorld::new();
-        // Rolling terrain with a forest on it — a realistic worst case.
-        for x in -40..=40 {
-            for z in -40..=40 {
-                let h = 63 + i32::abs((x * 7 + z * 13) % 5);
-                for y in 40..=h {
-                    w.blocks.insert(BlockPos::new(x, y, z), BlockKind::Stone);
-                }
-                w.blocks.insert(BlockPos::new(x, h, z), BlockKind::GrassBlock);
-                if (x * 31 + z * 17) % 23 == 0 {
-                    for dy in 1..=5 {
-                        w.set(BlockPos::new(x, h + dy, z), BlockKind::SpruceLog);
-                    }
-                }
-            }
-        }
-        let feet = Vec3::new(0.5, 68.0, 0.5);
-        let mut ids = Ids::default();
-        let t = std::time::Instant::now();
-        let n = 20;
-        let mut rays = 0u32;
-        for _ in 0..n {
-            let mut pass = VisiblePass::new(&w, feet);
-            pass.notable(VIS_RADIUS);
-            pass.surface(SURFACE_HALF);
-            pass.sounds();
-            rays = pass.rays;
-        }
-        let per = t.elapsed() / n;
-        let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
-        let objects = group(&mut blocks, feet, &mut ids);
-        println!(
-            "one pass: {per:?}, {rays} rays, {} visible blocks, {} objects",
-            blocks.len(),
-            objects.len()
-        );
-        // Generous: a tick is 50 ms and this runs at most a couple of times a
-        // second. Anything approaching a tick budget is a regression. Only
-        // meaningful optimized — `cargo test --release perf::` — since the bot
-        // ships release and a debug build is ~20× slower here.
-        if !cfg!(debug_assertions) {
-            assert!(per < std::time::Duration::from_millis(25), "one pass took {per:?}");
-        }
-    }
 }

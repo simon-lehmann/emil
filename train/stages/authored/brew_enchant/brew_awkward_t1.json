@@ -1,0 +1,171 @@
+{
+  "id": "brew_awkward_t1",
+  "family": "brew_enchant",
+  "title": "Awkward potions, and the wart is still in the ground",
+  "enabled": false,
+  "comment": "BREW RUNG 1 (authored blocked, ladders/brew_enchant.json). Rung 0 hands over every one of the three item classes a brewing stand needs; this rung holds one of them back. The nether wart is standing in the world and has to be taken out of it before anything can be loaded. THE LEG IS ONE CALL AND THIS COMMENT SAYS SO RATHER THAN HIDING IT: NetherWart and SoulSand are RESOURCE_SINGLES (activity.rs:5373/:5397/:5398), so each plant renders as its own numbered object with coordinates in the first observation; `hit` walks itself, auto-equips (a no-op on an instant-break crop) and auto-collects; the default count is the object clamped to 16 cells (skills.rs:2103); and ONE mature plant brews all three bottles, so one `hit` at the nearest plant is the whole acquisition leg and no arrangement of this world makes it two. WHAT MAKES IT A RUNG AND NOT A STEP is COMPOSITION: the world no longer hands over a complete kit, so the completion can only be reached by joining acquisition to rung 0's station link — drill-design's own canonical rung 2 ('an axe and standing trees — acquire, then all of the above'), and the shape shipped at mine_smelt_t3, whose acquisition leg is likewise ore scaffolded in sight and taken by one or two `hit` calls before the station chain starts. THE MINER'S CAPABILITY SENTENCE IS WITHDRAWN IN FULL and is not quoted anywhere here: the occlusion is deleted (a second link that bought this predicate nothing — the completion is potion IDENTITY, which loitering cannot fire from anywhere in the world, unlike follow_show's arrival predicate, which is exactly why follow_show needs its wall and this stage must not have one), and the 20-second cycle is unauthorable in this harness (no possession predicate can enforce what happened inside a window; 'harvested during the cycle' and 'harvested, loaded, waited' both end holding awkward potions and the second is strictly simpler). Nothing on this ladder is FOUND; 'find' is struck from this stage as vocabulary. LAZIEST POLICY: round-trip the water bottles through the stand and never leave the join point. It cannot pass, and the seam is closed by ITEM IDENTITY rather than by a number: what comes back out of a bottle slot is still potion:minecraft:water, the completion names the identity, and the only nether wart in this world is standing on three plants 5.8-6.7 m away, outside REACH_DIST 5.0. That is also why the plants may stand in plain sight — an occluder would add difficulty without adding integrity. SECOND: harvest and stop — possession of nether wart is a target-1 milestone that cannot move the completion at all, because only a finished cycle can. THIRD, a mechanical consequence rather than a policy: a stand missing any of the three item classes runs no cycle, so no partial load passes. FOURTH, inherited from rung 0: collecting during the cycle returns water (chest_step drains take before put inside one call), which is recoverable — put them back, wait, take again — and is one bit of call ordering, not a Minecraft capability. NEAR-DUP ADJUDICATION, written here because build_dataset's near-dup handling reads it off this comment: a passing trajectory contains crop_harvest_t0's entire mini-trajectory as a sub-sequence (walk to a scaffolded plant on farm:plot, one `hit`, auto-collect). It is beaten on ROLE, not on the walk — there the harvest IS the stage (terminal, `picked_up:wheat` is the completion), here it is instrumental and cannot move the completion. The geometry differs too, and was chosen for that reason: three separated soul-sand plants east and south-east, against a 4x4 farmland-and-wheat bed in the north strip the site's channel hydrates. GEOMETRY OF THE THREE PLANTS, each property deliberate: (1) 5.8 m, 6.0 m and 6.7 m from the join point, so all three sit outside reach and the walk is real, however short; (2) pairwise >= 2 cells apart, so percept's 26-neighbour connected-component grouper (percept.rs:521-556) yields THREE objects with three ids rather than one grouped plot — the world does not present a field; (3) THREE AND NOT ONE IS SLACK, NEVER A THRESHOLD — he needs exactly one wart and the picked_up target stays 1; the other two exist so a bounced drop cannot make the rollout unwinnable through no decision of his. Every plant is scaffolded at age=3 because crop age is not a perceivable channel (every block collapses through state.as_block_kind()), so mixed maturity would be a drill turning on a cue that does not exist. The sand-then-plant ORDER inside each scaffold pair is load-bearing: a nether wart placed with nothing under it pops on the next block update. EASIER BECAUSE rung 2 has to make its own water bottles at the channel; this rung hands them over pre-filled in the kit, which is also why it carries no G2 dependency and is the cheapest real brewing drill in the project. WHAT IS NOT CLAIMED: that a red here can only be a harvest failure. It can be three things — a harvest failure, rung 0's station link, or rung 0's collect-ordering bit — because this rung inherits rung 0's entire link. The added link is isolated by MILESTONE, not by exclusion: picked_up:nether_wart separates 'never went' from 'went and did not brew', and interact_with_brewingstand separates 'never reached the stand' from both. WHY no_death IS NOT THE INTERESTING GUARD HERE: peaceful, no actors, no hazard on this site — no_death rides as the house floor, and `smashed_the_stand` is the guard that does work, borrowed from portal_step_t0's `smashed_the_frame` and applied to the one piece of scaffolding the link runs through. It is not a gameable seam (breaking the stand cannot fire the completion, and a broken stand even drops as a placeable item); it decides ADMISSIBILITY, keeping 'destroy the drill's own scaffold, then flail' out of a training set drills always feed. A `mined:soul_sand` guard was considered and REFUSED: breaking the sand out from under a wart still drops the wart and is a legal player move, so that guard would fail an otherwise passing trajectory for a cosmetic reason — a difficulty knob wearing a guard's clothes. BLOCKED, AND ON WHAT: requires.blocked_by names G1, whose SCORING half is the rcon item-component read this completion is; enabling additionally needs G1's PERCEPTION half, because until it lands a finished brew and a water round-trip are IDENTICAL in his observation stream and a rollout can end with him reporting success over three water bottles — the success-shaped-lie family by name, and an information gap the game does not impose on a player. The milestone's declarative fields are written and NO SELECTOR STRING IS: which of the two candidate rcon forms is real depends on whether the server serialises potion_contents as a compound or as a compact string, and the structural form fails SILENTLY if it guessed wrong. That is settled by rcon before any batch, never here. NO BATCH HAS EVER RUN THIS: timeout_s, max_turns and every distance below are provisional, par_turns is null by construction, and the scaffold `give` and the six sand-then-plant setblocks have never been built — read the plants back on the first smoke, because dry-scaffold only proves the commands parse.",
+  "tags": [
+    "overworld",
+    "phase_deep"
+  ],
+  "capability": "produce an awkward potion when one of the three item classes the stand needs is standing in the world instead of sitting in the bag",
+  "ladder": {
+    "id": "brew_awkward",
+    "rung": 1,
+    "below": "brew_awkward_t0"
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "hit",
+      "transfer",
+      "wait",
+      "end_turn"
+    ],
+    "runner": [
+      "scaffold",
+      "chat_script",
+      "item_component"
+    ],
+    "blocked_by": [
+      "G1"
+    ]
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "farm:plot"
+  },
+  "kit": {
+    "inventory": [
+      "blaze_powder:2"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run setblock ~-2 ~ ~1 minecraft:brewing_stand",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "give {player} minecraft:potion[minecraft:potion_contents={potion:\"minecraft:water\"}] 3",
+        "expect": "Gave"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~5 ~-1 ~3 minecraft:soul_sand",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~5 ~ ~3 minecraft:nether_wart[age=3]",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~6 ~-1 ~0 minecraft:soul_sand",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~6 ~ ~0 minecraft:nether_wart[age=3]",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~3 ~-1 ~6 minecraft:soul_sand",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~3 ~ ~6 minecraft:nether_wart[age=3]",
+        "expect": "Changed the block"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "hey Emil! could you get me an awkward potion?"
+      ],
+      [
+        "Emil, i'm out of awkward potions and i want to take some down with me",
+        "could you sort one out for me?"
+      ],
+      [
+        "morning Emil — i could really use an awkward potion before i head down. would you make me one?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 480,
+    "max_turns": 18,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "took_a_wart",
+      "desc": "one nether wart out of the world and in the bag (telemetry: 'he went'; target 1 because one wart brews all three bottles)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.nether_wart"
+      ],
+      "target": 1
+    },
+    {
+      "id": "opened_the_stand",
+      "desc": "the stand was opened at least once (telemetry: separates 'never reached it' from every other red; fires on OPENING, which is exactly why it cannot be the completion)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.interact_with_brewingstand"
+      ],
+      "target": 1
+    },
+    {
+      "id": "reached_the_bottle_slot",
+      "desc": "vanilla granted Local Brewery — telemetry only: it fires from the bottle slot's onTake, so a water bottle round-tripped earns it, which is the named laziest policy",
+      "type": "advancement",
+      "advancement": "minecraft:nether/brew_potion",
+      "target": 1
+    },
+    {
+      "id": "awkward_in_the_bag",
+      "desc": "a potion in his inventory whose potion_contents is awkward — the cycle finished and he came back for it",
+      "type": "item_component",
+      "item": "minecraft:potion",
+      "component": "minecraft:potion_contents",
+      "match": {
+        "potion": "minecraft:awkward"
+      },
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "smashed_the_stand",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.brewing_stand"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

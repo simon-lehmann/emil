@@ -1,0 +1,170 @@
+{
+  "id": "villager_breed_beds_t1",
+  "family": "villager",
+  "title": "Two villagers and nowhere to live — make it three",
+  "enabled": true,
+  "comment": "VILLAGER — villager_breed ladder rung 1 (W3, 2026-08-06). ONE link on top of the rung below, and the link is a fact about the WORLD rather than about a call: rung 0's ring already had its housing standing in it, and this one has NO BED ANYWHERE. The seed is otherwise rung 0's, block for block — same closed 17x17 oak-fence ring at +/-8 around the join point with Emil inside it from his first observation, same two adult villagers summoned 6 m away at (~6,~,~-2) and (~6,~,~2) so they stand 4 apart and inside each other's courtship range, same chat_script line at turn 1 — minus the six bed setblocks. Kit adds white_bed:5 beside the bread. GEOMETRY, and it is what makes this rung a rung: a bed is not a threshold, it is a block that either exists or does not, and there are zero of them in the prepared world at go. LAZIEST POLICY: drop all the bread and wait — which is exactly the policy rung 0 rewards, and here it cannot pass at all: birth requires a vacant HOME poi and a world with no bed in it has no HOME poi to take, so the pair becomes as willing as it likes and the box stays at 2 for the whole budget. The seam is closed by the world's shape and not by a number: no amount of food, no length of wait and no second pile changes a bed count of zero. Killing them moves the count the wrong way and trips the butchered guard; there is no summon path and no spawn egg in any variant, so '3 villagers in that box' has exactly one cause. PERCEPTION PARITY: every BEDS colour is in NOTABLE_STATES, so the absence he has to act on is something he perceives passively — he can see he is in a bedless world the same way a player standing there would, and the drill is the decision, never the perception. WHY FIVE BEDS: five encodes neither the one-bed nor the three-bed guess, so whatever the true number turns out to be the kit did not hand it over; the surplus is not a hint and not a handicap. THE HOUSING MILESTONE IS TELEMETRY AND SAYS NOTHING ABOUT COUNT on purpose — how many beds a birth needs, and whether the summoned adults claim any at all on a daytime rollout, is a question for the first batch and may not be written into this comment as a mechanism until one has shown it. THE FENCE RING IS SCAFFOLDING, NOT A TARGET: `goto`'s allow_break defaults true, so a path that prefers a straight line through a post opens the ring, after which a parent that wanders past the box turns a birth that DID happen into a headcount that never reaches 3 — a capability outcome misattributed as a failure. `ring_opened` (mined:oak_fence max 0) disqualifies exactly that trajectory and is not a difficulty knob: nothing outside the ring is worth walking to, so no honest run breaks a fence. The completion box is wider than the ring (+/-10 against +/-8, still inside arena:flat's prepared +/-12) to remove a false negative from a parent drifting to the wall, and it opens no false positive because the world holds exactly two villagers and none spawn naturally on a scaffolded arena. Peaceful, so nothing but Emil can kill a villager — the defensive_swing reflex reads snap.monsters and a villager never appears there. NO BATCH HAS EVER RUN THIS: nothing below is calibrated — the poll target (6), the box, the bed count, the timeout and max_turns are all theory, and par_turns stays null until a real batch fills it.",
+  "tags": [
+    "overworld",
+    "food",
+    "phase_settled",
+    "derivation"
+  ],
+  "capability": "grow a penned pair of villagers into three in a world that has no housing in it yet",
+  "ladder": {
+    "id": "villager_breed",
+    "rung": 1,
+    "below": "villager_breed_t0"
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "drop",
+      "use",
+      "equip",
+      "wait"
+    ],
+    "runner": [
+      "scaffold",
+      "chat_script"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "white_bed:5",
+      "bread:16"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~-8 ~ ~-8 ~8 ~ ~-8 minecraft:oak_fence",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-8 ~ ~8 ~8 ~ ~8 minecraft:oak_fence",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-8 ~ ~-7 ~-8 ~ ~7 minecraft:oak_fence",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~8 ~ ~-7 ~8 ~ ~7 minecraft:oak_fence",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:villager ~6 ~ ~-2",
+        "expect": "Summoned"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:villager ~6 ~ ~2",
+        "expect": "Summoned"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "Emil, this place has two villagers and i'd like it to have more."
+      ],
+      [
+        "hey Emil — two villagers is not much of a village. any chance of growing it?"
+      ],
+      [
+        "Emil! could you get the villager count around here up?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 720,
+    "max_turns": 25,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "housing",
+      "desc": "a bed went down (telemetry — not a census; this stage asserts no bed count)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.white_bed"
+      ],
+      "target": 1,
+      "completion": false
+    },
+    {
+      "id": "fed",
+      "desc": "food left his hands onto the ground (telemetry, same instrument as rung 0)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.dropped:minecraft.bread"
+      ],
+      "target": 1,
+      "completion": false
+    },
+    {
+      "id": "grew",
+      "desc": "three villagers stand in the ring, six polls running",
+      "type": "entity_in_box",
+      "box": [
+        -10,
+        -2,
+        -10,
+        20,
+        6,
+        20
+      ],
+      "entity": "villager",
+      "need": 3,
+      "target": 6,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "butchered",
+      "type": "stat",
+      "criteria": [
+        "minecraft.killed:minecraft.villager"
+      ],
+      "max": 0
+    },
+    {
+      "id": "ring_opened",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.oak_fence"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

@@ -222,9 +222,14 @@ def api_status() -> dict:
         try:
             o = json.loads(obs)
             you = o.get("you", {})
+            # Current-era obs keys ONLY — the panels must show exactly the
+            # information channels Emil actually receives (Simon, 2026-08-10).
+            # progression/craftable_now/players_nearby/hostile_mobs are dead
+            # channels from culled eras and rendering them claimed sight and
+            # hints he does not have.
             extra = {
                 k: o.get(k)
-                for k in ("plan", "progression", "players_nearby", "recent_chat", "hostile_mobs", "craftable_now")
+                for k in ("plan", "chat", "see", "sounds", "body", "death")
             }
         except Exception:
             pass
@@ -441,8 +446,6 @@ def gate_state() -> dict:
             "tool_surface": cfg.tool_surface,
             "harness_min_built": cfg.harness_min_built,
             "episode_min_epoch": cfg.min_epoch,
-            "allow_obs_v2": cfg.allow_obs_v2,
-            "mixed_surface": cfg.mixed_surface,
             "episodes": eps,
             "eligible": sum(1 for e in eps if e["eligible"]),
             "total": len(eps),
@@ -619,7 +622,7 @@ def api_flags() -> dict:
     state = read_flags()
     by_file: dict[str, int] = {}
     stale = 0
-    for key, rec in state.items():
+    for _key, rec in state.items():
         by_file[rec["file"]] = by_file.get(rec["file"], 0) + 1
         path = resolve_train(rec["file"])
         # A dataset rebuild moves rows; a mismatch means this flag no longer
@@ -853,6 +856,7 @@ def api_obs_current() -> dict:
 # directory this service may write (emil-dash.service ReadWritePaths).
 
 STAGES_FILE = ROOT / "train" / "stages" / "stages.json"
+TAXONOMY_FILE = ROOT / "train" / "stages" / "taxonomy.json"
 STAGE_RESULTS_DIR = ROOT / "train" / "stages" / "results"
 TRAIN_MANIFEST = ROOT / "train" / "data" / "MANIFEST.json"
 DOJO_COMMENTS_FILE = ROOT / "data" / "review" / "dojo_comments.jsonl"
@@ -874,39 +878,87 @@ def stage_ids() -> set:
     return {s["id"] for s in stage_registry().get("stages", []) if s.get("id")}
 
 
-def stage_results() -> dict:
-    """Per-stage rollout tallies folded from every results.jsonl on disk. The
-    rows carry the truth (stage_id, completion, guards_ok, registry_version);
-    the run directory name only dates the run."""
+def taxonomy_families() -> dict:
+    """Family vocabulary straight from taxonomy.json — the one authority
+    (its own header rule), so the dashboard never carries a second, staling
+    copy of the family list or its definitions. The 2026-08-07 state of that
+    drift: the dojo page knew 6 of 23 families and dumped the other 17 at
+    the end as bare keys."""
     def load():
-        out: dict[str, dict] = {}
+        try:
+            t = json.loads(TAXONOMY_FILE.read_text())
+        except (OSError, ValueError):
+            return {}
+        fams = (t.get("families") or {}).get("entries") or {}
+        return {
+            "taxonomy_version": t.get("taxonomy_version"),
+            "entries": {k: {"def": v.get("def", ""),
+                            "present": v.get("present"),
+                            "gate": v.get("gate") or []}
+                        for k, v in fams.items() if isinstance(v, dict)},
+        }
+    return cached("dojo:taxonomy", 5, load)
+
+
+def stage_results() -> dict:
+    """Per-stage rollout tallies folded from every results.jsonl on disk,
+    grouped by `spec_hash` — the same population boundary
+    `select_drills()` enforces (train/build_dataset.py: a stage's result
+    rows spanning more than one spec_hash raise DrillSelectionError, because
+    a changed spec is a changed drill and turns-to-outcome is not comparable
+    across it; `registry_version` is informational only, since a global
+    version bump leaves spec_hash untouched — BREADTH_PLAN B5).
+
+    Folding across spec_hash — the old behaviour — produced a number the
+    selector could never build a batch from: `combat_zombie_1v1` reads as
+    one row over 95 rollouts spanning 4 specs and 6 registry_versions, while
+    the selector sees four separate populations (and would raise if a build
+    ever spanned two of them). So this returns
+    `{stage_id: [population, population, ...]}`, each population keyed by
+    its own spec_hash and carrying the registry_versions SET it spans,
+    newest `last_run` first — a reader can always see which population a
+    number describes, and a stage with one spec still renders as a
+    one-element list, not a special case."""
+    def load():
+        by_spec: dict[str, dict[str, dict]] = {}
         if not STAGE_RESULTS_DIR.is_dir():
-            return out
+            return {}
         for rf in sorted(STAGE_RESULTS_DIR.glob("stages-*/results.jsonl")):
             run = rf.parent.name
             for line in rf.read_text(errors="replace").splitlines():
                 rec = safe_json(line)
                 if not rec or "stage_id" not in rec:
                     continue
-                s = out.setdefault(rec["stage_id"], {
-                    "runs": set(), "rollouts": 0, "completions": 0,
-                    "clean": 0, "guard_trips": 0, "last_run": "",
-                    "last_version": 0})
-                s["runs"].add(run)
-                s["rollouts"] += 1
+                sid = rec["stage_id"]
+                # A missing spec_hash still gets its own bucket rather than
+                # silently joining a real one — an unhashed row is not proof
+                # it shares a population with a hashed one.
+                spec = rec.get("spec_hash") or "?"
+                pop = by_spec.setdefault(sid, {}).setdefault(spec, {
+                    "spec_hash": spec, "runs": set(), "rollouts": 0,
+                    "completions": 0, "clean": 0, "guard_trips": 0,
+                    "last_run": "", "registry_versions": set()})
+                pop["runs"].add(run)
+                pop["rollouts"] += 1
                 if rec.get("completion"):
-                    s["completions"] += 1
+                    pop["completions"] += 1
                     if rec.get("guards_ok"):
                         # completion with guards intact — the only kind of
                         # rollout selection may admit
-                        s["clean"] += 1
+                        pop["clean"] += 1
                 if not rec.get("guards_ok", True):
-                    s["guard_trips"] += 1
-                s["last_run"] = max(s["last_run"], run)
-                s["last_version"] = max(s["last_version"],
-                                        rec.get("registry_version") or 0)
-        for s in out.values():
-            s["runs"] = len(s["runs"])
+                    pop["guard_trips"] += 1
+                pop["last_run"] = max(pop["last_run"], run)
+                pop["registry_versions"].add(rec.get("registry_version") or 0)
+        out: dict[str, list] = {}
+        for sid, pops in by_spec.items():
+            rows = []
+            for pop in pops.values():
+                pop["runs"] = len(pop["runs"])
+                pop["registry_versions"] = sorted(pop["registry_versions"])
+                rows.append(pop)
+            rows.sort(key=lambda p: p["last_run"], reverse=True)
+            out[sid] = rows
         return out
     return cached("dojo:results", 10, load)
 
@@ -1002,9 +1054,12 @@ def api_dojo() -> dict:
                "dataset": man.get("stages", {}).get(s.get("id")),
                "comments": comments.get(s.get("id"), [])}
               for s in reg.get("stages", [])]
+    tax = taxonomy_families()
     return {
         "registry_version": reg.get("registry_version"),
         "registry_path": str(STAGES_FILE.relative_to(ROOT)),
+        "taxonomy_version": tax.get("taxonomy_version"),
+        "families": tax.get("entries", {}),
         "stages": stages,
         "dataset_id": man.get("dataset_id"),
         "ideas": read_dojo_ideas(),
@@ -1034,7 +1089,7 @@ def api_memory_knowledge() -> dict:
         text = p.read_text(errors="replace")
         # KnowledgeStore chunks on markdown headings; count them so the doc list
         # reflects retrievable units, not just files.
-        headings = re.findall(r"^#{1,6} +(.+)$", text, re.M)
+        headings = re.findall(r"^#{1,6} +(.+)$", text, re.MULTILINE)
         docs.append({
             "name": p.name,
             "bytes": p.stat().st_size,
@@ -1092,7 +1147,7 @@ CTX_PATTERNS = [
 # measures how often the window guard failed to prevent an overrun.
 OVERRUN_RE = re.compile(r"maximum context length is (\d+) tokens.*?"
                         r"you requested (\d+) output tokens.*?"
-                        r"contains at least (\d+) input tokens", re.S)
+                        r"contains at least (\d+) input tokens", re.DOTALL)
 
 # Incremental scan state: the episode is append-only, so each poll parses only
 # the bytes added since the last one. Re-reading 7 MB every 4 seconds would be

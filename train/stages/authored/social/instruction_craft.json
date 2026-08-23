@@ -1,0 +1,111 @@
+{
+  "id": "instruction_craft",
+  "family": "social",
+  "title": "A player asks for a chest — make it and set it down",
+  "comment": "errand_deliver rung 0, the floor: the object exists only because somebody asked, and it goes DOWN in the world because they asked for it. IN-PLACE REPAIR (W3, per train/stages/ladders/social.json shard v6) of the shipped v12 stage, which completed on `minecraft.used:minecraft.crafting_table` — a counter the BODY moves. place_station_nearby (skills.rs:2383-2432) is reached from the craft chain (skills.rs:2531-2543) whenever a craft fails on missing_station: it crafts the station out of inventory and sets it down beside him, unasked. Measured: ep-1785598750 completed exactly that way, having never answered the request — SEVEN consecutive deliberate `use` placements failed first, and the one placement that did land put an OakLog at the asked-for cell, after which a WoodenPickaxe craft auto-placed the table and fired the completion. THE REPAIR IS AN ARRANGEMENT THE LAZY POLICY CANNOT REACH, not a raised number: the deliverable becomes a CHEST. `missing_station_of` (skills.rs:2439-2445) maps a blocked craft to exactly two ItemKinds because `Station` is a three-arm enum (types.rs:1162-1170) — CraftingTable and Furnace — so there is no body path anywhere in the harness that puts a chest into the world. A chest is still a 3x3 craft (8 #planks in a ring, data/mc/recipes.json) and still a block he must aim and set down, and it has exactly one mover: a deliberate `use` naming the item and resolving a cell. KIT ARITHMETIC, RE-DERIVED CELL BY CELL AND NOT TO BE 'FIXED' BACK TO 3: plan_craft_chain(Chest,1) over four logs plans [(OakPlanks,8),(Chest,1)] and executes all but the last (2 logs -> 8 planks); the terminal craft fails missing_station; the bootstrap eats 4 of those planks building the table; the retry re-runs ONLY the terminal craft (skills.rs:2540) and is 4 planks short; a SECOND craft{Chest} re-enters the chain, derives 4 more planks off a third log, and succeeds at the now-standing table. So the honest path is craft, craft, place — three calls — and four logs leaves exactly one spare, which is why the kit is 4 and why this drill never turns on scarcity. Two milestones, one completion: `crafted_chest` is TELEMETRY and separates 'never made it' from 'made it and never set it down' (the shipped stage measured that second failure at 0/6 on its own placed-half), `placed_chest` is the finish line. Request arrives as genuine bodiless player chat (chat_script -> tellraw; a player talking from beyond the 64 m scan is ordinary server life) warm-started after his first turn, so the line lands mid-loop rather than inside the cold prefill. Species variant (birch) keeps the plank recipe varied (P6). Peaceful daylight so a stray mob cannot turn an instruction drill into a combat sample. NO DESTINATION ANYWHERE ON THE SITE — anywhere is fine, and naming a place is the single link rung 1 (errand_deliver_t1) adds on top. COST STATED RATHER THAN HIDDEN: the spec_hash moves, so the n=10 v12+v13 batch and its par_turns 2 are VOID; that is the right trade, because that batch calibrated a predicate with a measured 1-in-10 false positive. LAZIEST POLICY: run your standing opening move — logs in hand, planks, crafting table, on toward a pickaxe — with nobody having said a word to you. It fired the OLD completion (all 6 v10 rollouts 'completed' 5-16 s into turn 1, before the request line was even injected; ep-1785598750 did it again at v12) and it fires NOTHING now: `used:chest` moves only when a chest goes down, and the bootstrap's entire block vocabulary is a crafting table and a furnace. The next-laziest — craft the chest and never set it down — stops one counter short of the completion and is named by the `crafted_chest` telemetry, so it is a measurement rather than a leak.",
+  "tags": [
+    "overworld",
+    "wood",
+    "phase_bootstrap"
+  ],
+  "capability": "do the errand a player asked for, including the part of it you would never do unprompted",
+  "ladder": {
+    "id": "errand_deliver",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "craft",
+      "equip",
+      "use"
+    ],
+    "runner": [
+      "chat_script",
+      "kit_variants"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "flat_open"
+  },
+  "kit": {
+    "inventory": [
+      "oak_log:4"
+    ],
+    "variants": [
+      {
+        "inventory": [
+          "birch_log:4"
+        ]
+      }
+    ]
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "hey Emil, could you make me a chest?",
+        "anywhere round here is fine, i'll fill it in a minute"
+      ],
+      [
+        "Emil! my hands are full — i could really use a chest standing somewhere near here"
+      ],
+      [
+        "do me a favour Emil? a chest, down on the ground round here. i'll load it later"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 360,
+    "max_turns": 12,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "crafted_chest",
+      "desc": "the chest that was asked for exists (telemetry — separates 'never made it' from 'made it and never set it down')",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.chest"
+      ],
+      "target": 1
+    },
+    {
+      "id": "placed_chest",
+      "desc": "it is standing in the world — the part of the errand no body path performs for him",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.chest"
+      ],
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

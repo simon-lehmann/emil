@@ -14,5 +14,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/../bot"
 
-cargo build
-exec cargo run --quiet
+# Release by default: a debug emil-bot burns ~40% of a core around the clock
+# on the live box (dev profile only optimizes deps, not the bot's own code).
+# EMIL_CARGO_PROFILE=dev restores the old debug-assert build.
+EMIL_CARGO_PROFILE="${EMIL_CARGO_PROFILE:-release}"
+cargo build --profile "$EMIL_CARGO_PROFILE"
+exec cargo run --quiet --profile "$EMIL_CARGO_PROFILE"

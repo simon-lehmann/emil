@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """audit_episodes.py — flag memory-shaped facts in episodes the recall filter can't see.
 
-Issue #1: episodes recorded before the recall-logging rebuild (first live episode
-with recall records: ep-1784493517, 2026-07-19 22:38) carry no recall markers, so
-build_dataset.py cannot ground diary influence in them. (Since 2026-07-21 the
-builder no longer drops recall-fed turns — it renders the logged retrieval block
-into the example, so stated facts are grounded in visible context. Pre-recall
-episodes have no logged block to render, hence this audit.)
+Issue #1: episodes recorded before the recall-logging rebuild carry no recall
+markers, so build_dataset.py cannot ground diary influence in them. The builder
+renders the logged retrieval block into the example rather than dropping
+recall-fed turns, so stated facts are grounded in visible context — pre-recall
+episodes have no logged block to render, hence this audit.
 
 Heuristic: a coordinate (or a name in a `remember` body) that the model STATES
 (reasoning / chat / remember) but that never APPEARED in anything it observed in
@@ -27,10 +26,10 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EPISODE_DIR = os.path.join(REPO, "data", "episodes")
 
-# The episode-era cutoff has exactly ONE definition (train/build_dataset.py);
-# a numeric copy here sat two era bumps stale while its comment claimed parity.
+# The episode-era cutoff has exactly ONE definition (train/build_dataset.py) —
+# never duplicate it as a numeric literal here.
 sys.path.insert(0, os.path.join(REPO, "train"))
-from build_dataset import DEFAULT_EPISODE_MIN_EPOCH as MIN_EPOCH  # noqa: E402
+from build_dataset import DEFAULT_EPISODE_MIN_EPOCH as MIN_EPOCH
 
 FIRST_RECALL_EPOCH = 1784493517  # first live episode carrying recall records
 
@@ -89,9 +88,9 @@ def audit_file(path):
                         label = f"action:{name}"
                         # ALL actions are checked, on their raw numeric arg VALUES —
                         # JSON args ({"x": 100, "y": 64}) never match the prose coord
-                        # regex, which let goto(100,64,-200), the signature diary leak
-                        # (Emil walking to the planted fake base, drowning en route),
-                        # pass a first audit of ep-1784487611 unflagged.
+                        # regex, so a diary leak stated only as raw tool arguments
+                        # (e.g. a goto() toward a memorized coordinate) would
+                        # otherwise pass unflagged.
                         nums = [v for v in (args.values() if isinstance(args, dict) else [])
                                 if isinstance(v, (int, float)) and int(v) not in BORING]
                         unseen = [int(n) for n in nums if int(n) not in seen

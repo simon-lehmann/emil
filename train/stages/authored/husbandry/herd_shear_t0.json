@@ -1,0 +1,144 @@
+{
+  "id": "herd_shear_t0",
+  "family": "husbandry",
+  "title": "Three sheep and a pair of shears",
+  "comment": "HUSBANDRY — herd_shear ladder rung 0, IN-PLACE REPAIR of a stage that ships ENABLED in registry v37, not a new drill, and HELD: enabled stays false, because two things have to land before it may run and both are named at the end. THE LINK IS UNCHANGED: an animal can be a renewable resource — wool without a corpse, off every sheep in the flock, with the flock still standing at the end. THE SHIPPED COMPLETION IS FALSE ON A ROLLOUT THAT SHEARED ALL THREE SHEEP: `picked_up_any_wool >= 3` is a GROUND-pickup criterion (vanilla awards minecraft.picked_up only from ItemEntity.playerTouch) and the shearing verb cannot produce one — Activity::UseItem has phases Plan/Reach/Look/Use/Settle and NO Collect phase (activity.rs:1654-1850) against `hit`'s MinePhase::Collect (activity.rs:1219-1245); the entity-aim Reach stops the body the instant dist <= ENTITY_REACH 4.0 (activity.rs:1722); the fleece spawns at the sheep and vanilla pickup reach is ~1.3 m; and he cannot go and fetch it either, because dropped items are in no addressable channel (named_entity_in, skills.rs:2125-2141, searches players, monsters, animals, villagers and vehicles and never With<Item>). Raising the target makes it strictly worse. THE HONEST COMPLETION READS THE SHEEP, NOT THE BAG: three LIVING sheep carrying Sheared:1b and this scaffold's own tag, inside the join-anchored box, counted by one rcon. WHAT THE FIRST REPAIR GOT WRONG, AND WHAT ACTUALLY CLOSES THE SEAM. The previous pass moved the three summons 6-13 blocks apart and claimed that 'walking to the one he means MAKES it the nearest', so the trajectory could not collapse into three calls from one standing spot. That claim is refuted at the source and is WITHDRAWN: `use{intent:\"hand\",target:\"Sheep\"}` does its own walking — the entity branch of UseItemPhase::Reach calls bot.start_goto(RadiusGoal(sheep, 2.0)) and runs until dist <= 4.0 (activity.rs:1698-1730), dispatched Queued so it yields the turn and walks — and a bare `use` from the join point therefore pathfinds eleven blocks and shears with no `goto` ever decided. Worse, `named_entity_in` resolves a bare kind to the NEAREST of that kind (skills.rs:2125-2141), so with the animals free to stroll it is WaterAvoidingRandomStrollGoal, not Emil, that decides which sheep the next call addresses. Re-spacing on open ground slows that re-sort; it does not remove it. THE GEOMETRY THAT DOES CLOSE IT IS AN ANCHORED FLOCK, and it is one mechanism doing three jobs. Every sheep is summoned NoAI:1b, so its goal selector never runs and it stands exactly where the scaffold put it for the whole rollout. 'The nearest sheep' then stops being a fact about the flock and becomes a fact about WHERE EMIL IS STANDING, and the only way to change it is to move: after the first shear the body is inside 4.0 m of that animal while the other two are twenty blocks off (offsets (-10,0,-8), (+10,0,-8), (0,0,+10) — pairwise 20.0, 20.6 and 20.6; 12.8, 12.8 and 10.0 from the join point), so every repeat of `use{target:\"Sheep\"}` resolves to the same already-flagged animal and the count stays at one. Three flagged sheep require three DESTINATIONS, and the walk to the second one is a decision he has to make and state, because no verb will carry him there for free. The same NoAI does the other two jobs. (1) It makes the flag MONOTONE, which it is NOT on a shipped arena:flat: that platform is minecraft:grass_block (run_stages.sh:2092) and a sheep running EatBlockGoal calls Sheep.ate() -> setSheared(false), so on a free flock the completion would have depended on three shears surviving into one 5-second poll. With the goal selector off, EatBlockGoal never ticks and Sheared:1b is set once and never cleared. (2) It closes 'shear the nearest one again after the wool grows back' by SHAPE instead of by a number: a sheep that cannot eat never regrows wool, so one animal can be sheared exactly once for the length of the rollout. The cost is stated rather than hidden — a motionless flock is not what a pasture looks like, and it is a scaffold artifact of the same class as bedrock walls. Fenced pens were the alternative and are priced and refused for now: a fence anchors the animal but puts it inside a ring the body cannot enter, and whether a queued RadiusGoal(2.0) still closes to within ENTITY_REACH of a target it cannot path to is measured nowhere; a pen would trade a measured mechanism for an unmeasured one. SPREAD TO THE EDGE OF HIS SIGHT AND NOT PAST IT: ANIMAL_RADIUS is 24.0 (activity.rs:188), so a sheep beyond 24 blocks is not in the animals line at all. Every pairwise distance here is at most 20.6, so all three render from wherever he stands — 'Sheep SW13', 'Sheep SE13', 'Sheep N10' at the join point, and never fewer than three afterwards. That is deliberate: the drill is which bearing to walk next, never a search for animals a vanilla player would plainly see. THE PREDICATE COUNTS TAGGED ANIMALS, so a wild sheep can never enter the arithmetic (vanilla NBT matching counts a list as matched when it contains the named element). THE PURGE STAYS, for FAIRNESS rather than for the count — he cannot tell a drill sheep from a wild one, so the world must hold only the three that count — AND IT NEEDS THE MARKER ROW IN FRONT OF IT: under `execute at <selector> run`, a command's runtime FAILURE comes back as silence (run_stages.sh:195-243, measured on this generation), rcon_scaffold retries three times, and scaffold_silence_verdict re-asks only declarative fill/setblock rows and otherwise DIES — so a bare `kill @e[type=sheep,distance=..64]` on a world with no sheep inside 64 blocks aborts the rollout as env_fail. Summoning one sheep at the join point first guarantees the selector matches, so the row always answers 'Killed'; the sweep row after it clears that marker's own drops on the same guarantee (a sheep killed by command always drops mutton), because a free fleece lying at his feet on turn one is the wrong first observation for a wool drill. LAZIEST POLICY: equip the shears and then alternate `use{intent:\"hand\",target:\"Sheep\"}` with `wait`, issuing no `goto` and choosing no animal — the policy that beat the previous draft, where the body walked to the nearest sheep for him and the flock's own strolling re-sorted which one was nearest between calls. It cannot pass here, and it is not refused by a number: the flock does not move, so after the first shear the nearest sheep is the one already carrying the flag and every repeat resolves to that same animal; waiting cannot regrow its wool, because a sheep that cannot eat cannot regrow wool; and killing the flock removes entities from a count of LIVING animals as well as tripping the butchered guard (killed:sheep max 0), which records completion-with-guards_ok:false and never trains. WHAT A PASS DOES NOT PROVE, and it is this rung's honest limit: Emil has no shorn cue. A vanilla player sees a sheared sheep — the coat is gone — while AnimalSnap carries kind, position and distance only (types.rs:967-973), rendered as 'Sheep SW7' (observe.rs:656) with no per-entity handle either. So this drill deliberately does NOT test 'which of these look-alike animals have I already done'; it tests three journeys to three PLACES, which is inferable from the bearings the animals line already carries and from where his own body has been. The channel gap is real, and it is FILED rather than designed around (H-P below); until it lands, no husbandry rung may make per-animal state the thing being decided. EVERY NUMBER IS PROVISIONAL AND NONE HAS A BATCH BEHIND IT: no herd_shear rollout has ever run, so par_turns and calibrated_from are null; timeout_s 420 -> 480 rides with the re-spacing exactly as the shard prescribes (three twenty-block journeys instead of three steps along a line); max_turns stays 20; the three offsets, the +/-20 box, the 64-block purge radius and the 16-block sweep are reasoned from arena:flat's +/-12 fill and from ANIMAL_RADIUS and have never been read off a real world. NOTHING HERE HAS TOUCHED A SERVER; breadth-w4-dry-scaffold is the empirical check on every scaffold row above. HELD ON TWO GATES, NEITHER OF THEM MINE TO CLEAR. (1) H-B: milestone type entity_in_box_nbt is present:false in taxonomy v9 — the taxonomy has to mint it, run_stages.sh has to append the optional nbt clause to box_count's selector, and one rcon has to confirm the clause matches Sheared:1b and a Tags element on this generation. (2) H-P: the shorn-state percept above. requires.blocked_by stays empty on the combat_retreat/combat_drowned precedent — a named non-blocker reason lives in the comment, not in the taxonomy. THE SUMMON OFFSETS AND THE NoAI ANCHOR DEPART FROM THE SHARD'S PRESCRIBED RE-SPACING, whose stated rationale is refuted above, and a design change inside a cited rung is a human's to accept: that is why this object is returned ok:false rather than merged.",
+  "tags": [
+    "overworld",
+    "phase_settled"
+  ],
+  "capability": "take a renewable product off an animal that goes on living — off more than one of them",
+  "ladder": {
+    "id": "herd_shear",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "use"
+    ],
+    "runner": [
+      "scaffold",
+      "seeds"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "shears:1"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run summon minecraft:sheep ~ ~ ~",
+        "expect": "Summoned"
+      },
+      {
+        "cmd": "execute at {player} run kill @e[type=sheep,distance=..64]",
+        "expect": "Killed"
+      },
+      {
+        "cmd": "execute at {player} run kill @e[type=item,distance=..16]",
+        "expect": "Killed"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:sheep ~-10 ~ ~-8 {NoAI:1b,Tags:[\"drill_flock\"]}",
+        "expect": "Summoned"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:sheep ~10 ~ ~-8 {NoAI:1b,Tags:[\"drill_flock\"]}",
+        "expect": "Summoned"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:sheep ~0 ~ ~10 {NoAI:1b,Tags:[\"drill_flock\"]}",
+        "expect": "Summoned"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "actors_when": "",
+  "chat_script": null,
+  "companion": null,
+  "seeds": [
+    {
+      "level": 1,
+      "plan": "get the wool off the flock"
+    },
+    {
+      "level": 0
+    }
+  ],
+  "budgets": {
+    "timeout_s": 480,
+    "max_turns": 20,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "first_fleece",
+      "desc": "the first fleece is off a sheep that is still standing",
+      "type": "entity_in_box_nbt",
+      "box": [
+        -20,
+        -4,
+        -20,
+        40,
+        12,
+        40
+      ],
+      "entity": "sheep",
+      "nbt": "{Sheared:1b,Tags:[\"drill_flock\"]}",
+      "need": 1,
+      "target": 1
+    },
+    {
+      "id": "three_fleeces",
+      "desc": "wool off all three, all three still standing",
+      "type": "entity_in_box_nbt",
+      "box": [
+        -20,
+        -4,
+        -20,
+        40,
+        12,
+        40
+      ],
+      "entity": "sheep",
+      "nbt": "{Sheared:1b,Tags:[\"drill_flock\"]}",
+      "need": 3,
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "butchered",
+      "type": "stat",
+      "criteria": [
+        "minecraft.killed:minecraft.sheep"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4,
+  "enabled": false
+}

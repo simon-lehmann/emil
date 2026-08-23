@@ -1,8 +1,8 @@
-"""T2 — pad by attention mask, not token id (HARNESS_FIXPLAN §1, Stage T-1).
+"""T2 — pad by attention mask, not token id.
 
-The finding: pad=eos + token-id label masking wiped every <|im_end|> from the
-loss. Pins train/collation.py::pad_batch (positional padding) and the deletion of
-the token-id LM collator from train/sft_lora.py."""
+pad=eos + token-id label masking wipes every <|im_end|> from the loss. Pins
+train/collation.py::pad_batch (positional padding) and the deletion of the
+token-id LM collator from train/sft_lora.py."""
 
 from __future__ import annotations
 
@@ -11,11 +11,10 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import TRAIN_DIR, run_standalone  # noqa: E402
-
-import collation  # noqa: E402
-from fixtures import single_round_example, three_round_example  # noqa: E402
-from stub_tokenizer import IM_END, StubTokenizer  # noqa: E402
+import collation
+from _util import TRAIN_DIR, run_standalone
+from fixtures import single_round_example, three_round_example
+from stub_tokenizer import IM_END, StubTokenizer
 
 
 def test_padding_by_attention_mask_keeps_mid_sequence_im_end_labels():

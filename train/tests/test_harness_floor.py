@@ -1,13 +1,9 @@
 """T9 — an episode records a MODEL AND A HARNESS, and only current-harness
 recordings may train.
 
-The finding (2026-07-28): 44% of the 11,939 tool results in the live corpus were
-errors, and the largest harness-authored class was the `repeated_call` breaker —
-14% of all errors — which 2159d1e declared a bug. Those turns teach a model to
-work around a refusal the harness no longer emits. `config.bot_built` (the unix
-second the recording binary was compiled) is the stamp that separates them, and
-train/episode_gate.py is where the rule lives so the builder and tools/dash can
-never disagree about it.
+`config.bot_built` (the unix second the recording binary was compiled) is the
+stamp that separates them, and train/episode_gate.py is where the rule lives
+so the builder and tools/dash can never disagree about it.
 """
 
 from __future__ import annotations
@@ -99,7 +95,7 @@ def test_the_gate_is_one_definition_the_dash_reads_too():
     assert episode_gate.session_drop(fresh, cfg) is None
     assert episode_gate.harness_build(fresh) == FLOOR
     assert episode_gate.episode_epoch("ep-1785249718-Emil") == 1785249718
-    for key in ("pre_cutoff_episodes", "sandboxed_episodes", "obs_v2_episodes",
+    for key in ("pre_cutoff_episodes", "sandboxed_episodes",
                 "tool_surface_mismatch", "stale_harness_episodes"):
         assert key in episode_gate.DROP_REASONS
 

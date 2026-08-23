@@ -13,20 +13,9 @@
 # This file is sourced, not executed. It only exports; it must never print,
 # exit, or depend on the caller's working directory.
 
-# The four-layer observation is REQUIRED by the controls surface, not optional
-# alongside it (2026-07-26). `hit`/`use`/`transfer`/`hunt` address things by
-# the number the `objects` layer prints (`#3`), and `use {intent:"focus"}`
-# acts on the `focus` line — neither of which v1 renders. Running controls-1
-# against the v1 observation ships a tool whose primary addressing mode the
-# model cannot see: the object ids exist inside the VisibleSet either way,
-# but nothing ever tells him what they are. The two overhauls are one era;
-# keep them together. EMIL_OBS_V2=0 only makes sense paired with a
-# pre-controls binary.
-export EMIL_OBS_V2="${EMIL_OBS_V2:-1}"
-# The progression imperatives were the v1 observation's training wheels; on
-# the v2 surface they default off (matches bot/src/config.rs — meta records
-# the effective value).
-export EMIL_PROGRESSION_IMPERATIVES="${EMIL_PROGRESSION_IMPERATIVES:-$([ "$EMIL_OBS_V2" = "0" ] && echo 1 || echo 0)}"
+# The v2 observation + controls-1 surface is the only era since the
+# 2026-08-09 knob cull: EMIL_OBS_V2 / EMIL_PROGRESSION_IMPERATIVES no longer
+# exist as knobs (the header stamps obs_v2:true as a constant).
 
 # Output headroom for the reasoning base: thinks grew with the world — ~1.9-2.2k
 # tokens on the 15-tool surface (2048 truncated most turns: 94+83 retries, 70
@@ -56,3 +45,11 @@ export LLM_MAX_TOKENS="${LLM_MAX_TOKENS:-6144}"
 # what he was working on". If you point a run at a serve with a 32768 ceiling
 # AND a dense tokenizer, drop this to ~12000 instead.
 export LLM_CONTEXT_WINDOW="${LLM_CONTEXT_WINDOW:-36000}"
+# Per-action-turn output cap, thinking included. A cap raise is NOT the lever
+# for a model that thinks past it: Qwen3.8 at its default reasoning effort
+# fills ANY act budget (1024 and 2048 both pinned, ep-1786858450 /
+# ep-1786870625, 2026-08-16) because xhigh effort is calibrated for ~262k-token
+# thinks. The lever is reasoning_effort (bot/src/main.rs lane params); with
+# act turns at "low" a think concludes in ~100-200 tokens, so 1024 is ample
+# and keeps any residual repetition spiral half as expensive as 2048 did.
+export EMIL_ACT_MAX_TOKENS="${EMIL_ACT_MAX_TOKENS:-1024}"

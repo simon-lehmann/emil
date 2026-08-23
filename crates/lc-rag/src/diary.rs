@@ -8,7 +8,7 @@
 //! nothing rather than dredging up the newest unrelated entry.
 //!
 //! The index only ever holds a bounded *live window* (default ~1000 entries,
-//! see [`DiaryStore::open_with_cap`] / `EMIL_DIARY_LIVE_WINDOW`): once the
+//! see [`DiaryStore::open_with_cap`]): once the
 //! diary grows past the cap, the oldest entries are moved out to a
 //! `<path>.archive.jsonl` sidecar and dropped from the on-disk main file and
 //! the in-memory index (in slack batches — see [`compact_slack`] — so a full
@@ -52,20 +52,8 @@ const RECENCY_WEIGHT: f32 = 0.5;
 const RECENCY_HALF_LIFE_HOURS: f64 = 72.0;
 
 /// Default live-window cap: how many of the newest entries stay loaded and
-/// indexed. Overridable per-call via [`DiaryStore::open_with_cap`], or for the
-/// default [`DiaryStore::open`] path via `EMIL_DIARY_LIVE_WINDOW`.
+/// indexed. Overridable per-call via [`DiaryStore::open_with_cap`].
 const DEFAULT_LIVE_WINDOW: usize = 1000;
-
-/// Env var overriding [`DEFAULT_LIVE_WINDOW`] for [`DiaryStore::open`].
-const LIVE_WINDOW_ENV: &str = "EMIL_DIARY_LIVE_WINDOW";
-
-fn live_window_cap() -> usize {
-    std::env::var(LIVE_WINDOW_ENV)
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_LIVE_WINDOW)
-}
 
 /// One diary entry as persisted to the JSONL file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +127,67 @@ fn recency(ts: u64, now: u64) -> f32 {
     }
     let age_hours = now.saturating_sub(ts) as f64 / 3_600_000.0;
     2f64.powf(-age_hours / RECENCY_HALF_LIFE_HOURS) as f32
+}
+
+/// The block coordinates a memory names, as `(x,y,z)` triples.
+///
+/// Subject identity for supersession (see `recall`). A place has ONE current
+/// state, so two memories naming the same coordinate are claims about the same
+/// thing and the older one is history, not evidence. Coordinates are the only
+/// subject key that is mechanical enough to trust: tags are free-form slugs the
+/// model writes fresh each time ("base location", "base location and supplies",
+/// "base chest status" were three names for one chest, live 2026-08-12), so
+/// tag equality alone would have caught none of them.
+///
+/// Deliberately strict — a bare `(x,y,z)` with integer parts. Anything looser
+/// starts merging memories that are not about the same place.
+fn coords_in(text: &str) -> Vec<(i64, i64, i64)> {
+    let mut out = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let Some(close) = text[i..].find(')').map(|o| i + o) else { break };
+        let inner = &text[i + 1..close];
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.len() == 3
+            && let (Ok(x), Ok(y), Ok(z)) =
+                (parts[0].parse::<i64>(), parts[1].parse::<i64>(), parts[2].parse::<i64>())
+        {
+            out.push((x, y, z));
+        }
+        i = close + 1;
+    }
+    out
+}
+
+/// Age suffix for a recalled memory's source label, e.g. `" (3d ago)"`.
+/// The bare `memory:<millis>` label gave the model no way to tell a
+/// three-day-old "Just died to a Zombie" from the death it was just handed in
+/// the observation — five stale present-tense death entries recalled together
+/// read as "I just died" (live 2026-08-10). The timestamp stays in the label
+/// (tooling greps `memory:`-prefixed sources); the age is world-truth
+/// presentation, not a rewrite of the entry text, which remains his own.
+/// Legacy `ts == 0` rows and clock skew (`now < ts`) get no suffix: no claim
+/// beats a wrong claim.
+fn age_label(ts: u64, now: u64) -> String {
+    if ts == 0 || now < ts {
+        return String::new();
+    }
+    let mins = (now - ts) / 60_000;
+    let label = if mins < 1 {
+        "just now".to_string()
+    } else if mins < 60 {
+        format!("{mins}m ago")
+    } else if mins < 48 * 60 {
+        format!("{}h ago", mins / 60)
+    } else {
+        format!("{}d ago", mins / (60 * 24))
+    };
+    format!(" ({label})")
 }
 
 /// `<path>` with `.archive.jsonl` appended — the sidecar that entries evicted
@@ -296,9 +345,9 @@ fn compact_if_needed(path: &Path, archive_path: &Path, cap: usize, entries: &mut
 
 impl DiaryStore {
     /// Open (or start) a diary at `path` with the default live-window cap
-    /// (see [`DEFAULT_LIVE_WINDOW`] / `EMIL_DIARY_LIVE_WINDOW`).
+    /// (see [`DEFAULT_LIVE_WINDOW`]).
     pub fn open(path: impl Into<PathBuf>, top_k: usize, recall_budget: usize) -> DiaryStore {
-        Self::open_with_cap(path, top_k, recall_budget, live_window_cap())
+        Self::open_with_cap(path, top_k, recall_budget, DEFAULT_LIVE_WINDOW)
     }
 
     /// Open (or start) a diary at `path`, capping the loaded/indexed live
@@ -573,7 +622,7 @@ impl DiaryStore {
             out.push(Snippet {
                 // Distinct label so the model (and the rag_recall log line)
                 // can tell an old archived memory from a live-window one.
-                source: format!("memory-archive:{}", e.ts),
+                source: format!("memory-archive:{}{}", e.ts, age_label(e.ts, now)),
                 text: e.text.clone(),
             });
         }
@@ -595,7 +644,7 @@ impl Memory for DiaryStore {
         // candidate, so an unrelated query recalls nothing. Among the
         // matches, add a wall-clock recency nudge, then break ties (and
         // near-ties among undated legacy rows) toward the later position.
-        let mut ranked: Vec<(f32, usize)> = scores
+        let ranked: Vec<(f32, usize)> = scores
             .into_iter()
             .enumerate()
             .filter(|(_, s)| *s > 0.0)
@@ -607,6 +656,44 @@ impl Memory for DiaryStore {
             drop(st);
             return self.archive_recall(&qt, budget);
         }
+        // SUPERSESSION. A recency *nudge* only reorders; it still hands back
+        // every stale claim alongside the fresh one, and contradictory
+        // memories recalled together are decided by weight of numbers rather
+        // than by date. Live 2026-08-12: two entries said the base chest held
+        // iron gear, a third and newer one said it was empty, all three came
+        // back on every recall, and the plan kept being re-derived from the
+        // majority.
+        //
+        // So among the entries THIS query matched, an older claim about a
+        // place a newer one also names is dropped. Scoped to the matched
+        // candidates on purpose: a newer memory can only supersede an older
+        // one when both are answering the same question. Undated legacy rows
+        // (ts 0) neither supersede nor are superseded — unknown age is not
+        // evidence of being current.
+        let superseded: Vec<bool> = ranked
+            .iter()
+            .map(|&(_, i)| {
+                let e = &st.entries[i];
+                if e.ts == 0 {
+                    return false;
+                }
+                let mine = coords_in(&e.text);
+                if mine.is_empty() {
+                    return false;
+                }
+                ranked.iter().any(|&(_, j)| {
+                    let o = &st.entries[j];
+                    o.ts > e.ts && coords_in(&o.text).iter().any(|c| mine.contains(c))
+                })
+            })
+            .collect();
+        let mut ranked: Vec<(f32, usize)> = ranked
+            .into_iter()
+            .zip(superseded)
+            .filter(|(_, dead)| !dead)
+            .map(|(r, _)| r)
+            .collect();
+
         // Higher combined score first; ties broken toward the more recent entry.
         ranked.sort_by(|a, b| {
             b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal).then(b.1.cmp(&a.1))
@@ -622,7 +709,10 @@ impl Memory for DiaryStore {
                 break;
             }
             used += est;
-            out.push(Snippet { source: format!("memory:{}", e.ts), text: e.text.clone() });
+            out.push(Snippet {
+                source: format!("memory:{}{}", e.ts, age_label(e.ts, now)),
+                text: e.text.clone(),
+            });
         }
         out
     }
@@ -810,8 +900,8 @@ mod tests {
         let diary = DiaryStore::open(&path, 5, 2000);
         let snips = diary.recall("diamonds cave", TokenBudget(2000));
         assert_eq!(snips.len(), 2);
-        assert_eq!(snips[0].source, "memory:2000", "newest match ranks first");
-        assert_eq!(snips[1].source, "memory:1000");
+        assert!(snips[0].source.starts_with("memory:2000"), "newest match ranks first: {}", snips[0].source);
+        assert!(snips[1].source.starts_with("memory:1000"), "{}", snips[1].source);
     }
 
     #[test]
@@ -1013,6 +1103,89 @@ mod tests {
         assert_eq!(diary.recall("wandering trader", TokenBudget(2000)).len(), 1);
     }
 
+    /// The live 2026-08-12 chest loop, replayed: two older memories claim the
+    /// base chest holds iron gear, a newer one says it is empty. All three
+    /// match the query and all three used to come back — so the majority said
+    /// "full" and the plan kept being re-derived from it.
+    #[test]
+    fn a_newer_claim_about_a_place_supersedes_older_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diary.jsonl");
+        let now = now_millis();
+        let h = 3_600_000u64;
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"ts\":{},\"text\":\"Chest at (-30,64,226) has iron armor and tools\",\"tags\":[]}}\n\
+                 {{\"ts\":{},\"text\":\"Chest at (-30,64,226) with iron gear and tools\",\"tags\":[]}}\n\
+                 {{\"ts\":{},\"text\":\"Base chest at (-30,64,226) is empty\",\"tags\":[]}}\n",
+                now - 8 * h,
+                now - 3 * h,
+                now - h,
+            ),
+        )
+        .unwrap();
+        let diary = DiaryStore::open(&path, 5, 2000);
+        let got = diary.recall("chest iron gear", TokenBudget(2000));
+        assert_eq!(got.len(), 1, "only the newest claim about that chest survives: {got:?}");
+        assert!(got[0].text.contains("is empty"), "and it is the current one: {got:?}");
+    }
+
+    /// Supersession is keyed on the place, not on the query: two memories about
+    /// DIFFERENT chests must both survive, or recall starts hiding the world.
+    #[test]
+    fn claims_about_different_places_do_not_supersede_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diary.jsonl");
+        let now = now_millis();
+        let h = 3_600_000u64;
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"ts\":{},\"text\":\"Chest at (-30,64,226) has iron tools\",\"tags\":[]}}\n\
+                 {{\"ts\":{},\"text\":\"Chest at (10,70,-5) has iron tools\",\"tags\":[]}}\n",
+                now - 5 * h,
+                now - h,
+            ),
+        )
+        .unwrap();
+        let diary = DiaryStore::open(&path, 5, 2000);
+        assert_eq!(diary.recall("chest iron tools", TokenBudget(2000)).len(), 2);
+    }
+
+    #[test]
+    fn coords_are_parsed_strictly() {
+        assert_eq!(coords_in("base at (-34,64,223) now"), vec![(-34, 64, 223)]);
+        assert_eq!(coords_in("spaced ( 1, 2, 3 )"), vec![(1, 2, 3)]);
+        assert_eq!(coords_in("two (1,2,3) and (4,5,6)"), vec![(1, 2, 3), (4, 5, 6)]);
+        assert!(coords_in("no coords here (just words)").is_empty());
+        assert!(coords_in("partial (1,2)").is_empty());
+        assert!(coords_in("floats (1.5,2,3)").is_empty());
+    }
+
+    #[test]
+    fn recalled_sources_carry_a_human_age_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let diary = DiaryStore::open(dir.path().join("diary.jsonl"), 5, 2000);
+        let ts = diary.append("met a wandering trader at the river", vec![]).unwrap();
+        let snips = diary.recall("wandering trader", TokenBudget(2000));
+        assert_eq!(snips.len(), 1);
+        // Written moments ago → "(just now)"; the timestamp prefix survives
+        // for the tooling that greps `memory:` sources.
+        assert_eq!(snips[0].source, format!("memory:{ts} (just now)"), "{}", snips[0].source);
+    }
+
+    #[test]
+    fn age_label_buckets_and_legacy_guards() {
+        let h = 3_600_000u64;
+        assert_eq!(age_label(0, h), "", "legacy ts=0 rows make no age claim");
+        assert_eq!(age_label(h + 1, h), "", "clock skew makes no age claim");
+        assert_eq!(age_label(h, h + 30_000), " (just now)");
+        assert_eq!(age_label(h, h + 5 * 60_000), " (5m ago)");
+        assert_eq!(age_label(h, h + 3 * h), " (3h ago)");
+        assert_eq!(age_label(h, h + 72 * h), " (3d ago)");
+    }
+
     #[test]
     fn legacy_row_without_a_timestamp_loads_and_recalls() {
         let dir = tempfile::tempdir().unwrap();
@@ -1041,10 +1214,10 @@ mod tests {
         let diary = DiaryStore::open(&path, 5, 2000);
         let snips = diary.recall("chopped wood river", TokenBudget(2000));
         assert_eq!(snips.len(), 2);
-        assert_eq!(
-            snips[0].source,
-            "memory:5000",
-            "recency=0 for the undated legacy row loses to the dated row's real recency"
+        assert!(
+            snips[0].source.starts_with("memory:5000"),
+            "recency=0 for the undated legacy row loses to the dated row's real recency: {}",
+            snips[0].source
         );
     }
 

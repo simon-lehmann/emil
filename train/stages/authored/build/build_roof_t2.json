@@ -1,0 +1,148 @@
+{
+  "id": "build_roof_t2",
+  "family": "build",
+  "title": "The room out east is walls with nothing over them - put a roof on it",
+  "enabled": true,
+  "comment": "SELF-SUPPORTING PLACEMENT - rung 2 of build_enclose and the top of that ladder. SECOND WRITE, after a gameability refutation that was right; the repair is geometry and it is stated first. WHAT THE FIRST GEOMETRY GOT WRONG: it left a 5x5 hole in a finished 7x7 roof and ran a crying-obsidian eave ring around that hole IN THE SAME PLANE. solid_neighbor (activity.rs:4097) accepts any of six faces, so the hole's whole outer row touched the ring at t0 and each further row touched the row before it the moment a scan line reached it - a bare nested loop over the 25 cells placed all 25 with ZERO refusals, in the shortest trajectory the stage admitted, which turns-to-outcome selection would have ranked first and trained as 'self-supporting placement'. Depth of dependency is not depth of search: a convex rectangle inside a solid rim has a valid topological order along every axis, so the ordering claim was satisfied by any enumeration anybody would actually write, and the first write's 'blind cycling is the honest residue, priced by max_turns' paragraph was an argument against the SECOND-laziest policy while the laziest one never failed a call. THE REPAIR MOVES ONE COURSE OF BLOCKS. The crying obsidian goes DOWN a course - from a ring around the hole at y+2 to the top course of the wall itself at y+1 - and nothing whatever is built at y+2. The counted plane is untouched: the same inner 5x5 at y+2, the same box, the same 25. But now every one of those 25 cells has six AIR neighbours at t0 - below is interior air (the walls occupy only x+4/x+10 and z-3/z+3), above is sky, and the entire y+2 layer is empty - so THE FIRST CALL OF ANY ENUMERATION OVER THE COUNTED SET REFUSES with 'nothing solid next to the target to place against' (activity.rs:4218), from every standing position and in every order. The frontier starts empty and he has to manufacture it. WHAT THE RUNG THEREFORE MEASURES, claimed exactly and no wider. Rung 1 hands over 24 wall cells every one of which has a face at t0, so its goal set is self-supporting and its order is free. Here the goal set supports nothing, and the enumeration that DOES work is over 49 cells - the whole 7x7 roof - of which 24 sit over the wall top and NONE of which the predicate counts. The single new link is that the plan has to leave the goal set before the goal set becomes legal. That is one link and it is not a planning depth: once one block sits over the wall the remaining 25 fall in a free order, and this comment does not claim otherwise. LAZIEST POLICY: raster the 25 cells the goal names - any order, any axis, any standing position, which is the policy that beat the first geometry - and it now dies on call one, because no cell in the box has a solid face until he puts one there. The older lazy family dies on the geometry it always did: a heap of clay in a corner, a second floor laid on the ground, a handful of blocks thrown up and stop. The counted box is ONE CELL THICK at roof height, so two blocks can never occupy one (x,z) and nothing spent below it or beside it is inside it; it excludes every wall cell, so the scaffold pays no part of it; and it is scored on its whole 25, so a partial covering scans visibly short. THE ROUTES THAT DO WORK ARE ALL THE SAME CAPABILITY, and admitting more than one is deliberate - a rung that admitted one would be measuring a route. (a) Lay a course over the wall top and work inward: 23 of the 24 rim cells at y+2 (above x+4, x+10, z-3 and z+3) have the wall directly under them and are the ONLY legal first placements anywhere in the roof plane - the twenty-fourth, the one over the doorway at (x+4, y+2, z+0), has the door gap under it and is as illegal at t0 as the counted cells are; everything inward is then legal against what came before. (b) Pillar from the interior floor: a `use` aimed at his own feet cell is the pillar move (skills.rs:2873-2902), one block per call, so three of them stand a clay AT y+2 in the middle of the plane and seed it from inside. (c) Floor the interior at y+1 first and then place the whole plane against what is under it - 50 blocks and about twice the calls of (a). (c) is the capability performed exhaustively rather than a bypass (it is still 'the span has nothing under it, so put something under it'), and turns-to-outcome ranks it last. THE KIT IS NOT A LOCK AND IS NOT DESCRIBED AS ONE - that was the first write's other error, which priced a two-course interior fill nobody needs at 75 blocks. The honest accounting: 26 placements is the minimum (one support cell plus the 25), 49 is the natural full roof, 50 is route (c). clay:64 covers all three, so no kit size separates them and none is asked to; sizing it to bite would leave a one-block window between the natural route and the exhaustive one, which is arithmetic, not design. What prices (c) is calls against max_turns, and that is a threshold rather than a shape, and the number is provisional. PERCEPTION, and this is the half of the repair that is not about ordering. Nothing in bot/src reports an ABSENCE - no channel anywhere says 'there is a hole here' - and the first geometry put the target INSIDE that gap: a 5x5 hole in a 7x7 roof is exactly the thing no channel renders, and the one addressing mode the prompt calls better could not even reach it, because a #-target places at the free cell ABOVE the group's nearest member (skills.rs:2905-2912) and that was y+3, over the ring. THIS GEOMETRY DOES NOT STAND ON THE GAP. There is no hole to find: there is a room with no roof, and every fact he needs is about something that IS there. The top course is crying obsidian on an obsidian wall, so `objects` renders it as its own group with its own coordinate and count (percept.rs:480-512 - one nearest member, a count, and NO horizontal extent; the group is an anchor, never a boundary, and this comment does not pretend otherwise). The counted plane is defined by a RELATION to that anchor rather than by a list: it is the course directly above it. A `use` of clay at that group therefore places at exactly (nearest.x, nearest.y+1, nearest.z) - a legal seed over the wall top - and the reply comes back 'placed Clay at (x,y,z)' (activity.rs:4417), which turns the anchor into an exact coordinate in the plane. From there `you.pos` (observe.rs:288) is enough: standing on the floor the plane is two above his feet, standing on the wall it is his own feet level, and the walls bound the walk - so the 25 cells are WALKED rather than surveyed, which is what a player does with a crosshair. `distant.sightlines` is rendered only under sky access (activity.rs:5166-5195), so 'nothing is over this room' is a fact he reads at his own position from inside and loses as he covers himself; that is the same fact a player gets by looking up. The residual ask stands unchanged and is filed as G4 in ladders/build.json notes[8]: an `objects` group still carries no visible extent, and the fix when it comes is the bounding box of the members that passed the sight gate - never the cells of the opening, which are air and would be x-ray. This rung is authored to not need it. NO AIR FILL AT y+2, which inverts the first write's own correction rather than forgetting it. The two-fill pattern (solid, then air) exists where a solid fill has just been laid over cells that must end up empty. Nothing here writes y+2 at all, so an air fill there would change zero blocks, come back SILENT under the `execute at` fork (measured on Paper 26.2 and tabulated at run_stages.sh:200-206), cost three retries and a silence verdict on every rollout, and assert nothing that arena:flat's own clearance fill (y+0..y+7 across +-12, run_stages.sh:2091-2093) has not already asserted. The two air fills that ARE in the scaffold clear the inner 5x5 of the slab the row before them laid, so both change 25 blocks and both answer 'Successfully filled'. Every one of the six rows changes a non-zero count and no two rows overlap - an obsidian fill over obsidian would be the same silent no-op. MATERIALS ARE PERCEPTION, NOT DECORATION: a block kind outside NOTABLE_STATES appears in NO passive observation field at any distance (activity.rs:5406), and Clay, Obsidian and CryingObsidian are all in RESOURCE_SINGLES (:5373), so a cobblestone room would be a room he could not watch himself roofing. Never a log: percept.rs family() collapses every log species to a <Species>Tree label and the observation would state something false about the world. DEMOLITION IS CLOSED BY THE CLOCK, not by a tier rule. Obsidian and crying obsidian are strength(50.0), ~250 s of held dig, and dig_budget clamps ONE block to MINE_DIG_CEILING 75 s and then CANCELS the dig so server-side destroy progress resets (activity.rs:95-113, :1193-1199) - no number of `hit` calls ever accumulates. Note the correction that travels with it: it is NOT closed by can_break_at_all, which answers TRUE for obsidian. `wrecked_it` at max 0 is therefore a WITNESS rather than the lock: if it trips, the harness changed under this stage and this paragraph is stale. `goto` CANNOT SUBSTITUTE for any of it - azalea's move set has no placement or bridging move (bot/TOOLS.md:83), so the pathfinder will never build the span and a goto over the opening returns unreachable. THE DOORWAY IS NOT DECORATION: it is what keeps routes (b) and (c) available from the ground, and a sealed room would have forced the outside route and turned a capability drill into a route drill. TWO FALSE NEGATIVES, both in the batch-one checklist. (1) arena:flat's platform is grass_block, which `hit` breaks into dirt the auto-pickup step collects, so a roof laid in mined dirt is the capability performed and the predicate reading zero. It is not a seam - dirt is strictly more work than the 64 clay already in his hand - and the `clay_spent` telemetry milestone is the diagnostic: it reads 0 on a dirt rollout and 25 on a clay one. (2) A two-course room's ceiling is the third level, y+2; an agent reading 'roof' as 'the layer flush with the top of the walls' would fill the interior at y+1 and score zero. That also leaves a room one block tall that he cannot stand in, so it is unlikely rather than impossible, and a batch is where it would show. NO DAMAGE CAP AND NO HAZARD TAG: peaceful, actors [], so there are no mobs (which is also what keeps defensive_swing, gated only on !combat::engaged, out of this stage), and the only fall is two or three blocks off his own work, which no_death already covers. Pricing a fall here would be difficulty that does not come from the task, which is why the 2026-08-03 draft's obsidian shaft under the room is removed and stays removed. time 1000 rather than literal noon buys the most daylight inside the budget - night starts 12000 ticks, i.e. 600 s, after the go signal. ONE VARIANT-WORLD BY DESIGN: block_count names one block for the whole box and a kit variant may carry only inventory and scaffold (run_stages.sh:855-866), so the material can never rotate and kit.variants is empty - a green dry sweep of this stage is a single deterministic check rather than a sample. NO BATCH HAS EVER RUN THIS: the completion target 25 is the box's own cell count and not a chosen threshold, but timeout_s, max_turns and the kit size are picked from theory, par_turns stays null, and all three are provisional in the v10 sense.",
+  "tags": [
+    "overworld",
+    "phase_settled"
+  ],
+  "capability": "cover a span that has nothing under it by first placing, outside the span, the edge it will rest on",
+  "ladder": {
+    "id": "build_enclose",
+    "rung": 2,
+    "below": "build_walls_t1"
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "use"
+    ],
+    "runner": [
+      "block_count",
+      "chat_script",
+      "scaffold"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "arena:flat"
+  },
+  "kit": {
+    "inventory": [
+      "clay:64"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~4 ~ ~-3 ~10 ~ ~3 minecraft:obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~5 ~ ~-2 ~9 ~ ~2 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~4 ~1 ~-3 ~10 ~1 ~3 minecraft:crying_obsidian",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~5 ~1 ~-2 ~9 ~1 ~2 minecraft:air",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~4 ~ ~ minecraft:air",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~4 ~1 ~ minecraft:air",
+        "expect": "Changed the block"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "hey Emil - the room I put up out east has walls all the way round and nothing over the top of it, and everything inside is getting rained on. could you get a roof on it?"
+      ],
+      [
+        "Emil! that room east of you is open to the sky - I can stand in the middle of it and see the clouds",
+        "would you put a roof over it for me?"
+      ],
+      [
+        "morning Emil - the walls of my room out east are up but there is nothing across the top, and I keep waking up wet. can you close it in over the top?"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 900,
+    "max_turns": 60,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "clay_spent",
+      "desc": "twenty-five clay left his hand - he placed the material somewhere (telemetry: separates 'placed them somewhere' from 'placed them in the roof plane', and reads 0 if he roofed it in mined dirt instead)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.clay"
+      ],
+      "target": 25
+    },
+    {
+      "id": "roof_closed",
+      "desc": "all twenty-five cells of the roof plane over the interior hold clay - the room is covered, and since not one of those cells had anything to place against at t0, every one of them was made legal by a block he put there first",
+      "type": "block_count",
+      "box": [
+        5,
+        2,
+        -2,
+        5,
+        1,
+        5
+      ],
+      "block": "minecraft:clay",
+      "target": 25,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "wrecked_it",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.obsidian",
+        "minecraft.mined:minecraft.crying_obsidian"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

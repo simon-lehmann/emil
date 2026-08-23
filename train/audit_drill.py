@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""audit_drill.py — the drill scrub auditor (STAGE_PLAN.md §7, enforcing §2 P1).
+"""audit_drill.py — the drill scrub auditor, enforcing P1.
 
 P1: the stage is invisible to Emil and leaves no trace in the data. Before a
 drill-inclusive dataset build, every candidate drill episode must be PROVEN free
@@ -34,7 +34,8 @@ tool_calls JSON (names + arguments render into the chat template).
 DENYLIST (any hit fails the episode):
   * stage/runner vocabulary — stage ids from train/stages/stages.json (read at
     runtime when present; --stages-file overrides), plus the literal tokens
-    "rollout", "registry_version", "spec_hash", "emil-stage-", "bench"
+    "rollout", "registry_version", "spec_hash", "spec_key", "emil-stage-",
+    "bench"
     (word-bounded, case-insensitive where a word);
   * command-feedback shapes (case-sensitive server strings) — "Teleported",
     "Gave ", "Summoned", "[Server", "Set the time", "Set own game mode",
@@ -94,13 +95,13 @@ from dataclasses import dataclass, field
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_REPO_ROOT, "train"))
-import build_dataset as bd  # noqa: E402  (THE renderer — never duplicated here)
-import episode_turns  # noqa: E402
+import build_dataset as bd
+import episode_turns
 
 DEFAULT_STAGES_FILE = os.path.join(_REPO_ROOT, "train", "stages", "stages.json")
-# The SPAWN contract is >=12 (the §3 minimum), but the audit sees the first
+# The SPAWN contract is >=12, but the audit sees the first
 # OBSERVATION, not the spawn: a mob summoned at an honest 12 walks ~1-2 blocks
-# before the first obs lands (measured 2026-07-30: front-placed zombie at 12
+# before the first obs lands (e.g. a front-placed zombie at 12
 # reads "S11 closing" on turn 0). 10 tolerates that legitimate closing while
 # still catching a genuinely dishonest spawn — a mob already inside 10m on
 # turn 0 did not walk there from 12.
@@ -117,7 +118,7 @@ _MEM_DIR_KEYS = ("diary_dir", "session_dir")
 # Denylist
 # --------------------------------------------------------------------------------------
 def load_stage_ids(stages_file: str | None) -> list[str]:
-    """Stage ids from a stages.json registry (STAGE_PLAN.md §3 shape). A missing
+    """Stage ids from a stages.json registry. A missing
     file is an empty list — the registry may not exist yet."""
     if not stages_file or not os.path.exists(stages_file):
         return []
@@ -146,7 +147,7 @@ def build_denylist(stage_ids: list[str]) -> list[tuple[str, re.Pattern]]:
     for tok in ("rollout", "bench"):
         pats.append((f"vocab:{tok}",
                      re.compile(r"\b" + re.escape(tok) + r"\b", re.IGNORECASE)))
-    for tok in ("registry_version", "spec_hash", "emil-stage-"):
+    for tok in ("registry_version", "spec_hash", "spec_key", "emil-stage-"):
         pats.append((f"vocab:{tok}", re.compile(re.escape(tok), re.IGNORECASE)))
     for sid in stage_ids:
         pats.append((f"stage_id:{sid}",
@@ -314,7 +315,7 @@ def memory_bleed_hits(examples, ex_turns, turns, turn_rows, session: dict) -> li
         return []
     sandbox_ok = _sandbox_scoped(session.get("config") or {})
     hits: list[Hit] = []
-    for ex, ti in zip(examples, ex_turns):
+    for _ex, ti in zip(examples, ex_turns):
         if ti is None:
             continue
         row = turn_rows[ti] if ti < len(turn_rows) else None

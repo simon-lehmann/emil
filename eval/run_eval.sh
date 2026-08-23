@@ -203,8 +203,8 @@ END_EPOCH="$(date +%s)"
 
 # ---- (e) stop the bot cleanly ------------------------------------------------
 log "stopping bot"
-# Only ever kill emil-bot processes that target the TRAINING server: a
-# real-server bot runs with MC_PORT=25565 and must survive eval teardown.
+# Only ever kill emil-bot processes that target the TRAINING server: a live
+# bot (run/live.sh) runs with MC_PORT=25565 and must survive eval teardown.
 # (Group-scoped pkill is not enough — setsid may fork, orphaning $BOT_PID.)
 eval_bot_pids() {
   local pid

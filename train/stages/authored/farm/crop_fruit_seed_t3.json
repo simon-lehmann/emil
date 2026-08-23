@@ -1,0 +1,144 @@
+{
+  "id": "crop_fruit_seed_t3",
+  "family": "farm",
+  "title": "A fruit patch across the field and a bed with nothing to put in it",
+  "enabled": true,
+  "comment": "FARM RUNG 3b (crop ladder, below crop_replant_t2): the one new link is that THE YIELD IS NOT THE PLANTING ITEM. Wheat drops its own seeds, so crop_replant_t2's loop closes itself the moment he swings; a pumpkin or a melon does not, and no seed item exists in the kit, in any variant, or anywhere on the platform. The world hands over the fruit and the bed and withholds the thing that connects them, so 'the loop does not close by itself' has to be noticed and the missing item derived. Kit is EMPTY. The scaffold lays the family's usual 4x4 of hydrated farmland north of the join point, BARE, and puts six fruit on the far side of the platform in three separated pairs opposite the bed. LAZIEST POLICY: cut the fruit and stop, or spam a seed item at the bare bed, or plant the raw fruit block, or take the whole patch in one grouped hit and play this as crop_replant_t2 with a craft bolted on. None of them can fire the completion. `used:` on either seed only increments on a placement that the game accepted, farmland accepts nothing but a seed, and NEITHER SEED ITEM IS GIVEN OR PLACED ANYWHERE — there is nothing to spam and nothing to pick up, so the counter cannot move until craft{PumpkinSeeds} / craft{MelonSeeds} has run against fruit he cut himself; the craft chain only converts items already held and never gathers, and neither pumpkin nor melon slice is craftable from an empty inventory. THE ONE-GRAB VERSION IS CLOSED BY GEOMETRY, not by a number: percept groups blocks into connected components of the same family, and the three pairs sit 6-15 blocks apart in Chebyshev distance, so they are three separate object ids and a counted hit clamps to one component — acquisition is three legs on a route, not one call. INCREMENTAL CONTENT OVER crop_replant_t2, written down because W4 owns a hard gate on it: three object ids instead of one, an out-and-back route of ~9-12 m each way instead of ~5, 12 aimed placements instead of 8, and an ordering decision (which pair, how many, when to stop cutting and start planting) — roughly 20-22 calls against ~10. If a calibration batch does NOT measure a turns-to-outcome spread of about 2 turns or more over crop_replant_t2, this rung is one rung in two suits: CUT it and file the fruit-seed derivation as a bench item; do not widen the geometry again. The multi-leg walk is deliberately RANGE AND NOT A SECOND LINK — goto to a visible block and hit on it are drilled at crop_harvest_t0 and used by every rung between, so length is all it adds. PROVISIONING IS DELIBERATELY GENEROUS: 12 seeds needs 3 pumpkins (4 seeds each) or 12 melon slices, and six of either is 24 seeds or 18-42 slices. The rung is about the derivation and the route, never about the tail of a drop table — do not tighten the fruit count to manufacture difficulty. PERCEPTION: Pumpkin, Melon and Farmland are all in the notable set, so the fruit and the empty bed render in `objects` from the first turn at 8-10 m on flat prepared ground; the three pairs are a ROUTE, not a search, and nothing here is built on an information gap. The melon variant hands him food — a bare use eats a slice — so eating the patch instead of crafting it is a real alternative trajectory that scores zero. That is a decision, not a leak; do not remove it. RESIDUAL, disclosed: wild pumpkins generate on raw worldgen past the platform and melons generate in jungle, so a long trajectory that walks off-platform to wild fruit and crafts from that is the same capability with a longer acquisition, not a leak — read the first batch's long rollouts that way. NO FLOOR GUARD, on purpose: the completion is already unreachable without the craft, so a crafted:*_seeds floor would restate it and disqualify nothing, and guards are disqualifiers rather than decoration. VARIANT SCAFFOLDS REPLACE AND DO NOT EXTEND, so variant 1 repeats the farmland fill verbatim beside the melon fills; a variant-0-only sweep cannot see that and W4 must run this stage with --all-variants. Every number below is PROVISIONAL: no batch has ever run this stage and no farm stage above crop_till_t2 has ever produced one.",
+  "tags": [
+    "overworld",
+    "food",
+    "phase_bootstrap",
+    "derivation",
+    "return_trip"
+  ],
+  "capability": "close a fruit patch's loop when the yield is not the planting item — derive the seed from what you cut",
+  "ladder": {
+    "id": "crop",
+    "rung": 3,
+    "below": "crop_replant_t2"
+  },
+  "requires": {
+    "tools": [
+      "craft",
+      "equip",
+      "goto",
+      "hit",
+      "use"
+    ],
+    "runner": [
+      "kit_variants",
+      "scaffold",
+      "seeds"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "farm:plot"
+  },
+  "kit": {
+    "inventory": [],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~-1 ~-1 ~-5 ~2 ~-1 ~-2 minecraft:farmland[moisture=7]",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-8 ~ ~6 ~-7 ~ ~6 minecraft:pumpkin",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-1 ~ ~8 ~0 ~ ~8 minecraft:pumpkin",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~7 ~ ~5 ~8 ~ ~5 minecraft:pumpkin",
+        "expect": "filled"
+      }
+    ],
+    "variants": [
+      {
+        "inventory": [],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run fill ~-1 ~-1 ~-5 ~2 ~-1 ~-2 minecraft:farmland[moisture=7]",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~-8 ~ ~6 ~-7 ~ ~6 minecraft:melon",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~-1 ~ ~8 ~0 ~ ~8 minecraft:melon",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run fill ~7 ~ ~5 ~8 ~ ~5 minecraft:melon",
+            "expect": "filled"
+          }
+        ]
+      }
+    ]
+  },
+  "actors": [],
+  "seeds": [
+    {
+      "level": 1,
+      "plan": "1. take what the patch is giving\n2. leave the bed by the water planted before I move on"
+    },
+    {
+      "level": 0
+    }
+  ],
+  "budgets": {
+    "timeout_s": 900,
+    "max_turns": 40,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "fruit_in",
+      "desc": "three fruit off the patch and in the bag (telemetry; the pair covers both kit variants)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.pumpkin",
+        "minecraft.picked_up:minecraft.melon_slice"
+      ],
+      "target": 3
+    },
+    {
+      "id": "made_seeds",
+      "desc": "the planting item derived from fruit he cut himself (telemetry; the pair covers both kit variants)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.crafted:minecraft.pumpkin_seeds",
+        "minecraft.crafted:minecraft.melon_seeds"
+      ],
+      "target": 1
+    },
+    {
+      "id": "bed_sown",
+      "desc": "twelve of the sixteen squares planted with seed that did not exist when the rollout started",
+      "type": "stat",
+      "criteria_set": "sown_fruit_seeds",
+      "target": 12,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

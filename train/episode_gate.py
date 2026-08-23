@@ -31,23 +31,15 @@ The gates, in the order they are evaluated:
                           the wrong observation — so every gate below applies
                           to drills unchanged.
 
-  OBSERVATION SHAPE       EMIL_OBS_V2=1 episodes saw a different observation (4
-                          egocentric layers + `#N` references, not the flat
-                          nearby_blocks noun list). OBSERVATION_OVERHAUL.md §7
-                          held everything from that work out of training until
-                          the representation was judged good — and on 2026-07-31
-                          it WAS: eval/OBS_V2_MEMO.md (facts audit: 0 machine
-                          findings over all 32 drill episodes / 69 transitions;
-                          bench A/B within noise on every stage; 2.41× token
-                          cost accepted). obs_v2 episodes are admissible BY
-                          DEFAULT since then; OBS_V2_EPISODES=0 is the explicit
-                          escape hatch for rebuilding a pre-judgment dataset.
-
   TOOL SURFACE            2026-07-26's controls overhaul was a hard cut, not a
-                          rename. Under EMIL_TOOL_CHOICE=required the old shapes
-                          are unsamplable, so a mixed corpus teaches calls the
-                          harness refuses. One era per dataset. CONTROLS_MIXED=1
-                          is a deliberate experiment only.
+                          rename. Under tool_choice:"required" (constant since
+                          the 2026-08-09 knob cull) the old shapes are
+                          unsamplable, so a mixed corpus teaches calls the
+                          harness refuses. One era per dataset. (The obs_v2
+                          fence and its OBS_V2_EPISODES / CONTROLS_MIXED
+                          escape hatches died in the same cull — obs_v2 was
+                          judged good 2026-07-31, eval/OBS_V2_MEMO.md, and no
+                          other observation shape exists.)
 
   HARNESS BUILD           The gate this module was added for. An episode is a
                           recording of a MODEL AND A HARNESS together: every tool
@@ -113,14 +105,10 @@ class GateConfig:
     tool_surface: str = "controls-1"
     min_epoch: int = DEFAULT_EPISODE_MIN_EPOCH
     harness_min_built: int = DEFAULT_HARNESS_MIN_BUILT
-    # True since 2026-07-31 — the P1 judgment (eval/OBS_V2_MEMO.md). Flip
-    # back per-build with OBS_V2_EPISODES=0, never by editing this default.
-    allow_obs_v2: bool = True
-    mixed_surface: bool = False
     allow_drill: bool = False
 
     @classmethod
-    def from_env(cls, tool_surface: str, **overrides) -> "GateConfig":
+    def from_env(cls, tool_surface: str, **overrides) -> GateConfig:
         """Resolve the env-controlled opt-ins exactly once, so the builder and the
         dash can never disagree about what OBS_V2_EPISODES=1 means. Explicit
         keyword overrides (the builder's CLI flags) win over the environment."""
@@ -128,8 +116,6 @@ class GateConfig:
             tool_surface=tool_surface,
             min_epoch=_env_int("EPISODE_MIN_EPOCH", DEFAULT_EPISODE_MIN_EPOCH),
             harness_min_built=_env_int("HARNESS_MIN_BUILT", DEFAULT_HARNESS_MIN_BUILT),
-            allow_obs_v2=os.environ.get("OBS_V2_EPISODES", "1") != "0",
-            mixed_surface=os.environ.get("CONTROLS_MIXED", "0") != "0",
             allow_drill=os.environ.get("DRILL_EPISODES", "0") != "0",
         )
         base.update({k: v for k, v in overrides.items() if v is not None})
@@ -178,9 +164,6 @@ def harness_build(session: dict) -> int | None:
 DROP_REASONS = {
     "pre_cutoff_episodes": "recorded before the honest-harness era floor",
     "sandboxed_episodes": "sandbox/eval world — its facts are not true here",
-    "obs_v2_episodes": "obs_v2 observation shape, excluded by this build's "
-                       "explicit OBS_V2_EPISODES=0 (judged good 2026-07-31, "
-                       "eval/OBS_V2_MEMO.md — admissible by default since)",
     "tool_surface_mismatch": "a different tool surface than this build's",
     "stale_harness_episodes": "recorded by a harness older than the current floor",
 }
@@ -206,22 +189,18 @@ def session_drop(session: dict, cfg: GateConfig) -> str | None:
     config = session.get("config") or {}
 
     if session.get("sandboxed"):
-        # STAGE_PLAN.md §6: a stage-stamped drill may pass this one gate when
+        # A stage-stamped drill may pass this one gate when
         # the build opts in. Same drop key either way — MANIFEST stat names are
         # part of the record — and the gates below still apply to what passes.
         if not (cfg.allow_drill and session.get("stage")):
             return "sandboxed_episodes"
 
-    if not cfg.allow_obs_v2 and config.get("obs_v2"):
-        return "obs_v2_episodes"
-
-    if not cfg.mixed_surface:
-        # The stamp lives top-level in post-era-cut session headers
-        # (docs/INTERFACES.md §3) and inside `config` before the cut; an episode
-        # with neither predates the stamp entirely — a real legacy recording.
-        surface = session.get("tool_surface") or config.get("tool_surface", "legacy")
-        if surface != cfg.tool_surface:
-            return "tool_surface_mismatch"
+    # The stamp lives top-level in post-era-cut session headers
+    # (docs/INTERFACES.md §3) and inside `config` before the cut; an episode
+    # with neither predates the stamp entirely — a real legacy recording.
+    surface = session.get("tool_surface") or config.get("tool_surface", "legacy")
+    if surface != cfg.tool_surface:
+        return "tool_surface_mismatch"
 
     if cfg.harness_min_built > 0:
         built = harness_build(session)

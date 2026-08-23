@@ -8,7 +8,10 @@ first gate for a candidate model.
 
   python3 eval/bench_tps.py [--base http://127.0.0.1:8000/v1] [--runs 3] [--tool-trials 10]
 """
-import argparse, json, time, urllib.request
+import argparse
+import json
+import time
+import urllib.request
 
 TOOLS = [
     {"type": "function", "function": {

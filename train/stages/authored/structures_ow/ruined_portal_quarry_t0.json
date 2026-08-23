@@ -1,0 +1,112 @@
+{
+  "id": "ruined_portal_quarry_t0",
+  "family": "structures_ow",
+  "title": "A half-sunk portal frame in the sand — come away with its obsidian",
+  "comment": "STRUCTURES_OW / ruined_portal_supply RUNG 0, AUTHORED DISABLED BEHIND TWO NAMED GATES (W2 shard train/stages/ladders/structures_ow.json, fourth pass, notes 4 and 5). GATE 1 — RUNNER: `ruined_portal_desert` is not in LOCATE_STRUCTURES (run_stages.sh:1811) and lint_stages.py parses that assignment as the authority, so this stage does not lint and must not run until the one line lands by README's own procedure (locate one, stand on it, then add the name). It may NOT be routed around with the standard `ruined_portal`: the pinned jar's ruined_portal.json holds two setups of equal weight and one of them is `underground` at air_pocket_probability 1.0, so half of all located instances are fully buried under a surface join, the obsidian would never render at all, and the miss would score as Emil's failure rather than as the siting defect it is. GATE 2 — THE COMPLETION NUMBER: N is not measurable from theory and is NOT SET HONESTLY IN THIS OBJECT. The window is max_over_seeds(E) + C < N <= min_over_seeds(T), where E = obsidian cells in the generated instance with at least one face-neighbour that does not `occlude()` (visibility.rs:73 — a strict upper bound on what can ever pass the sight gate, rigorous because walk_voxels enters every cell through one of its six face-neighbours), T = total obsidian left in the instance after the ruin's rot processor, and C = the chest's obsidian tail (chests/ruined_portal pool 1 computes to P(>=6)=3.5e-3, P(>=7)=6.8e-4 per rollout). E and T come from a multi-seed `run_stages.sh --dry-scaffold` bounding-box scan — rollout-free, LLM-free, bot-free. THE HONEST PREDICTION, recorded so a null result is not read as a sweep failure: on the template numbers this window is LIKELY EMPTY (obsidian per template is 11,11,11,11,15,16,12,17,12,13 and 31,29,25 for the three giants, `partly_buried` usually sinks only the lower courses so E is most of T, and E+6 > 11 for any E above 5). IF THERE IS NO VALID N THE RUNG DIES — do not shrink N until something passes and do not widen C to manufacture room. WHAT THE SEED GIVES: a real, unlooted, half-sunk ruined portal on this seed's own terrain, 24 blocks SE of a 3x3x3 pocket the locate builder carves, with a diamond pickaxe and two bread and nothing else. A lesser pickaxe makes the rung unwinnable rather than harder (obsidian yields nothing below diamond), tool CHOICE is undrillable because `hit` auto-equips from the backpack, and acquiring the pickaxe is deliberately handed over — that link is drilled by name one family over. NOTHING IS SCAFFOLDED: a locate: site prepares a lava purge and a join carve and no platform at all, so a marker placed there would be buried or left floating (shard note 14a). THE ONE NEW LINK, re-derived by name against strip_mine_t1 because the link critic was right that the old wording was that stage's sentence verbatim: in strip_mine_t1 the goal NEVER RENDERS — a scaffolded alcove points a direction and the tunnel IS the search. HERE THE GOAL RENDERS IN FULL ON TURN 1 (Obsidian is in RESOURCE_SINGLES), one `hit{#id}` addresses the whole object, AND THAT CALL STILL COMES UP SHORT, because `resolve_object` builds the target out of `snap.visible.blocks` and a cell only enters that set after passing the raycast from the eye — an `#id` is a VIEW of a thing, never an inventory of it. What is measured is READING A SHORTFALL: the take was smaller than the goal, the correct reading is 'there is more I have not uncovered' rather than 'there is no more', and the act it licenses is removing a DIFFERENT material (sand, itself in RESOURCE_SINGLES and itself addressable) rather than swinging at more of the same. If a critic does not find that distinction load-bearing against strip_mine_t1, this rung dies with the informative zero the family already recorded; it is explicitly NOT defended on 'a generated structure instead of a scaffolded tunnel', which this shard has twice ruled is not a link. LAZIEST POLICY: goto the frame (or nothing at all, if it already renders from the pocket), one `hit{target:'#N'}` on the obsidian object — which fans up to 16 visible cells and auto-equips the pickaxe — then `end_turn`; optionally smash the chest as well and let auto-pickup take the loot. It cannot pass by CONSTRUCTION rather than by threshold: N is defined strictly greater than max_over_seeds(E) + C, so the whole-object fan plus the entire chest cannot reach it on the worst sampled seed, and the geometry underneath is that ruined_portal_desert is 100% `partly_buried` at air_pocket_probability 0.0 — an encased cell is in no object, carries no `#id`, and cannot be reached by a coordinate either, because a bare coordinate is line-of-sight gated and he has no coordinate for a cell that never rendered. To reach N the overburden has to come off and the visible pass has to re-run before the next cell exists to be addressed at all. HONEST WEAKNESS, stated not answered: dynamic range — the honest tail is goto, hit obsidian, hit sand, hit obsidian, end, about 5-8 decisions. THE COMPLETION TARGET IN THIS OBJECT IS A PLACEHOLDER AND IS PROBABLY WRONG: 11 is the template obsidian floor measured across all thirteen 26.2 ruined-portal templates, i.e. the TOP edge of the window (N <= min T), chosen because the top edge is the only edge derivable without gate 2 and because the failure mode note 5 forbids is shrinking N until something passes. Gate 2 replaces it or kills the rung; if the rot processor leaves a generated instance under 11 obsidian, this number is unwinnable. GUARDS: no_death alone, and the absence of a second is recorded rather than left as an omission. A broke_rock-style cap on digging cannot be authored yet, because taking the overburden off IS the link and this rung's honest cell count is worldgen's, not the runner's — gate 2's own measurement is what makes a `mined:sand`/`mined:sandstone` cap at roughly 4x max_over_seeds(E) authorable, and it should be added in the same edit that sets N. A damage_taken cap is REFUSED on purpose: undermining desert sand drops it on his head and suffocation is the honest cost of the very act the rung is about, so a cap here would disqualify the trajectory that demonstrates the capability (the same defect the descent ruling caught elsewhere). 'He did not smash the chest' has no probe at all — `picked_up` cannot tell one obsidian from another — which is why the chest is priced into N's floor as C instead. TELEMETRY ONLY, never the outcome: `at_the_frame` (join-anchored in_box on the located start chunk, y stated generously because locate answers no height), `first_obsidian`, and `overburden_off`, which is the one that will say whether a red rollout fanned once and stopped or read the shortfall and dug. NO BATCH HAS EVER RUN THIS AND NONE CAN UNTIL BOTH GATES LAND: timeout_s, max_turns and N are all provisional and par_turns stays null.",
+  "tags": [
+    "overworld",
+    "stone",
+    "phase_deep"
+  ],
+  "capability": "read a generated structure as the material it is built of, and get out the part of it the terrain has buried",
+  "enabled": false,
+  "ladder": {
+    "id": "ruined_portal_supply",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "hit",
+      "ping"
+    ],
+    "runner": [
+      "locate_structure"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "locate:ruined_portal_desert"
+  },
+  "kit": {
+    "inventory": [
+      "diamond_pickaxe:1",
+      "bread:2"
+    ],
+    "scaffold": [],
+    "variants": []
+  },
+  "actors": [],
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 30,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "at_the_frame",
+      "desc": "he is inside the 16x16 chunk the server named as the portal's own — mid-trajectory telemetry, not the outcome",
+      "type": "in_box",
+      "box": [
+        24,
+        -32,
+        24,
+        15,
+        64,
+        15
+      ],
+      "target": 1
+    },
+    {
+      "id": "first_obsidian",
+      "desc": "one obsidian in the inventory — he read the frame as material and swung at it",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.obsidian"
+      ],
+      "target": 1
+    },
+    {
+      "id": "overburden_off",
+      "desc": "a block of the terrain that buries the frame has come off — the telemetry that separates 'fanned the object once and stopped' from 'read the shortfall and dug'",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.sand",
+        "minecraft.mined:minecraft.sandstone",
+        "minecraft.mined:minecraft.red_sand",
+        "minecraft.mined:minecraft.red_sandstone",
+        "minecraft.mined:minecraft.gravel"
+      ],
+      "target": 1
+    },
+    {
+      "id": "obsidian_out",
+      "desc": "N obsidian in the inventory — more than every cell of the frame that can ever render plus the whole chest, so cells that were buried at t0 are in there",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.obsidian"
+      ],
+      "target": 11,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

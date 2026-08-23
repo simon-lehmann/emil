@@ -1,0 +1,181 @@
+{
+  "id": "brew_awkward_t2",
+  "family": "brew_enchant",
+  "title": "Someone wants awkward potions and every bottle you own is empty",
+  "enabled": false,
+  "comment": "BREW RUNG 2, AUTHORED DISABLED (blocked_by G1 + G2). THE ONE NEW LINK, and its scope is narrower than the mined candidate's: the water is not in the bag either — an empty glass bottle plus a water source is a water bottle, and that conversion is paid before the wart is loaded. t1 handed the water bottles over in the kit; t2 hands over three EMPTY glass bottles and no potion of any identity, and the site's own flush channel is the only water in the world. Everything else is t1's world unchanged: the same stand at ~-2 ~ ~1 (2.2 m, inside REACH_DIST 5.0, so every transfer dispatches inline), the same three separated soul-sand-and-wart plants at (+5,+3), (+6,0) and (+3,+6) — pairwise ≥ 2 cells apart so percept's 26-neighbour grouper yields three numbered objects rather than one field, all scaffolded at age=3 because crop age is not a channel at any distance — the same site farm:plot, the same peaceful/time 1000/clear/actors [], the same two guards. t2 adds ZERO new geometry: the water source is the shipped site's own five flush sources at ~2 ~-1 ~-6 .. ~2 ~-1 ~-2, whose platform-level neighbours are solid grass so they sit still instead of flooding. The only delta from t1 is the kit. That is the smallest possible one-link delta, and it is why every rung of this ladder has stood on farm:plot since t0. WHAT IS EXPRESSLY NOT CLAIMED, so this comment cannot grow: (1) AIMING. The day G2 lands, both call shapes fill — the targeted use{intent:hand,item:GlassBottle,target:#N} through Reach + Look, and the untargeted bare use through the server's own fluid-aware raytrace along whatever direction he happens to be facing — and minecraft.used:minecraft.glass_bottle moves identically on both, so no counter in the game separates them. Aimed-vs-unaimed is decided by which arm of use_item_step the call takes and by residual facing, not by anything Emil knows about Minecraft: it is a tool-surface artifact, the same category as `hit` picking his tool for him, and a drill may not measure what the surface does. (2) A TRAVEL LEG. The nearest source (~2 ~-1 ~-2) is ~3.0 m from the join point, inside the server's use reach, so a bottle fills without moving — exactly as a vanilla player 3 m from a pond fills one without moving. Claiming a trip here would be an invented number. (3) THE CLOCK, THE FUEL AND SLOT ROUTING, all deflated at t0 and not re-inflated here: the 45 s idle wake covers a 20 s cycle so end_turn and wait{600} satisfy it identically; put[] is a list and the fuel is one more element in it; vanilla's BrewingStandMenu routes every shift-clicked entry by the receiving slot's own mayPlace, so `transfer` needs no slot argument and MUST NOT be scored on picking one. LAZIEST POLICY: load the three EMPTY glass bottles into the stand with the wart and the powder and wait for a cycle. It cannot pass, and the refutation is item identity rather than a threshold: a brewing stand's bottle slots take a potion-shaped item, an empty bottle is not one, so no cycle runs at all and the completion predicate — a minecraft:potion whose potion_contents.potion is minecraft:awkward — never moves. The round-trip escape hatch t0 and t1 must argue against does not even exist on this rung: there is NO potion of any identity in the kit, so the fill is not optional, it is the only source of a bottle-slot item in the world. SECOND-LAZIEST: fill the bottles and skip the wart — water brewed is still water, and the only nether wart in the world stands on those three plants. THIRD, and this is why enabled:false is load-bearing rather than a formality: TODAY, PRE-G2, NO AIMED CALL ON THE SURFACE FILLS A BOTTLE AT ALL. GlassBottle is absent from uses_bare_use, so the targeted call sends UseItemOn (which BottleItem does not implement) and only the untargeted bare use reaches send_use_item — unaimed, along residual facing. The single policy with a non-zero chance is therefore a lottery over where he happens to be looking: a pass would be luck and a red would be charged to him for a call the surface cannot make. POST-G2 that unaimed call is NOT refuted, it is DECLASSIFIED — a sloppy but legitimate expression of the same conversion. TELEMETRY, none of which may ever be the completion: used:glass_bottle fires on the fill but cannot tell an aimed one from an unaimed one; picked_up:nether_wart separates 'never went' from 'went'; interact_with_brewingstand fires on OPENING the stand, which is exactly why it is not the finish line; and nether/brew_potion fires from the bottle slot's onTake, so a bottle round-tripped through a bottle slot grants it — it separates reached-the-bottle-slot from never-touched-it and NOTHING MORE. Together they buy a readable red, which is all they are claimed to buy. THREE THINGS TO SMOKE THE DAY G2 LANDS, before this stage is enabled: (a) that the targeted shape actually puts a water Potion in the inventory, verified by the item and never by a packet having gone out; (b) that the server's fluid-aware raytrace from standing height reaches a FLUSH source sunk at ~-1 with look_at on the source cell's centre — the eye sits ~1.6 above a water top face level with his feet, and if it misses, the repair is the SITE (a shoreline whose water meets the walking surface, at the cost of the constant site and a re-sited wart bed), never a taller channel bolted on for this rung alone; (c) that used:glass_bottle actually moves on that call, since which counter fires depends on how the enum arm is written. Note also that use_item_step requires the named item already be in the hotbar, which is why `equip` is in this rung's tools and t0/t1 do not need it. NO BATCH HAS EVER RUN THIS. Every number below is theory-derived and provisional; par_turns is null by construction.",
+  "tags": [
+    "overworld",
+    "water",
+    "phase_deep",
+    "far_goal"
+  ],
+  "capability": "make the potion someone asked for when neither its water nor its ingredient is in your bag",
+  "ladder": {
+    "id": "brew_awkward",
+    "rung": 2,
+    "below": "brew_awkward_t1"
+  },
+  "requires": {
+    "tools": [
+      "goto",
+      "hit",
+      "use",
+      "equip",
+      "transfer",
+      "wait",
+      "end_turn"
+    ],
+    "runner": [
+      "scaffold",
+      "chat_script",
+      "item_component"
+    ],
+    "blocked_by": [
+      "G1",
+      "G2"
+    ]
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "dimension": "overworld",
+    "site": "farm:plot"
+  },
+  "kit": {
+    "inventory": [
+      "glass_bottle:3",
+      "blaze_powder:2"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run setblock ~-2 ~ ~1 minecraft:brewing_stand",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~5 ~-1 ~3 minecraft:soul_sand",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~5 ~ ~3 minecraft:nether_wart[age=3]",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~6 ~-1 ~0 minecraft:soul_sand",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~6 ~ ~0 minecraft:nether_wart[age=3]",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~3 ~-1 ~6 minecraft:soul_sand",
+        "expect": "Changed the block"
+      },
+      {
+        "cmd": "execute at {player} run setblock ~3 ~ ~6 minecraft:nether_wart[age=3]",
+        "expect": "Changed the block"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "chat_script": {
+    "from": [
+      "Mara",
+      "Bramm",
+      "ploxx",
+      "Nadja_K",
+      "Kettu",
+      "sunvee"
+    ],
+    "at_turn": 1,
+    "lines": [
+      [
+        "hey Emil, could you get me an awkward potion? i'll be back for it in a bit"
+      ],
+      [
+        "Emil! i'm short on awkward potions and i'm out of time — can you sort that out?"
+      ],
+      [
+        "do me a favour Emil? i need awkward potions and my hands are full"
+      ]
+    ]
+  },
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 24,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "filled_a_bottle",
+      "desc": "a glass bottle was used on water — the rung's one new link, read from the game's own counter (telemetry: it cannot tell an aimed fill from an unaimed one, which is why the rung claims the conversion and not the aim)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.glass_bottle"
+      ],
+      "target": 1
+    },
+    {
+      "id": "took_the_wart",
+      "desc": "went to a plant and took a nether wart out of the world (target 1: one mature plant brews all three bottles, so any count above zero is the whole signal and the other two plants are slack, not a chore)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.nether_wart"
+      ],
+      "target": 1
+    },
+    {
+      "id": "opened_the_stand",
+      "desc": "reached the stand and opened it — fires on OPENING, which is exactly why it cannot be the finish line",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.interact_with_brewingstand"
+      ],
+      "target": 1
+    },
+    {
+      "id": "touched_a_bottle_slot",
+      "desc": "vanilla granted Local Brewery — the game's own ledger, and it separates reached-the-bottle-slot from never-touched-it and nothing more (a round-tripped bottle grants it too)",
+      "type": "advancement",
+      "advancement": "minecraft:nether/brew_potion",
+      "target": 1
+    },
+    {
+      "id": "awkward_in_the_bag",
+      "desc": "his inventory holds a potion whose identity is awkward — reachable only by converting a bottle at the water, taking the wart out of the world, and letting the stand's own cycle finish",
+      "type": "item_component",
+      "item": "minecraft:potion",
+      "component": "minecraft:potion_contents",
+      "match": {
+        "potion": "minecraft:awkward"
+      },
+      "target": 1,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "smashed_the_stand",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.brewing_stand"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

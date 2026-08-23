@@ -4,11 +4,9 @@
 `(ep_id, turn)` is defined ONCE, here: `turn` is the 0-based index into the
 list `segment()` returns. A new turn opens on every `turn` record AND on every
 self-contained `step` record (docs/INTERFACES.md §2 row shapes); `session`
-rows are boundaries. Before this module existed the three consumers disagreed
-on exactly that: build_dataset enumerated turn+step records while
-distill_thinks counted only `turn` rows, so on any episode containing `step`
-records the thinks sidecar keyed different turns than the builder attached
-them to (T8).
+rows are boundaries. Consumers deriving turn keys any other way (e.g. counting
+only `turn` rows) key episodes containing `step` records differently than the
+builder attaches thinks to them (T8).
 
 Consumers — all three MUST derive their turn keys from this segmentation and
 nothing else:

@@ -61,7 +61,7 @@ import urllib.request
 # this is cheap.
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_REPO, "train"))
-import build_dataset as bd  # noqa: E402  (TOOL_SCHEMAS / TOOL_NAMES)
+import build_dataset as bd
 
 # Tools that are body-not-brain movement/register noise: build's diversity gate
 # drops turns whose only action is one of these, so synthesizing for them is
@@ -93,13 +93,13 @@ _HINDSIGHT_RE = re.compile(
     r"\b(it worked|it failed|turned out|now i (?:have|had|hold|own)|"
     r"that (?:gave|got) me|succeeded|failed to|didn'?t work|"
     r"couldn'?t (?:find|reach|place|get|craft|mine)|as expected|"
-    r"got \d|obtained|managed to|ended up)\b", re.I)
+    r"got \d|obtained|managed to|ended up)\b", re.IGNORECASE)
 # Meta / assistant / third-person register the slow lane must never learn.
 _META_RE = re.compile(
     r"\b(as an ai|assistant|language model|the player|the npc|analyz|"
-    r"observation shows|in this scenario|the situation|step by step)\b", re.I)
+    r"observation shows|in this scenario|the situation|step by step)\b", re.IGNORECASE)
 _TIME_RE = re.compile(r"\b(night|day(?:time|light)?|dark|dawn|dusk|sunrise|"
-                      r"sunset|nightfall|daybreak|tick)\b", re.I)
+                      r"sunset|nightfall|daybreak|tick)\b", re.IGNORECASE)
 # Causal/decision connectives — a think with NONE of these is a bare restatement.
 # Glue words that match almost any English sentence (to/so/for/have/no) are
 # deliberately absent (T7): with them the gate was vacuous — "I mine the stone
@@ -107,18 +107,17 @@ _TIME_RE = re.compile(r"\b(night|day(?:time|light)?|dark|dawn|dusk|sunrise|"
 _CAUSAL_RE = re.compile(
     r"\b(because|since|need|before|while|low|out of|only|"
     r"closest|nearest|safer|first|then|without|don'?t|can'?t|"
-    r"but|rather|instead|enough|still|already|must|should|want)\b", re.I)
+    r"but|rather|instead|enough|still|already|must|should|want)\b", re.IGNORECASE)
 
 # ---------------------------------------------------------------------------------
 # Episode I/O — the SHARED segmentation (train/episode_turns.py). The sidecar's
 # (ep_id, turn) key is defined THERE, once, for build/distill/synthesize (T8);
 # this tool's private clone is gone so the three can never drift again.
 # ---------------------------------------------------------------------------------
-from episode_turns import episode_id as _episode_id        # noqa: E402
-from episode_turns import episode_paths as _episode_paths  # noqa: E402
-from episode_turns import read_records as _read_records    # noqa: E402
-from episode_turns import segment                          # noqa: E402
-
+from episode_turns import episode_id as _episode_id
+from episode_turns import episode_paths as _episode_paths
+from episode_turns import read_records as _read_records
+from episode_turns import segment
 
 # ---------------------------------------------------------------------------------
 # Renderers — obs/recall as the model saw them (the grounding evidence bag).
@@ -257,9 +256,9 @@ def forward(base: str, model: str, obs_s: str, rec_s: str, temp: float,
     msg = _post(base + "/chat/completions", body)["choices"][0]["message"]
     content = (msg.get("content") or "").strip()
     # If the server thought in the content channel anyway, drop the block.
-    content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
-    m_t = re.search(r"THOUGHT:\s*(.+?)(?:\n\s*ACTION:|\Z)", content, re.S | re.I)
-    m_a = re.search(r"ACTION:\s*(.+?)(?:\n|\Z)", content, re.I)
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+    m_t = re.search(r"THOUGHT:\s*(.+?)(?:\n\s*ACTION:|\Z)", content, re.DOTALL | re.IGNORECASE)
+    m_a = re.search(r"ACTION:\s*(.+?)(?:\n|\Z)", content, re.IGNORECASE)
     thought = re.sub(r"\s+", " ", m_t.group(1)).strip() if m_t else ""
     name, rest = "", ""
     if m_a:
@@ -449,7 +448,7 @@ def _inventory_contradicted(turn: dict) -> bool:
     except (json.JSONDecodeError, TypeError):
         return False
     for p in turn["pairs"]:
-        m = re.search(r"don'?t have any (\w+)", str(p["result"]), re.I)
+        m = re.search(r"don'?t have any (\w+)", str(p["result"]), re.IGNORECASE)
         if m and m.group(1).lower() in inv:
             return True
     return False

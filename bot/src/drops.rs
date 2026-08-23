@@ -9,12 +9,11 @@
 //! inventory delta (`inv_total(after) - inv_total(before)`), so breaking one
 //! spruce log that also shed two sticks reported "got 3". The model was told it
 //! had three logs when it had one, moved on to crafting, and every later call
-//! failed with "not enough / you don't have any" — the errors that dominated
-//! every bench error table were rational responses to false feedback
-//! (calibration 2026-07-25). A naive fix — count stacks of the block's own name
-//! — is wrong just as often, because the drop is frequently a *different* item:
-//! Stone→Cobblestone, IronOre→RawIron, GrassBlock→Dirt. Only the server's loot
-//! tables know the mapping, so that is where it comes from.
+//! failed with "not enough / you don't have any". A naive fix — count stacks of
+//! the block's own name — is wrong just as often, because the drop is
+//! frequently a *different* item: Stone→Cobblestone, IronOre→RawIron,
+//! GrassBlock→Dirt. Only the server's loot tables know the mapping, so that is
+//! where it comes from.
 //!
 //! Emil has no enchantments and the body never equips shears, so entries gated
 //! behind Silk Touch or shears are dropped: `Stone` yields `cobblestone`, not
@@ -281,7 +280,7 @@ mod tests {
         }
     }
 
-    /// C22: an entry the parser cannot enumerate (`tag` without a dump entry,
+    /// An entry the parser cannot enumerate (`tag` without a dump entry,
     /// `dynamic`, `loot_table`, unknown types) must remove the WHOLE table —
     /// `drops_for` then answers `None` and the sweep counts by inventory
     /// delta. A partial or empty allowlist reads as "drops nothing" and pinned

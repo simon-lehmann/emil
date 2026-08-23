@@ -181,6 +181,12 @@ pre {
 .r-recall summary { color: var(--dimmer); cursor: pointer; }
 details pre { color: var(--dimmer); font-size: 11.5px; }
 
+/* raw LLM I/O log (2026-08-09): direction-marked blocks, full exact content */
+.r-io { margin-top: 6px; }
+.r-io .dir { margin-left: 10px; color: var(--fg); }
+.r-io pre { color: var(--dimmer); font-size: 11.5px; }
+.r-think pre { font-style: italic; color: var(--dim); }
+
 /* ---------------------------------------------------------- nav + explorers */
 .nav { display: flex; gap: 4px; margin-left: 24px; }
 .nav a {
@@ -369,3 +375,8 @@ td a.on { color: var(--ok); font-weight: 600; }
   .ts { font-size: 10.5px; }
   .row { gap: 6px; }
 }
+
+/* The `see` panorama: a matrix is only readable unwrapped, so this pre keeps
+   pre-formatting and the PANEL scrolls horizontally instead of the page. */
+.pano { overflow-x: auto; }
+.pano pre { white-space: pre; overflow-wrap: normal; font-size: 11px; line-height: 1.35; }

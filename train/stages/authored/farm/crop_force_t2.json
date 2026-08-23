@@ -1,0 +1,120 @@
+{
+  "id": "crop_force_t2",
+  "family": "farm",
+  "title": "The field is already sown and the day is too short to wait",
+  "comment": "FARM RUNG 2c (crop_force, W3): the one link over crop_sow_t1 is that a planted field is not food and the clock inside this rollout will not make it one — the growth has to be forced. Same site, same hydrated bed, same aim-a-held-item-at-a-block-coordinate mechanic the rung below drills with seeds; what the world withholds here is TIME. The kit scaffold hands over the field itself: 3x3 of farmland[moisture=7] at ~-1 ~-1 ~-4..~1 ~-1 ~-2 with wheat[age=0] standing on it, nine plants all at growth stage 0. The bed stops at x+1 so it does not overwrite farm:plot's water channel at x+2 (the three shipped farm scaffolds run to x+2 and bury four of its five sources); all five survive here and every cell is within dx<=3, dz<=2 of one, so the bed is and stays hydrated. Kit is bone_meal:32 and nothing else — no hoe, no seeds, no tool: the tilling is drilled beside this rung at crop_till_t2, the sowing directly below it at crop_sow_t1, the cut two below at crop_harvest_t0. GEOMETRY THAT MAKES THE COMPLETION HONEST: a wheat plant broken below age 7 drops one seed and no wheat item, so picked_up:wheat is unreachable except through a plant that actually ripened — the completion cannot be moved by cutting the field the scaffold handed over, which is why it is picked_up and not mined. LAZIEST POLICY: cut the green field the moment he sees it, or stand on it and let the clock ripen it. The cut scores zero by the drop rule above (and `cut_it`, which is ripe-blind on purpose, firing with the completion unfired is exactly the readout that he cut them green). The wait is dead arithmetic, not merely slow: at randomTickSpeed 3 a block is chosen about once per 68 s and a hydrated plant in a full 3x3 grows on 1-in-6 to 1-in-10 of those rolls, so one age step costs 410-683 s and seven are needed — 2900-4800 s against a 600 s budget — and crop growth needs raw brightness >=9, which is gone at the nightfall this stage's time 1000 start crosses inside the budget, while bone meal takes no light gate. A third policy, bone-mealing the grass platform, SUCCEEDS mechanically (grass_block is a valid target, ok:true, flowers appear) and is precisely why `forced_it` is telemetry and not a guard: used:bone_meal cannot tell a crop from a lawn. RESIDUAL, DISCLOSED NOT HIDDEN: seed is random with structures on, so a plains village in walking range carries ripe wheat; the `forced_his_own` floor (min 3) kills the pure walk-away policy but not a hybrid of three applications plus a walk, which is auditable per rollout off results.jsonl and whose specified remedy — a surveyed seed list with the nearest village >256 blocks out — has not been run. NO RIPENESS READ EXISTS AND THE INTENDED POLICY NEEDS NONE: crop age is invisible (every block collapses to `Wheat` in the observation), and 32 bone meal against 9 cells is 3+ applications per cell where vanilla needs at most 4 from age 0, so 'apply until the plants come up, then cut' never has to ask whether a given plant is ripe. Do not author a sibling whose cue is 'notice this field is unripe' — there is no such cue. Aim with explicit x,y,z: `#id` targeting collapses to the first position on both `use` paths, so every bone meal aimed at the grouped object lands on the same cell, and once that cell ripens the call returns no_effect — a failed result which under EMIL_ABORT_ON_ERROR cancels the rest of the response, so the honest trajectory absorbs a run of cancelled rounds late on and the budget is sized for it. UNPROVEN MECHANIC: no batch has ever applied bone meal (the only evidence in bot/src is a unit test), which is the second reason this sits at rung 2 on the cheapest world that can carry it rather than on top of crop_till_t2's 0/2. Every number here is PROVISIONAL — no farm stage above crop_till_t2 has produced a batch.",
+  "tags": [
+    "overworld",
+    "food",
+    "phase_bootstrap"
+  ],
+  "capability": "get a yield out of a crop that is not ready yet, inside the time you have, instead of waiting on the clock",
+  "enabled": true,
+  "ladder": {
+    "id": "crop",
+    "rung": 2,
+    "below": "crop_sow_t1"
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "hit",
+      "use"
+    ],
+    "runner": [
+      "scaffold",
+      "seeds"
+    ],
+    "blocked_by": []
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "time": 1000,
+    "weather": "clear",
+    "site": "farm:plot"
+  },
+  "kit": {
+    "inventory": [
+      "bone_meal:32"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run fill ~-1 ~-1 ~-4 ~1 ~-1 ~-2 minecraft:farmland[moisture=7]",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-1 ~ ~-4 ~1 ~ ~-2 minecraft:wheat[age=0]",
+        "expect": "filled"
+      }
+    ],
+    "variants": []
+  },
+  "actors": [],
+  "seeds": [
+    {
+      "level": 1,
+      "plan": "1. the field by the water is sown\n2. get a crop off it before I move on"
+    },
+    {
+      "level": 0
+    }
+  ],
+  "budgets": {
+    "timeout_s": 600,
+    "max_turns": 30,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "forced_it",
+      "desc": "six bone meal applied — the from-scratch arithmetic floor for three plants (telemetry; it cannot tell a crop from the lawn)",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.bone_meal"
+      ],
+      "target": 6
+    },
+    {
+      "id": "cut_it",
+      "desc": "three wheat blocks broken, ripe-blind on purpose (telemetry; fired without the completion reads 'he cut them green')",
+      "type": "stat",
+      "criteria": [
+        "minecraft.mined:minecraft.wheat"
+      ],
+      "target": 3
+    },
+    {
+      "id": "in_the_bag",
+      "desc": "three wheat in the inventory — only a plant that reached age 7 drops one",
+      "type": "stat",
+      "criteria": [
+        "minecraft.picked_up:minecraft.wheat"
+      ],
+      "target": 3,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    },
+    {
+      "id": "forced_his_own",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.bone_meal"
+      ],
+      "min": 3
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

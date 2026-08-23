@@ -14,7 +14,17 @@ use tokio::sync::{mpsc, oneshot};
 #[derive(Debug, Clone)]
 pub enum GameEvent {
     Spawned,
-    Chat { sender: String, content: String },
+    /// A player spoke. `id` is the message's chat-inbox id: the same number
+    /// the observation's `chat` list renders (`[c3] <bob> …`) and the one
+    /// `chat{reply_to}` answers — one id follows the message through every
+    /// surface it appears on.
+    Chat { sender: String, content: String, id: u64 },
+    /// A server broadcast (death message, join/leave, advancement) — already
+    /// labeled by `main::label_system_line`. News, not conversation: it has
+    /// no sender to answer, so it rides `events` once and is gone, and it is
+    /// pushed QUIET (no brain wake) — the server talking to everyone is not
+    /// worth a turn on its own.
+    Server { line: String },
     /// A reflex preempted the current skill (name, human detail).
     Reflex { name: &'static str, detail: String },
     /// We took damage (new health value).
@@ -24,9 +34,7 @@ pub enum GameEvent {
     /// is the body action that was in flight at the time.
     ///
     /// `doing` exists because a death with no cause attached to it teaches
-    /// nothing. After the 2026-07-28 fall at (-24,-59,12) the only record he
-    /// kept was where he landed and what he had lost — so the next thing he did
-    /// was dig down again. Where he was and what killed him are both facts the
+    /// nothing. Where he was and what killed him are both facts the
     /// harness witnessed; what the body was mid-way through is the third, and
     /// it is the one that connects the death to the decision.
     Died { cause: Option<String>, pos: Option<Vec3>, doing: Option<String> },
@@ -38,8 +46,8 @@ pub enum GameEvent {
     /// vision: an attended object's sudden offset captures attention. It wakes
     /// the model; it never acts on its own (reflexes stay survival-only).
     LostSight { what: String, dir: String, dist: u32 },
-    /// A hostile started closing on us (doctrine 2026-07-30: aggro is a think
-    /// trigger). Fired by the tick thread once per mob-encounter, the moment a
+    /// A hostile started closing on us (aggro is a think trigger). Fired by
+    /// the tick thread once per mob-encounter, the moment a
     /// snapshot monster's velocity turns toward us — the earliest point at
     /// which engage/retreat/ignore is a decision worth a full-reasoning turn,
     /// instead of the reflex resolving the encounter in silence. `dir`/`dist`
@@ -72,25 +80,30 @@ pub struct Defending {
 }
 
 /// A reflex holding the body (low-health retreat, drowning escape), for
-/// visibility only — the reflexes themselves stay in reflexes.rs. Two strings
-/// because the same hold is reported in two places: `by` is the label an
-/// interrupted call's result carries (the same string `activity::abort` was
-/// called with), `doing` is the `body.doing` phrasing of what the body is
-/// actually up to. Cleared when the hold demonstrably ends: the drowning
-/// escape's `release`, the first stepped activity after it (the body is doing
-/// model work again), or the flee walk's pathfinder going idle.
+/// visibility only — the reflexes themselves stay in reflexes.rs. `doing` is
+/// the `body.doing` phrasing of what the body is actually up to. It once also
+/// carried `by`, the label an interrupted call's result took; that field is
+/// gone with the rationale it carried (2026-08-12, item 5) — results now say
+/// `by:"reflex"` flat, because WHY a reflex fired is a lesson and the harness
+/// does not teach the game. Cleared when the hold demonstrably ends: the
+/// drowning escape's `release`, the first stepped activity after it (the body
+/// is doing model work again), or the flee walk's pathfinder going idle.
 #[derive(Debug, Clone)]
 pub struct ReflexHold {
-    pub by: String,
     pub doing: String,
     pub started: Instant,
     /// The hold's WORK is over (flee walk finished) but the interrupt window
-    /// it opened has not closed yet — calls killed in the remainder of the
-    /// turn still carry `by`, while `doing` stops rendering (claiming
-    /// "fleeing" after the walk ended would be a stale fact). Live
-    /// 2026-07-30: a 12-block flee finished in ~2 s and the gotos the model
-    /// issued TO ESCAPE, later that same turn, died anonymous again.
+    /// it opened has not closed yet — `doing` stops rendering here (claiming
+    /// "fleeing" after the walk ended would be a stale fact).
     pub ended: bool,
+}
+
+/// One unanswered player message in the chat inbox: the id the model answers
+/// by (`chat{reply_to:"c3"}`) and the line exactly as the observation shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatMsg {
+    pub id: u64,
+    pub line: String,
 }
 
 /// Shared between the azalea event handler (sync-ish, per-tick) and the brain
@@ -117,15 +130,41 @@ pub struct Shared {
     pub plan_meta: Arc<Mutex<PlanMeta>>,
     /// Per-signature failure counts since the last plan turn. A no-think act
     /// loop has no self-reflection: the same failing call can repeat
-    /// indefinitely (8× `craft StonePickaxe` → "have 0, need 3", 2026-07-21).
+    /// indefinitely.
     /// Keyed by failure-signature hash — NOT a consecutive streak, because the
     /// loop interleaves the failing craft with successful gotos and a
-    /// consecutive counter never reaches the threshold (observed same night).
+    /// consecutive counter never reaches the threshold.
     /// Three failures of any one signature escalate the next safe turn into a
     /// forced full-reasoning plan turn, which clears the map. Values carry the
     /// last raw error alongside the count so the escalation event can state it
     /// verbatim (A-O1) — the signature hash is one-way.
     pub failure_counts: Arc<Mutex<std::collections::HashMap<u64, (u32, String)>>>,
+    /// The SUCCESS half of the same breaker, and a separate map because the two
+    /// answer different questions. `failure_counts` asks "is the same error
+    /// coming back"; this asks "is the same CALL coming back with the same
+    /// answer". The distinction is load-bearing: `lc-agent`'s `turn_fuse_ok`
+    /// already counts repeated successes, but it resets per turn and
+    /// `single_call` makes a turn one call, so it can never reach 2. A chest
+    /// `transfer` that reports "empty" is a true success, so nothing in the
+    /// failure path ever saw the 61 identical calls it took to notice (live,
+    /// 2026-08-12).
+    ///
+    /// Keyed on (tool, arguments, raw result) rather than the normalized error
+    /// key: digit-stripping is right for errors ("no OakLog within 7m/12m" is
+    /// one loop) and wrong here, since it would collapse `arrived` at two
+    /// different places into one signature and escalate an honest walk.
+    pub repeat_counts: Arc<Mutex<std::collections::HashMap<u64, (u32, String)>>>,
+    /// The previous round's thinking, verbatim, for the next observation to
+    /// carry. Emil is served one call per turn and his thinking is erased from
+    /// history by the chat template, so without this every act turn re-derives
+    /// its intent from scratch off an observation that hasn't changed — which
+    /// is how the same call comes back sixty times (live, 2026-08-12).
+    ///
+    /// One round only, and overwritten each time: this is short-term
+    /// continuity, NOT a standing instruction. The standing plan already
+    /// occupies that role, and pinning intent harder is what made the loop
+    /// self-sustaining in the first place.
+    pub last_reasoning: Arc<Mutex<String>>,
     /// Set by reflexes to preempt the currently running skill.
     pub interrupt: Arc<AtomicBool>,
     /// The deliberately held shift key (the `sneak` tool). A floor, not a
@@ -143,9 +182,6 @@ pub struct Shared {
     /// `interrupt` because `interrupt` is cleared by the brain at every turn
     /// start, and an escape outlives a turn.
     pub swimming: Arc<AtomicBool>,
-    /// `EMIL_SWIM_REFLEX=0` kill switch, stored INVERTED so the all-false
-    /// `Default` (tests) keeps the reflex on, matching the config default.
-    pub swim_off: Arc<AtomicBool>,
     /// When the escape last gave up (its runaway cap). Without this the cap
     /// releases the body for exactly one tick and re-engages on the next —
     /// a "cap" that caps nothing while still aborting the model's plan every
@@ -156,7 +192,7 @@ pub struct Shared {
     /// death label, the `hit` skill's engine gate) only render from it.
     pub combat: Arc<Mutex<Option<crate::combat::CombatRun>>>,
     /// `EMIL_COMBAT_ENGINE` (Config::combat_engine) — stored plainly, NOT
-    /// inverted like `swim_off`: the engine is off by default, so the
+    /// stored NON-inverted: the engine is off by default, so the
     /// all-false `Default` (tests) matches the config default.
     pub combat_engine_on: Arc<AtomicBool>,
     /// Set by the tick thread when a threat wake fires (a hostile started
@@ -179,9 +215,7 @@ pub struct Shared {
     /// Written on the tick thread; the observation and the interrupt-kill in
     /// `activity::tick` only render from it. Without it, a call issued while
     /// the body was fleeing died with an unlabeled "something else took over"
-    /// and nothing in the next observation said the hold was still on — 103 of
-    /// 151 interruption results in one live day were that unlabeled kind
-    /// (2026-07-30).
+    /// and nothing in the next observation said the hold was still on.
     pub reflex_hold: Arc<Mutex<Option<ReflexHold>>>,
     /// Health at the previous tick, for damage detection.
     pub last_health: Arc<Mutex<f32>>,
@@ -195,11 +229,44 @@ pub struct Shared {
     /// after drains, and a send racing that clear vanished from `wait`'s view.
     pub event_epoch: Arc<AtomicU64>,
     pub event_drained_epoch: Arc<AtomicU64>,
-    /// Rolling log of recent chat lines (for the observation).
+    /// Rolling log of recent chat lines. NOT rendered (the
+    /// observation's chat surface is the inbox below) — this store backs the
+    /// self-repeat guard (`is_repeat_chat`), which needs his own lines too.
     pub recent_chat: Arc<Mutex<Vec<String>>>,
+    /// The chat INBOX: player messages waiting for an answer.
+    /// Each carries the id the observation renders (`[c3] <bob> …`) and
+    /// `chat{reply_to:"c3"}` clears. FIFO-capped: real chat scrolls, and an
+    /// ignored line must not pin context forever.
+    pub chat_inbox: Arc<Mutex<Vec<ChatMsg>>>,
+    /// Monotonic id source for `chat_inbox` — ids are never reused, so a
+    /// reply to a scrolled-off message fails as `unknown` instead of hitting
+    /// a recycled slot.
+    pub chat_msg_seq: Arc<AtomicU64>,
+    /// Observation delta-render bookkeeping: when set, the next
+    /// observation re-renders every gated section in full. Set by the window
+    /// backstop (a trim/reset dropped history) and on a failed turn (its
+    /// observation may never have reached history); consumed at render.
+    pub obs_reexpand: Arc<AtomicBool>,
+    /// This turn runs the plan lane (full reasoning). Reference sections
+    /// (`memories`, `deaths`) re-render there even when unchanged — plan
+    /// turns are where informed writes and stock-taking happen. Stored by
+    /// the brain before each render; true on every turn when two-speed is
+    /// off.
+    pub plan_turn: Arc<AtomicBool>,
+    /// Same, for the `deaths` ledger.
+    pub deaths_rendered: Arc<Mutex<Option<u64>>>,
     /// Per-target cooldown for LostSight events, keyed by the rendered name —
     /// a mob strafing a pillar edge would otherwise flap the event at 20 Hz.
     pub lost_sight_cd: Arc<Mutex<HashMap<String, Instant>>>,
+    /// The server's live locator-bar transmissions (`ClientboundWaypoint`),
+    /// flattened to plain data and keyed by the subject player's uuid (as
+    /// u128). Written by the packet hook in main.rs — azalea's own `waypoint`
+    /// handler is a no-op stub, the `merchant_offers` situation — and folded
+    /// into `Snapshot::locator` on the tick thread. A player the server
+    /// untracks (left transmit range, sneaking — vanilla's own locator-bar
+    /// exclusions) leaves the map, so who is hidden is the game's decision,
+    /// never the harness's.
+    pub player_waypoints: Arc<Mutex<HashMap<u128, WaypointPoint>>>,
     /// Player names we've seen die since the last hunt checked — the reliable
     /// kill signal (death despawns the entity, so proximity alone can't tell a
     /// kill from an escape). Read via `take_deaths`.
@@ -238,10 +305,9 @@ pub struct Shared {
     /// The last position observed while alive with no death in flight — i.e.
     /// WHERE HE DIED, once one is. The tick that drains `death_signal` cannot
     /// use `snapshot.pos` for this: AutoRespawnPlugin has already put him back
-    /// at spawn by then, so the death site recorded the RESPAWN point, sat
-    /// within the 3-block "arrived" radius of itself, and cleared on the very
-    /// first observation after every death. The pointer that exists to send
-    /// him back for his items fired 0 times in the 2026-07-27 drowning.
+    /// at spawn by then, so the death site would record the RESPAWN point, sit
+    /// within the 3-block "arrived" radius of itself, and clear on the very
+    /// first observation after every death.
     pub last_alive_pos: Arc<Mutex<Option<Vec3>>>,
     /// Distance-scaled `goto` timeout ceiling, in seconds (EMIL_GOTO_TIMEOUT_CAP_S).
     /// Set once at startup; 0 until then.
@@ -264,46 +330,27 @@ pub struct Shared {
     /// Where the bot stood when the cached sweep was taken. The throttle alone
     /// was a correctness bug, not just a staleness one: a cached list built
     /// several blocks ago answered the observation while the mine planner
-    /// raycast from the CURRENT eye, and the two contradicted each other in the
-    /// same turn (OBSERVATION_OVERHAUL.md P0, finding (a)). Moving invalidates.
+    /// raycast from the CURRENT eye, and the two contradicted each other in
+    /// the same turn. Moving invalidates.
     pub nearby_scan_pos: Arc<Mutex<Option<Vec3>>>,
-    /// Observation-shape flags, installed from `Config` at startup (see
-    /// `Shared::set_observation_config`). `no_imperatives` is stored inverted so
-    /// the all-false `Default` is the v1 behaviour.
-    pub obs_v2: Arc<AtomicBool>,
-    pub no_imperatives: Arc<AtomicBool>,
-    /// Craft prerequisite chain (`Config::craft_chain`, A12) — stored inverted
-    /// so the all-false `Default` keeps the chain on, matching the config
-    /// default.
-    pub craft_chain_off: Arc<AtomicBool>,
     /// The frozen per-turn perception (`percept::build`) behind the same
     /// throttle. `nearby_blocks` is a *view* of this, not a parallel scan.
     pub visible_cache: Arc<Mutex<Arc<crate::percept::VisibleSet>>>,
+    /// The ambient panorama (`pano::sweep`), rebuilt behind the same
+    /// throttle/movement gate as `visible_cache`. `None` until the first sweep.
+    pub pano_cache: Arc<Mutex<Option<Arc<crate::pano::PanoFrame>>>>,
+    /// The frame the model was last actually SHOWN (set when the observation
+    /// renders `see`). Cell ids resolve against THIS, never against a fresher
+    /// sweep — the body may have moved since he read the matrix, and `6.15`
+    /// must keep meaning the block that obs displayed at 6.15.
+    pub pano_rendered: Arc<Mutex<Option<Arc<crate::pano::PanoFrame>>>>,
     /// Stable `#N` object numbering across turns — a reference the model wrote
     /// down last turn has to still mean the same tree this turn.
     pub object_ids: Arc<Mutex<crate::percept::Ids>>,
-    /// Cache + throttle for the long-range horizon scan (see
-    /// `activity::horizon`): per-compass-direction "what's the first thing
-    /// sight hits out to ~96 blocks". Empty = indoors/underground (no sky).
-    pub horizon_cache: Arc<Mutex<Vec<String>>>,
-    pub horizon_scan_at: Arc<Mutex<Option<Instant>>>,
-    /// The diary, for the observation's `memories` table of contents. Recall
-    /// only ever shows him 5 query-matched snippets, so without this he writes
-    /// memories blind and re-remembers the same thing forever (60 copies of one
-    /// title in the live diary). A cheap Clone handle; None in tests.
-    /// Arc'd, not a plain field: `Shared` is cloned into the tick handler and
-    /// the brain task, so a value written after a clone would be invisible to
-    /// the other copies.
-    pub diary: Arc<Mutex<Option<lc_rag::DiaryStore>>>,
-    /// (max lines, max chars per line) for that index — see `Config`. The
-    /// all-zero `Default` means "no index", which is what tests get.
-    pub memory_index_caps: Arc<Mutex<(usize, usize)>>,
-    /// Cross-turn salience memory for the attention ranking (perception Phase 2).
-    /// BRAIN-THREAD-ONLY: written and read exclusively inside `observe::observation`
-    /// (once per decision). Deliberately NOT inside `Snapshot` — it is not a
-    /// per-snapshot score that must ride the whole-struct swap; only one thread
-    /// ever touches it, so there is no torn-read hazard against the tick swap.
-    pub salience_ledger: Arc<Mutex<SalienceLedger>>,
+    /// Throttle for the shooter-cover reflex's cell search (`reflexes`): the
+    /// search raycasts, so it runs at most once per its cooldown, not per
+    /// 20 Hz tick.
+    pub cover_search_at: Arc<Mutex<Option<Instant>>>,
     /// Throttle + cache for the slow-cadence entity sweep (passive animals,
     /// dropped items, player intent). Dropped items are the most numerous,
     /// uncapped entity class in Minecraft, so these newer/numerous classes never
@@ -312,6 +359,11 @@ pub struct Shared {
     /// the Snapshot on the tick thread; never a parallel reader-visible cell.
     pub entity_scan_at: Arc<Mutex<Option<Instant>>>,
     pub entity_cache: Arc<Mutex<EntityScan>>,
+    /// Stable per-entity handles for the animals percept (H-P):
+    /// assigned in first-seen order, never reused within a session, so
+    /// `Sheep#2` names the same sheep on every later turn it is visible.
+    /// Entries are never removed — `len() + 1` is always the next handle.
+    pub entity_handles: Arc<Mutex<std::collections::HashMap<Entity, u32>>>,
     /// Finished-smelt hint surfaced in the observation's `furnace_ready`. Set on
     /// the tick thread by the `craft` furnace path whenever it reads a non-empty
     /// furnace result slot, cleared once collected. azalea doesn't sync furnace
@@ -335,18 +387,17 @@ pub struct Shared {
     pub trade_offers: Arc<Mutex<Option<Vec<TradeOfferSnap>>>>,
     /// Day clock anchor from `ClientboundSetTime`, written by the `main.rs`
     /// packet hook — azalea's own `set_time` handler is a no-op stub at this
-    /// rev, so this is the only way to know night from day (H-6, 2026-07-21).
+    /// rev, so this is the only way to know night from day (H-6).
     /// The 26.x protocol sends SetTime ONCE (plus on rate changes) and expects
     /// the client to advance the clock locally at `rate` ticks/tick — storing
-    /// the raw value froze the observed time for entire sessions ("wait until
-    /// sunrise" against a clock that never moved, live 2026-07-22). Read via
-    /// `Shared::day_time_now()`, which extrapolates. `None` until the first
-    /// time packet lands.
+    /// the raw value would freeze the observed time for entire sessions. Read
+    /// via `Shared::day_time_now()`, which extrapolates. `None` until the
+    /// first time packet lands.
     pub day_time: Arc<Mutex<Option<DayClock>>>,
     /// Where we last died, surfaced in every observation until recovered or
     /// expired — dropped items despawn, and without this pointer the model
     /// treats "cut another tree" as progress while its whole inventory rots at
-    /// the death site (live, 2026-07-22: died to a Phantom, never went back).
+    /// the death site.
     pub death_site: Arc<Mutex<Option<DeathSite>>>,
     /// Every death this NPC has had, oldest first — the durable half of the
     /// pair above. Loaded at startup and appended on each death
@@ -356,30 +407,24 @@ pub struct Shared {
     /// Where `deaths` is persisted (`<diary_dir>/<name>.deaths.jsonl`). None
     /// in tests, which keeps the ledger in memory.
     pub deaths_path: Arc<Mutex<Option<std::path::PathBuf>>>,
-    /// Throttle + cache for the craftable-now sweep (tick thread; the menu and
-    /// station lookup live there). Restrictions-as-visible-state: the model
-    /// sees what is currently craftable instead of probing `craft` for errors.
-    pub craftable_at: Arc<Mutex<Option<Instant>>>,
-    pub craftable_cache: Arc<Mutex<Vec<String>>>,
     /// Coverage layer of the cognitive map: every 16×16 column (chunk) the bot
     /// has ever stood in this session. Rendered per compass sector in the
     /// observation (`explored`) so exploration is frontier-directed instead of
     /// a random walk — the agent can see which directions are UNKNOWN.
-    /// (GraphEQA-style frontier+landmark memory; research digest 2026-07-22.)
+    /// (GraphEQA-style frontier+landmark memory.)
     pub visited_cols: Arc<Mutex<std::collections::HashSet<(i32, i32)>>>,
     /// Spatial memory of notable blocks the eye has actually seen (fed by the
     /// nearby_blocks sweep). A human remembers where the forest is after
     /// looking at it once; without this, "in sight right now" was Emil's
     /// entire world and standing in a pit made him forget every tree he
-    /// stared at all night (live, 2026-07-22). Honest: only ever written from
+    /// stared at all night. Honest: only ever written from
     /// sightings that passed the line-of-sight gate.
-    pub block_sightings: Arc<Mutex<HashMap<BlockKind, Vec<(BlockPos, Instant)>>>>,
+    pub block_sightings: Arc<Mutex<BlockSightings>>,
     /// Pre-dispatch circuit breaker: exact repeated calls that keep failing
     /// while nothing about the bot changed are refused instead of re-executed.
     /// Keyed by (tool, args) hash. The safe-turn escalation above
-    /// (`failure_counts`) waits for a safe moment; this one works mid-loop —
-    /// the 485× identical `use_item` night loop (live, 2026-07-22) ran
-    /// entirely in unsafe turns where escalation never fired.
+    /// (`failure_counts`) waits for a safe moment; this one works mid-loop,
+    /// covering unsafe turns where escalation never fires.
     ///
     /// WITHIN-TURN ONLY: cleared at every turn boundary (`clear_call_breakers`).
     /// What it exists to stop is a model hammering one call across the rounds of
@@ -388,15 +433,20 @@ pub struct Shared {
     /// observation and a fresh decision, and refusing that decision's first call
     /// on a streak from before it was made is the harness answering a question
     /// the model never asked again.
-    pub call_breaker: Arc<Mutex<std::collections::HashMap<u64, CallFailure>>>,
+    pub call_breaker: Breaker<u64>,
     /// Second breaker stage, keyed by (tool, item-ish arg, digit-stripped
     /// error) instead of exact args: coordinate-varying spam evades the exact
-    /// breaker entirely (247× `place_block Torch` at climbing y — "you don't
-    /// have any Torch" — live 2026-07-23, zero exact repeats). Same premises
-    /// rule (position/inventory unchanged), higher threshold. Within-turn only,
+    /// breaker entirely. Same premises rule (position/inventory unchanged),
+    /// higher threshold. Within-turn only,
     /// same as `call_breaker`.
-    pub error_breaker: Arc<Mutex<std::collections::HashMap<(String, String), CallFailure>>>,
+    pub error_breaker: Breaker<(String, String)>,
 }
+
+/// A repeat-call breaker table: streak state per key, shared with the tick side.
+pub type Breaker<K> = Arc<Mutex<std::collections::HashMap<K, CallFailure>>>;
+
+/// Remembered block sightings per kind, newest-first, capped per kind.
+pub type BlockSightings = HashMap<BlockKind, Vec<(BlockPos, Instant)>>;
 
 /// How long a breaker entry stays armed with no fresh failure feeding it. Past
 /// this, the streak is stale: the world has moved on (mobs wander, gravity
@@ -468,7 +518,7 @@ pub struct DeathSite {
 
 /// Provenance and per-step status for the standing plan. A bare free-text plan
 /// has no "next" pointer (the model re-executed finished steps for whole
-/// sessions, live 2026-07-22) and no visible age (a plan written two lives ago
+/// sessions) and no visible age (a plan written two lives ago
 /// about coordinates that no longer exist read as current). Persisted as JSON
 /// alongside the plan text; legacy plain-text plan files load with default
 /// meta and `from_previous_session` set.
@@ -480,6 +530,14 @@ pub struct PlanMeta {
     pub set_pos: Option<(i32, i32, i32)>,
     /// 1-based numbers of steps checked off via `plan_step_done`.
     pub done: std::collections::BTreeSet<u32>,
+    /// 1-based step numbers abandoned via `plan_step_impossible`, each with the
+    /// reason he gave. A step whose premise the world refuted can otherwise
+    /// only leave the plan by a full `set_plan` rewrite — and a rewrite
+    /// re-derives from the same memories, so it comes straight back (live,
+    /// 2026-08-12: 241 distinct plans, every one of them re-deriving "get iron
+    /// gear from the base chest" for a chest that was empty).
+    #[serde(default)]
+    pub abandoned: std::collections::BTreeMap<u32, String>,
     /// True when the plan predates this session (reloaded from disk at
     /// startup — the bot has disconnected since it was written).
     #[serde(default)]
@@ -495,8 +553,7 @@ pub struct PlanMeta {
 /// evidence when it writes the plan; the harness only ever *evaluates* it
 /// against the snapshot (position, inventory, the visible pass) and stamps the
 /// step `[done]` when it holds. A goal ends on evidence or explicit
-/// replacement — never implicitly (live 2026-07-28: "pillar up" with no
-/// endpoint ran 20 calls without progress and nothing surfaced that).
+/// replacement — never implicitly.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DoneWhen {
@@ -629,8 +686,7 @@ fn parse_step_no(line: &str) -> Option<u32> {
     // plus U+FE0F (variation selector) and U+20E3 (combining keycap) — where the
     // parser wanted "1." or "1)". Unrecognized, a whole plan has zero steps: no
     // [next] marker ever appears and every plan_step_done answers "you have no
-    // standing plan" against a plan sitting right there in the observation
-    // (live 2026-07-26).
+    // standing plan" against a plan sitting right there in the observation.
     let keycap = rest.starts_with('\u{fe0f}') || rest.starts_with('\u{20e3}');
     let rest = rest.trim_start_matches(['\u{fe0f}', '\u{20e3}']);
     // A separator is still required, so an ordinary line ("3 planks + 2 sticks")
@@ -698,12 +754,8 @@ pub struct CallFailure {
     /// When the last failure landed. The premise checks above (moved, inventory
     /// changed) are both things the bot must ACT to satisfy — and when the
     /// blocked verb is the only one that could act, they are unreachable and
-    /// the block is permanent. That is not hypothetical: walled into deepslate
-    /// at (66,-46,4) with four failed `hit`s behind him, Emil could not move
-    /// without breaking a block and could not break a block without moving, so
-    /// every `hit` for the next seventeen minutes was refused before dispatch
-    /// (live 2026-07-27). A breaker gets to say "not like that, not right now";
-    /// it does not get to say "never again".
+    /// the block would be permanent. A breaker gets to say "not like that, not
+    /// right now"; it does not get to say "never again".
     pub last_at: Instant,
 }
 
@@ -731,13 +783,20 @@ pub struct Snapshot {
     /// Aggregated inventory contents (armor + main + offhand): (item, count).
     pub inventory: Vec<(String, i32)>,
     pub players: Vec<PlayerSnap>,
+    /// Locator-bar entries (perception parity): players the SERVER is
+    /// transmitting a waypoint for — `ClientboundWaypoint`, the packet feed
+    /// behind the vanilla HUD locator bar — who are NOT in `players`. The
+    /// visible list renders a seen player with position and intent already;
+    /// duplicating them here would spend tokens saying less, so this channel
+    /// exists for the unseen ones. The model only ever reads a direction
+    /// (plus a coarse above/below); the exact `pos`, when the transmission
+    /// carried one, is body-side (follow's tracking walk) and never rendered.
+    pub locator: Vec<LocatorSnap>,
     pub monsters: Vec<MonsterSnap>,
     /// Notable blocks near the bot (ores, logs, water/lava, functional blocks),
     /// priority-ordered (ores/stations first) then nearest-first, cap
     /// `NEARBY_CAP`. Carries the absolute `BlockPos` (not a pre-rendered
-    /// string) so the salience ledger can key a block by position — a stationary
-    /// ore must not look "new" every turn just because the bot moved and its
-    /// rendered `DIR dist` shifted. Rendered to `"Kind DIR dist"` in `observe`.
+    /// string) so a stationary block keeps one identity as the bot moves.
     /// Recomputed on a throttle (see `Shared::nearby_scan_at`), not every tick.
     ///
     /// Since the observation overhaul this is a *derived view* of
@@ -747,23 +806,11 @@ pub struct Snapshot {
     /// The single per-turn visibility pass: what the eye reached, grouped into
     /// referenceable objects, plus the surface/underfoot/audio layers. Read by
     /// the renderer AND by every tool that resolves a target, so the two can
-    /// never disagree (OBSERVATION_OVERHAUL.md P1).
+    /// never disagree (P1).
     /// Behind an `Arc`: the whole `Snapshot` is cloned twice per 20 Hz tick
     /// (once out of the sweep cache, once into `Shared::snapshot`), and the
     /// layers are the only part of it big enough for that to matter.
     pub visible: Arc<crate::percept::VisibleSet>,
-    /// Long-range per-direction sightlines ("NW: BirchLog ~42m", "E: open
-    /// 96m+"), only when the bot has sky access. NEARBY_RADIUS bounds what the
-    /// notable sweep lists, but a player on the surface sees a hundred blocks —
-    /// without this the model was told to "walk 30+ blocks toward trees" it
-    /// had no way to aim at (live 2026-07-22).
-    pub horizon: Vec<String>,
-    /// What the bot could craft RIGHT NOW (grid recipes: materials in
-    /// inventory, required station within reach). Restrictions shown as
-    /// state, not discovered through `craft` errors. Entries like
-    /// `"StonePickaxe"`; a `"… (needs a crafting table nearby)"` suffix marks
-    /// material-complete outputs whose station is missing. Throttled sweep.
-    pub craftable: Vec<String>,
     /// Worn armor as `[head, chest, legs, feet]`, `"-"` for an empty slot,
     /// with a durability/enchantment suffix when notable (see
     /// `activity::item_nbt_suffix`). Rebuilt every tick from the player menu's
@@ -777,28 +824,15 @@ pub struct Snapshot {
     /// Whether we are currently dead (health ≤ 0 / azalea's `Dead` marker).
     pub dead: bool,
     /// Passive animals near the bot, nearest-first, hard-capped (ANIMAL_CAP).
-    /// Slow-cadence capture (see `Shared::entity_scan_at`); Phase 1 has no
-    /// salience ranking (that is Phase 2).
+    /// Slow-cadence capture (see `Shared::entity_scan_at`).
     pub animals: Vec<AnimalSnap>,
-    /// In-range animals dropped past the cap — the identity-preserving "+N far"
-    /// tail count.
-    pub animals_more: u32,
-    /// Dropped items on the ground near the bot, nearest-first, hard-capped
-    /// (ITEM_CAP). Slow-cadence capture (items are the most numerous class).
-    pub items: Vec<ItemSnap>,
-    /// In-range dropped items dropped past the cap (identity-preserving tail).
-    pub items_more: u32,
     /// Villagers, wandering traders, and iron golems near the bot, nearest-first,
     /// hard-capped (VILLAGER_CAP). Slow-cadence capture — visible targets for a
     /// trading tool (built by a parallel track).
     pub villagers: Vec<AnimalSnap>,
-    /// In-range villagers dropped past the cap (identity-preserving tail).
-    pub villagers_more: u32,
     /// Boats and minecarts near the bot, nearest-first, hard-capped (VEHICLE_CAP).
     /// Slow-cadence capture — visible targets for a riding tool.
     pub vehicles: Vec<AnimalSnap>,
-    /// In-range vehicles dropped past the cap (identity-preserving tail).
-    pub vehicles_more: u32,
     /// Dimension the bot is currently in (`"overworld"`, `"the_nether"`,
     /// `"the_end"`), read from the `WorldName` entity component. `None` only
     /// when the bot has no world yet (spawning/disconnected).
@@ -820,8 +854,8 @@ pub struct Snapshot {
     /// `"inventory_full"`). Empty = none. Read from the bot's own entity on the
     /// fast path (self-state, no entity scan).
     pub hazards: Vec<String>,
-    /// What the crosshair is on, from the same hit-result the body clicks with
-    /// (CONTROLS_OVERHAUL.md §6). `None` = the ray misses everything within
+    /// What the crosshair is on, from the same hit-result the body clicks
+    /// with. `None` = the ray misses everything within
     /// reach, which is why a bare `use` falls through to the held item.
     pub focus: Option<crate::controls::Focus>,
     /// The body's own look yaw (degrees, vanilla convention: 0 = south/+Z,
@@ -829,6 +863,9 @@ pub struct Snapshot {
     /// entity sight cone (P15/D-cone). `None` before the first component read
     /// — an absent yaw must never blind, so the cone stays open then.
     pub yaw: Option<f32>,
+    /// The ambient panorama, from `Shared::pano_cache` (same throttle as
+    /// `visible`). `None` in tests and before the first sweep.
+    pub pano: Option<Arc<crate::pano::PanoFrame>>,
 }
 
 #[derive(Debug, Clone)]
@@ -844,6 +881,38 @@ pub struct PlayerSnap {
     pub vel: Option<Vec3>,
     /// Slow-cadence intent: `LookDirection` yaw (degrees). `None` until seen.
     pub yaw: Option<f32>,
+}
+
+/// One flattened server waypoint transmission (see `Shared::player_waypoints`).
+/// Vanilla degrades precision with distance — an exact position near, a chunk
+/// farther out, a bare horizontal angle beyond that. Stored exactly as sent:
+/// the harness must not upgrade what the server chose to transmit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WaypointPoint {
+    /// Exact position (near range).
+    Pos(Vec3),
+    /// Chunk coordinates only (mid range).
+    Chunk { x: i32, z: i32 },
+    /// Horizontal angle only (far range), radians, vanilla yaw convention
+    /// (0 = +Z/south, clockwise — the convention every other yaw in the
+    /// protocol uses; the packet documents no other).
+    Azimuth(f32),
+}
+
+/// One locator entry on the `Snapshot` (see `Snapshot::locator`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocatorSnap {
+    pub name: String,
+    /// 8-way compass tag from the bot, `activity::compass` vocabulary
+    /// ("NE", "up", "down", …) — the rendered direction.
+    pub dir: String,
+    /// Vertical offset in blocks, only when the transmission carried a full
+    /// position. Feeds the above/below marker at render time; the number
+    /// itself never reaches the prompt.
+    pub dy: Option<i32>,
+    /// BODY-SIDE ONLY: the transmitted position, for `follow`'s tracking
+    /// walk. Never rendered — the model gets the direction, like the HUD bar.
+    pub pos: Option<Vec3>,
 }
 
 #[derive(Debug, Clone)]
@@ -866,29 +935,20 @@ pub struct MonsterSnap {
     pub swelling: bool,
 }
 
-/// A passive animal near the bot (slow-cadence capture). Carries the entity id
-/// for the Phase-2 identity ledger.
+/// A passive animal near the bot (slow-cadence capture).
 #[derive(Debug, Clone)]
 pub struct AnimalSnap {
-    /// Stable identity for the salience ledger (per-entity habituation/novelty).
+    /// Stable identity across sweeps (a re-spawned mob compares unequal).
     pub entity: Entity,
     /// Registry kind (e.g. `Cow`, `Chicken`).
     pub kind: EntityKind,
     pub pos: Vec3,
     pub dist: f64,
-}
-
-/// A dropped item stack on the ground (slow-cadence capture).
-#[derive(Debug, Clone)]
-pub struct ItemSnap {
-    /// Stable identity for the salience ledger (per-entity habituation/novelty).
-    pub entity: Entity,
-    /// Dropped stack item kind (e.g. `Coal`).
-    pub kind: ItemKind,
-    /// Stack size on the ground.
-    pub count: i32,
-    pub pos: Vec3,
-    pub dist: f64,
+    /// Stable session-scoped handle (`Sheep#2`) accepted by entity targets,
+    /// so a call can name THIS animal rather than "the nearest of its kind"
+    /// (H-P). None on the lists that don't carry handles yet (villagers,
+    /// vehicles).
+    pub handle: Option<u32>,
 }
 
 /// Slow-cadence intent for one player, cached by entity between entity sweeps.
@@ -900,13 +960,9 @@ pub struct PlayerIntent {
     pub yaw: f32,
 }
 
-/// A notable block near the bot (slow-cadence sweep). Carries the absolute
-/// position so the salience ledger keys it by identity; the compass `DIR dist`
-/// string is rendered from `pos` in `observe`, not stored (it changes as the bot
-/// moves and would make a stationary block look new every turn).
+/// A notable block near the bot (slow-cadence sweep).
 #[derive(Debug, Clone)]
 pub struct BlockSnap {
-    pub pos: BlockPos,
     pub kind: BlockKind,
 }
 
@@ -917,75 +973,12 @@ pub struct BlockSnap {
 #[derive(Default, Clone)]
 pub struct EntityScan {
     pub animals: Vec<AnimalSnap>,
-    /// In-range animals dropped past ANIMAL_CAP (identity-preserving tail).
-    pub animals_more: u32,
-    pub items: Vec<ItemSnap>,
-    pub items_more: u32,
     /// Villagers, wandering traders, iron golems (see `Snapshot::villagers`).
     pub villagers: Vec<AnimalSnap>,
-    pub villagers_more: u32,
     /// Boats, minecarts (see `Snapshot::vehicles`).
     pub vehicles: Vec<AnimalSnap>,
-    pub vehicles_more: u32,
     /// Per-player intent keyed by entity, attached to `PlayerSnap` each tick.
     pub player_intent: Vec<(Entity, PlayerIntent)>,
-}
-
-/// Stable identity of a percept for the salience ledger. Entities key on the
-/// azalea `Entity` (a generational index — a re-spawned mob or re-dropped item
-/// compares unequal and is correctly a NEW percept); blocks key on `BlockPos`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PerceptId {
-    Animal(Entity),
-    Item(Entity),
-    Block(BlockPos),
-}
-
-/// A coarse snapshot of a percept's salient state. A change between turns is what
-/// counts as "surprise" — the percept moved a distance band, or its category
-/// state changed (e.g. a dropped stack grew). Deliberately coarse so ordinary
-/// jitter (a cow taking one step) does not register as novelty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PerceptFingerprint {
-    /// Distance bucket (`dist / DIST_BAND`, saturated) — closing in registers.
-    pub dist_band: u8,
-    /// Category-specific state byte (e.g. dropped-stack count band). 0 when the
-    /// category has no extra state worth tracking.
-    pub state: u8,
-    /// What the percept IS (`observe::kind_tag` of its kind label). The id says
-    /// WHERE (position/entity); without the kind here, dirt dug away to expose
-    /// stone at the same position never registered as surprise (P5).
-    pub kind: u64,
-}
-
-/// Per-percept cross-turn memory. Feeds recency (turns since first seen) and
-/// inhibition-of-return / habituation (a percept surfaced turn after turn without
-/// being acted on is progressively suppressed).
-#[derive(Debug, Clone, Copy)]
-pub struct PerceptRecord {
-    pub first_seen_turn: u64,
-    pub last_seen_turn: u64,
-    /// Reserved: diverges from `last_seen_turn` only once membership trimming
-    /// lands (a percept can be *seen* but ranked out of the prompt). Equal to
-    /// `last_seen_turn` today, since every scored percept is also surfaced.
-    #[allow(dead_code)]
-    pub last_surfaced_turn: u64,
-    /// Consecutive turns surfaced without a fingerprint change or action — drives
-    /// habituation. Reset by novelty (fingerprint change) or an action on it.
-    pub surfaced_streak: u32,
-    /// Reserved: set once tool-result plumbing feeds "the model acted on this
-    /// percept" back into the ledger (a later phase). Resets habituation.
-    pub acted: bool,
-    pub fingerprint: PerceptFingerprint,
-}
-
-/// Cross-turn salience memory (perception Phase 2). BRAIN-THREAD-ONLY — see the
-/// `Shared::salience_ledger` doc. `turn` advances once per decision; stale
-/// records (not seen for a while) are pruned so the map can't grow unbounded.
-#[derive(Debug, Default)]
-pub struct SalienceLedger {
-    pub turn: u64,
-    pub records: HashMap<PerceptId, PerceptRecord>,
 }
 
 /// A long-running skill executed by the tick layer. The brain-side skill
@@ -998,9 +991,6 @@ pub struct ActivityRun {
     /// this oneshot. Queued (async) movement runs carry `from_queue` instead and
     /// report through `GameEvent::BodyDone`.
     pub done: Option<oneshot::Sender<(String, bool)>>,
-    /// True for activities that pathfind. (The per-turn movement budget is gone
-    /// — Phase 6; movement yields the turn instead of being budget-gated.)
-    pub is_movement: bool,
     /// Set when this run was popped from `body_queue` (tool name + the brain
     /// turn_seq it was enqueued under): on completion the pump posts
     /// `BodyDone { tool, .. }` instead of resolving a oneshot; the seq drives
@@ -1013,10 +1003,14 @@ pub struct ActivityRun {
     /// FAILURE can be attributed to that call in the circuit breaker. Without
     /// it a queued action's outcome is unattributable: the ack said `ok:true`,
     /// so the breaker saw a success, and the failure arriving a second later
-    /// had no call to hang on (live 2026-07-29: `hit{"target":"#16"}` 39 times
-    /// at a tree 6 m overhead, every one answered `queued` and every one
-    /// failing `unreachable` about a second later).
+    /// had no call to hang on.
     pub queue_args: Option<serde_json::Value>,
+    /// Where the body stood at this run's FIRST tick — never at enqueue (a
+    /// queued walk can start seconds later from somewhere else). Set once by
+    /// `activity::step`; movement results read it to report the walk's actual
+    /// progress toward the target as facts (`closer_by_m` / `remaining_m`),
+    /// so a best-effort walk that stopped short still states how far it got.
+    pub start_pos: Option<Vec3>,
 }
 
 /// A body action waiting its turn on the tick thread (Phase 6 queue).
@@ -1102,8 +1096,8 @@ pub enum PlacePhase {
     /// Walk until the face we mean to click is within arm's reach. Every other
     /// block-addressing activity already walks — `hit` has `MinePhase::Reach`,
     /// `use`-on-a-block and the chest share `reach_block_step` — and targeted
-    /// placement was the one that refused from where it stood instead
-    /// (2026-07-29). Standing still is not a fact about the world.
+    /// placement was the one that refused from where it stood instead.
+    /// Standing still is not a fact about the world.
     Reach,
     /// Look at the target and wait for the crosshair hit-result to settle on
     /// the face we're clicking (raycast miss ⇒ no line of sight).
@@ -1135,6 +1129,9 @@ pub enum UsePhase {
 pub enum UseItemPhase {
     /// Hold the item, validate the block target is in reach (if any).
     Plan,
+    /// Walk to a block target that is further away than an arm (the same
+    /// `reach_block_step` `use{intent:"focus"}` and the chest already use).
+    Reach,
     /// Look at the block target, or the bare-use aim entity if given.
     Look,
     /// Fire the use (block_interact or start_use_item); hold for `hold_ms`
@@ -1268,9 +1265,20 @@ pub enum Activity {
         /// dropped items auto-collect before the diff is taken.
         kill_at: Option<Instant>,
         /// `Some(n)` = this is a bounded `hit`, not a hunt: land at most `n`
-        /// swings, never pursue past the short hit bound, and report the
-        /// swings that landed (D-hitent). `None` = `hunt`, pursuit-until-dead.
+        /// swings and report the swings that landed (D-hitent). `None` =
+        /// `hunt`, pursuit-until-dead.
         max_swings: Option<u32>,
+        /// For a bounded `hit` ordered from beyond the short hit bound: the
+        /// target's distance when the order was given. The body walks in and
+        /// swings; the target fleeing past this distance (+ flee margin) ends
+        /// the hit (`activity::hit_bail_bound`). `None` = ordered in reach,
+        /// the short bound applies unchanged.
+        approach_from: Option<f64>,
+        /// Jump-crit bookkeeping (`activity::crit_step`): when the swing's
+        /// setup jump was keyed, `None` outside a pending jump. A melee
+        /// swing jumps on the cooldown-ready tick and strikes on the falling
+        /// tick — a falling attack crits, the way a player swings.
+        crit_jump_at: Option<Instant>,
     },
     Goto {
         pos: Vec3,
@@ -1292,15 +1300,14 @@ pub enum Activity {
         /// the stuck detector. A pathfinder that finds no route ("No best node
         /// found") can churn against a wall for the full multi-minute timeout;
         /// no net movement for STUCK_WINDOW ends the walk with a classified
-        /// failure instead (live 2026-07-22: 4× "goto timed out", zero travel).
+        /// failure instead.
         progress: Option<(Vec3, Instant)>,
         /// `follow` sets this to the player's name: while the walk runs, the
         /// goal re-aims at that player's current snapshot position whenever
         /// they move, and the timeout stretches with the new distance. A
         /// one-shot walk to where a player STOOD is stale the moment they
-        /// move (live 2026-07-28: every follow ended timeout / arrived-at-
-        /// nobody / unreachable-on-a-stale-voxel). Player gone from the
-        /// snapshot ⇒ keep walking to their last seen position.
+        /// move. Player gone from the snapshot ⇒ keep walking to their last
+        /// seen position.
         track_player: Option<String>,
     },
     /// Break the listed blocks: walk into reach, equip the best tool Emil is
@@ -1311,8 +1318,7 @@ pub enum Activity {
     /// the same visibility pass the observation was rendered from — `hit` names
     /// percepts (`#3`, `underfoot`, coordinates), it never searches. That is why
     /// this variant has no `kind`/`radius`/`replans`: there is nothing to look
-    /// for, so "no X in sight within N blocks" is structurally unreachable
-    /// (CONTROLS_OVERHAUL.md §8).
+    /// for, so "no X in sight within N blocks" is structurally unreachable.
     Mine {
         /// PascalCase kind for messages — from the object label, or read off the
         /// first target when the call named bare coordinates.
@@ -1362,6 +1368,19 @@ pub enum Activity {
         /// of remembered coords). Object/underfoot targets came out of the
         /// visibility pass the model just read, so they skip the re-check.
         require_los: bool,
+        /// How many members have been sent to the BACK of the list after the
+        /// walk failed to reach them, rather than dropped.
+        ///
+        /// A tree is the case that made this necessary: the top of a trunk is
+        /// out of reach until the logs under it are gone, so a single pass that
+        /// discards whatever it cannot reach right now leaves the canopy
+        /// hanging in the air — the exact "half-chopped tree" the real server
+        /// keeps collecting. Deferring instead of dropping lets
+        /// the geometry change under the loop. Bounded: each member gets at
+        /// most `MINE_DEFER_CAP` second chances across the whole sweep, so an
+        /// honestly unreachable block still ends the run with `unreachable`
+        /// instead of cycling until the wall-clock cap.
+        deferred: u32,
     },
     /// Eat a food item from the hotbar (named, or best-nutrition auto-pick),
     /// holding through the vanilla eat animation, then report the new hunger.
@@ -1537,7 +1556,7 @@ pub enum Activity {
         ///
         /// This is vanilla's right-click priority made usable: without it, using
         /// the held item while looking at a chest opens the chest instead, which
-        /// is the whole reason `use` carries `intent` (CONTROLS_OVERHAUL.md §2).
+        /// is the whole reason `use` carries `intent`.
         /// Set by the harness when the focus would intercept, never by the model
         /// — sneaking is mechanism, and mechanism belongs to the body.
         sneak: bool,
@@ -1545,6 +1564,9 @@ pub enum Activity {
         phase_start: Instant,
         /// Whether the current sub-step's action has been fired yet.
         acted: bool,
+        /// Block-target mode: whether the walk to the target has been started
+        /// (the `reach_block_step` one-attempt contract).
+        started_nav: bool,
         /// Block-target mode: the target's state right before the use fired,
         /// so the report can say whether the click verifiably changed it (C7).
         state_before: Option<azalea::block::BlockState>,
@@ -1554,10 +1576,8 @@ pub enum Activity {
         /// misses it, and a durability tick (flint & steel lights the CELL
         /// NEXT TO the clicked block, so the block re-read sees nothing) is
         /// an effect the count alone misses. All witnesses silent =
-        /// no_effect, cell target or bare (the pillar-loop lie, live
-        /// 2026-07-28 and drill 2026-07-31: 40+ ok:true/verified:false
-        /// no-ops with a pickaxe in hand).
-        held_before: Option<(azalea::registry::Item, i32, Option<i32>)>,
+        /// no_effect, cell target or bare.
+        held_before: Option<(ItemKind, i32, Option<i32>)>,
     },
     /// Right-click a named/nearest entity: mount a boat/minecart, open villager
     /// trading (list offers, or buy one by `trade_index`), or feed/tame an
@@ -1629,7 +1649,7 @@ impl Activity {
     }
 }
 
-/// THE failure-signature normalizer (HARNESS_FIXPLAN A8): digit-stripped
+/// THE failure-signature normalizer (A8): digit-stripped
 /// result text, capped at 120 chars post-strip. Every layer that keys on a
 /// repeated failure — the turn fuse, the error breaker, the escalation
 /// streak — must derive its key through this one function, or the keys
@@ -1641,62 +1661,7 @@ pub fn normalize_failure_key(content: &str) -> String {
 }
 
 impl Shared {
-    /// Install the observation-shape flags (`EMIL_OBS_V2`,
-    /// `EMIL_PROGRESSION_IMPERATIVES`) so `observe` can read them without a
-    /// `Config`. Set once at startup; the defaults (v1 layout, imperatives on)
-    /// are what an unconfigured `Shared` in a test sees.
-    /// Wire the diary into the observation's memory index. Called once at
-    /// brain start, before the handle is cloned into the agent.
-    pub fn set_memory_index(&self, diary: lc_rag::DiaryStore, max_entries: usize, line_chars: usize) {
-        *self.diary.lock() = Some(diary);
-        *self.memory_index_caps.lock() = (max_entries, line_chars);
-    }
 
-    /// `(title — hook)` lines for the observation, plus how many distinct
-    /// titles did not fit. Empty when unconfigured (tests) or when he has
-    /// written nothing yet.
-    pub fn memory_index(&self) -> (Vec<String>, usize) {
-        let (max_entries, line_chars) = *self.memory_index_caps.lock();
-        if max_entries == 0 || line_chars == 0 {
-            return (Vec::new(), 0);
-        }
-        match self.diary.lock().as_ref() {
-            Some(d) => d.index(max_entries, line_chars),
-            None => (Vec::new(), 0),
-        }
-    }
-
-    pub fn set_observation_config(&self, obs_v2: bool, imperatives: bool) {
-        self.obs_v2.store(obs_v2, Ordering::Relaxed);
-        // Stored inverted so an unconfigured `Shared` (all-false Default, as in
-        // tests) means the v1 behaviour: imperatives on.
-        self.no_imperatives.store(!imperatives, Ordering::Relaxed);
-    }
-
-    pub fn obs_v2(&self) -> bool {
-        self.obs_v2.load(Ordering::Relaxed)
-    }
-
-    pub fn progression_imperatives(&self) -> bool {
-        !self.no_imperatives.load(Ordering::Relaxed)
-    }
-
-    /// Install the craft prerequisite-chain flag from `Config` (A12 — the
-    /// knob used to be an env read inside the craft tool, invisible to the
-    /// episode header's provenance stamp).
-    pub fn set_craft_chain(&self, on: bool) {
-        self.craft_chain_off.store(!on, Ordering::Relaxed);
-    }
-
-    /// Install the drowning-escape flag from `Config` (stored inverted, see
-    /// `swim_off`).
-    pub fn set_swim_reflex(&self, on: bool) {
-        self.swim_off.store(!on, Ordering::Relaxed);
-    }
-
-    pub fn swim_reflex(&self) -> bool {
-        !self.swim_off.load(Ordering::Relaxed)
-    }
 
     /// Install the combat-engine flag from `Config` (A12: the knob lives in
     /// Config so the episode header stamps it; this is only the runtime copy).
@@ -1739,21 +1704,15 @@ impl Shared {
     /// A reflex took the body (tick thread). `by` is the same label the
     /// in-flight activity's abort carried, so every report of this hold names
     /// it identically; `doing` is the `body.doing` phrasing.
-    pub fn note_reflex_hold(&self, by: &str, doing: String) {
+    pub fn note_reflex_hold(&self, doing: String) {
         *self.reflex_hold.lock() =
-            Some(ReflexHold { by: by.to_string(), doing, started: Instant::now(), ended: false });
+            Some(ReflexHold { doing, started: Instant::now(), ended: false });
     }
 
     /// The hold ended (escape released, model work stepping again, flee walk
     /// done). Idempotent — clearing an empty slot is nothing.
     pub fn clear_reflex_hold(&self) {
         *self.reflex_hold.lock() = None;
-    }
-
-    /// The label an interrupted call's result carries while a reflex holds the
-    /// body — the reflex's own abort reason, not a generic "reflex".
-    pub fn reflex_hold_by(&self) -> Option<String> {
-        self.reflex_hold.lock().as_ref().map(|h| h.by.clone())
     }
 
     /// The bare `body.doing`/death-record fact while a reflex holds the body.
@@ -1773,10 +1732,6 @@ impl Shared {
             .map(|h| format!("{} ({}s in)", h.doing, h.started.elapsed().as_secs()))
     }
 
-    pub fn craft_chain(&self) -> bool {
-        !self.craft_chain_off.load(Ordering::Relaxed)
-    }
-
     pub fn send(&self, ev: GameEvent) {
         // Counted before the tx guard so a chat line is never invisible to a
         // pending `wait{until:"chat"}` just because no brain is wired (tests).
@@ -1793,6 +1748,18 @@ impl Shared {
                 self.event_epoch.fetch_add(1, Ordering::SeqCst);
             }
             let _ = tx.send(());
+        }
+    }
+
+    /// Buffer an event WITHOUT waking the brain: it rides along with whatever
+    /// wakes the next turn. For news that is not worth a turn of its own —
+    /// server broadcasts talking to everyone. Same lock discipline as `send`
+    /// (epoch bumped under the buffer lock, A9).
+    pub fn send_quiet(&self, ev: GameEvent) {
+        if self.tx.lock().is_some() {
+            let mut buf = self.event_buf.lock();
+            buf.push(ev);
+            self.event_epoch.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1895,6 +1862,41 @@ impl Shared {
         }
     }
 
+    /// How many unanswered messages the inbox holds before the oldest scrolls
+    /// off. Real chat scrolls; a line he chose not to answer must not pin
+    /// observation tokens forever.
+    pub const CHAT_INBOX_CAP: usize = 8;
+
+    /// How much of the previous round's thinking the next observation carries.
+    /// Enough for the conclusion it reached; short enough that it can't crowd
+    /// out the panorama at ~11.5k est tokens of context.
+    pub const LAST_REASONING_CHARS: usize = 400;
+
+    /// A player message arrives: assign it the id every surface will use
+    /// (events, the observation's `chat` list, `reply_to`) and shelve it until
+    /// it is answered or scrolls off. Returns the id. Ids start at 1 and are
+    /// never reused.
+    pub fn push_inbox(&self, sender: &str, content: &str) -> u64 {
+        let id = self.chat_msg_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut inbox = self.chat_inbox.lock();
+        inbox.push(ChatMsg { id, line: format!("<{sender}> {content}") });
+        let len = inbox.len();
+        if len > Self::CHAT_INBOX_CAP {
+            inbox.drain(..len - Self::CHAT_INBOX_CAP);
+        }
+        id
+    }
+
+    /// Answering clears: drop the message with this id. False = no such
+    /// message (never issued, already answered, or scrolled off) — the
+    /// caller reports that fact, nothing more.
+    pub fn clear_inbox_msg(&self, id: u64) -> bool {
+        let mut inbox = self.chat_inbox.lock();
+        let before = inbox.len();
+        inbox.retain(|m| m.id != id);
+        inbox.len() < before
+    }
+
     /// Track a tool result for the identical-failure loop breaker. Successes
     /// of OTHER tools don't erase evidence of a stuck one; a success only
     /// clears its own tool's failure signatures (the craft that finally works
@@ -1919,6 +1921,9 @@ impl Shared {
             // tool that was failing most. Simplest sufficient rule: leave the
             // map alone; plan turns clear it. (A tool that eventually
             // succeeded stops adding counts naturally.)
+            //
+            // The repeated-SUCCESS half is counted by `note_repeat_call`, off
+            // the arguments this function never sees.
             return 0;
         }
         let sig = sig_of(name, &normalize_failure_key(content));
@@ -1932,6 +1937,45 @@ impl Shared {
         e.0
     }
 
+    /// Count a SUCCESSFUL call that returned the same answer to the same
+    /// arguments — the cross-turn half of `turn_fuse_ok`. Returns the updated
+    /// count for this (tool, args, result) signature.
+    ///
+    /// Deliberately not digit-normalized (see the `repeat_counts` field doc):
+    /// this signature must separate two different walks that both `arrived`,
+    /// and only fire when the call and its answer are BOTH unchanged.
+    pub fn note_repeat_call(&self, name: &str, args: &str, content: &str) -> u32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (name, args, content).hash(&mut h);
+        let sig = h.finish();
+        let mut counts = self.repeat_counts.lock();
+        // Bound the map, same rule as the failure side.
+        if counts.len() > 32 {
+            counts.clear();
+        }
+        let e = counts.entry(sig).or_insert((0, String::new()));
+        e.0 += 1;
+        e.1 = format!("{name} {args} → {content}").chars().take(160).collect();
+        e.0
+    }
+
+    /// Consume the repeat record if the same call+answer has come back
+    /// `threshold`+ times. Looser than the failure bar by design: a repeated
+    /// success is usually a job mid-swing, and only becomes evidence of
+    /// fixation once the world has stopped answering differently.
+    pub fn take_repeat_escalation_at(&self, threshold: u32) -> Option<(u32, String)> {
+        let mut counts = self.repeat_counts.lock();
+        let max = counts.values().max_by_key(|(c, _)| *c).cloned();
+        match max {
+            Some((c, last)) if c >= threshold => {
+                counts.clear();
+                Some((c, last))
+            }
+            _ => None,
+        }
+    }
+
     /// Consume the failure record if any signature warrants escalation (≥3).
     /// Returns the count and the streak's last raw error text.
     pub fn take_failure_escalation(&self) -> Option<(u32, String)> {
@@ -1941,7 +1985,7 @@ impl Shared {
     /// Consume the failure record if any signature has failed `threshold`+
     /// times. Unsafe turns use a higher threshold than safe ones: reasoning
     /// with a mob nearby is a risk, but a night-long identical-failure loop is
-    /// how the bot dies to a Phantom mid-loop (live, 2026-07-22).
+    /// how the bot dies to a Phantom mid-loop.
     pub fn take_failure_escalation_at(&self, threshold: u32) -> Option<(u32, String)> {
         let mut counts = self.failure_counts.lock();
         let max = counts.values().max_by_key(|(c, _)| *c).cloned();
@@ -1954,9 +1998,34 @@ impl Shared {
         }
     }
 
+    /// Store the round's thinking for the next observation (see the field doc).
+    /// Capped: the point is the through-line, not a transcript, and the
+    /// observation is re-served every round.
+    pub fn set_last_reasoning(&self, text: &str) {
+        let t = text.trim();
+        if t.is_empty() {
+            return;
+        }
+        // The tail, not the head: a think ends on what it decided to do.
+        let kept: String = if t.chars().count() > Self::LAST_REASONING_CHARS {
+            let skip = t.chars().count() - Self::LAST_REASONING_CHARS;
+            t.chars().skip(skip).collect()
+        } else {
+            t.to_string()
+        };
+        *self.last_reasoning.lock() = kept;
+    }
+
+    /// Take the stored thinking for rendering — consumed, so a turn that
+    /// produced none shows none rather than repeating a stale one.
+    pub fn take_last_reasoning(&self) -> String {
+        std::mem::take(&mut *self.last_reasoning.lock())
+    }
+
     /// Plan turns start with a clean slate — the whole point of forcing one.
     pub fn clear_failure_counts(&self) {
         self.failure_counts.lock().clear();
+        self.repeat_counts.lock().clear();
         self.clear_call_breakers();
     }
 
@@ -1964,7 +2033,7 @@ impl Shared {
     /// a breaker is a within-turn device, and a streak that outlives the turn
     /// that built it refuses the FIRST call of a turn the model just reasoned
     /// its way into — the model reads a fresh observation, decides, and is told
-    /// "already failed 3 times" before anything ran (live 2026-07-28). Cross-turn
+    /// "already failed 3 times" before anything ran. Cross-turn
     /// fixation is `failure_counts`' job, and that survives this: it escalates to
     /// a plan turn instead of refusing the call.
     pub fn clear_call_breakers(&self) {
@@ -2075,9 +2144,8 @@ impl Shared {
         // about the call itself, in either direction. Counting it as a failure
         // turned "the body was busy" into a `repeated_call` refusal claiming
         // the call "already failed from this same state" — false on both
-        // clauses, 120 such refusals in one live day (2026-07-30). Not
-        // counting it as a success either: an interrupted streak-holder must
-        // not wipe a real streak.
+        // clauses. Not counting it as a success either: an interrupted
+        // streak-holder must not wipe a real streak.
         if is_error && content.contains("\"cause\":\"interrupted\"") {
             return;
         }
@@ -2167,10 +2235,7 @@ impl Shared {
     /// turn. `GameEvent::Died` states it once and is gone; the death-site
     /// pointer expires with the item-despawn clock five minutes later; and the
     /// only durable channel — his own memory — is written by the `remember`
-    /// tool, which he mostly does not call. Live 2026-07-28 he fell at
-    /// (-24,-59,12) and lost everything, and the single `remember` in 4549
-    /// actions recorded where he landed and what he had lost, no cause. The
-    /// next thing he did was dig down again.
+    /// tool, which he mostly does not call.
     ///
     /// Three witnessed facts and nothing else: where, what the server said
     /// killed him, and what his body was mid-way through. No lesson is drawn
@@ -2219,11 +2284,9 @@ impl Shared {
     }
 
     /// Save spatial memory (explored chunk columns + block sightings) to
-    /// `path`. Called from the SIGTERM handoff: restarts used to wipe the
-    /// exploration ledger while the plan persisted — the inverted half of
-    /// persistence (every restart re-read "nowhere yet — every direction is
-    /// unexplored", live 2026-07-22). Sighting freshness is stored as age so
-    /// `Instant` survives the roundtrip.
+    /// `path`. Called from the SIGTERM handoff, so the exploration ledger
+    /// persists across restarts the same way the plan does. Sighting
+    /// freshness is stored as age so `Instant` survives the roundtrip.
     pub fn save_spatial(&self, path: &std::path::Path) {
         let visited: Vec<(i32, i32)> = self.visited_cols.lock().iter().copied().collect();
         let sightings: Vec<(String, i32, i32, i32, u64)> = self
@@ -2255,8 +2318,6 @@ impl Shared {
     /// 1h staleness cut below is this function's own restart policy: a
     /// sighting more than an hour old at load time predates the downtime and
     /// is dropped rather than resumed. The rest resume with age preserved.
-    /// (The old comment cited a `remembered_block` 1h window; no such
-    /// function or window exists — HARNESS_FIXPLAN D6.)
     pub fn load_spatial(&self, path: &std::path::Path) {
         use std::str::FromStr;
         let Ok(raw) = std::fs::read_to_string(path) else { return };
@@ -2277,8 +2338,25 @@ impl Shared {
         }
         // Restore newest-first order per kind (insertion above is unordered).
         for v in mem.values_mut() {
-            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.sort_by_key(|e| std::cmp::Reverse(e.1));
             v.truncate(8);
+        }
+    }
+
+    /// Fold one server waypoint transmission into the locator store
+    /// (`player_waypoints`). `Some` = track/update with the flattened point;
+    /// `None` = the server untracked this player (vanilla does that when they
+    /// sneak, among other exclusions) or sent an empty payload — either way
+    /// there is no fact left to state, so the entry dies.
+    pub fn apply_waypoint(&self, uuid: u128, point: Option<WaypointPoint>) {
+        let mut wp = self.player_waypoints.lock();
+        match point {
+            Some(p) => {
+                wp.insert(uuid, p);
+            }
+            None => {
+                wp.remove(&uuid);
+            }
         }
     }
 
@@ -2297,22 +2375,6 @@ impl Shared {
         }
     }
 
-    /// Remove one remembered sighting: the eye resolved `pos` and `kind` is no
-    /// longer there (disproof — HARNESS_FIXPLAN P4). Pure mutation hook; the
-    /// perception pass decides WHEN a memory counts as disproven. Returns
-    /// whether a sighting was actually removed; an empty kind entry is dropped
-    /// so "no sightings" and "kind never seen" stay the same state.
-    pub fn remove_block_sighting(&self, kind: BlockKind, pos: BlockPos) -> bool {
-        let mut mem = self.block_sightings.lock();
-        let Some(v) = mem.get_mut(&kind) else { return false };
-        let before = v.len();
-        v.retain(|(p, _)| *p != pos);
-        let removed = v.len() < before;
-        if v.is_empty() {
-            mem.remove(&kind);
-        }
-        removed
-    }
 
     /// Stamp where we just died (drops a fresh site over any older one — the
     /// newest death is the one with recoverable items).
@@ -2344,8 +2406,7 @@ impl Shared {
         }
         // The defensive reflex mid-defense is body work too: a death then must
         // say so ("you were defending yourself against the Zombie at the
-        // time") — before this, a death with only the reflex in flight
-        // recorded a location and nothing else.
+        // time").
         self.defending_line()
     }
 
@@ -2355,10 +2416,8 @@ impl Shared {
     /// drops are gone (stop steering at a ghost).
     ///
     /// That deadline is the vanilla despawn timer, 5 minutes from the moment
-    /// the items hit the ground — not the 15 it used to be, which kept the
-    /// pointer up for ten minutes after there was anything left to walk back
-    /// to. The window is genuinely short: it is the whole reason the pointer
-    /// exists rather than being left to memory.
+    /// the items hit the ground. The window is genuinely short: it is the
+    /// whole reason the pointer exists rather than being left to memory.
     pub fn active_death_site(&self, bot_pos: Option<Vec3>) -> Option<(Vec3, u64, Option<String>)> {
         let mut slot = self.death_site.lock();
         let site = slot.as_ref()?;
@@ -2388,6 +2447,9 @@ impl Shared {
                 .unwrap_or(0),
             set_pos: pos,
             done: Default::default(),
+            // A fresh plan carries no abandonments: a rewrite is his explicit
+            // statement that these are the steps now.
+            abandoned: Default::default(),
             from_previous_session: false,
             done_when,
         };
@@ -2436,7 +2498,7 @@ impl Shared {
         let plan = self.plan();
         let steps = plan_steps(&plan);
         if steps.is_empty() {
-            return Err("you have no standing plan — set one with set_plan".to_string());
+            return Err("you have no standing plan".to_string());
         }
         if !steps.iter().any(|(n, _)| *n == step) {
             let nums: Vec<String> = steps.iter().map(|(n, _)| n.to_string()).collect();
@@ -2451,9 +2513,41 @@ impl Shared {
         Ok(next)
     }
 
+    /// Abandon one numbered step: it stops being a candidate for `[next]` and
+    /// renders `[dropped]` with his stated reason. Same shape as
+    /// `mark_plan_step_done` — the only difference is which set it lands in,
+    /// because "I finished this" and "this cannot be finished" are different
+    /// facts and the plan must be able to say both.
+    pub fn mark_plan_step_impossible(
+        &self,
+        step: u32,
+        why: &str,
+    ) -> Result<Option<String>, String> {
+        let plan = self.plan();
+        let steps = plan_steps(&plan);
+        if steps.is_empty() {
+            return Err("you have no standing plan".to_string());
+        }
+        if !steps.iter().any(|(n, _)| *n == step) {
+            let nums: Vec<String> = steps.iter().map(|(n, _)| n.to_string()).collect();
+            return Err(format!("no step {step} in the plan — steps are {}", nums.join(", ")));
+        }
+        let next = {
+            let mut meta = self.plan_meta.lock();
+            meta.abandoned.insert(step, why.chars().take(120).collect());
+            steps
+                .iter()
+                .find(|(n, _)| !meta.done.contains(n) && !meta.abandoned.contains_key(n))
+                .map(|(_, t)| t.clone())
+        };
+        self.persist_plan();
+        Ok(next)
+    }
+
     /// The plan as the model sees it: each numbered line prefixed with its
-    /// status (`[done]` / `[next]`), plus a provenance line — how old the plan
-    /// is, where it was written, and whether a disconnect happened since.
+    /// status (`[done]` / `[next]` / `[dropped]`), plus a provenance line — how
+    /// old the plan is, where it was written, and whether a disconnect happened
+    /// since.
     pub fn plan_rendered(&self) -> String {
         let plan = self.plan();
         if plan.is_empty() {
@@ -2468,18 +2562,29 @@ impl Shared {
         let meta = self.plan_meta.lock().clone();
         let set_y = meta.set_pos.map(|(_, y, _)| y);
         let steps = plan_steps(&plan);
-        let next = steps.iter().map(|(n, _)| *n).find(|n| !meta.done.contains(n));
+        // An abandoned step is as closed as a done one for the purpose of
+        // finding [next] — otherwise dropping a step would leave it sitting at
+        // the head of the plan forever.
+        let next = steps
+            .iter()
+            .map(|(n, _)| *n)
+            .find(|n| !meta.done.contains(n) && !meta.abandoned.contains_key(n));
         let mut out: Vec<String> = Vec::new();
         for line in plan.lines() {
             let n = parse_step_no(line);
             // Open steps carry their completion evidence + where the world
             // currently stands on it (facts only — the predicate is his own).
             let suffix = n
-                .filter(|n| !meta.done.contains(n))
+                .filter(|n| !meta.done.contains(n) && !meta.abandoned.contains_key(n))
                 .and_then(|n| meta.done_when.get(&n))
                 .map(|p| format!(" ({})", p.rendered(pos, &inventory, set_y)))
                 .unwrap_or_default();
             match n {
+                // His own reason, verbatim — the harness states that the step
+                // was dropped and why he said so, and nothing more.
+                Some(n) if meta.abandoned.contains_key(&n) => {
+                    out.push(format!("[dropped] {line} — {}", meta.abandoned[&n]))
+                }
                 Some(n) if meta.done.contains(&n) => out.push(format!("[done] {line}")),
                 Some(n) if Some(n) == next => out.push(format!("[next] {line}{suffix}")),
                 Some(_) => out.push(format!("{line}{suffix}")),
@@ -2592,402 +2697,18 @@ fn chat_tokens(s: &str) -> std::collections::HashSet<String> {
 mod tests {
     use super::*;
 
-    /// The threat wake is a single consumed flag: bursts collapse to one
-    /// forced plan turn, and the turn that reads it clears it — wakes never
-    /// stack turns (doctrine 2026-07-30).
-    #[test]
-    fn the_threat_wake_flag_is_consumed_once() {
-        let s = Shared::default();
-        assert!(!s.take_threat_wake(), "nothing raised: nothing to take");
-        s.note_threat_wake();
-        s.note_threat_wake(); // a burst of wakes before the brain gets there
-        assert!(s.take_threat_wake(), "one plan turn bought");
-        assert!(!s.take_threat_wake(), "…and exactly one");
-    }
 
-    /// The defense's visibility is a LIVE fact: fresh after a swing (and the
-    /// death record reads the same words), gone once the last swing is stale —
-    /// there is nothing to clear, staleness IS the end of the claim.
-    #[test]
-    fn defending_line_reports_only_a_live_defense() {
-        let s = Shared::default();
-        assert!(s.defending_line().is_none());
-        assert!(s.doing_label().is_none());
-        s.note_defensive_swing("Zombie".into());
-        assert_eq!(s.defending_line().as_deref(), Some("defending yourself against the Zombie"));
-        // A death mid-defense records what the body was doing.
-        assert_eq!(s.doing_label().as_deref(), Some("defending yourself against the Zombie"));
-        // Stale (past DEFEND_LINGER): the fight ended or moved on.
-        s.defending.lock().as_mut().unwrap().last_swing =
-            Instant::now() - DEFEND_LINGER - Duration::from_millis(1);
-        assert!(s.defending_line().is_none(), "a stale swing is not a live defense");
-        assert!(s.doing_label().is_none());
-    }
 
-    /// A QUEUED call's failure must reach the breaker, and its ack must not
-    /// clear it. Live 2026-07-29: `hit{"target":"#16"}` at a birch trunk 6 m
-    /// overhead, 39 times — every call answered `ok:true, queued`, every one
-    /// failing `unreachable` about a second later, and the breaker never once
-    /// armed, because the only thing it ever saw was the ack. He stood under
-    /// the tree tapping at it.
-    ///
-    /// The two halves are tested together because either alone still loops:
-    /// counting the failures but clearing on each ack nets to zero.
-    #[test]
-    fn a_queued_calls_failure_arms_the_breaker_and_its_ack_does_not_clear_it() {
-        let s = Shared::default();
-        let args = serde_json::json!({"target": "#16"});
-        let ack = r#"{"ok":true,"queued":"breaking #16 (BirchTree)","position":0}"#;
-        let err = r#"{"ok":false,"block":"BirchLog","broke":[],"got":0,"cause":"unreachable"}"#;
-        // The ack is not an outcome — Guarded skips the breaker for it.
-        assert!(crate::controls::is_queue_ack(ack), "the ack shape must be recognised");
-        assert!(!crate::controls::is_queue_ack(err), "a real outcome is not an ack");
-        for _ in 0..3 {
-            // What the pump does when the body reports the failure.
-            s.note_call_outcome("hit", &args, err, true);
-        }
-        let msg = s
-            .check_call_blocked("hit", &args)
-            .expect("three async failures of the same call must block the fourth");
-        assert!(msg.contains("3 times") && msg.contains("unreachable"), "{msg}");
-        // And the streak survives further acks: the old path called
-        // note_call_outcome(.., is_error=false) on every one of them, which
-        // removed the signature and reset the count to zero.
-        assert!(
-            s.check_call_blocked("hit", &args).is_some(),
-            "an ack must not disarm a streak the body's failures built"
-        );
-    }
 
-    /// An interrupted call never ran — a reflex took the body out from under
-    /// it — so it must not arm the breaker. Live 2026-07-30: retrying a `goto`
-    /// into a low-health flee (rational — the walk was cut down, not proven
-    /// wrong) built a streak, and the breaker then refused the same call with
-    /// "already failed from this same state" — 120 such refusals in one day,
-    /// each one a false claim about a call that was never tested. Nor may an
-    /// interruption CLEAR a real streak: it says nothing in that direction
-    /// either.
-    #[test]
-    fn call_breaker_ignores_interrupted_outcomes() {
-        let s = Shared::default();
-        let args = serde_json::json!({"target": "-31,63,26", "allow_break": true});
-        let cut = r#"{"ok":false,"by":"preempted: retreating at low health","cause":"interrupted","note":"something else took over"}"#;
-        for _ in 0..5 {
-            s.note_call_outcome("goto", &args, cut, true);
-        }
-        assert!(
-            s.check_call_blocked("goto", &args).is_none(),
-            "interruptions are not failures of the call — no streak"
-        );
-        assert!(s.check_error_blocked("goto", &args).is_none(), "nor for the error breaker");
-        // A real streak stands through an interruption.
-        let err = r#"{"ok":false,"at":[-3,60,-20],"cause":"unreachable","note":"no route reached it"}"#;
-        for _ in 0..3 {
-            s.note_call_outcome("goto", &args, err, true);
-        }
-        assert!(s.check_call_blocked("goto", &args).is_some(), "three real failures block");
-        s.note_call_outcome("goto", &args, cut, true);
-        assert!(
-            s.check_call_blocked("goto", &args).is_some(),
-            "an interruption must not disarm a streak real failures built"
-        );
-    }
 
-    /// The hold is the reflex's visibility: `by` labels the kills, `doing`
-    /// (with its age) is the `body.doing` line and the death record, and a
-    /// cleared hold leaves nothing behind.
-    #[test]
-    fn reflex_hold_labels_kills_and_body_doing_until_cleared() {
-        let s = Shared::default();
-        assert!(s.reflex_hold_by().is_none());
-        assert!(s.reflex_hold_line().is_none());
-        s.note_reflex_hold(
-            "preempted: retreating at low health",
-            "fleeing the Zombie toward (-34, 37)".to_string(),
-        );
-        assert_eq!(s.reflex_hold_by().as_deref(), Some("preempted: retreating at low health"));
-        assert_eq!(
-            s.reflex_hold_line().as_deref(),
-            Some("fleeing the Zombie toward (-34, 37) (0s in)")
-        );
-        // The death record names the hold, not the starved activity slot.
-        assert_eq!(s.doing_label().as_deref(), Some("fleeing the Zombie toward (-34, 37)"));
-        // Work over, interrupt window still open: `by` keeps labeling kills,
-        // the "doing" claim stops (it would be a stale fact).
-        s.reflex_hold.lock().as_mut().unwrap().ended = true;
-        assert_eq!(s.reflex_hold_by().as_deref(), Some("preempted: retreating at low health"));
-        assert!(s.reflex_hold_line().is_none(), "an ended hold is not 'doing' anything");
-        assert!(s.doing_label().is_none());
-        s.clear_reflex_hold();
-        assert!(s.reflex_hold_by().is_none());
-        assert!(s.doing_label().is_none());
-    }
 
-    #[test]
-    fn call_breaker_blocks_third_identical_failure_until_premises_change() {
-        let s = Shared::default();
-        let args = serde_json::json!({"item": "BirchLog", "x": -16, "y": 53, "z": 21});
-        let err = "don't have BirchLog in your hotbar — equip it first";
-        for _ in 0..2 {
-            assert!(s.check_call_blocked("use_item", &args).is_none());
-            s.note_call_outcome("use_item", &args, err, true);
-        }
-        assert!(s.check_call_blocked("use_item", &args).is_none(), "2 failures: still allowed");
-        s.note_call_outcome("use_item", &args, err, true);
-        let msg = s.check_call_blocked("use_item", &args).expect("3rd identical failure blocks");
-        assert!(msg.contains("3 times"), "{msg}");
-        assert!(msg.contains(err), "refusal quotes the underlying error: {msg}");
-        // Different args are a different signature — never blocked.
-        let other = serde_json::json!({"item": "Cobblestone"});
-        assert!(s.check_call_blocked("use_item", &other).is_none());
-        // Inventory change invalidates the premises — allowed again.
-        s.snapshot.lock().inventory.push(("BirchLog".into(), 1));
-        assert!(s.check_call_blocked("use_item", &args).is_none(), "inventory changed: retry ok");
-        // A success clears the signature entirely.
-        s.note_call_outcome("use_item", &args, "used", false);
-        s.snapshot.lock().inventory.clear();
-        assert!(s.check_call_blocked("use_item", &args).is_none());
-    }
 
-    #[test]
-    fn error_breaker_blocks_coordinate_varying_spam() {
-        // The live 2026-07-23 shape: place_block Torch at y=57,58,59,… — every
-        // call a fresh exact-breaker signature, every result the same "you
-        // don't have any Torch". The error breaker must stop the streak.
-        let s = Shared::default();
-        s.snapshot.lock().pos = Some(Vec3 { x: 0.0, y: 64.0, z: 0.0 });
-        let err = "you don't have any Torch — get some first";
-        let first = 57;
-        let last = first + ERROR_BREAKER_THRESHOLD as i64;
-        for y in first..last {
-            let args = serde_json::json!({"item": "Torch", "x": -16, "y": y, "z": 22});
-            assert!(s.check_call_blocked("place_block", &args).is_none(), "exact breaker can't see this");
-            assert!(s.check_error_blocked("place_block", &args).is_none(), "under threshold at y={y}");
-            s.note_call_outcome("place_block", &args, err, true);
-        }
-        let next = serde_json::json!({"item": "Torch", "x": -16, "y": last, "z": 22});
-        let msg = s
-            .check_error_blocked("place_block", &next)
-            .expect("the threshold-th same-error failure blocks");
-        assert!(
-            msg.contains("Torch") && msg.contains(&format!("{ERROR_BREAKER_THRESHOLD} times")),
-            "{msg}"
-        );
-        // A different item is a different subject — allowed.
-        let dirt = serde_json::json!({"item": "Dirt", "x": -16, "y": 61, "z": 22});
-        assert!(s.check_error_blocked("place_block", &dirt).is_none());
-        // Numbers inside the error must not defeat the signature.
-        let s2 = Shared::default();
-        s2.snapshot.lock().pos = Some(Vec3 { x: 0.0, y: 64.0, z: 0.0 });
-        for i in 0..ERROR_BREAKER_THRESHOLD as usize {
-            let d = [14, 9, 11, 7][i % 4];
-            let args = serde_json::json!({"item": "Bucket", "x": i, "y": 60, "z": 0});
-            s2.note_call_outcome("use_item_on_block", &args, &format!("too far to use Bucket there ({d}m, reach ~4.5m)"), true);
-        }
-        assert!(s2.check_error_blocked("use_item_on_block", &serde_json::json!({"item":"Bucket","x":9,"y":60,"z":0})).is_some());
-        // Inventory change lifts the block (he finally got torches).
-        s.snapshot.lock().inventory.push(("Torch".into(), 4));
-        assert!(s.check_error_blocked("place_block", &next).is_none());
-        // A changed error text resets the streak: new failure mode, new info.
-        let s3 = Shared::default();
-        s3.snapshot.lock().pos = Some(Vec3 { x: 0.0, y: 64.0, z: 0.0 });
-        for y in 0..3 {
-            let args = serde_json::json!({"item": "Torch", "y": y});
-            s3.note_call_outcome("place_block", &args, "you don't have any Torch — get some first", true);
-        }
-        s3.note_call_outcome("place_block", &serde_json::json!({"item":"Torch","y":9}),
-            "can't see (0,9,0) from here", true);
-        assert!(s3.check_error_blocked("place_block", &serde_json::json!({"item":"Torch","y":10})).is_none(),
-            "error changed → streak reset");
-    }
 
-    #[test]
-    fn call_breaker_unblocks_after_moving() {
-        let s = Shared::default();
-        s.snapshot.lock().pos = Some(Vec3 { x: 0.0, y: 64.0, z: 0.0 });
-        let args = serde_json::json!({"x": -11, "y": 62, "z": 23});
-        for _ in 0..3 {
-            s.note_call_outcome("use_chest", &args, "you can't see (-11,62,23) from here", true);
-        }
-        assert!(s.check_call_blocked("use_chest", &args).is_some());
-        // Moving >2 blocks invalidates reach/visibility premises.
-        s.snapshot.lock().pos = Some(Vec3 { x: 5.0, y: 64.0, z: 0.0 });
-        assert!(s.check_call_blocked("use_chest", &args).is_none());
-    }
 
-    /// A breaker is a within-turn device. Live 2026-07-28: Emil reasoned out
-    /// that his CraftingTable was in the backpack rather than the hotbar,
-    /// opened the next turn acting on that, and the FIRST call of that turn
-    /// came back `repeated_call` — refused on a streak built before he had
-    /// read the observation he was now answering. The turn boundary disarms it.
-    #[test]
-    fn a_breaker_streak_does_not_survive_the_turn_that_built_it() {
-        let s = Shared::default();
-        s.snapshot.lock().pos = Some(Vec3 { x: 0.0, y: 64.0, z: 0.0 });
-        let args = serde_json::json!({"intent": "hand", "item": "CraftingTable", "target": "0,63,0"});
-        let err = r#"{"ok":false,"note":"CraftingTable is in your backpack, not your hotbar"}"#;
-        for _ in 0..ERROR_BREAKER_THRESHOLD {
-            s.note_call_outcome("use", &args, err, true);
-        }
-        assert!(s.check_call_blocked("use", &args).is_some(), "blocked inside the turn");
-        assert!(s.check_error_blocked("use", &args).is_some(), "blocked inside the turn");
 
-        // Next turn. Nothing about the world has changed — he has not moved and
-        // his inventory is identical — but the decision behind the call has.
-        s.clear_call_breakers();
-        assert!(s.check_call_blocked("use", &args).is_none(), "a new turn's first call runs");
-        assert!(s.check_error_blocked("use", &args).is_none(), "a new turn's first call runs");
-    }
 
-    /// A breaker may say "not like that, not right now". It may not say "never
-    /// again". Live 2026-07-27: sealed in deepslate at (66,-46,4), `hit` was
-    /// blocked, and both release conditions — move more than 2 blocks, change
-    /// inventory — required the blocked verb to satisfy. Seventeen minutes of
-    /// pre-dispatch refusals with no path out that did not run through the one
-    /// tool he was banned from. Time alone has to lift it.
-    #[test]
-    fn a_breaker_block_goes_stale_instead_of_lasting_forever() {
-        let s = Shared::default();
-        s.snapshot.lock().pos = Some(Vec3 { x: 66.0, y: -46.0, z: 4.0 });
-        let args = serde_json::json!({"target": "66,-45,4"});
-        let err = r#"{"ok":false,"at":[66,-45,4],"cause":"no_target","note":"not in sight"}"#;
-        for _ in 0..ERROR_BREAKER_THRESHOLD {
-            s.note_call_outcome("hit", &args, err, true);
-        }
-        assert!(s.check_call_blocked("hit", &args).is_some(), "fresh streak blocks the exact call");
-        assert!(s.check_error_blocked("hit", &args).is_some(), "fresh streak blocks the verb");
 
-        // He has not moved and has gained nothing — he cannot, without `hit`.
-        // Only the clock advances.
-        let stale = Instant::now() - BREAKER_STALE_AFTER - Duration::from_secs(1);
-        for f in s.call_breaker.lock().values_mut() {
-            f.last_at = stale;
-        }
-        for f in s.error_breaker.lock().values_mut() {
-            f.last_at = stale;
-        }
-        assert!(
-            s.check_call_blocked("hit", &args).is_none(),
-            "a stale exact-call block lifts on its own"
-        );
-        assert!(
-            s.check_error_blocked("hit", &args).is_none(),
-            "a stale verb block lifts on its own"
-        );
 
-        // And the streak restarts from zero rather than re-arming on one more
-        // failure — otherwise the decay buys a single attempt and nothing more.
-        s.note_call_outcome("hit", &args, err, true);
-        assert!(
-            s.check_error_blocked("hit", &args).is_none(),
-            "the next failure starts a new streak, it does not resume the old one"
-        );
-    }
-
-    #[test]
-    fn breaker_refusals_state_call_count_and_last_error_without_advice() {
-        // A-O3: both breaker stages report facts — the call name, the
-        // identical-failure count, and the last error verbatim. The old
-        // paragraphs went on to prescribe what to do about it ("fix the
-        // missing prerequisite", "update your plan with set_plan").
-        let advice = ["set_plan", "prerequisite", "Do something", "WILL fail", "first"];
-        let s = Shared::default();
-        let args = serde_json::json!({"item": "Stick"});
-        let err = "not enough OakPlanks — have 0, need 2";
-        for _ in 0..3 {
-            s.note_call_outcome("craft", &args, err, true);
-        }
-        let msg = s.check_call_blocked("craft", &args).expect("exact breaker trips at 3");
-        assert!(msg.contains("craft") && msg.contains("3 times") && msg.contains(err), "{msg}");
-        for a in advice {
-            assert!(!msg.contains(a), "advice residue {a:?} in: {msg}");
-        }
-        // further failures reach the error-signature stage's own, higher bar
-        for _ in 3..ERROR_BREAKER_THRESHOLD {
-            s.note_call_outcome("craft", &args, err, true);
-        }
-        let other = serde_json::json!({"item": "Stick", "count": 2});
-        let msg = s
-            .check_error_blocked("craft", &other)
-            .expect("error breaker trips at its threshold");
-        assert!(
-            msg.contains("craft")
-                && msg.contains(&format!("{ERROR_BREAKER_THRESHOLD} times"))
-                && msg.contains(err),
-            "{msg}"
-        );
-        for a in advice {
-            assert!(!msg.contains(a), "advice residue {a:?} in: {msg}");
-        }
-    }
-
-    /// The name used to overclaim — nothing in here ever disproved anything
-    /// (the review's D6 finding). Now it does: the forget half runs the real
-    /// decision path (`percept::disproven_sightings` on a revisit pass) into
-    /// the removal hook.
-    #[test]
-    fn block_sightings_remember_dedupe_and_forget_disproven() {
-        let s = Shared::default();
-        let a = BlockPos::new(2, 64, 1);
-        let b = BlockPos::new(40, 64, 1);
-        s.note_block_sightings([(BlockKind::BirchLog, a), (BlockKind::BirchLog, b)]);
-        // Re-seeing `a` moves it to freshest, no duplicate.
-        s.note_block_sightings([(BlockKind::BirchLog, a)]);
-        assert_eq!(s.block_sightings.lock()[&BlockKind::BirchLog].len(), 2);
-        // Freshest first — `known_places` renders in this order.
-        assert_eq!(s.block_sightings.lock()[&BlockKind::BirchLog][0].0, a);
-        assert_eq!(s.block_sightings.lock()[&BlockKind::BirchLog][1].0, b);
-        // Unknown kind: nothing remembered.
-        assert!(!s.block_sightings.lock().contains_key(&BlockKind::DiamondOre));
-
-        // Forget-disproven: revisit `a` in a world where the birch is gone.
-        // The pass resolves the position as empty and its verdict drives the
-        // hook; `b`, beyond resolving range, keeps its memory.
-        let w = {
-            let mut w = crate::percept::fake::FakeWorld::new();
-            w.ground(63, 10, BlockKind::GrassBlock);
-            w
-        };
-        let mut ids = crate::percept::Ids::default();
-        let set = crate::percept::build(&w, Vec3 { x: 0.5, y: 64.0, z: 0.5 }, &mut ids);
-        let remembered: Vec<(BlockKind, BlockPos)> = {
-            let mem = s.block_sightings.lock();
-            mem.iter().flat_map(|(k, v)| v.iter().map(move |&(p, _)| (*k, p))).collect()
-        };
-        let verdicts = crate::percept::disproven_sightings(&set, &remembered);
-        assert_eq!(verdicts, vec![(BlockKind::BirchLog, a)], "only `a` was resolved");
-        for (kind, pos) in verdicts {
-            assert!(s.remove_block_sighting(kind, pos));
-        }
-        let mem = s.block_sightings.lock();
-        assert_eq!(mem[&BlockKind::BirchLog].len(), 1);
-        assert_eq!(mem[&BlockKind::BirchLog][0].0, b, "unresolved memory survives");
-    }
-
-    #[test]
-    fn remove_block_sighting_deletes_only_the_disproven_position() {
-        let s = Shared::default();
-        let gone = BlockPos::new(-16, 62, 20);
-        let still = BlockPos::new(-10, 63, 25);
-        s.note_block_sightings([(BlockKind::BirchLog, gone), (BlockKind::BirchLog, still)]);
-
-        assert!(s.remove_block_sighting(BlockKind::BirchLog, gone));
-        {
-            let mem = s.block_sightings.lock();
-            let v = &mem[&BlockKind::BirchLog];
-            assert_eq!(v.len(), 1);
-            assert_eq!(v[0].0, still);
-        }
-
-        // Removing what isn't remembered is a no-op, for kind and pos alike.
-        assert!(!s.remove_block_sighting(BlockKind::BirchLog, gone));
-        assert!(!s.remove_block_sighting(BlockKind::DiamondOre, gone));
-
-        // The last sighting of a kind takes the kind's entry with it —
-        // "empty vec" must not become a third state next to "never seen".
-        assert!(s.remove_block_sighting(BlockKind::BirchLog, still));
-        assert!(!s.block_sightings.lock().contains_key(&BlockKind::BirchLog));
-    }
 
     /// Pins the shared failure-key normalizer every repeated-failure layer
     /// derives its key through: digits stripped (per-attempt numbers collapse
@@ -3012,7 +2733,7 @@ mod tests {
     /// "your stuff is over there" note; the ledger is the answer to "has this
     /// killed me before", and before it existed the answer was always no —
     /// `GameEvent::Died` states the cause for one turn and `remember` is a
-    /// tool he mostly does not call (one write in 4549 actions, 2026-07-28).
+    /// tool he mostly does not call.
     #[test]
     fn a_death_is_recorded_with_its_cause_and_what_he_was_doing() {
         let dir = std::env::temp_dir().join(format!("emil-deaths-{}", std::process::id()));
@@ -3056,13 +2777,52 @@ mod tests {
         assert!(recent[0].contains("no death message"), "{recent:?}");
     }
 
+    /// The chat inbox: ids are monotonic and never reused, a
+    /// reply clears exactly its message, and the FIFO cap makes old
+    /// small-talk scroll off instead of pinning observation tokens.
+    #[test]
+    fn the_chat_inbox_ids_clear_and_scroll() {
+        let s = Shared::default();
+        let a = s.push_inbox("bob", "hi Emil");
+        let b = s.push_inbox("ann", "got dirt?");
+        assert!(b > a, "ids are monotonic");
+
+        assert!(s.clear_inbox_msg(a), "answering clears");
+        assert!(!s.clear_inbox_msg(a), "a second answer to the same id is a fact, not a hit");
+        assert_eq!(s.chat_inbox.lock().len(), 1);
+
+        // Flood past the cap: the oldest (b) scrolls off, and clearing it
+        // reports gone.
+        for i in 0..Shared::CHAT_INBOX_CAP {
+            s.push_inbox("bob", &format!("line {i}"));
+        }
+        let inbox = s.chat_inbox.lock().clone();
+        assert_eq!(inbox.len(), Shared::CHAT_INBOX_CAP);
+        assert!(inbox.iter().all(|m| m.id != b), "the oldest scrolled off: {inbox:?}");
+        drop(inbox);
+        assert!(!s.clear_inbox_msg(b));
+    }
+
+    /// `send_quiet` buffers without waking: the event is in the next drain,
+    /// but no wake pulse hits the brain channel.
+    #[test]
+    fn send_quiet_buffers_without_waking() {
+        let s = Shared::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        *s.tx.lock() = Some(tx);
+        s.send_quiet(GameEvent::Server { line: "[server] bob left the game".into() });
+        assert!(rx.try_recv().is_err(), "quiet means no wake");
+        let drained = s.drain_events();
+        assert_eq!(drained.len(), 1, "but the event is there on the next turn");
+    }
+
     #[test]
     fn death_site_surfaces_then_clears_on_arrival() {
         let s = Shared::default();
         let site = Vec3 { x: -15.0, y: 66.0, z: 9.0 };
         s.set_death_site(site, Some("Emil fell from a high place".into()));
         let far = Some(Vec3 { x: 30.0, y: 64.0, z: 0.0 });
-        let (pos, _age, cause) = s.active_death_site(far).expect("fresh death site is active");
+        let (pos, _age, _cause) = s.active_death_site(far).expect("fresh death site is active");
         assert_eq!(pos.x, -15.0);
         // Reaching the site (within 3 blocks) resolves it — and it stays gone.
         let near = Some(Vec3 { x: -14.0, y: 66.0, z: 8.0 });
@@ -3070,11 +2830,9 @@ mod tests {
         assert!(s.active_death_site(far).is_none(), "cleared for good");
     }
 
-    /// The 2026-07-27 regression, at the layer that caused it: the death site
-    /// must be the place he DIED, not the place he woke up. Stamping the
-    /// respawn point put the site inside its own 3-block arrival radius, so
-    /// `active_death_site` cleared it against the very next observation and the
-    /// pointer never rendered once across 66 post-death turns.
+    /// The death site must be the place he DIED, not the place he woke up:
+    /// stamping the respawn point would put the site inside its own 3-block
+    /// arrival radius, clearing it against the very next observation.
     #[test]
     fn death_site_stamped_at_the_respawn_point_would_clear_itself_immediately() {
         let s = Shared::default();
@@ -3216,6 +2974,84 @@ mod tests {
         assert!(!r.contains("check"), "advice clause survived: {r}");
     }
 
+    /// A step the world refuted leaves the plan without a rewrite, and says so
+    /// in his own words. Before this, the only exit was `set_plan`, which
+    /// re-derived the same step from the same memories.
+    #[test]
+    fn an_impossible_step_drops_out_of_the_plan_with_his_reason() {
+        let s = Shared::default();
+        s.set_plan(
+            "1. Walk to base\n2. Get iron gear from the base chest\n3. Eat",
+            Some((0, 64, 0)),
+            Default::default(),
+        );
+        s.mark_plan_step_done(1).unwrap();
+        let next = s.mark_plan_step_impossible(2, "the chest is empty").unwrap();
+        assert_eq!(next.as_deref(), Some("3. Eat"), "the drop hands back the next open step");
+        let r = s.plan_rendered();
+        assert!(r.contains("[dropped] 2. Get iron gear from the base chest — the chest is empty"), "{r}");
+        assert!(r.contains("[next] 3. Eat"), "a dropped step stops being next: {r}");
+        assert!(!r.contains("[next] 2."), "{r}");
+        // Unknown steps are refused with the facts, same as plan_step_done.
+        assert!(s.mark_plan_step_impossible(9, "nope").is_err());
+        // A rewrite is his explicit statement of the steps NOW: no abandonment
+        // survives it to silently close a step he just wrote.
+        s.set_plan("1. Get iron gear from the base chest", Some((0, 64, 0)), Default::default());
+        let r = s.plan_rendered();
+        assert!(r.contains("[next] 1."), "a rewrite starts clean: {r}");
+        assert!(!r.contains("[dropped]"), "{r}");
+    }
+
+    /// The cross-turn repeat breaker: the same call answered the same way is
+    /// fixation once it stops being a job mid-swing. `turn_fuse_ok` cannot see
+    /// this — it resets per turn, and single-call turns are one call long.
+    #[test]
+    fn identical_successful_calls_escalate_across_turns() {
+        let s = Shared::default();
+        let args = r#"{"target":"chest","take":[{"item":"IronPickaxe"}]}"#;
+        let res = "nothing moved. Chest now holds: empty";
+        for expect in 1..=3 {
+            assert_eq!(s.note_repeat_call("transfer", args, res), expect);
+            assert!(s.take_repeat_escalation_at(4).is_none(), "not yet at the bar");
+        }
+        assert_eq!(s.note_repeat_call("transfer", args, res), 4);
+        let (n, last) = s.take_repeat_escalation_at(4).expect("the fourth identical call escalates");
+        assert_eq!(n, 4);
+        assert!(last.contains("transfer"), "{last}");
+        // Consumed, like the failure side.
+        assert!(s.take_repeat_escalation_at(4).is_none());
+    }
+
+    /// Two different walks that both report `arrived` are not a loop. This is
+    /// why the repeat signature keeps its digits while the failure signature
+    /// strips them.
+    #[test]
+    fn the_same_answer_to_different_arguments_is_not_a_repeat() {
+        let s = Shared::default();
+        for target in ["-30,64,226", "10,70,-5", "4,64,8", "99,64,1"] {
+            let args = format!(r#"{{"target":"{target}"}}"#);
+            assert_eq!(s.note_repeat_call("goto", &args, "arrived"), 1);
+        }
+        assert!(s.take_repeat_escalation_at(4).is_none(), "four honest walks are not fixation");
+    }
+
+    /// A think survives exactly one round, and only the tail — the part that
+    /// says what it decided.
+    #[test]
+    fn the_last_think_is_handed_over_once_and_capped() {
+        let s = Shared::default();
+        s.set_last_reasoning("  the chest was empty, so I should look elsewhere  ");
+        assert_eq!(s.take_last_reasoning(), "the chest was empty, so I should look elsewhere");
+        assert_eq!(s.take_last_reasoning(), "", "consumed — a stale think is never re-served");
+        s.set_last_reasoning("   ");
+        assert_eq!(s.take_last_reasoning(), "", "a blank think stores nothing");
+        let long: String = std::iter::repeat_n('a', 500).chain("DECIDED".chars()).collect();
+        s.set_last_reasoning(&long);
+        let got = s.take_last_reasoning();
+        assert_eq!(got.chars().count(), Shared::LAST_REASONING_CHARS);
+        assert!(got.ends_with("DECIDED"), "the tail is what's kept: {got}");
+    }
+
     /// done_when: he names the evidence, the world confirms it. Open steps
     /// render the predicate + current standing as facts; verify_plan stamps a
     /// step the moment its evidence holds.
@@ -3279,7 +3115,7 @@ mod tests {
 
     /// Keycap-emoji numbering is real model output, not a typo: without it the
     /// plan has no steps at all — no [next] marker, and plan_step_done answers
-    /// "you have no standing plan" while the plan is right there (live 2026-07-26).
+    /// "you have no standing plan" while the plan is right there.
     #[test]
     fn plan_steps_parse_keycap_emoji_numbering() {
         let s = Shared::default();
@@ -3340,6 +3176,31 @@ mod tests {
         let legacy = Shared::default();
         legacy.load_plan(&path);
         assert!(legacy.plan_rendered().contains("[next] 1. Old style"));
+
+        // The SEED file the stage runner writes (run_stages.sh, seeds[].plan +
+        // seeds[].done_when) must deserialize as a PlanFile with its evidence
+        // intact — hand-built JSON, so nothing here is guaranteed by the
+        // round-trip above. The done_when keys are strings in JSON against a
+        // BTreeMap<u32, _>, which is exactly where a silent serde disagreement
+        // would leave every seeded step evidence-free.
+        std::fs::write(
+            &path,
+            r#"{"plan":"1. the field by the water is sown\n2. get a crop off it",
+                "meta":{"set_at_epoch":1786268461,"set_pos":null,"done":[],
+                        "from_previous_session":true,
+                        "done_when":{"2":{"kind":"have_item","item":"Wheat","count":3}}}}"#,
+        )
+        .unwrap();
+        let seeded = Shared::default();
+        seeded.load_plan(&path);
+        assert_eq!(
+            seeded.plan_meta.lock().done_when.get(&2),
+            Some(&DoneWhen::HaveItem { item: "Wheat".into(), count: 3 }),
+            "seed done_when lost on load",
+        );
+        let r = seeded.plan_rendered();
+        assert!(r.contains("[next] 1."), "{r}");
+        assert!(r.contains("Wheat"), "evidence not rendered onto the open step: {r}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

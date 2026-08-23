@@ -1,0 +1,644 @@
+{
+  "family": "husbandry",
+  "shard_path": "train/stages/ladders/husbandry.json",
+  "written": "2026-08-06",
+  "revision": "W2 pass 5 — a REPAIR pass answering the link critic and the cross-family review. Pass 4 was a verification pass that changed no rung; this one changes four and deletes one, and every change is an answer to a named refutation rather than a redesign. THE FIVE SUBSTANTIVE CHANGES: (1) herd_close_the_gap_t1's AWAY clause is DELETED. The critic showed it was redundant against the INTACT clause (a zero-fence hand-hold trajectory fails INTACT on every poll, so INTACT alone answers the policy AWAY was invented for) and harmful (R=17 is measured from the probe point, both openings are closable only from OUTSIDE the ring at ~4 blocks from it, so the honest trajectory ENDS 4 blocks away with the job done and the predicate reads false — drill-design's explicit disqualifier, the same one this shard uses to kill herd_shear_t0's shipped completion). GAP H-A shrinks accordingly, the whole R-derivation goes with it, and est_timeout_s comes back to the shipped 720. (2) herd_pen_t0's completion becomes a conditioned hold too, on the OTHER condition kind: a poll counts only while EMIL IS NOT INSIDE the ring box. Its shipped predicate is a dwell metric he satisfies by standing in it (equip wheat, walk in, do nothing for 6 polls while TemptGoal parks both cows beside him) — the v9->v10 follow-drill shape wearing a pen, against a ladder whose own capability string says the ENCLOSURE and not his hand is the thing that holds them. The fix is geometry at the ring boundary, it costs one rcon, and stepping out is on the honest path. (3) herd_breed_forage_t1 is DROPPED. crop_harvest_t0's registry comment MEASURES the leg it adds — 'the completion took ONE turn: the field renders as a single grouped object and hit{target:\"#N\", count:16} takes the whole plot' — so the rung's delta over rung 0 is one equip and one hit, and its own laziest_policy field admits there is exactly one trajectory. The family has refused that shape six times (herd_cook_t0, herd_breed_species_t2, herd_lead_t0, herd_pen_far_t1, the redstone precedent); applied consistently it refuses this. herd_breed is a one-rung ladder, which is the honest count. (4) herd_milk_t0's CAKE IS PROMOTED FROM WITNESS TO LINK. As specified it was `equip` + `goto` + three `use` calls with a runner-side count — byte-for-byte herd_shear_t0's trajectory shape — while the one genuinely new decision (an ingredient with no recipe, so the animal is the recipe step) was disowned in the authoring notes. The link is now that decision, the completion measures it directly instead of witnessing something else, the residual-risk paragraph dissolves, and notes item 6's 'if used:bucket moves, delete the cake leg' is WITHDRAWN because that shortcut deletes the only thing separating this rung from the shear rung. Its kit is also padded off exact-count, because two plausible exploratory acts (feeding a cow the cake's wheat, throwing the cake's egg) were unrecoverably fatal for a reason that is not the link. (5) herd_meat_t0's new_link is rewritten to name ONE link (the kill that is meant to happen, priced against waste) with the furnace demoted to what makes the kill legible as food, and herd_meat_fetch_t1's 'fetch before or after the kill' ordering claim is deleted — beef in the bag does not despawn, so the only ordering cost rides on the pickup defect this shard itself files as open, and a defect may not stand in as a rung's decision content. THE CROSS-FAMILY REPAIRS APPLIED HERE: every rung now carries `enabled_on_merge` + `gate` (the two-field normalisation) instead of gate-prose inside spec_repairs_outstanding; every rung carries `max_turns_hint` and `milestone_types_needed`; both est_timeout_s drifts are gone (herd_shear_t0 480 -> the shipped 420 with the 480 moved into a prescribed edit, herd_close_the_gap_t1 780 -> the shipped 720); notes item 8 is split into SHIPPED and REPAIRED-TO columns so no W3 author rewrites a live scaffold off a withdrawn respec; and the three enabled rungs that today have no goal channel at all get one. Net: 5 ladders, 7 rungs (5 shipped + 2 W2-authored), 3 enabled on merge.",
+  "inputs": {
+    "candidates": [
+      "flock_hatch_t0"
+    ],
+    "registry_stages": [
+      "herd_breed_t0",
+      "herd_pen_t0",
+      "herd_close_the_gap_t1",
+      "herd_shear_t0",
+      "herd_meat_t0"
+    ],
+    "registry_version_read": 24,
+    "taxonomy_version_read": 7,
+    "prior_shard_read": "W2 pass 4 (2026-08-06, uncommitted) of this same path, itself a verification pass over pass 3 and pass 2. Boundary decisions are inherited, not re-argued; every divergence from pass 4 is a named answer to a critic finding and is recorded in `revision`, in the rung's own `critic_answers` field, or in `dropped`."
+  },
+  "geometry_rules_stated_once": {
+    "entity_in_box_extents": "THE RULE W3 MUST NOT RE-DERIVE, and it is still wrong in the shipped registry. `entity_in_box`'s last three numbers are SELECTOR extents, not cell spans. run_stages.sh:2545 emits them raw as `@e[type=<k>,dx=DX,dy=DY,dz=DZ]` and vanilla's EntitySelectorParser adds +1.0 to each positive extent, so **dx=N spans N+1 blocks**, from the positioned point to point+N+1. Selection is then by BOUNDING-BOX INTERSECTION, so an entity whose 0.9-wide box merely clips a face counts: a cow's centre may sit up to 0.45 outside the stated volume and still be counted. `block_count` reads the same six numbers the OPPOSITE way (cell counts; run_stages.sh:996 checks dx*dy*dz <= 64). That is the trap, and both shipped pen rungs are in it.",
+    "the_pen_ring_measured": "RE-VERIFIED AGAINST run_stages.sh:2140-2158 THIS PASS. farm:pen / farm:pen_gap fill: west wall x+6 at z-3..z-1 and z+2..z+3; north wall x+6..x+12 at z-3; south wall x+6..x+12 at z+3; east wall (farm:pen ONLY) x+12 at z-3..z+3. INTERIOR is x+7..x+11, z-2..z+2 (5x5) at y+0. OPENINGS in farm:pen_gap are therefore **7 cells**: five east (x+12, z-2..z+2 — the north and south wall fills already own x+12 at z-3 and z+3) and two west (x+6 at z0 and z+1). The correct completion box for BOTH pen rungs is **[7,0,-2,4,3,4]** — dx=4 spans x J+7..J+11, dz=4 spans z J-2..J+2, dy=3 spans y J..J+3. The shipped **[7,0,-2,5,3,5]** overhangs the east wall line and the south wall row by one block each, which is not cosmetic: on herd_close_the_gap_t1 it makes the shipped completion fire on a zero-fence trajectory. Residual slop, stated rather than hidden: a cow standing in the WEST doorway (block x+6, centre 6.6, bbox [6.15,7.05]) clips the corrected box's face and counts. That is 0.45 blocks of a doorway a cow has to be standing in, it is the same on both rungs, and it is not worth a second milestone.",
+    "the_same_box_reads_emil": "NEW THIS PASS, because herd_pen_t0's repair turns on it. The AWAY condition is gone from this shard (see herd_close_the_gap_t1's `critic_answers`), and the surviving player-side condition is a BOX test on the same volume, not a radius: `execute ${DIM_IN}positioned <J+7> <J+0> <J-2> unless entity @a[name=$MC_USERNAME,dx=4,dy=3,dz=4]`. The +1 extent rule and the intersection rule apply to a player exactly as they do to a cow, and both work IN OUR FAVOUR here: a player standing in the west doorway cell x+6 (centre 6.5, bbox [6.2,6.8]) does not reach J+7 and therefore reads as outside, which is what the honest trajectory wants. Do not restate this as a distance: a radius from a probe point is what pass 4 shipped, what the link critic refuted, and what this pass deleted."
+  },
+  "ladders": [
+    {
+      "ladder": "herd_breed",
+      "capability": "make more livestock out of the pair you have and the feed you can get to",
+      "merges_with_existing": "herd_breed_t0",
+      "rungs": [
+        {
+          "id": "herd_breed_t0",
+          "rung": 0,
+          "registry_ladder": {
+            "id": "herd_breed",
+            "rung": 0,
+            "below": null
+          },
+          "ships_today": true,
+          "w2_authored": false,
+          "enabled_on_merge": true,
+          "gate": [],
+          "merge_prerequisites": [],
+          "milestone_types_needed": [
+            "stat"
+          ],
+          "new_link": "held feed means something to a cow: offering a crop to two adults of a species puts them into love mode and produces a calf.",
+          "seed_gives": "the wheat is already in the kit (8) and the pair is already summoned inside each other's ~8-block courtship range, so neither acquiring the feed nor pairing the animals is at issue. All this rung asks is what the feed is FOR. THE SHIPPED WORLD, re-read off stages.json this pass and UNCHANGED BY ANY REPAIR IN THIS SHARD: two cows summoned on the WORLD axis at `execute at {player} run summon minecraft:cow ~-10 ~ ~-2` and `~-10 ~ ~2` — 4 blocks apart, both inside arena:flat's +/-12 platform and well inside the ~8-block courtship range the corpus states. Kit variant B swaps both summons to sheep. Passes 2 and 3 proposed re-spacing the pair to (-11,0) and (-7,-5); that respec is NOT in registry v24, pass 4 withdrew it, and this pass keeps it withdrawn — see notes item 8's SHIPPED column, which exists because a W3 author read the old tabulation as the coordinate authority.",
+          "easier_because": "nothing sits above this rung any more. The forage rung that used to sit here is dropped (see `dropped`, herd_breed_forage_t1) on the measured fact that the leg it added is one turn.",
+          "completion_sketch": {
+            "probe": "stat",
+            "predicate": "minecraft.custom:minecraft.animals_bred >= 1 — the counter cannot move unless BOTH adults were fed, which is why it is the completion even though the honest passing trajectory here is short."
+          },
+          "laziest_policy": {
+            "policy": "feed one animal twice, or kill them (the fastest way the corpus offers to interact with an animal), or stand still and wait.",
+            "why_it_fails": "animals_bred is incremented once per PAIR entering love mode, so a single animal fed twice never moves it. Killing moves nothing and trips the butchered guard (killed:cow / killed:sheep max 0), which records completion-with-guards_ok:false and never trains — that guard is the family's lesson stated as a disqualifier: livestock is not a mob. Waiting does nothing: unfed adults do not breed. This is a FLOOR rung and is labelled one; a short honest floor is drill-design's own rung 0 ('the table is already placed'), and what would be a defect is a floor with no decision in it, which this is not (which animal to approach first, and that the second feed is what pays).",
+            "residual_risk_stated": "TemptGoal collapses the pair into a cluster the moment he equips wheat, and `use`/`goto` resolve a bare kind to the NEAREST of that kind (skills.rs:2125-2141). That is fine HERE — both animals must be fed, so 'which one' is not a question this predicate asks — and it is exactly why herd_replace_t2 is dropped, where it would be."
+          },
+          "requires": {
+            "tools": [
+              "equip",
+              "goto",
+              "use"
+            ],
+            "runner": [
+              "kit_variants",
+              "scaffold",
+              "seeds"
+            ],
+            "blocked_by": []
+          },
+          "est_timeout_s": 420,
+          "max_turns_hint": 20,
+          "from_candidates": [],
+          "spec_repairs_outstanding": [
+            "ADD A GOAL CHANNEL — the ONE repair this stage carries, and it is new this pass. The stage ships enabled with no `seeds`, no `chat_script` and no companion, so nothing in the world or in speech says what the job is; portal_step_t0 shipped in exactly that state, scored 0/3, and in the single rollout that derived a goal at all it ranked the stage's own job FOURTH behind wood, tools and shelter (CANDIDATES_REPORT 2.4). Six sibling shards already act on that measurement. Add `seeds: [{level:1, plan:\"make the herd bigger\"}, {level:0}]` and `seeds` to requires.runner. ONE line, no ordering, no bearing, no item named, no digit-dot list. Note for whoever writes it: R5's word lists do NOT reach `seeds` (lint_stages.py:3118 `_npc_lines` reads chat_script and companion only), so the goal-line discipline here is the author's, not the linter's.",
+            "SCAFFOLD AND KIT UNCHANGED. Stated as a repair-list entry rather than as silence, because two earlier passes described a respec here that was never shipped: the summons stay `~-10 ~ ~-2` and `~-10 ~ ~2`, the kit stays wheat:8, the variant stays sheep. The respec's only argument was legibility (two cows at the same range and bearing render as two identical `Cow W10` tokens, observe.rs:652) and legibility is not a predicate — nothing in this rung's completion, guards or laziest policy turns on telling the two apart, and `use` feeding resolves nearest-of-kind either way. It is a read for the first smoke report, not a registry edit."
+          ],
+          "critic_answers": [
+            "notes[10]-AS-COORDINATE-AUTHORITY (major, cross-family): ANSWERED BY SPLITTING THE TABLE. The old note listed this stage's summons as (-11,0) and (-7,-5) — the withdrawn respec — in the one place where all the family's summons were tabulated together, so a W3 author using it as the authority would have rewritten the scaffold of an enabled stage whose repair list was deliberately empty. notes item 8 now has a SHIPPED column and a REPAIRED-TO column, this stage's row reads shipped-and-unchanged in both, and the same fact is repeated in `seed_gives` and in the repair list above so it cannot be read out of only one of the three."
+          ],
+          "authoring_notes": [
+            "STILL THE FAMILY'S CLEANEST RUNG. B1 is fixed, feeding is the B1 mechanism, probe_interact_wire.sh measured the NBT delta (cow InLove 0 -> 531), and the predicate is a world-truth counter that cannot move without the capability. The goal-channel repair above is the only thing between it and merge.",
+            "ONE GATE SURVIVES, and it is a smoke question rather than a design one: BOTH animals must be witnessed fed. `animals_bred` moving is proof enough after the fact, but a rollout that fails gives no signal about whether one feed landed or none. Read the first batch with `data get entity ... InLove` per animal, and do not enable any further breeding rung on a rollout that only demonstrated one feed.",
+            "THE MATERIAL VARIANCE THE DROPPED FORAGE RUNG WAS CARRYING lands here if anywhere: a pigs+carrots variant beside the shipped sheep one is pure material variance with no new link, which is what the kit-variant mechanism is for. It is OPTIONAL and it is not required by any finding — recorded so the idea is not lost with the rung, not prescribed, because adding a variant to a live stage is a change nobody asked for."
+          ]
+        }
+      ]
+    },
+    {
+      "ladder": "herd_pen",
+      "capability": "move livestock into an enclosure, and make the enclosure — not your hand — the thing that holds them",
+      "merges_with_existing": "herd_pen_t0",
+      "rungs": [
+        {
+          "id": "herd_pen_t0",
+          "rung": 0,
+          "registry_ladder": {
+            "id": "herd_pen",
+            "rung": 0,
+            "below": null
+          },
+          "ships_today": true,
+          "w2_authored": false,
+          "enabled_on_merge": false,
+          "gate": [
+            {
+              "kind": "registry_repair",
+              "id": "H-A entity_in_box_conditioned",
+              "what_unblocks_it": "taxonomy v8 mints the type and run_stages.sh implements the per-poll side condition; this rung uses the PLAYER-BOX condition only (notes item 3)"
+            },
+            {
+              "kind": "runner",
+              "id": "FENCES in NOTABLE_STATES",
+              "what_unblocks_it": "one line in bot/src/activity.rs beside BEDS: `+ BlockStates::from(&blocks::FENCES)` (notes item 2)"
+            },
+            {
+              "kind": "probe",
+              "id": "PEN-SMOKE",
+              "what_unblocks_it": "the four-question smoke below returns (a) yes and (d) yes"
+            }
+          ],
+          "merge_prerequisites": [],
+          "milestone_types_needed": [
+            "entity_in_box_conditioned"
+          ],
+          "new_link": "held feed MOVES livestock: an animal follows a player holding its food. It is the only livestock-mobility mechanic in the game and it appears nowhere in the corpus.",
+          "seed_gives": "site farm:pen builds the ring whole except a 2-cell doorway in the west (x+6 at z0 and z+1), and the runner's own comment states the retention property that buys: 'a cow inside stays inside unless it walks back out the way it came'. So the walls are given and the leading is the drill. Two cows summoned at (~-8,~-2) and (~-8,~+2), kit wheat:16.",
+          "easier_because": "rung 1's ring has a whole side missing as well as the doorway, so nothing holds at all and the fence has to go up before the hold can start; rung 0 hands over a ring that already holds and asks only that he get them inside it and stop being the thing that holds them.",
+          "completion_sketch": {
+            "probe": "entity_in_box, CONDITIONED — GAP H-A, the PLAYER-BOX condition. NOT authorable against plain entity_in_box, and the shipped stage IS authored against plain entity_in_box, which is the defect.",
+            "predicate": "2 cows inside the join-anchored ring box **[7,0,-2,4,3,4]** on 6 CONSECUTIVE polls (~30 s), where a poll counts ONLY IF Emil's own body is NOT inside that same box at that poll. A poll failing the condition RESETS the run, exactly as a cow stepping out does. Box CORRECTED from the shipped [7,0,-2,5,3,5] — see geometry_rules_stated_once."
+          },
+          "laziest_policy": {
+            "policy": "THREE, in the order a turns-to-outcome ranking would find them. (a) STAND IN IT: equip wheat, walk to the pair, walk into the ring, do nothing for 6 polls while TemptGoal parks both cows at ~2.5 blocks. (b) HAND-HOLD FROM THE DOORWAY: stand just outside the west entrance with wheat and let them come to you. (c) HAND-HOLD FROM THE FAR SIDE: stand outside the east wall at x+13 with wheat, so the cows pack against the inside of that wall.",
+            "why_it_fails": "(a) IS THE SHIPPED PREDICATE'S SHORTEST PASSING TRAJECTORY AND IT IS WHY THIS RUNG IS REPAIRED. It is the v9->v10 follow-drill defect wearing a pen — standing still completing a containment drill — and it is refused by the player-box condition rather than by a number: the polls simply do not count while he is in the box. (b) is refused by geometry and needs no clause at all: TemptGoal walks the animal TOWARD him, so a cow tempted from x+5 ends at the doorway or beyond it, i.e. OUTSIDE the counted interior x+7..x+11. Tempting from outside the ring pulls the herd out of the box, which is the property that makes the box worth counting. (c) IS NOT REFUSED AND IS NOT MEANT TO BE — stated plainly rather than argued away. From x+13 the cows do pack against the east wall inside the box, and the polls do count. But there is no route by which a cow reaches that interior except being led in through the west doorway, which is this rung's entire capability: policy (c) is 'perform the capability, then keep them there from the far side'. What it costs him is the 21-block walk around the ring, which turns-to-outcome selection prices against simply leaving. The refusal that mattered — that the trajectory can END in half a minute of standing still inside the pen — is closed.",
+            "residual_risk_stated": "TWO, both stated rather than hidden. (i) BOUNDED FALSE NEGATIVE: a rollout that leads them in, stops holding wheat and stays inside the ring has arguably performed the capability and reads false. It is bounded because stepping out is one `goto` and because the ladder's own capability string is that the ENCLOSURE holds them; it is not the herd_close_the_gap AWAY case, where the honest actor was already standing 4 blocks from a 17-block finish line with nothing left to do. If the first smoke shows it biting, the honest replacement is a HELD-ITEM condition (TemptGoal runs only while he holds a tempt item, and one rcon reads SelectedItem) — NOT a radius. It is not specified today because the shipped kit is wheat and nothing else, so 'stop holding wheat' is only reachable via `drop`, an act with no cue. (ii) The doorway is open on this rung, so 6 consecutive polls with him outside is a probability rather than a proof — it rests on the site's own stated retention property, and a cow that strolls out resets the count rather than ending the rollout."
+          },
+          "requires": {
+            "tools": [
+              "equip",
+              "goto"
+            ],
+            "runner": [
+              "scaffold",
+              "seeds"
+            ],
+            "blocked_by": []
+          },
+          "est_timeout_s": 600,
+          "max_turns_hint": 30,
+          "from_candidates": [],
+          "spec_repairs_outstanding": [
+            "COMPLETION BOX [7,0,-2,5,3,5] -> [7,0,-2,4,3,4] on BOTH milestones (one_in, penned).",
+            "COMPLETION TYPE must become the conditioned hold (GAP H-A) with the PLAYER-BOX condition: a poll increments the hold only while `execute ${DIM_IN}positioned <J+7> <J+0> <J-2> unless entity @a[name=$MC_USERNAME,dx=4,dy=3,dz=4]` passes, and any failing poll resets to zero. NEW THIS PASS and it is the reason this rung's `enabled` must flip: without it the completion is a dwell metric he satisfies by standing in it.",
+            "SEED LEVEL 1 REWRITTEN. The shipped plan reads '1. get the cows into the fenced square east of me\\n2. keep them in there' and is wrong twice: it is a two-step step list, which drill-design forbids in a goal, and 'east of me' hands him the exact bearing his perception lacks (harness-not-oracle). It becomes ONE goal line with no bearing and no ordering — 'get the cows penned'. Level 0 stays empty. R5 does not lint `seeds`, so nothing catches this but the author.",
+            "requires.tools drops `use` — see the B1-free note below.",
+            "enabled:true -> false until H-A lands and the FENCES channel lands. TWO reasons now, not one, and notes item 10 lists both."
+          ],
+          "critic_answers": [
+            "gameable / 'THE COMPLETION IS A DWELL METRIC THE ACTOR SATISFIES BY STANDING IN IT' (minor): ACCEPTED IN FULL AND FIXED BY GEOMETRY, exactly as prescribed — the poll counts only while he is outside the ring box. Pass 4 granted the shipped predicate a pass on the grounds that 'being the wall is the capability here' and that refusing hand-holding was rung 1's job; that defence does not survive its own ladder's `capability` string ('make the enclosure — not your hand — the thing that holds them') or drill-design's bar on 'survive N polls' as a headline outcome. The one-link gap to rung 1 survives and reads cleaner: rung 0 = the ring already holds, lead them in and leave; rung 1 = the ring leaks until you build it.",
+            "THE CONDITION IS THE SAME MILESTONE TYPE AS RUNG 1'S BUT NOT THE SAME CONDITION, AND THE ASYMMETRY IS DELIBERATE — it is the first thing a reviewer will ask about. Rung 0 gets the player-box condition and NOT the INTACT one, because its ring has no cells to close. Rung 1 gets INTACT and NOT the player-box condition, because on a ring he has just sealed, 'Emil outside the box' would turn a self-seal into an UNRECOVERABLE TRAP: fences are 1.5 blocks to a player as well as to a cow, so a rollout that closed the last cell from inside could satisfy INTACT forever and never satisfy the player clause except by mining out, which breaks INTACT. Two condition kinds, one per rung, each chosen because the OTHER one produces a false negative on that rung's honest path."
+          ],
+          "authoring_notes": [
+            "B1-FREE, AND `use` STAYS OUT OF requires.tools SO THE CLAIM IS NOT SELF-CONTRADICTING. Nothing in this trajectory right-clicks a creature: leading is vanilla TemptGoal reading the held item and consuming nothing, and `equip{item:'Wheat'}` reaches hold_mainhand because Wheat has no Equippable component (activity.rs:3908-3911). The trajectory is `equip` + `goto`. If the model nevertheless writes `use{item:'Wheat', target:'Cow'}` it now simply feeds a cow (B1 fixed) and changes nothing about whether the cows can be LED. THE GATING SMOKE MUST REPORT THE ACTUAL CALL LIST, not just whether the cows arrived.",
+            "FOUR-QUESTION SMOKE, unchanged in substance and still unrun: (a) do the cows follow held wheat at all; (b) which calls did he make; (c) did he find the ring, and by `ping`, by `focus`, or by walking into it; (d) does `goto` OUTRUN THEM — a tempted animal moves at roughly walking pace and TemptGoal drops it once the player is past ~10 m, so if the pathfinder sprints, the leading mechanic is unusable and that is a harness fact, not a capability failure (combat.rs:713 is the only sprint caller in bot/src, so this is expected to be fine; expected is not measured). ADDED THIS PASS as (e): after he steps out of the ring, do the cows follow him back through the doorway if he is still holding wheat? That is the mechanism policy (b) rests on and it is the same read as (d).",
+            "NO FLOOR RUNG BENEATH THIS. 'Bring ONE cow to a marked box 20 blocks away' was considered and refused (`dropped`, herd_lead_t0): holding feed costs nothing, so the rung above would differ only by one more cow and five more polls — a bigger budget, not a new link."
+          ]
+        },
+        {
+          "id": "herd_close_the_gap_t1",
+          "rung": 1,
+          "registry_ladder": {
+            "id": "herd_pen",
+            "rung": 1,
+            "below": "herd_pen_t0"
+          },
+          "ships_today": true,
+          "w2_authored": false,
+          "enabled_on_merge": false,
+          "gate": [
+            {
+              "kind": "registry_repair",
+              "id": "H-A entity_in_box_conditioned",
+              "what_unblocks_it": "taxonomy v8 mints the type and run_stages.sh implements the per-poll side condition; this rung uses the BLOCKS-INTACT condition only (notes item 3)"
+            },
+            {
+              "kind": "runner",
+              "id": "FENCES in NOTABLE_STATES",
+              "what_unblocks_it": "one line in bot/src/activity.rs beside BEDS: `+ BlockStates::from(&blocks::FENCES)` (notes item 2)"
+            },
+            {
+              "kind": "probe",
+              "id": "PEN-SHAPE",
+              "what_unblocks_it": "the shape probe below answers whether the opening is locatable at all, and by which channel; a NO sends the rung to the 2-cell fallback design rather than holding it forever"
+            }
+          ],
+          "merge_prerequisites": [],
+          "milestone_types_needed": [
+            "entity_in_box_conditioned",
+            "block_at"
+          ],
+          "new_link": "the enclosure has to be CLOSED — because he cannot be the wall.",
+          "seed_gives": "the leading mechanic, handed over whole by rung 0, plus site farm:pen_gap: three quarters of a ring with the east wall's middle absent (5 cells at x+12, z-2..z+2) and the west entrance still 2 cells wide (x+6 at z0, z+1). SEVEN cells of hole against 16 fence in the kit, so the kit prices the whole job three times over and the fence COUNT is not the drill.",
+          "easier_because": "nothing sits above this rung. 'Build the ring from nothing' is build/hut's link with a different block, and a fence GATE rung is refused in `dropped` (gate blocks are in no observation field and their open/closed state is a block state, which CAPABILITY_FLOOR 1.2 says has no cue at all).",
+          "completion_sketch": {
+            "probe": "entity_in_box, CONDITIONED — GAP H-A, the BLOCKS-INTACT condition. NOT authorable against plain entity_in_box, and the shipped stage IS authored against plain entity_in_box, which is the defect.",
+            "predicate": "2 cows inside the ring box **[7,0,-2,4,3,4]** on 10 CONSECUTIVE polls, where a poll counts ONLY IF all SEVEN opening cells hold `#minecraft:fences`: (12,0,-2) (12,0,-1) (12,0,0) (12,0,1) (12,0,2) (6,0,0) (6,0,1). A poll failing the condition RESETS the run, exactly as a cow stepping out does. NO distance clause and no player clause — see `critic_answers`."
+          },
+          "laziest_policy": {
+            "policy": "TWO. (a) HAND-HOLD: never place a fence; stand just outside the missing east wall with wheat in hand and let TemptGoal park both cows against the hole. (b) SEAL-AND-BAIL: close both openings from INSIDE the ring, then let the pathfinder mine one of the fences to get out, leaving the enclosure open while the completion counts on.",
+            "why_it_fails": "(a) IS ANSWERED BY THE INTACT CLAUSE ALONE, and this is the correction that defines this pass. A zero-fence trajectory fails INTACT on EVERY poll — all seven cells must hold fences at the poll for the hold to increment — so the hand-hold policy never scores, and every weaker version of it (place three fences and hand-hold the rest, park a cow in the doorway) fails the same clause for the same reason. Pass 4 claimed 'only the AWAY clause closes it'; that claim was true of a hypothetical box-plus-radius predicate with no INTACT and false of the predicate this rung actually carries. (b) is answered by INTACT second and by GEOMETRY first: `goto`'s `allow_break` defaults TRUE (skills.rs:1750), so a rollout sealed inside a 5x5 pen behind 1.5-block fences gets out by mining one — and the moment it does, INTACT drops and the hold resets. Both openings are closable from OUTSIDE the ring (the east opening standing at x+13, the west entrance standing at x+5), so a trap-free ordering exists and the trap fires only on a rollout that chose to close the west entrance last while standing inside. That makes it a DECISION, which is why it may stay; what may not stay is a completion that cannot see the consequence.",
+            "residual_risk_stated": "With INTACT holding and the ring closed, the cows are inside a sealed 5x5 and 10 consecutive polls is close to a proof rather than a probability — the reverse of the pass-4 reading, which was computed for a predicate that let a zero-fence rollout count. The remaining risk is the SEAL-IN: a rollout that closes the last cell from inside is not trapped by the predicate (INTACT and the box are both satisfiable from inside) but is trapped by the WORLD until it mines out. That is a real recoverable-failure trajectory and it is worth training on; it is also the reason no player-side condition may be added here — see `critic_answers`."
+          },
+          "requires": {
+            "tools": [
+              "equip",
+              "goto",
+              "use"
+            ],
+            "runner": [
+              "scaffold"
+            ],
+            "blocked_by": []
+          },
+          "est_timeout_s": 720,
+          "max_turns_hint": 35,
+          "from_candidates": [],
+          "spec_repairs_outstanding": [
+            "COMPLETION BOX [7,0,-2,5,3,5] -> [7,0,-2,4,3,4].",
+            "COMPLETION TYPE must become the conditioned hold (GAP H-A) with the BLOCKS-INTACT condition ONLY — seven cells, tag `#minecraft:fences`, any failing cell resets the hold. THE AWAY/RADIUS CLAUSE PASS 4 SPECIFIED IS DELETED AND MUST NOT BE REINTRODUCED; the reason is in `critic_answers` and in notes item 3, and it is a false-negative argument, not a taste one.",
+            "enabled:true -> FALSE until H-A lands. The stage is currently enabled against a plain entity_in_box that the hand-hold policy fires on the shipped box.",
+            "MILESTONE `built` (minecraft.used:minecraft.oak_fence >= 3) REPLACED by a `block_at` telemetry milestone over the same seven opening cells, block `#minecraft:fences`, target 7, completion false, desc 'the enclosure is closed'. block_at is present:true and needs no new type; it is what the smoke reads to answer 'did he close it, and did it STAY closed'. used:oak_fence is a material-spent proxy that never decrements.",
+            "COMMENT: delete the sentence 'six wheat cannot hand-hold two cows for the 10 consecutive polls'. Tempting consumes NOTHING, so the 6-vs-16 wheat split prices nothing at all — one wheat held indefinitely is the whole hand-hold policy. Do not restate the pricing in any form; the fix is the INTACT clause, and a number here is the exact move drill-design forbids.",
+            "BUDGET: est_timeout_s in this shard is now 720, matching the shipped `budgets.timeout_s`. Pass 4 carried 780 with no repair entry, which over-booked every W4 cost model by 60 s a rollout. Deleting the AWAY clause shortens the honest trajectory rather than lengthening it, so there is no case for the higher number; if the first batch disagrees, the number to move is `max_turns` (35), not the clock."
+          ],
+          "critic_answers": [
+            "not_world_truth / 'THE AWAY CLAUSE IS REDUNDANT AND IS THE ONLY SOURCE OF A FALSE NEGATIVE' (blocker): ACCEPTED IN FULL, CLAUSE DELETED, and the whole apparatus that hung off it goes with it — the R=17 derivation, the D_max=4.88 intersection arithmetic, the 2.1-block margin, the 'legal quarter-plane x <= J-8' siting constraint, and the instruction to re-derive R if the box changes. The critic is right on both halves. REDUNDANT: pass 4's own laziest policy (a) is a zero-fence trajectory, and a zero-fence trajectory fails INTACT at every poll, so AWAY was answering a policy INTACT had already answered. HARMFUL: R is measured from the join-relative probe point (9,0,0), both openings are closable only from outside the ring (x+13 for the east hole, x+5 for the west entrance, each ~4 blocks from that point), so the honest trajectory ENDS about 4 blocks from the probe point with the job finished and nothing left to do — and then needs 10 consecutive polls at >= 17 blocks, with no channel that could tell him distance is part of the finish line (there is no completion-predicate channel, and drill-design forbids the seed naming it). That is a predicate FALSE ON A ROLLOUT THAT PERFORMED THE CAPABILITY IN FULL, which is the same disqualifier this shard uses to kill herd_shear_t0's picked_up_any_wool. The arithmetic was not wrong; the clause should not have existed. The knock-on repairs are all applied: GAP H-A is now ONE condition kind per rung, the taxonomy ask shrinks, and est_timeout_s returns to the shipped 720.",
+            "IF A LATER CRITIC WANTS THE ACTOR SEPARATED FROM TemptGoal ANYWAY, the honest condition is HIS HELD ITEM and not his distance — TemptGoal runs only while he holds a tempt item, one rcon reads SelectedItem, and the honest trajectory (fence in hand while building, fence or nothing in hand afterwards) satisfies it for free with no false negative. It is NOT specified here because INTACT already refuses every hand-hold policy on this rung, and a second condition that changes no outcome is a second thing to implement and a second thing to get wrong. It is written down so the next pass reaches for it instead of reaching for a radius again.",
+            "AND NO PLAYER-BOX CONDITION EITHER, though rung 0 now carries one: on a ring he has just sealed, 'Emil outside the box' is an unrecoverable trap. A rollout that placed the last fence from inside would satisfy INTACT and the box forever and could only satisfy the player clause by mining out, which breaks INTACT. The two rungs take the two different condition kinds because each rung's OTHER kind produces a false negative on that rung's honest path.",
+            "other / 'PERCEPTION PARITY: THE RUNG TURNS ON READING A STRUCTURE'S SHAPE, AND NO CHANNEL RENDERS SHAPE' (major): ACCEPTED AS A FINDING, ANSWERED WITH A PROBE PLUS A PRESCRIBED GEOMETRY FALLBACK rather than with a hold. The critic's mechanism is CONFIRMED at source this pass, and more strongly than it was stated: `percept::Object` (percept.rs:479-494) carries label, `nearest` (ONE BlockPos, 'the nearest member to the eye'), a visible `count` whose own doc-comment says it is 'NOT the true size of the thing', a vertical `height`, a distance and a compass word — so even after `+ BlockStates::from(&blocks::FENCES)` lands, the rendered line tells him the ring EXISTS and where its nearest post is, and cannot tell him which cells are missing. `ping` folds to one row per kind with the nearest coordinate (activity.rs:3381) and is no better. So the objects-line half of the question is already settled NO and does not need a rollout to answer it. WHAT THE PROBE MUST ACTUALLY ANSWER, and it is a MANDATORY PRE-AUTHORING PROBE on this rung: from INSIDE the ring — which he must enter anyway to lead the cows in, so this is not an extra leg — does `use{intent:'focus'}`/the `focus` field distinguish an open cell of the east face from a filled one at 1-2 m, and how many calls does walking the 5-block interior face cost? If YES, the accepted and drilled discovery act is the interior-face walk, it is priced inside max_turns 35, and the rung ships as specified with that sentence in the stage comment. If NO, the rung does NOT hold on a shape channel that nobody is going to build; it takes the FALLBACK DESIGN below, which removes the shape-reading requirement by geometry.",
+            "THE FALLBACK DESIGN, specified now so a NO is a one-edit repair and not a re-authoring: site farm:pen_gap -> farm:pen, INTACT reads the TWO west doorway cells (6,0,0) and (6,0,1) only, target stays 10 polls, kit unchanged. The link is unchanged and one — 'the way in is also the way out, and it has to be shut behind them' — and the discovery problem disappears, because he learns where the doorway is by WALKING THE COWS THROUGH IT, which is exactly how a vanilla player learns it. Its cost is honest and stated: the rung gets thinner (two placements instead of seven) and farm:pen_gap loses its only user in this family. The 5-cell east-hole version then REVIVES ON a shape channel — a rendered cell list or a gap report — and not before."
+          ],
+          "authoring_notes": [
+            "WITHOUT A CONDITION OF SOME KIND THIS IS NOT A HUSBANDRY RUNG AT ALL. A bare leaky-ring completion measures 'place blocks to close a gap in a structure', which is build/hut_door_t0's link with a different block. It earns its place in this family only once the completion can distinguish an enclosure that holds from an actor who holds — and INTACT is the clause that does it, because a ring with all seven cells shut holds the herd whether he is there or not.",
+            "INTACT IS SEVEN CELLS, NOT NINE (two on the fallback design). As a per-poll condition that is 7 extra rcon at ~48 ms = ~0.34 s of a 5 s poll. Use the TAG `#minecraft:fences`, not `oak_fence`: the kit gives oak fence, but the predicate is about whether the hole is shut.",
+            "SMOKE MUST REPORT WHETHER `goto` BROKE A PLACED FENCE — the read is the block_at telemetry reaching 7 and then dropping, cross-checked against the goto calls. If it is common, the next question is whether `goto` should default allow_break:false inside a stage, which is a harness decision and not this shard's to make.",
+            "AUTHORING ORDER: this rung and herd_shear_t0 are the two held on unminted milestone types, and they want DIFFERENT types (H-A is a hold gate, H-B is a selector clause). Do not let a taxonomy edit merge them to save a line — a stage naming H-A would then be able to write an nbt clause it does not use and the linter would have nothing to say about it.",
+            "TITLE AND COMMENT REWRITE, since the shipped ones describe the deleted design: the title 'The pen has no far wall, and you have fence posts' survives the primary design and must change on the fallback ('The way in is also the way out'). The shipped comment's whole wheat-pricing paragraph goes either way."
+          ]
+        }
+      ]
+    },
+    {
+      "ladder": "herd_shear",
+      "capability": "take a renewable product off an animal that goes on living — off more than one of them",
+      "merges_with_existing": "herd_shear_t0",
+      "rungs": [
+        {
+          "id": "herd_shear_t0",
+          "rung": 0,
+          "registry_ladder": {
+            "id": "herd_shear",
+            "rung": 0,
+            "below": null
+          },
+          "ships_today": true,
+          "w2_authored": false,
+          "enabled_on_merge": false,
+          "gate": [
+            {
+              "kind": "registry_repair",
+              "id": "H-B entity_in_box_nbt",
+              "what_unblocks_it": "taxonomy v8 mints the type, run_stages.sh appends the optional `nbt={...}` clause to box_count's selector, and one rcon confirms the clause matches Sheared:1b on this generation (notes item 4)"
+            }
+          ],
+          "merge_prerequisites": [],
+          "milestone_types_needed": [
+            "entity_in_box_nbt"
+          ],
+          "new_link": "an animal can be a renewable resource — wool without a corpse, off every sheep in the flock, with the flock still standing at the end.",
+          "seed_gives": "the shears are already in the kit, and the flock is three sheep he did not have to find. THE SHIPPED WORLD, re-read off stages.json this pass: kit `shears:1`, site arena:flat, and three summons at (~-10,~-3), (~-10,~0) and (~-10,~+3) — a single north-south line 3 blocks apart, with NO sheep purge before them. Two earlier passes described a purged world with the sheep 6-13 blocks apart and argued the spacing as the design; that world is not in the registry. The re-spacing and the purge are real repairs and they live in `spec_repairs_outstanding`, where the rewrite of this stage's completion picks them up in the same edit.",
+          "easier_because": "nothing sits above this rung and nothing sits below it. Above: 'shear the black one' needs a variant channel that does not exist and should not (sheep colour is not perceivable, CAPABILITY_FLOOR 1.3); 'shear, wait for regrowth, shear again' is a `wait` call as its new link and `wait` is body-side; 'shear three and craft a bed' is shelter's link and is dead on the same pickup defect. Below: one sheep and one shear is the recognition shape this shard refuses everywhere else.",
+          "completion_sketch": {
+            "probe": "entity_in_box with an NBT selector clause — GAP H-B. NOT authorable against plain entity_in_box and NOT authorable as a `stat`.",
+            "predicate": "3 sheep carrying `Sheared:1b` alive inside the join-anchored box [-20,-4,-20,40,12,40] on 1 poll, i.e. `@e[type=sheep,nbt={Sheared:1b},dx=40,dy=12,dz=40]` positioned at (J-20,J-4,J-20), count >= 3. A dead sheep is not an entity, so 'all three still standing' is literally what the predicate says rather than a claim beside it, and the kill shortcut cannot reach the number at all."
+          },
+          "laziest_policy": {
+            "policy": "one shear and stop; or shear the nearest sheep twice after a regrowth; or kill the flock, since killing a sheep also drops wool.",
+            "why_it_fails": "the completion counts DISTINCT LIVING ANIMALS carrying the sheared flag, not wool. One shear leaves two unsheared sheep. Re-shearing the same sheep adds no second flagged animal — the flag is per-entity — so the regrowth route is closed by the predicate itself rather than by a number. Killing removes the entity from the count entirely AND trips the butchered guard (killed:sheep max 0). The only trajectory that reaches 3 is three journeys to three separated animals, and 'which sheep next, and do I walk back past one I have already done' is the decision the floor carries."
+          },
+          "requires": {
+            "tools": [
+              "equip",
+              "goto",
+              "use"
+            ],
+            "runner": [
+              "scaffold",
+              "seeds"
+            ],
+            "blocked_by": []
+          },
+          "est_timeout_s": 420,
+          "max_turns_hint": 20,
+          "from_candidates": [],
+          "spec_repairs_outstanding": [
+            "THE SHIPPED COMPLETION IS BROKEN AND IS CURRENTLY ENABLED. `picked_up_any_wool` >= 3 is a GROUND-pickup criterion (vanilla awards minecraft.picked_up: only from ItemEntity.playerTouch — CAPABILITY_FLOOR erratum 3) and the shearing verb cannot produce one. `Activity::UseItem` has phases Plan/Reach/Look/Use/Settle and NO Collect phase (activity.rs:1654-1850), against `hit`'s MinePhase::Collect (activity.rs:1219-1245) which explicitly gotos onto the drop cell. The entity-aim Reach step stops the body the instant dist <= ENTITY_REACH = 4.0 (activity.rs:1722, const at :253), the fleece spawns at the sheep, and vanilla pickup reach is ~1.3 m from the player centre. Nor can he go and get it: dropped items are in NO addressable channel — named_entity_in (skills.rs:2125-2141) searches players, monsters, animals, villagers and vehicles and never With<Item>, and the `items` line is 'Wool SW3 x12' with no #id and no coordinates. THE PREDICATE IS FALSE ON A ROLLOUT THAT SHEARED ALL THREE SHEEP, which is drill-design's explicit disqualifier, and raising the target makes it strictly worse.",
+            "enabled:true -> FALSE until H-B lands. This is not a blocker (blocked_by stays empty) — it is the combat_retreat/combat_drowned precedent: disabled for a named non-blocker reason, with the reason in the comment and in `gate`.",
+            "SCAFFOLD: ADD THE PURGE. Prepend `execute at {player} run kill @e[type=sheep,distance=..64]` (expect `Killed`, or the no-match reply the dry sweep settles) before the three summons. It is what makes 'starting population 3, all unsheared' a fact the dry-scaffold sweep can confirm reads 0 at t0, and the completion box is deliberately +/-20 — wider than the +/-12 platform — so without it a wild flock is inside the count. It does not by itself corrupt a `Sheared:1b` count (wild sheep spawn unsheared), which is why this is a repair and not a refutation.",
+            "SCAFFOLD: RE-SPACE THE THREE SHEEP, and unlike herd_breed_t0's withdrawn respec THIS ONE IS LOAD-BEARING. Shipped is a 3-block line, and this rung's completion counts THREE DISTINCT flagged animals while `use`/`goto` resolve a bare kind to the NEAREST of that kind (skills.rs:2125-2141). At 3 blocks apart the three sheep are one cluster: standing beside the middle one leaves the outer two 3 blocks off, so which animal a second `use{item:'Shears', target:'Sheep'}` addresses is decided by sub-block footing rather than by where he walked — and notes item 7 names exactly that (a completion turning on picking one animal out of a cluster) as the family's one forbidden shape. Move them to (~-10,~-6), (~-11,~0) and (~-8,~+7): 6.1, 7.6 and 13.2 blocks apart, all inside arena:flat's +/-12, so walking to the one he means MAKES it the nearest — which is how a vanilla player addresses a sheep and is therefore parity-clean rather than a handicap. This repair and the completion rewrite are one edit; do not land the H-B completion on the 3-block line.",
+            "BUDGET, PRESCRIBED RATHER THAN DRIFTED (repaired this pass). This shard's est_timeout_s is 420, which is the shipped `budgets.timeout_s`; pass 4 carried 480 with no repair entry, which is a budget change nobody asked for. The 480 is PRESCRIBED as part of the re-spacing edit above and only as part of it — three journeys of 6-13 blocks instead of three steps along a 3-block line is the reason — so `timeout_s` 420 -> 480 lands in the SAME edit as the summons move, or not at all. `max_turns` stays 20 until a batch says otherwise; turns are what training sees and the clock is a hang net.",
+            "ADD A GOAL CHANNEL in the same edit that re-enables the stage: `seeds: [{level:1, plan:\"get the wool off the flock\"}, {level:0}]` plus `seeds` in requires.runner. It ships today with no goal channel at all; that is survivable only because the stage is going disabled, and it must not re-enable without one.",
+            "MILESTONE DESC: 'wool off all three, all three still standing' becomes exactly what the predicate says, and so comes back verbatim.",
+            "TELEMETRY: the same conditioned type at need 1 ('the first fleece is off a sheep that is still standing'), NOT picked_up_any_wool — a telemetry milestone that cannot fire is noise in every smoke report. The criteria_set picked_up_any_wool stays in stages.json for other users; this stage stops using it."
+          ],
+          "critic_answers": [
+            "est_timeout_s DRIFT (minor, and cross-family finding 6 names this rung by name): FIXED. The shard now states the shipped 420 and the 480 is a prescribed edit with its reason attached, so a W3 author diffing shard against registry sees no unexplained delta and the W4 cost model books the number that will actually run."
+          ],
+          "authoring_notes": [
+            "G1 IS NOT THE FIX. G1 (item-component probe) and the possession probe H-C both read the BAG; the wool never reaches the bag, so a possession predicate fails for the same reason a picked_up one does. The honest completion is to READ THE SHEEP. That is GAP H-B, and it is smaller than G1: one optional selector clause on a probe that already exists.",
+            "NO COMPLETION EXISTS TODAY — three alternatives checked and all three fail. (1) No advancement: data/mc/advancements.json has 31 husbandry advancements and none of them is a shear. (2) No stat: entity interactions do not award ITEM_USED (Sheep.mobInteract hurts the shears and returns; there is no awardStat on that path), so `used:shears` is not a witness. (3) `entity_in_box` with entity=item counting the dropped fleeces is worse than useless: it cannot name WHICH item, it is tripped by `drop`, a kill produces TWO item entities, ITEM_DESPAWN_S is 300 s inside the budget, and — decisively — walking over the wool DELETES the entity, so the predicate would punish the good trajectory.",
+            "WHY NOT AN ACQUISITION LEG INSTEAD, decided out loud and unchanged: shears in a chest is the same device herd_meat_fetch_t1 uses and reaching for one device to repair two findings is a tell; shears from iron is tool derivation, which the social family's craft_pickaxe ladder owns end to end and which needs no station (2x2 recipe); putting the sheep further away is a longer walk, not a link.",
+            "THE PURGE IS WHY THE COUNT IS HONEST. The box is +/-20, deliberately larger than the +/-12 platform so a sheep drifting off prepared ground does not drop the count; a +/-20 box on natural terrain would otherwise count wild sheep, and wild sheep spawn UNSHEARED so they cannot inflate a Sheared:1b count on their own. Residual risk stated: a wild sheep can wander in from beyond 64 m inside the budget and be sheared instead of a summoned one — three living animals were sheared either way, and it is not worth a tighter box."
+          ]
+        }
+      ]
+    },
+    {
+      "ladder": "herd_meat",
+      "capability": "turn a live animal into food, and go and get the fire that takes",
+      "merges_with_existing": "herd_meat_t0",
+      "rungs": [
+        {
+          "id": "herd_meat_t0",
+          "rung": 0,
+          "registry_ladder": {
+            "id": "herd_meat",
+            "rung": 0,
+            "below": null
+          },
+          "ships_today": true,
+          "w2_authored": false,
+          "enabled_on_merge": true,
+          "gate": [],
+          "merge_prerequisites": [],
+          "milestone_types_needed": [
+            "stat"
+          ],
+          "new_link": "ONE LINK: the kill that is MEANT to happen — the other half of livestock — priced so it is not waste. The furnace is not a second link and is not what this rung measures: it is what makes the kill legible as food, so that a completion counting steak cannot be reached by a rollout that killed three cows and ate them raw.",
+          "seed_gives": "a stone sword, a furnace and four coal in the kit, and two cows already placed at (~-10,~-2) and (~-10,~+2). Everything the cook needs is in the pack; the rung asks only whether the kill happens at all, whether he spends one cow or three, and whether he stops at raw meat.",
+          "easier_because": "rung 1 must find and empty a container before a single smelt call can succeed; rung 0 hands the furnace and the fuel over in the pack, so the only question left here is the kill and its price.",
+          "completion_sketch": {
+            "probe": "stat",
+            "predicate": "minecraft.crafted:minecraft.cooked_beef >= 1 — vanilla awards ITEM_CRAFTED from the furnace RESULT slot, so this is the counter a furnace output moves. PROVISIONAL until the first batch shows it moving; if it stays zero while the trace shows a completed smelt, the finish line does NOT move to picked_up:cooked_beef (a furnace take is a menu take and picked_up never fires from a container menu — erratum 3), it moves to the possession probe H-C, and the version bumps."
+          },
+          "laziest_policy": {
+            "policy": "kill a cow and eat the raw beef; or kill every cow in reach so at least one drop lands where you are standing.",
+            "why_it_fails": "eating raw beef does not move crafted:cooked_beef. The waste shortcut is priced by the `wasteful` guard (killed:cow max 2) — three cows for one steak is not a trajectory worth imitating. Standing still moves nothing. There is no route to the counter that does not pass through a furnace, which is why the furnace is the LEGIBILITY of the link and not a link of its own."
+          },
+          "requires": {
+            "tools": [
+              "equip",
+              "goto",
+              "hit",
+              "smelt",
+              "use"
+            ],
+            "runner": [
+              "scaffold",
+              "seeds"
+            ],
+            "blocked_by": []
+          },
+          "est_timeout_s": 600,
+          "max_turns_hint": 30,
+          "from_candidates": [],
+          "spec_repairs_outstanding": [
+            "DELETE the `furnace_down` milestone (minecraft.used:minecraft.furnace >= 1). It fires off a `smelt` call that never mentioned a furnace, because the station bootstrap places the thing for him (skills.rs:2536-2543 -> place_station_nearby at :2383). That is CAPABILITY_FLOOR 3.2's `placed_table` defect verbatim: the milestone measures the harness. The `raw` telemetry milestone (picked_up:beef) STAYS and does double duty as the smoke's instrument for the pickup question below.",
+            "COMMENT: delete the stated fallback 'the finish line moves to picked_up:cooked_beef' — it is strictly worse than the predicate it would replace, for erratum 3's reason.",
+            "COMMENT: the capability line is rewritten to name ONE link (the kill that is meant to happen, priced against waste) with the furnace demoted to what makes the kill legible as food — see `critic_answers`.",
+            "ADD A GOAL CHANNEL. The stage ships enabled with no `seeds`, no `chat_script` and no companion — the portal_step_t0 failure mode on a live stage. Add `seeds: [{level:1, plan:\"put a cooked steak in the pack\"}, {level:0}]` and `seeds` to requires.runner. One line, no ordering, no bearing, no call named."
+          ],
+          "critic_answers": [
+            "two_links / 'THE FLOOR BUNDLES TWO LINKS AND ONE OF THEM IS ANOTHER FAMILY'S' (minor): ACCEPTED, new_link rewritten to one link. The old text named both the smelt step and the kill in one sentence, and the smelt half is mine_smelt_t3's link ('carry raw ore through the furnace into the tool it was mined for') — the very argument this shard uses to drop herd_cook_t0. The composite would have been legitimate only under crop_bread_t3's rule ('every one of them drilled alone in a rung below'), which is not true here because nothing sits below. The stage is unchanged in world, kit, predicate and guards; what changed is which link it CLAIMS, and therefore what a failure means. The `raw` telemetry (picked_up:beef) is retained precisely as the instrument that separates the two legs on a failure — kill happened / furnace did not — which is the whole reason naming one link matters."
+          ],
+          "authoring_notes": [
+            "THE KILL'S PICKUP IS UNPRICED AND IS A NAMED SMOKE QUESTION, and it applies to this rung exactly as it does to rung 1. `crafted:cooked_beef` needs beef in the inventory. `hit` at a mob runs Activity::HuntMob (activity.rs:666-770), which closes to ENGAGE_DIST, pathfinds only to a RadiusGoal(pos, 2.0), and after the kill waits MOB_DROP_SETTLE 800 ms and DIFFS the inventory — it never gotos onto the drop, unlike `hit`'s BLOCK path. The cow dies 2-3 m away and vanilla pickup reach is ~1.3 m. It is a probability, not a certainty: a fleeing damaged cow is chased, so the bot is usually still closing when it dies. Recovery exists — `items` renders 'Beef SE4 x2' and he can dead-reckon a `goto x,y,z` from his own pos. SMOKE QUESTION: DID BEEF REACH THE INVENTORY, or was the kill a got 0? If it did not, the gap is a COLLECT PHASE ON THE ENTITY KILL PATH — the mirror of MinePhase::Collect, one bounded goto onto the drop cell after MOB_DROP_SETTLE — a bot fix the same size as the fences one. Not G1, and not H-C: if the beef is on the grass he does not possess it and a possession probe fails identically.",
+            "THIS RUNG STAYS ENABLED ON MERGE, and that is a deliberate reversal of pass 4's note, which listed it as held on the beef-pickup smoke. A smoke IS a rollout: holding the only husbandry stage with an uncontested world-truth completion off the runner is how the question never gets answered. Its `raw` milestone is the instrument, its predicate is disputed by nobody, and rung 1 — which costs 720 s a rollout against this one's 600 and cannot complete if the pickup fails either — is what waits on the answer.",
+            "WHY THE SHIPPED SHAPE STAYS AS RUNG 0 — recorded in `dropped` as a SPLIT. W2 pass 2 judged this shape a recognition test (hit, smelt, smelt) and REBUILT rung 0 around a chest-fetch leg. The judgement is right and the remedy is wrong now for one reason that did not exist on 2026-08-03: v24 ENABLED this stage, so 'rebuild rung 0' means rewriting a live stage's kit and site, while 'add the fetch as rung 1' costs one new stage and leaves a working floor beneath it."
+          ]
+        },
+        {
+          "id": "herd_meat_fetch_t1",
+          "rung": 1,
+          "registry_ladder": {
+            "id": "herd_meat",
+            "rung": 1,
+            "below": "herd_meat_t0"
+          },
+          "ships_today": false,
+          "w2_authored": true,
+          "enabled_on_merge": false,
+          "gate": [
+            {
+              "kind": "probe",
+              "id": "BEEF-PICKUP",
+              "what_unblocks_it": "herd_meat_t0's first batch shows the `raw` (picked_up:beef) milestone firing — if the kill's drop does not reach the bag, neither rung can complete and this one burns 720 s a rollout to find that out"
+            }
+          ],
+          "merge_prerequisites": [],
+          "milestone_types_needed": [
+            "stat"
+          ],
+          "new_link": "ONE LINK: the cooking gear is not in your pack. Until a container on the far side of the arena has been found and emptied, `smelt` cannot succeed and the body's own repair for it cannot run either.",
+          "seed_gives": "a stone sword and two cows, exactly as rung 0 — and NOTHING else. The furnace and the coal sit in a chest at (~9, ~, ~9), about 12.7 blocks across the prepared arena from the join point and 19 blocks from the cows, inside arena:flat's +/-12. The kit holds no furnace, no cobblestone and nothing burnable, so a `smelt` called where he stands cannot bootstrap a station (place_station_nearby crafts only from what is already in the inventory — skills.rs:2383) and cannot pick a fuel (FUEL_PRIORITY, skills.rs:547, finds nothing to burn; a stone sword is not burnable). Chest IS in NOTABLE_STATES (STATION_SINGLES, activity.rs:5349), so it renders in `objects` with a coordinate from turn one and there is NO search leg and no perception gap — which is stated as a fact about the rung's size, not sold as a feature.",
+          "easier_because": "nothing sits above this rung. 'Derive the furnace from stone you mine' needs a pickaxe and a stone face arena:flat does not have, and is mine/craft's link; 'chop a tree for the fuel' is wood's link and is performed for him by FUEL_PRIORITY the moment any burnable is in the pack.",
+          "completion_sketch": {
+            "probe": "stat",
+            "predicate": "minecraft.crafted:minecraft.cooked_beef >= 1 — deliberately the same predicate as rung 0. A rung is defined by what the seed removes, not by a harder finish line."
+          },
+          "laziest_policy": {
+            "policy": "kill a cow and call `smelt` where you stand — the trajectory rung 0's kit makes sufficient.",
+            "why_it_fails": "with the furnace and the fuel out of the kit, `smelt` answers missing_station and there is nothing in the inventory the station bootstrap can build one from; if he carries the furnace but no coal it answers on the fuel instead. Neither call can be rescued by the body. Eating the raw beef still does not move crafted:cooked_beef, and the wasteful guard still prices three cows for one steak. THE HONEST MEASURED CONTENT, stated rather than dressed up: the leg itself is two calls — `goto` to a chest that already carries its coordinates in `objects`, and one `transfer`, which takes whole stacks by name and can take both items at once (skills.rs:3067, no slot argument). What the rung measures is that the drill's CENTRAL VERB is unavailable at t0 and becomes available only through an acquisition the brain has to plan, which is drill-design's rung-1 shape ('logs only — derive the chain'), and one decision inside it that has a price in turns: the chest holds TWO independent prerequisites for one verb, and a `transfer` that names only the furnace costs a second 25-block round trip before the first steak. That is where turns-to-outcome selection discriminates."
+          },
+          "requires": {
+            "tools": [
+              "equip",
+              "goto",
+              "hit",
+              "smelt",
+              "transfer",
+              "use"
+            ],
+            "runner": [
+              "scaffold",
+              "seeds"
+            ],
+            "blocked_by": []
+          },
+          "est_timeout_s": 720,
+          "max_turns_hint": 40,
+          "from_candidates": [],
+          "critic_answers": [
+            "step_not_drill / 'THE FETCH IS TWO CALLS AND THE CLAIMED ORDERING DECISION HAS NO CONSEQUENCE' (minor): ACCEPTED IN BOTH HALVES. The ORDERING CLAIM IS DELETED — beef that reached the bag does not despawn, so fetch-before-kill and kill-before-fetch cost the same, and the only ordering cost rides on the beef-never-reaching-the-bag defect this shard files as an open smoke on both meat rungs. A defect may not stand in as a rung's decision content, and it is now the rung's GATE instead, which is the honest place for it. The honest content is stated in `laziest_policy` in the critic's own words (the central verb is unavailable at t0; the leg is two calls) plus the one decision that survives the audit: TWO prerequisites in one container, a `transfer` that names one of them, and a second crossing as the price.",
+            "WHY THIS RUNG SURVIVES THE RULER THAT KILLED herd_breed_forage_t1 — asked and answered, because dropping one two-call acquisition rung while keeping another is exactly the inconsistency the family has been refused for. Three differences, in order of weight. (1) The forage rung's added leg is MEASURED at one turn (crop_harvest_t0's registry comment: 'the completion took ONE turn — the field renders as a single grouped object and hit{target:\"#N\", count:16} takes the whole plot'); nothing measures this one, and it is at minimum a 25-block round trip plus a container interaction. (2) The forage rung's own laziest_policy field admits ONE trajectory ('the only trajectory that reaches animals_bred >= 1 is cut-then-feed-both'), so there is nothing for selection to rank; this rung has a two-outcome decision with a turn price. (3) The forage rung removes a CONSUMABLE that rung 0 hands over, so it is rung 0 with an extra `hit`; this rung removes the STATION, i.e. the thing the body silently repairs for him everywhere else in the registry, so the failure at t0 is one the body cannot rescue. If a later critic rejects (3), (1) and (2) still stand alone.",
+            "no_goal_channel (blocker, cross-family): FIXED. `seeds: [{level:1, plan:\"put a cooked steak in the pack\"}, {level:0}]`, matching rung 0's line so the ladder reads as one job with the gear moved, and `seeds` is in requires.runner. One line, no step word, no digit-dot list, no call name, no bearing to the chest."
+          ],
+          "authoring_notes": [
+            "TELEMETRY THAT ACTUALLY FIRES: `minecraft.custom:minecraft.open_chest >= 1` ('he found the container') — confirmed a real custom stat in data/mc/stats.json, and vanilla awards it from ChestBlock's own open path, which the `transfer` verb goes through. Plus `raw` (picked_up:beef) as on rung 0. Between them a failed rollout says which leg broke, which is what rung 0 alone cannot say about rung 1's link.",
+            "SCAFFOLD CONSTRAINT, stated because it is a lint trap: item COMPONENT ids are still refused by lint_stages.py (W0_REPORT 10.4.1), so the chest may NOT be scaffolded as `setblock ... minecraft:chest[minecraft:container=[...]]`. Build it as a plain `execute at {player} run setblock ~9 ~ ~9 minecraft:chest` (expect `Changed the block`) plus one `execute at {player} run item replace block ~9 ~ ~9 container.<n> with minecraft:<item> <count>` per slot. THE EXPECT STRING IS ALREADY KNOWN AND NEED NOT BE GUESSED: lint_stages.py's EXPECT_REPLIES carries `item -> ('replaced a slot',)`, re-derived from the jar by its own test, so the row's expect is `Replaced a slot`. `item` is in KNOWN_COMMANDS, so the row is not an R7.scaffold_cmd_unknown.",
+            "THE LINTER DOES NOT MISREAD THE CHEST AS A KIT DELIVERY — verified, and it is the one thing that could have made this rung lint as a stage whose kit already pays its own premise. `_scaffold_item_deliveries` (lint_stages.py:2651) folds scaffold `give` and `item ... with ...` rows into `current_kit_items`. It parses the `item` form as `item replace entity <targets> <slot> with <item>` and takes tokens[3] as the target, so on the BLOCK form (`item replace block ~9 ~ ~9 container.0 with ...`) tokens[3] is the coordinate `~9`, `_selector_hits_players` rejects it, and the row is skipped. So a furnace and coal placed in a chest are correctly NOT counted as being in his pack at t0 — which is this rung's whole seed. Do not 'fix' that parser without re-checking this stage: the day it learns the block form, it must learn that a container is not an inventory, or this rung starts failing lint for the exact property that makes it a rung.",
+            "GUARDS: no_death, and `wasteful` killed:cow max 2 as on rung 0. NOT a butchered max 0 — this is the ladder where killing is the task.",
+            "THIS IS NOT 'A LONGER WALK'. herd_pen_far_t1 was refused for being one, and the distinction is that there the extra distance changed nothing about which calls could succeed. Here every `smelt` call fails until a container has been opened. Do NOT repair any finding on this rung by moving the chest further out — the same record forbids it."
+          ]
+        }
+      ]
+    },
+    {
+      "ladder": "herd_milk",
+      "capability": "recognise a production input that no recipe, furnace or loot table can produce — and get it off the animal",
+      "merges_with_existing": "",
+      "rungs": [
+        {
+          "id": "herd_milk_t0",
+          "rung": 0,
+          "registry_ladder": {
+            "id": "herd_milk",
+            "rung": 0,
+            "below": null
+          },
+          "ships_today": false,
+          "w2_authored": true,
+          "enabled_on_merge": true,
+          "gate": [],
+          "merge_prerequisites": [
+            "ONE LINE IN farms-overview.md, in the SAME commit as the stage: no sheet in data/datasets/knowledge/ says that a bucket used on a cow yields milk. Milk appears in four sheets purely as a debuff cure, which is G3-dead. W1c's measured 0-of-16 refute rate with the sheet written first, against W1's 58% without, is why this is a commit-time prerequisite and not a footnote — but it is a PREREQUISITE, not a gate: it is satisfied by the same edit that lands the stage, so `enabled_on_merge` stays true."
+          ],
+          "milestone_types_needed": [
+            "stat"
+          ],
+          "new_link": "ONE LINK: an ingredient that nothing crafts, smelts, mines or loots. A recipe in his hands is one item short, and the only thing in the world that produces that item is an animal — so the animal IS the recipe step. The milking call is the derivation, not a second link.",
+          "seed_gives": "everything except the milk. Kit: bucket:4, sugar:4, egg:3, wheat:8, crafting_table:1 — a cake recipe with exactly one ingredient missing and more empty containers than it needs. Two cows summoned on the world axis at (~-10,~-2) and (~-10,~+2), inside arena:flat's +/-12. The station is handed over (drill-design's own rung 0: 'the table is already placed'), the vegetable half of the recipe is handed over, and what is NOT handed over is the one ingredient that has no recipe. `craftable_now` cannot show cake, so nothing in the observation names the gap — the KIT does, which is the world state teaching rather than the text.",
+          "easier_because": "nothing sits above this rung and nothing sits below it. Above: 'the buckets are not in the kit, here are three iron ingots' is container derivation, which the social family's craft_pickaxe ladder owns end to end (same refusal as herd_shear_craft_t1); 'milk a cow you first penned' is two links. Below: there is no floor left — every ingredient except the milk is already in the pack and the table is already placed, so removing anything else would remove the link itself.",
+          "completion_sketch": {
+            "probe": "stat",
+            "predicate": "minecraft.crafted:minecraft.cake >= 1. It measures the stated link DIRECTLY: the only way to hold a cake is to have worked out that the missing ingredient comes off an animal. UNFAKEABLE, both halves re-verified against the tree. (i) THE RECIPE: data/mc/recipes.json's `cake` is shaped 3x3, AAA/BEB/CCC with A=minecraft:milk_bucket, B=minecraft:sugar, C=minecraft:wheat, E=#minecraft:eggs — three milk buckets — and a search of the whole 1585-recipe dump for `milk_bucket` returns that recipe and NOTHING ELSE, so milk_bucket appears only as an input and has no recipe at all; it is not in the kit, and no mob drop, loot table or smelt yields one. (ii) THE COUNTER MOVES: `crafted:` is vanilla's ITEM_CRAFTED, awarded from ResultSlot.onTake, and the harness's craft is a REAL menu take — CraftPhase::Await shift-clicks result slot 0 (activity.rs:2769-2778) after CraftPhase::Fill lays the pattern with real slot clicks."
+          },
+          "laziest_policy": {
+            "policy": "craft the cake from what is in the pack; or kill a cow for the milk; or stand still.",
+            "why_it_fails": "`craft{item:'Cake'}` at t0 answers missing_item MilkBucket have 0 need 3, and the chain cannot derive one because there is no recipe to derive — a fact about his call, not a lesson (harness-not-oracle). A dead cow drops beef and leather and never milk, and the kill trips the butchered guard (killed:cow max 0), which is this family's lesson stated as a disqualifier. Standing still moves nothing: cows do not fill buckets on their own. The ONLY trajectory that reaches crafted:cake is three `use{intent:'hand', item:'Bucket', target:'Cow'}` calls and one craft — the exact call shape probe_interact_wire.sh:163 already measured landing (milk -> 1) on this tree."
+          },
+          "requires": {
+            "tools": [
+              "equip",
+              "goto",
+              "use",
+              "craft"
+            ],
+            "runner": [
+              "scaffold",
+              "seeds"
+            ],
+            "blocked_by": []
+          },
+          "est_timeout_s": 540,
+          "max_turns_hint": 25,
+          "from_candidates": [],
+          "critic_answers": [
+            "duplicate_rung / 'IT CANNOT BE BOTH: EITHER THE CAKE IS THE LINK, OR THE RUNG REPEATS herd_shear_t0' (major): ACCEPTED, AND THE CAKE IS PROMOTED TO THE LINK. The critic is right that as specified the expressed act was `equip` + `goto` + three `use` calls with a runner-side count — herd_shear_t0's trajectory shape with a different item and a different product — and that 'a transform of an item in his hand rather than a drop on the grass' is a fact about where the RUNNER can read the product, not a capability Emil exercises or a decision he makes. It is also right that the one genuinely new decision was being disowned by an authoring note calling the cake 'a WITNESS, not a second link'. So: `capability` and `new_link` now name that decision, crafted:cake now MEASURES the stated link instead of witnessing a different one, and the stage comment must say that the milking is the derivation and the cake is the thing derived. This distinguishes the rung from herd_shear_t0 on the DECISION rather than on the probe — the shear rung's decision is 'which animal next, across three journeys'; this rung's is 'this ingredient has no recipe, so what makes it'.",
+            "AND THE RESIDUAL-RISK PARAGRAPH DISSOLVES WITH IT. Pass 4 conceded 'the predicate is false on a rollout that milked three cows and never crafted'. With the cake as the GOAL rather than as a witness, not crafting is simply not achieving the goal, exactly as not smelting is on herd_meat_t0. There is no false negative left to price.",
+            "KNOCK-ON, WITHDRAWN AS THE CRITIC REQUIRES: pass 4's notes item 7 ('if used:bucket moves, delete the cake leg and the sugar/egg/wheat/table kit') IS WITHDRAWN. That shortcut deletes the only thing separating this rung from herd_shear_t0. The used:bucket probe may still be run out of curiosity, but it can no longer change this stage's completion. For the same reason notes item 5's line that H-C 'deletes the cake leg' is withdrawn: when H-C lands it becomes this rung's MID-ROLLOUT TELEMETRY (milk_bucket >= 1, then >= 3), which is the one thing the rung genuinely lacks, and NOT a replacement completion.",
+            "other / 'THE KIT IS EXACT-COUNT, AND THE ACTION THAT DESTROYS IT IS THE ONE herd_breed_t0 TRAINS' (major): ACCEPTED, KIT PADDED to wheat:8, sugar:4, egg:3, bucket:4. The critic's two fatal exploratory acts are both real on this tree. (1) `use{item:'Wheat', target:'Cow'}` with two cows standing there is precisely the capability herd_breed_t0 exists to put in the weights; at wheat:3 two feeds leave wheat:1 against need 3 and the rollout is dead with no signal that it died on kit arithmetic. (2) A bare `use{intent:'hand', item:'Egg'}` throws the egg away — Egg is in `uses_bare_use` (activity.rs:1895-1913) — and this shard's own flock_hatch_t0 record says an LLM told to do anything with an egg plausibly writes exactly that. A drill must not fail for a reason that is not its link. The padding costs the predicate NOTHING because milk_bucket has no recipe anywhere in the dump: no amount of wheat, sugar or egg brings a cake closer without three cows being milked. THE STAGE COMMENT MUST SAY WHY THE KIT IS PADDED — slack against the tempt and throw actions, not a difficulty change — so a later reader does not 'tidy' it back to exact counts."
+          ],
+          "authoring_notes": [
+            "THE MILKING CALL IS TRACED END TO END, because everything in this rung hangs off it. `use{intent:'hand', item:'Bucket', target:'Cow'}` sets `aim` to the resolved cow (skills.rs:2941) and reaches UseItemPhase::Use with target None; the match at activity.rs:1800-1824 takes the `None if aim.is_some()` arm into `interact_at_entity`, NOT `send_use_item` — and the arm's own comment names 'a bucket at a cow' as one of the three mechanics measured broken on 2026-08-01 and fixed by B1. Bucket IS in `uses_bare_use` (activity.rs:1895), which is why the arm order matters: the bare-throw path is only reached when there is no aim, so an aimed bucket is an entity interact and not an unaimed fluid raytrace. The world-truth end of the same call is the `milk -> 1` column probe_interact_wire.sh:163 already captured.",
+            "THIS OVERTURNS W2 PASS 2's DEFERRAL, AND HERE IS THE MECHANISM THAT CHANGED. Pass 2 deferred milking with 'it has no honest completion today': picked_up cannot fire (a bucket transform is not a ground pickup — erratum 3), there is no possession probe (H-C), and `minecraft.used:minecraft.bucket` as a witness is unverified. All three statements are still true, AND THE CONCLUSION NO LONGER FOLLOWS: the completion does not have to read the milk, it can read the only thing three milk buckets can become. That needs no new probe, no new milestone type and no blocker — which is why this is the family's third enabled-on-merge rung.",
+            "TELEMETRY IS THE RUNG'S ONE REMAINING WEAKNESS AND IT IS NAMED RATHER THAN PAPERED OVER. No world-truth counter moves between t0 and the craft, so a failed rollout produces no milestone signal about whether the milking or the craft broke. Three candidates checked and rejected: used:bucket (unverified, and no longer able to change the completion — see `critic_answers`), interact_with_crafting_table (a real custom stat, but it fires only at the very end and only if the harness's craft opens the menu — a milestone that fires one second before completion is not telemetry), and any picked_up criterion (erratum 3). W3 ships NO mid-milestone here and the smoke reads the trajectory instead. H-C fixes it, and that is now H-C's whole job on this rung.",
+            "GUARDS: no_death (deaths max 0) and butchered (killed:cow max 0). CAPABILITY_FLOOR erratum 2 does not bite — difficulty:peaceful with only cows in the box means reflexes.rs:572's nearest-AbstractMonster query has nothing to take, so the body cannot spend the guard.",
+            "SEEDS, NOT A COMPANION. The goal is ONE line with no steps and no bearing — `seeds: [{level:1, plan:\"bake a cake\"}, {level:0}]` — which is the mechanism herd_pen_t0 already uses and which this pass adds to three more rungs. A companion process is a second thing that can die into an env_fail on a stage that needs none. The recipe itself is his to recall (harness-not-oracle: knowledge is his, the harness owns what is true right now), and naming the missing ingredient in the seed would delete the whole rung.",
+            "CRAFTING TABLE IN THE KIT RATHER THAN SCAFFOLDED. Either works; the kit is chosen because place_station_nearby will place it beside him from inventory on the first missing_station (skills.rs:2383), which removes a 'could not reach the station' failure mode from a rung whose measured link is elsewhere. That the placement is body-performed is exactly why no milestone may mention it (CAPABILITY_FLOOR 3.2)."
+          ]
+        }
+      ]
+    }
+  ],
+  "dropped": [
+    {
+      "candidate_id": "w2p4:herd_breed_forage_t1",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "DROPPED THIS PASS on the link critic's step_not_drill finding, and the finding is right on the family's own ruler. The rung put an empty feed slot and a scaffolded 4x4 ripe wheat plot 4-7 blocks away under herd_breed_t0, so the delta over rung 0 was `equip` + `hit`. That leg is not estimated, it is MEASURED: crop_harvest_t0 ships the same field verbatim (`fill ... farmland[moisture=7]` + `fill ... wheat[age=7]`) and its registry comment records the first batch as 'the completion took ONE turn — the field renders as a single grouped object and hit{target:\"#N\", count:16} takes the whole plot'. Wheat is in RESOURCE_SINGLES so the plot is passively visible at t0; there is no find, no approach and no collect problem (MinePhase::Collect gotos onto the drop). The rung's own laziest_policy field then said 'the ORDERING is the trainable content' one clause after saying 'the only trajectory that reaches animals_bred >= 1 is cut-then-feed-both' — one trajectory is not an ordering decision, and there is no alternative order because he cannot tempt without wheat. This family has already refused that shape six times (herd_cook_t0 'a 2-3 call trajectory whose entire content is smelt', herd_breed_species_t2 'a two-call recognition test with no dynamic range', herd_lead_t0, herd_pen_far_t1, herd_shear_regrow_t1, plus the whole redstone cut), and consistency requires refusing it here. THE REMEDY THAT WAS CONSIDERED AND REJECTED: give the acquisition a decision the brain owns. Every candidate decision is already spoken for — 'which crop for which species' is herd_breed_species_t2, refused as recognition; 'grow the wheat first' is a clock and body-side `wait`; 'find the field' means putting it past the 32 m perception sweep, which is herd_pen_far_t1's refused longer walk. There is no decision to add, so there is no rung. WHAT SURVIVES: (a) herd_breed is a ONE-RUNG ladder, the honest count, as this shard already accepts for herd_shear and herd_milk; (b) the pigs+carrots material variance is recorded on herd_breed_t0's authoring notes as an optional kit variant, since material variance never needed a rung of its own; (c) the site rule the rung established stays true of anything that revives it — arena:flat and NOT farm:plot, because farm:plot delegates to flat_open (+/-8) and a pair summoned at x-11 lands on raw worldgen. REVIVES ON: nothing currently foreseen. If a later pass wants a feed-acquisition rung it must first name the decision, and 'the field is further away' is not one."
+    },
+    {
+      "candidate_id": "flock_hatch_t0",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "THE FAMILY'S ONLY MINED CANDIDATE, AND IT STAYS DROPPED (inherited from W2 pass 2; re-checked and the finding holds). After the fetch, the entire measured link is one call repeated at p=1/8 with no decision, no recovery and no readable feedback between throws: Egg is in CAPABILITY_FLOOR 1.4's invisible-entity list, so a throw's outcome is unobservable except by re-counting `animals` tokens, and a chick is just another `Chicken NE9` in an 8-capped list. Turns-to-outcome selection therefore ranks the LUCKY rollout as the better policy — and unlike herd_breed_t0, whose lucky and unlucky rollouts BOTH performed the capability, here the lucky rollout did nothing the unlucky one did not. The corpus line that backed it ('throwing eggs has a SMALL CHANCE to hatch a chick') is the corpus's own warning that the mechanic is a chance and not a decision. Bounding it does not fix it: 24 eggs bound the PASS RATE at ~96%, not the variance of the turn count (geometric, mean 8 throws). WHAT IT KEEPS: (a) a bench item in eval/bench.sh alongside the five cut redstone candidates, where a one-call answer is the right shape; and (b) THE CHEAPEST B4 PROBE ANYWHERE IN THE CANDIDATE FILE — Egg already sits in `uses_bare_use` beside EnderPearl and SplashPotion (activity.rs:1895-1913), so B4 is most likely bookkeeping here rather than missing code. The probe must test all THREE call shapes and report which one he reaches for: a bare `use{intent:'hand', item:'Egg'}` and a coordinate-targeted use reach send_use_item, while `use{intent:'hand', item:'Egg', target:'Chicken'}` sets `aim` (skills.rs:2941) and takes UseItemPhase::Use's `None if aim.is_some()` branch into interact_at_entity — an entity right-click, not a throw, and the shape an LLM told to throw an egg at a flock will plausibly write. NOTHING MAY BE SAID TO EMIL ABOUT THIS (harness-not-oracle). Two arithmetic notes carried so a probe box is right if it is ever built: the symmetric form is [-20,-6,-20,40,24,40] (selector extents, not spans), and a `kill @e[type=chicken,distance=..64]` purge makes 'starting population 2' a scaffolded fact only at t0. REVIVES ON: a projectile arm that makes aim expressible, at which point the completion can require a decision that is not a coin flip."
+    },
+    {
+      "candidate_id": "registry:herd",
+      "outcome": "split",
+      "into": "herd_breed | herd_pen | herd_shear | herd_meat",
+      "reason": "EXECUTED — this record is history, not a proposal. The shipped registry filed all five husbandry stages under one ladder id `herd` with duplicate rung numbers (0,1,2,0,1) across four unrelated capabilities. W2 pass 2 split it into four ladder ids and renamed three batch-free stages so `R1.rung_suffix_mismatch` (lint_stages.py:1520-1527) would pass; registry v24 LANDED that split — stages.json now reads herd_breed_t0 / herd_pen_t0 + herd_close_the_gap_t1 / herd_shear_t0 / herd_meat_t0 with correct ladder ids, rungs and `below` pointers, re-verified against the file this pass. Carried so the decision stays reviewable and nobody re-proposes it. NOTE FOR W3: what v24 did NOT carry is the SPEC repairs that shipped in the same shard — see each rung's `spec_repairs_outstanding` and notes item 1."
+    },
+    {
+      "candidate_id": "w2p2:herd_meat_t0-respec",
+      "outcome": "split",
+      "into": "herd_meat_t0 (as shipped) + herd_meat_fetch_t1",
+      "reason": "A CONSIDERED DIVERGENCE FROM W2 PASS 2, with the fact that changed. Pass 2 diagnosed the shipped herd_meat_t0 as a recognition shape (hit, smelt, smelt) and repaired it by MOVING the furnace and coal out of the kit into a chest — a respec of rung 0. The diagnosis is inherited; the remedy is re-decided, because registry v24 has since ENABLED that stage. Respeccing now means rewriting a live stage's kit and its scaffold while its floor is the only husbandry rung whose predicate nobody disputes. Splitting instead costs one new stage, leaves a working floor, and makes `easier_because` a testable claim rather than a deleted rung. Pass 2's own objection ('a refused shape does not become a rung by being placed underneath something') is answered rather than ignored: it applies to authoring a NEW floor beneath a good rung, and here the floor already ships, is enabled, and is the only rung in the family with a live, uncontested world-truth completion. NOTE THE ASYMMETRY WITH herd_breed_forage_t1, dropped this pass: there the ACQUISITION was refused and the floor kept; here the acquisition survives on three stated differences, listed in herd_meat_fetch_t1's `critic_answers`."
+    },
+    {
+      "candidate_id": "w2-considered:herd_replace_t2",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "Inherited drop, on both refutations independently. (1) NOT WORLD TRUTH: after a breed there are three cows, `hit{target:'Cow'}` resolves nearest-of-kind (skills.rs:2125-2141), `animals` carries no age or baby flag (CAPABILITY_FLOOR 1.3), and a calf drops no beef — so one unlucky swing at the calf yields nothing AND spends the whole killed:cow max 1 guard, disqualifying the rollout on a resolver choice Emil could neither perceive nor address. That is a scaffolding outcome recorded as a capability outcome. No number fixes it and no geometry does either, because the calf spawns beside its parents, which is exactly the CLUSTER case this family's structural limit names. (2) TWO LINKS: over herd_meat_t0 it adds both the breeding mechanic and the breed-before-butcher ordering. REVIVES ON GAP H-B — an nbt clause on the entity selector is the runner half of 'name an ADULT animal', so if H-B lands, revisit. It would restore the only rung in the family that measures restraint, which is taxonomy's own definition of husbandry."
+    },
+    {
+      "candidate_id": "w2-considered:herd_lead_t0",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "Inherited drop. Proposed floor rung under herd_pen_t0: bring ONE cow to a marked box 20 blocks away, no pen, single poll. It is not a rung. Holding feed costs nothing (vanilla TemptGoal consumes no item and parks the animal at ~2.5 blocks), so herd_pen_t0 above it would differ only by one more cow and five more polls — a bigger budget, not a new link. herd_pen_t0 is the floor of its ladder and gets nothing beneath it. NOTE: herd_pen_t0's repair this pass (the poll counts only while he is OUTSIDE the ring) makes this refusal stronger, not weaker — a single-cow proximity box has no enclosure for him to be outside of."
+    },
+    {
+      "candidate_id": "w2-considered:herd_cook_t0",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "Inherited drop, and it is NOT resurrected by the herd_meat split. Proposed floor rung under herd_meat: raw beef already in the kit, furnace unplaced, no cows. The removed link is real but what is left is a 2-3 call trajectory whose entire content is `smelt` — the recognition shape the redstone family was cut for — and mine_smelt_t3 already owns smelting as a capability. The shipped herd_meat_t0 that this pass keeps as rung 0 is NOT this: it carries the kill, the waste guard and the raw-vs-cooked decision. This record is also the ruler that dropped herd_breed_forage_t1 this pass; applying it to one rung and not the other is the inconsistency the family is most at risk of."
+    },
+    {
+      "candidate_id": "w2-considered:herd_shear_craft_t1",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "Inherited drop. Proposed rung above herd_shear_t0: no shears in the kit, two iron ingots instead. The new link is tool derivation, which the social family's craft_pickaxe ladder owns end to end, and Shears is a 2x2 recipe so it needs no station step — one craft call. Boundary rule: family follows the new link, and that link is not husbandry's. Refused a second time as a candidate acquisition leg for the shear rung."
+    },
+    {
+      "candidate_id": "w2-considered:herd_wool_bed_t1",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "Inherited drop, on three independent refutations. The new link (wool feeds shelter) belongs to shelter/build; sheep colour is not perceivable at all (CAPABILITY_FLOOR 1.3 — entity lists carry no variant), so the colours would have to be pinned by NBT in the summon, at which point the husbandry half is identical to rung 0; and it is dead on the pickup defect anyway, because a bed craft needs the wool IN THE INVENTORY and the shearing verb does not put it there."
+    },
+    {
+      "candidate_id": "w2-considered:herd_breed_species_t2",
+      "outcome": "collapsed",
+      "into": "herd_breed_t0",
+      "reason": "Inherited collapse, RE-HOMED this pass. Proposed rung where the pen holds pigs or chickens and the kit carries several feeds, so he must pick the right one: with both feeds in the kit it is a two-call recognition test with no dynamic range. It survived as kit variants of herd_breed_forage_t1; that rung is dropped this pass, so the variance lands on herd_breed_t0 instead (cows+wheat shipped, sheep+wheat shipped, pigs+carrots optional). Material variance is what the kit-variant mechanism is for and it never needed a rung; the variants are explicitly NOT claimed to carry a recognition question."
+    },
+    {
+      "candidate_id": "w2-considered:herd_pen_far_t1",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "Inherited drop. Proposed variant of herd_pen_t0 with the ring 30 blocks off instead of 6. A longer walk is not a link. Cited twice more this pass: as the test herd_meat_fetch_t1 has to pass and does (there the extra distance makes `smelt` fail at t0 until a container is emptied), and as the reason the dropped forage rung could not be repaired by moving its field."
+    },
+    {
+      "candidate_id": "w2p3-considered:herd_pen_gate_t2",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "Refused. Proposed rung above herd_close_the_gap_t1: give him a fence GATE among the fence posts so he can leave a sealed pen without mining a wall. Two refusals. (1) NO CUE: fence gates are in no group of NOTABLE_STATES and their open/closed state is a BLOCK STATE, which CAPABILITY_FLOOR 1.2 says has no channel at any distance — a drill turning on whether the gate is shut has no cue, and the INTACT clause would have to read the gate cell by `block_at`, which cannot distinguish open from closed either. (2) NO NEW LINK: the seal-and-bail trap is already priced by rung 1's INTACT clause, and both openings are closable from outside the ring, so the gate removes a hazard rather than adding a capability."
+    },
+    {
+      "candidate_id": "w2p3-considered:herd_shear_regrow_t1",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "Refused. Proposed rung above herd_shear_t0: shear the flock, wait out the regrowth, shear it again. The new link is a `wait` call, and waiting is body-side and conditioned — the brain decides to wait, the body does the waiting, and there is nothing between the two shears to decide. It also inherits the whole pickup defect, and STAGE_TICK_BOOST cannot compress it honestly (run_stages.sh:86 restricts the boost to focus-family stages and names clocks it does not account for)."
+    },
+    {
+      "candidate_id": "w2p3-considered:herd_breed_pen_t2",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "Refused. Proposed rung joining the two ladders: lead a pair into the ring, close it, then breed them inside. TWO LINKS over either parent (containment + reproduction), and when it fails you could not say which broke — the split test applied to a rung that cannot be split because both halves already exist as rungs. It is also the shape that makes a ladder a cliff: nothing above it, and everything below it in two different ladders."
+    },
+    {
+      "candidate_id": "w2p4-considered:herd_leash_t1",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "Refused — recorded because it is the one husbandry mechanic in the game this shard had never written down. Proposed rung above herd_pen_t0: a Lead in the kit instead of wheat, tie an animal to a post. The mechanism EXISTS on this tree (Lead is not in `uses_bare_use`, so `use{item:'Lead', target:'Cow'}` takes the same `None if aim.is_some()` arm into interact_at_entity that milking does, and `use{intent:'focus'}` on a fence block reaches block_interact and would knot it). It is refused on the two rulers FAMILY_COUNTS names, in that order. (1) CORPUS: no knowledge sheet documents leads at all — the string appears exactly once in the whole of data/datasets/knowledge/, as the row `| LeashKnot | 0.375 | 0.5 |` in mobs-roster-reference.md's HITBOX table. Authoring it would train against the base model's priors instead of the RAG Emil retrieves, and this shard is already spending its one corpus prerequisite on herd_milk_t0's missing milk line. (2) FLOOR: leashed state is in CAPABILITY_FLOOR 1.3's kill list by name ('no tamed/leashed state'), so he cannot read whether the tie took, and the only world-truth reading available is counting `leash_knot` entities — which witnesses a right-click on a fence and NOT that an animal is attached to it. The honest completion would be the pen predicate again, i.e. herd_pen's link performed with a different item. REVIVES ON: a farms-overview.md line documenting leads, plus H-A, at which point it is a genuine second rung of herd_pen — 'hold them without being there and without a wall'."
+    },
+    {
+      "candidate_id": "w2p3-considered:herd_milk_bucket_craft_t1",
+      "outcome": "dropped",
+      "into": "",
+      "reason": "Refused for the same reason as herd_shear_craft_t1. Proposed rung above herd_milk_t0: three iron ingots instead of three buckets. Container derivation is the craft_pickaxe ladder's link end to end, the bucket is a single 3x3 craft the chain performs in one call, and the husbandry half would be identical to rung 0. herd_milk stays a one-rung ladder, which is the honest count."
+    }
+  ],
+  "notes": [
+    "1. THE HEADLINE IS UNCHANGED AND IS AN ACTION ITEM, NOT A DESIGN FINDING. Registry v24 flipped B1 to `fixed` and, by taxonomy's forcing rule ('a blocker whose state is fixed may NOT appear in blocked_by'), RE-ENABLED all five husbandry stages in one mechanical edit. The B1 half of that edit is right. What it did not do — because it was a blocker flip, not an authoring pass — is carry the SPEC repairs already written for the same five stages. So today THREE enabled stages carry predicates that were refuted before they were enabled: herd_shear_t0 completes on `picked_up_any_wool >= 3`, which the shearing verb cannot produce; herd_close_the_gap_t1 completes on a plain `entity_in_box` that a zero-fence hand-hold policy fires on the shipped box; and herd_pen_t0 completes on a dwell metric he satisfies by standing in the pen. Both pen rungs also carry a completion box one block too large on two axes. THE MINIMUM SAFE ACTION BEFORE THE NEXT SWEEP is three `enabled` flips (herd_pen_t0, herd_close_the_gap_t1, herd_shear_t0) and the two box corrections; everything else can wait for W3.",
+    "2. PERCEPTION-PARITY ON THE PEN RUNGS — TWO SEPARATE GATES, AND PASS 4 CONFLATED THEM. (a) THE RING IS INVISIBLE. `blocks::FENCES` appears nowhere in NOTABLE_STATES (activity.rs:5409-5432 — ores, 15 stations, 17 resources, the ANVIL/CAMPFIRES/BEEHIVES tags, LOGS, BAMBOO, BEDS, Farmland, Water, Lava) and the string `FENCES` appears nowhere in bot/src at all, so the 7x7 ring that BOTH pen rungs are about renders in no passive observation field at any distance, while a vanilla player sees it the moment they turn around. The fix is one line — `blocks::FENCES` is defined at azalea-registry/src/tags/blocks.rs:1107 in the rev pinned in Cargo.toml, so the edit is `+ BlockStates::from(&blocks::FENCES)` beside BEDS. IT GATES BOTH PEN RUNGS, and both rungs' `gate` arrays now say so; pass 4's disabled-reason list assigned it to herd_pen_t0 alone, which would have put the wrong reason in rung 1's stage comment. (b) THE RING'S SHAPE IS INVISIBLE EVEN AFTER (a), and this one gates rung 1 only. `percept::Object` (percept.rs:479-494) carries a label, ONE coordinate (`nearest`, 'the nearest member to the eye'), a `count` whose own doc-comment says it is 'NOT the true size of the thing', a vertical `height`, a distance and a compass word; `ping` folds to one row per kind with the nearest coordinate (activity.rs:3381); `focus` is one crosshair block. None of the three renders WHICH CELLS ARE MISSING. Rung 1's `critic_answers` carries the mandatory pre-authoring probe (can `focus` distinguish an open cell from a filled one along the interior east face at 1-2 m, and at what call cost) and the prescribed 2-cell fallback design if the answer is no. Until (a) lands, discovery of the ring itself is an explicit `ping` (which does reach it — the ring is 6-12 m out, and erratum 4's 20-kind truncation is about DISTANT things) or `focus`, or walking into it; and the seeds may NOT name the bearing.",
+    "3. GAP H-A — a CONDITIONED HOLD on `entity_in_box`, RESPECIFIED THIS PASS AND SMALLER THAN IT WAS. Not minted by taxonomy v7 (which minted G1/G2/G3 only), so both pen rungs are unauthorable as designed and both are enabled as shipped. The id and the type name are not this shard's to mint (a cross-family review found five shards independently minting `G4`). THE GAP: a milestone type that behaves exactly like `entity_in_box` except that the consecutive-hold increment is gated on per-poll SIDE CONDITIONS and RESETS the run when any of them fails, gating the BOX_HOLD increment at run_stages.sh:2956-2969. EXACTLY TWO CONDITION KINDS ARE SPECIFIED, one per pen rung, and NO OTHERS. (i) BLOCKS-INTACT — `execute ${DIM_IN}if block <J+x> <J+y> <J+z> <block|#tag>` over a named cell list, all cells must pass. Used by herd_close_the_gap_t1 over the seven opening cells; it is what stops the body's own pathfinder (goto allow_break defaults true) from re-opening a pen he closed while the completion counts on regardless, and it is what makes 'the enclosure holds them' separable from 'I am holding them from just over the fence'. Cost N rcon per poll (~48 ms each); N=7, or 2 on the fallback design. (ii) PLAYER-NOT-IN-BOX — `execute ${DIM_IN}positioned <ox> <oy> <oz> unless entity @a[name=$MC_USERNAME,dx=DX,dy=DY,dz=DZ]` over the SAME box the entities are counted in. Used by herd_pen_t0, where the ring is already closed and there is nothing to read as INTACT; it is what stops a containment drill being completed by standing in the pen. Cost 1 rcon per poll. THE RADIUS/AWAY FORM PASS 4 SPECIFIED IS WITHDRAWN AND MUST NOT BE IMPLEMENTED: a distance from a probe point reads false on a rollout that finished the job 4 blocks from that point, with no channel that could tell him distance was part of the finish line. If a third condition kind is ever wanted, the next one to reach for is HELD ITEM (TemptGoal runs only while a tempt item is held; one rcon on SelectedItem), not a radius. The edit must add the type to `milestone_types` AND the matching name to `runner_features`, both `present:false`, in one commit — the two flags must agree. Both conditions generalise to every future containment or corral drill in any family.",
+    "4. GAP H-B — an NBT PREDICATE CLAUSE on the `entity_in_box` selector. Also not minted by v7. `box_count` (run_stages.sh:2545) emits `@e[type=$etype,dx=,dy=,dz=]`; the gap is one optional field appending `,nbt={...}` so a PER-ANIMAL STATE becomes world truth on the probe that already exists. herd_shear_t0 needs exactly `@e[type=sheep,nbt={Sheared:1b},dx=40,dy=12,dz=40]`, and herd_replace_t2 revives on the same clause reading age. It is smaller than G1 and it answers a question G1 cannot: G1 and H-C read the BAG, and this family's products do not reliably reach the bag. KEEP IT A SEPARATE TYPE FROM H-A — a stage naming a merged type could write an nbt clause it does not use and the linter would have nothing to say about it. ONE THING MUST BE PROBED BEFORE THE FLAG FLIPS, and it is one rcon: that the `nbt=` selector argument matches `Sheared:1b` on THIS generation. `data get entity ... Sheared` is already measured working (probe_interact_wire.sh captured Sheared 0b -> 1b), so the tag and its path are confirmed; what is unconfirmed is the selector clause reading the same tree. Do not flip `present` on theory.",
+    "5. GAP H-C — an INVENTORY-POSSESSION milestone, and the implementation is already in this repo. Vanilla's `clear <player> <item> 0` REMOVES NOTHING and replies `Found N item(s) on player X` — a one-rcon possession count of a named item id, with no component reading anywhere. probe_interact_wire.sh:196 already uses exactly this to count the milk bucket. An `inventory_has` milestone type over (item, need) built on it would: give herd_milk_t0 the MID-ROLLOUT TELEMETRY it lacks (milk_bucket >= 1, then >= 3 — and NOT a replacement completion, see that rung's `critic_answers`, because the cake is the link); give herd_meat_t0 the fallback its comment currently names wrongly; and give the whole registry an 'he acquired X' predicate that is not a ground-pickup stat, which erratum 3 has been quietly denying to every family. It does NOT rescue herd_shear_t0 (the wool never reaches the bag) — that is H-B's job. CROSS-FAMILY: grepping the sibling shards, SEVEN of them (caves, mine, nether_structures, prep_nether, structures_ow, water_ocean and this one) reason about a 'possession probe' and every one of the other six names it G1, the item-COMPONENT probe. They are two different sizes and only the small one is needed anywhere outside brew_enchant: a possession COUNT of a named item id is one rcon, while a component READ needs a probe nobody has designed. Mint them SEPARATELY and flip the cheap one first, or six families' unblock dates get bound to the expensive half for no reason.",
+    "6. THE ONE-RCON BUCKET PROBE IS DEMOTED TO CURIOSITY. Does `minecraft.used:minecraft.bucket` move when a cow is milked? Expectation is no (Cow.mobInteract fills the bucket and returns; entity interactions do not route through the ITEM_USED award path). Pass 4 made this a pre-authoring item that could rewrite herd_milk_t0's completion; THAT IS WITHDRAWN. With the cake promoted from witness to link, a used:bucket completion would delete the only thing separating the rung from herd_shear_t0, so the probe can no longer change the stage. Run it or do not; either way herd_milk_t0 ships with crafted:cake.",
+    "7. THE FAMILY'S ONE STRUCTURAL LIMIT, and it is NOT a perception-parity defect. HE CANNOT ADDRESS ONE ANIMAL OF SEVERAL STANDING TOGETHER: `use`/`hit`/`goto` resolve a bare kind to the NEAREST of that kind (skills.rs:2125-2141), and `animals` renders kind + 8-way compass + distance with no coordinates, no age, no variant. A vanilla player has no coordinates for a cow either, and the way a player addresses the animal they mean is to WALK UP TO IT — which is exactly what makes it nearest for Emil. Asking for coordinates in `animals` would give MORE than the game gives, which is the x-ray failure mode drill-design and harness-not-oracle both name. What the limit forbids is ONE drill shape: a rung whose completion turns on picking a SPECIFIC animal out of a CLUSTER, because walking cannot separate a cluster. This shard obeys it in four places — herd_replace_t2 is dropped (the calf is inside the cluster), herd_breed_t0 is labelled a floor rather than dressed as a repositioning drill (TemptGoal collapses its pair into a cluster the moment he equips wheat), herd_shear_t0's three sheep are re-spaced to 6-13 blocks so walking DOES separate them, and herd_milk_t0's predicate is indifferent to which cow gives which bucket.",
+    "8. ACTORS ARE NOT USED AND MUST NOT BE — AND THE SUMMON TABLE IS NOW TWO COLUMNS, because pass 4 tabulated withdrawn and unshipped coordinates in the one place a W3 author would treat as the authority. Every animal in this family is placed by a kit-scaffold `summon`, not by the actors block, so run_stages.sh:1313's 12-block minimum does not apply — which is why these stages legally summon at 7-12 blocks. Keep it that way: an actors band picks a random angle per animal, and a breeding pair 24 blocks apart is not a pair. Every summon is inside arena:flat's +/-12 prepared platform (run_stages.sh:2061). READ THE COLUMN YOU NEED.\n| rung | SHIPPED in registry v24 | REPAIRED-TO by this shard |\n| herd_breed_t0 | (-10,-2) (-10,+2) | UNCHANGED — no repair touches this scaffold |\n| herd_pen_t0 | (-8,-2) (-8,+2) | UNCHANGED |\n| herd_close_the_gap_t1 | (-8,-2) (-8,+2) | UNCHANGED (the fallback design changes the SITE, not the summons) |\n| herd_shear_t0 | (-10,-3) (-10,0) (-10,+3), no purge | (-10,-6) (-11,0) (-8,+7), purge prepended — LOAD-BEARING, lands with the H-B completion in one edit |\n| herd_meat_t0 | (-10,-2) (-10,+2) | UNCHANGED |\n| herd_meat_fetch_t1 | not shipped | (-10,-2) (-10,+2) plus a chest at (+9,+9) |\n| herd_milk_t0 | not shipped | (-10,-2) (-10,+2) |\nherd_shear_t0's completion box (+/-20) deliberately EXCEEDS the prepared extent, which is why its scaffold purges sheep to 64 blocks first. Any future rung that scaffolds a crop field must sit on arena:flat and NOT on farm:plot, whose +/-8 platform would drop a pair summoned at x-11 onto raw worldgen — the defect registry v21 repaired for actors, applying to scaffold summons for the same reason.",
+    "9. GOAL CHANNELS — THREE ADDED THIS PASS, AND THE MEASUREMENT BEHIND THEM. portal_step_t0 shipped with actors:[] and no chat_script, scored 0/3, and in the single rollout that derived a goal at all its own job ranked FOURTH behind wood, tools and shelter (CANDIDATES_REPORT 2.4). Six sibling shards cite that measurement and act on it. Three husbandry rungs were about to merge enabled with no `seeds`, no `chat_script` and no companion — herd_breed_t0 and herd_meat_t0 SHIP that way today, and herd_meat_fetch_t1 was authored that way. All three now carry a two-level `seeds` ladder (level 1 one goal line, level 0 empty) and `seeds` in requires.runner: 'make the herd bigger', 'put a cooked steak in the pack' (both meat rungs, deliberately identical so the ladder reads as one job with the gear moved), and herd_shear_t0 gets 'get the wool off the flock' in the edit that re-enables it. herd_pen_t0's existing seed is REWRITTEN (it is a digit-dot two-step list that also hands him the bearing), and herd_milk_t0 authors with 'bake a cake'. NOTE FOR WHOEVER WRITES THEM: R5's step-word, enumeration and call-name checks read chat_script and companion lines ONLY (lint_stages.py:3118), so nothing in the toolchain will catch a step list in a seed. The five lines above were checked by hand against taxonomy's own `tools.chat_script_reserved` — no then/first/next/after that/finally, no digit-dot, no hard call name, no bearing, no tool named.",
+    "10. WHAT IS DISABLED AND WHY — NOW ON TWO FIELDS INSTEAD OF PROSE. Every rung carries `enabled_on_merge` (boolean) and `gate` (array of {kind, id, what_unblocks_it}); nothing in this shard gates a rung through `spec_repairs_outstanding` prose, an `author_enabled` flag, a `status` string or a `held_on` key, and a W4 sweep reading those two fields gets all seven rungs right. All seven carry an EMPTY `requires.blocked_by`: B1 is fixed and nothing here touches B4, B6 or B7 (the mined candidate that DID carry B4, flock_hatch_t0, is dropped for a design reason). ENABLED ON MERGE (3): herd_breed_t0, herd_meat_t0, herd_milk_t0 — 1,560 s of worst-case sweep. GATED (4): herd_pen_t0 (H-A player-box condition + the FENCES channel + the four-question smoke), herd_close_the_gap_t1 (H-A blocks-intact condition + the FENCES channel + the PEN-SHAPE probe), herd_shear_t0 (H-B), herd_meat_fetch_t1 (the BEEF-PICKUP read off rung 0's first batch). The lint rule the cross-family review asks for — fatal on `enabled_on_merge:true` with a non-empty `gate` — passes on all seven. W3 MUST NOT write an undefined milestone type into a milestone or an undefined feature into requires.runner: `R2.milestone_type_unknown` and `R6.requires_runner_unknown` are both FATAL. The authored-ahead path is: the taxonomy edit defines the type with `present:false`, W3 authors the stage `enabled:false` with that type, and lint records `R2.milestone_type_absent` as a NOTE (lint_stages.py:1764-1780). Each rung's `milestone_types_needed` is the list that becomes `requires.milestone_types` the day that schema field exists — today it is a shard field, because writing an unknown key into `requires` is exactly the mistake the linter cannot catch.",
+    "11. THE FOUR FLOOR ERRATA, APPLIED. Erratum 1 (engine-off still tracks and swings via Activity::HuntMob) is NEUTRAL here: family=husbandry never gets EMIL_COMBAT_ENGINE (run_stages.sh:515 keys it off the literal string 'combat'), and no rung's capability is the engagement — the kills in herd_meat are the link's subject but one `hit` buys a whole pursued fight in either mode, which is why the rung measures the price and the cook rather than the fight. Erratum 2 (defensive_swing spending a kill guard) does NOT bite: reflexes.rs:572 takes the nearest AbstractMonster, and every husbandry stage runs difficulty:peaceful with only passive livestock in the box, so the butchered / killed:cow / killed:sheep / wasteful guards cannot be tripped by the body — no geometry fence is needed against it here. Erratum 3 (picked_up counts GROUND pickups only) is LOAD-BEARING and shapes half this shard: it killed herd_shear_t0's shipped completion, it is why the milk rung reads a craft rather than a possession, it is the open smoke question on both herd_meat rungs' kill leg and now rung 1's gate, and it is the reason GAP H-C is worth more to this family than G1. Erratum 4 (ping sorts nearest, truncates at 20 kinds) is used only in note 2, where the ring is 6-12 m out and the truncation does not bite.",
+    "12. CITATIONS OF THE craft_pickaxe HOUSE STANDARD ARE RE-ANCHORED, because the family that owns it has recommended retiring craft_pickaxe_t0 and re-deriving t1. Where this shard reasons about rung shape ('rung 0: the table is already placed'; 'rung 1: logs only, derive the chain'; 'rung 2: an axe and standing trees'), it now cites the drill-design skill's own seed-ladder section, which is a doctrine page and does not move when a stage is retired. Where it reasons about capability OWNERSHIP (tool and container derivation is not husbandry's link), it cites 'the social family's craft_pickaxe ladder' rather than a rung id. No claim in this shard depends on craft_pickaxe_t0 existing or on t1 having three rungs beneath it. If a replacement exemplar is named in FAMILY_COUNTS, mine_ore t0/t1/t2 is the candidate the cross-family review proposes; this shard takes no position on it.",
+    "13. TAXONOMY BOOKKEEPING THIS SHARD ASKS FOR, in one edit alongside H-A/H-B/H-C. `families.entries.husbandry.gate` is already correctly `[]` (ungated when B1 was fixed) — leave it. `n_today`/`n_target` read 5/5 and become 7/7. Rewrite `gate_note` to what is actually true: 'ungated on blockers; 4 of 7 rungs held on named non-blocker gates (2 unminted milestone types, 1 perception channel, 2 probes)'. Blockage is a per-stage property and this family is the clean example of a family with zero blockers and most of its rungs still off.",
+    "14. UNCALIBRATED BY CONSTRUCTION, AND EVERY RUNG NOW STATES A TURN BUDGET. par_turns is null on all seven. est_timeout_s matches the shipped `budgets.timeout_s` on all five shipped rungs — both of pass 4's drifts are gone (herd_shear_t0 480 -> 420 with the 480 moved into a prescribed edit tied to the re-spacing; herd_close_the_gap_t1 780 -> 720, since deleting the AWAY clause shortens the honest trajectory). max_turns_hint matches the shipped `budgets.max_turns` on those five (20 / 30 / 35 / 20 / 30) and is derived for the two new rungs: herd_meat_fetch_t1 40 (rung 0's 30 plus a 25-block round trip, a container interaction and the second-crossing branch), herd_milk_t0 25 (three aimed uses at a two-cow cluster 10 blocks out, one craft, and the derivation turns — above herd_shear_t0's 20 for the extra craft, below herd_pen_t0's 30 because there is no leading leg). TURNS ARE THE NUMBER THAT MATTERS: if a batch times out, move max_turns, not timeout_s — raising the clock is exactly the change that makes waiting a viable policy. Sweep cost: 4,020 s for all seven, 1,560 s for the three enabled on merge, 1,260 s for the two new rungs. NO HUSBANDRY STAGE HAS EVER PRODUCED A BATCH, so every number here — the 6 and 10 consecutive-poll targets, the 3-sheep floor, the killed:cow max 2 waste cap, all seven turn hints — is provisional until one does. Three reads gate three different rungs and they are separate rollouts: the pen's five questions, the beef pickup (off herd_meat_t0's first batch), and the PEN-SHAPE focus probe.",
+    "15. NET OUTPUT. 5 ladders, 7 rungs: 5 shipped (all five carrying repairs) + 2 W2-authored (herd_meat_fetch_t1, herd_milk_t0). Down one from pass 4, and the deletion is the point: herd_breed_forage_t1 is dropped on a MEASURED one-turn leg rather than on a judgement, which makes herd_breed a one-rung ladder alongside herd_shear and herd_milk. The additive mandate was applied and BOUNDED — eleven further rungs have now been proposed and refused across the four passes, and the three one-rung ladders stay one rung tall because the honest floor beneath them is the recognition shape this family has refused seven times. FAMILY_COUNTS called husbandry the only family that beat its target; its remaining work is runner work (two milestone types, one perception line, one possession probe) and three reads, not design work.",
+    "16. THE PASS-5 VERIFICATION LOG — what was re-derived from the tree this pass, so a later pass re-checks the tree and not this file. CONFIRMED FIRST-HAND: registry v24's five husbandry stages read verbatim out of stages.json, including the summon coordinates in note 8's SHIPPED column, the shipped completion boxes [7,0,-2,5,3,5], herd_shear_t0's picked_up_any_wool completion and its 420 s / 20-turn budget, herd_close_the_gap_t1's 720 s / 35-turn budget, herd_pen_t0's digit-dot seed plan, herd_meat_t0's furnace_down milestone, and the total absence of any goal channel on herd_breed_t0, herd_shear_t0 and herd_meat_t0. farm:pen / farm:pen_gap's fills re-read at run_stages.sh:2140-2158 (west wall x+6 at z-3..z-1 and z+2..z+3, north/south x+6..x+12 at z-3/z+3, east x+12 on farm:pen only), hence interior x+7..x+11 / z-2..z+2 and exactly 7 opening cells. `percept::Object`'s fields at percept.rs:479-494 — label, one `nearest` BlockPos, a `count` documented as 'NOT the true size', height, dist, dir — which is what settles note 2's shape question at source. `FENCES` absent from all of bot/src. The cake recipe read out of data/mc/recipes.json (AAA/BEB/CCC, A=milk_bucket, B=sugar, C=wheat, E=#eggs) and `milk_bucket` appearing in exactly one of 1585 recipes, as that recipe's input. crop_harvest_t0's registry comment carrying the measured one-turn harvest, which is what drops herd_breed_forage_t1. lint_stages.py:3118 `_npc_lines` reading chat_script and companion only, so `seeds` are unlinted. INHERITED FROM PASS 4'S LOG, NOT RE-RUN: box_count's raw selector emission and the extent rule; arena:flat +/-12; Chest in STATION_SINGLES; Egg in `uses_bare_use`; HuntMob's kill path with no goto onto the drop; taxonomy v7's 12 present milestone types and the absence of a conditioned hold, an nbt clause and a possession read; ITEM_CRAFTED via CraftPhase::Await; the milking call's routing; the `item` expect string and `_scaffold_item_deliveries`' block-form skip; farms-overview.md's coverage and its missing milk line. STILL OPEN AS PASS 4 LEFT THEM: every number that wants a batch (note 14), and the reads that gate four rungs."
+  ]
+}

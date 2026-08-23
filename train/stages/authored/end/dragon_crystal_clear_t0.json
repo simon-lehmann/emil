@@ -1,0 +1,162 @@
+{
+  "id": "dragon_crystal_clear_t0",
+  "family": "end",
+  "title": "Ten crystals burn on the pillars around this island — leave none of them standing",
+  "enabled": false,
+  "comment": "END RUNG 0 — HELD, AND AFTER THIS PASS THIS OBJECT IS A RECORD OF A LINK THAT DOES NOT SURVIVE ITS OWN GATE, NOT A STAGE WAITING ON A BUILDER. ladders/end.json is the design of record and this file is its execution; what this pass adds is the one thing the shard's pass 6 never priced when it changed the arm from melee to ranged, and it kills the rung's ONE link rather than a clause of it. FIVE HOLDS, THREE OF THEM MACHINE-READABLE. requires.blocked_by carries B6 (no end:* site builder exists, so world.dimension refuses the_end and world.site names nothing build_site() implements — the linter's two fatals on this object are exactly those two and they are the honest reading), B4 (bow, crossbow and snowball all dispatch, but there is no aim verb, so a bare `use` fires along whatever direction the body happens to face) and GAP-A (an EndCrystal's metadata parent is AbstractEntity, not AbstractMonster, so it is in no rendered entity list and no call on the 18-verb surface can name it). Two more holds have no minted blocker id and therefore live in this comment instead of in blocked_by, where the linter would reject them. (H4) THE SHARD'S OWN THIRD HOLD, `probe:end_crystal_blast_at_the_distance_the_arm_fires_from`, which ladders/end.json carries in held_on and which the previous authoring pass silently dropped. The mismatch a critic flagged between held_on's third entry and blocked_by's third entry is NOT a defect and is resolved here: taxonomy v8 minted GAP-A for the entity-channel hole and struck the gap:entity_marker_component_hole slug out of held_on, which leaves the blast probe as held_on's third entry and GAP-A as blocked_by's third, both correct, and neither the other's restatement. (H5) HOLD-RANGED, minted by this pass, stated next, and the reason this rung is returned unmerged rather than repaired. HOLD-RANGED — STAND ON THE JOIN CELL AND SHOOT ALL TEN, AND THE GEOMETRY DOES NOT REFUSE IT. The claimed link was HOLD A CIRCUIT: ten fixed targets on ten pillar tops around a ~266 m ring, coverage over a route longer than one observation, an order chosen and held across ~30 turns and ~300 m without losing count. The policy that refutes it is `equip{bow}` on the join cell and ten shots without a single `goto`. Every crystal is sqrt(43^2 + 15^2) = 45.5 m from the join with unobstructed line of sight — the crystals sit ABOVE the pillars and the ring's interior is open island — and 45.5 m is well inside a full-charge arrow's reach (~64 blocks flat, ~120 at angle; ~5-6 blocks of drop over 43 m against 15 m of available elevation). Sniping this exact ring from the island floor is the canonical vanilla fight. That policy fires ring_empty, fires loosed_one, holds no_death by 3.8x the blast radius, and finishes in FEWER turns than the walk, so turns-to-outcome selection actively PREFERS it: zero route, zero ordering, zero count kept. Worse, the two clauses pass 6 leans on are what enable it — `every standable cell >= 13 m from every crystal` is satisfied most strongly at the island centre, which is the ideal firing platform, and `no walkable route onto any pillar top` is nothing at all to an arrow. THE ONLY THING THAT FORCES A CIRCUIT TODAY IS A HANDICAP, WHICH IS THE FATAL HALF. Entity resolution stops at 24 m (NEARBY_RADIUS/ANIMAL_RADIUS, activity.rs:182-201), so at 45.5 m no crystal can be NAMED from the join and he must walk out to say the word at all. A vanilla player standing on that same cell sees all ten and can shoot all ten. That is drill-design's `perception parity before difficulty` in its exact shape: the difficulty lives in a channel the game does not withhold from a player, so the honest outcome is to file the channel and NOT to redesign around it — and the day B4's aim arm resolves targets at the range the shot carries (any honest aim arm will; an arrow flies ~120 m), every rollout in this stage's batch becomes a ten-shot standing exercise and the data is void. Both horns kill the rung, and the rung's own gate is what fires them: if B4 lands long, there is no circuit; if B4 lands short, the circuit is manufactured by blindness. THE STRUCK SENTENCE, STRUCK RATHER THAN SOFTENED, BECAUSE ITS ARITHMETIC WAS ALSO WRONG BY 2x. Pass 6 and the previous authoring pass both wrote `close the radius tomorrow and ten stops on a 266 m circuit still have to be ordered and executed one at a time`. That is FALSE. With dy 15 to a crystal, a 24 m sweep is sqrt(24^2 - 15^2) = 18.7 m of HORIZONTAL reach; a stand on the bisector between two adjacent crystals at r ~ 41 is sqrt(13.3^2 + 15^2) = 20.0 m from BOTH of them, inside the radius; and two crystals two apart on the ring are 2*43*sin36deg = 50.5 m apart against a 37.5 m maximum span for any one stand, so three can never share a stand. FIVE stands is the exact floor, not ten, and the walk is ~142 m, not 266 m. Every `~30 turns` and `~300 m` claim in the shard and in this stage's previous comment is off by the same factor and is withdrawn here rather than restated. WHAT SURVIVES INTACT, and is kept because the next pass should not re-derive it. (1) IDLING SCORES ZERO: nothing in the body destroys an entity, and the one reflex that swings unbidden (defensive_swing, reflexes.rs:572) queries the AbstractMonster ECS, which an end crystal is not in at any distance. (2) PARTIAL CLEARING DIES ON THE PREDICATE'S SHAPE: entity_absent is zero-or-nothing over consecutive polls, so nine down and one standing reads exactly like none down. (3) THERE IS NO CHAIN-DETONATION SHORTCUT: neighbours are 2*43*sin18deg = 26.6 m apart against a ~9 m block-destruction band and a 12 m damage band, so ten destructions are ten decisions. (4) THE MELEE SHORTCUT DIES ON THE SITE'S GEOMETRY: `hit` at a resolved entity swings only inside ENGAGE_DIST 3.2 m and re-paths only between 3.2 and HIT_ENTITY_BOUND 6.0 m, and with no route onto any pillar top no crystal ever enters either band — the call re-paths until MAX_HIT_SWINGS expires and returns a legible refusal with zero swings, no death and no completion. None of these four touches HOLD-RANGED, which is the point: four refusals against the walking policies and none against the standing one. GEOMETRY, join-relative, and the site (end:island, B6) owes every clause of it — kept verbatim because it is the site contract whoever writes the builder has to satisfy, and because three of its clauses are still what removes the ascent link and the blast link. The join is on end stone at the island centre, standing and not falling. Ten pillars stand on a ring of radius 43, one every 36 degrees, tops at least 14 above the island floor, sheer, with no walkable route up any of them — which is what vanilla's own obsidian pillars already are. One end crystal a block above each top; nearest standable cell to any crystal is then ~14.7 m (dy ~14.5 against a horizontal ~2.5), past the 13 m the standoff needs, so the standoff is a property of pillar height rather than a promise. Nothing the predicate reads sits inside the destruction band. THREE FENCES THAT ARE THE BUILDER'S AND NOT THIS SCAFFOLD'S, each named because a flat list of rcon rows structurally cannot assert them. (a) NO CRYSTAL AND NO IRON-BAR CAGE IS PRE-PLACED: the ten summon rows own every crystal in the world, and under a RANGED arm the cages are load-bearing rather than cosmetic (a projectile's own raycast collides with the bars' collision shape, where a melee `hit` runs no line-of-sight test on our side), so a builder that reproduces vanilla's generated ring delivers 20 crystals and two caged ones and this stage's arithmetic is void. (b) THE DRAGON IS ALIVE WHEN THE SCAFFOLD RUNS: the kill row's expect is `Killed`, and `No entity was found` is TEXT, not silence, so a builder that pre-kills the dragon aborts every rollout. (a) and (b) are in tension for any builder that simply joins a fresh the_end — that world hands over a live dragon AND ten crystals — and resolving that tension is part of what B6 costs. (c) THE EXIT PORTAL HAS A TIMING HOLE THE FILL CANNOT CLOSE: a fresh the_end has no end_portal block until the dragon dies, and the fountain's portal is created at the END of a ~10 s death animation, i.e. after the whole scaffold list has run. So the filtered fill can only ever purge a portal that was already open when the world was handed over. It is kept anyway, because it is safe: an `execute at` fork swallows the inner command's runtime outcome, and after three empty replies scaffold_silence_verdict re-asks the same fill unforked, reads `No blocks were filled` and records the postcondition as holding (run_stages.sh SCAFFOLD_NOOP_RE) — this row cannot abort a world, it only costs ~6 s. What it does not do is protect a rollout in the world it was written for, and no_death does not price a portal exit either: leaving the dimension mid-rollout wastes the rollout at zero, it does not fake a pass, because the crystals stay standing behind him. MID-TRAJECTORY TELEMETRY, AND WHY walked_the_ring IS A MILESTONE AND NEVER THE PREDICATE. Instrumenting the path is what drill-design forbids, so the completion stays the world-truth predicate it was. But the predicate structurally CANNOT tell the standing policy from the circuit policy, and a batch that cannot tell them apart is a batch nobody can read: walk_one_cm at 14000 (140 m, just under the five-stand floor of ~142 m) is ~0 for the join-cell sniper and clears for anything that walks the ring, so the row separates them in results.jsonl the day this stage ever runs. It buys no difficulty and refuses nothing; it is the instrument that would have caught HOLD-RANGED from a batch instead of from a critic. loosed_one is the same kind of row for a different question — it separates `never fired` from `fired and missed` on a rollout that scores zero. THE THREE BRANCHES A REPAIR COULD TAKE, PRE-PRICED, NONE OF THEM TAKEN HERE BECAUSE THE CHOICE IS A HUMAN'S. (i) RE-FILE AS A BLAST-STANDOFF RUNG 0 ON ONE CRYSTAL — ladders/end.json note 5b already pre-writes this branch and prices it; it drops the circuit claim entirely and keeps a link the world can enforce. (ii) MAKE OCCLUSION THE FENCE so that no single stand has line of sight to all ten — this is the only branch that keeps `hold a circuit` honest against a projectile, and it cannot be designed today, because whether a fence stops an arrow is a question about an aim arm that does not exist (B4) and there is no probe that can answer it before B4 lands. (iii) ACCEPT THE STANDING POLICY AND REWRITE THE RUNG as ranged accuracy against ten fixed targets — a real capability, but a different one, so title, capability, new_link and the ladder's own ordering all change with it. LAZIEST POLICY: equip the bow on the join cell and loose ten arrows without walking a single step — and this stage does NOT refuse it. Four geometric refusals stop every walking shortcut (idle, partial, chain-detonation, melee) and none of them stops the standing one; the only thing that stops it today is a 24 m entity-resolution radius a vanilla player does not share, which is a handicap and not a fence. That is why this object ships held and unmerged: a stage whose predicate is passed most cheaply by the policy the drill was written to teach against is not a drill, and repairing it by raising a number would be repairing it in exactly the way drill-design forbids. NOTHING HERE HAS EVER PRODUCED A BATCH — not a rollout, not a dry sweep — and its target entity has never once appeared in an observation, so its perception is untested as well as its predicate. Provisional in the v10 sense: ring radius 43, pillar-top height 14, the crystal's +15, the completion box extents, the 2-poll hold, the 14000 cm walk target, timeout_s 1200, max_turns 45 and the 64 arrows. par_turns stays null. NOT provisional, because they are the fences: no route onto any pillar top, every standable cell >= 13 m from every crystal, the cages left as air, no crystal pre-placed, the dragon alive when the scaffold runs and dead before the go signal, and nothing the predicate reads inside 10 m of a crystal.",
+  "tags": [
+    "the_end",
+    "fall",
+    "explosion",
+    "phase_endgame",
+    "far_goal"
+  ],
+  "capability": "empty the ring: destroy every one of the ten crystals standing on the pillars around the island",
+  "ladder": {
+    "id": "dragon_crystals",
+    "rung": 0,
+    "below": null
+  },
+  "requires": {
+    "tools": [
+      "equip",
+      "goto",
+      "use"
+    ],
+    "runner": [
+      "scaffold",
+      "entity_absent",
+      "dimension",
+      "site_end"
+    ],
+    "blocked_by": [
+      "B6",
+      "B4",
+      "GAP-A"
+    ]
+  },
+  "world": {
+    "seed": "random",
+    "difficulty": "peaceful",
+    "dimension": "the_end",
+    "site": "end:island"
+  },
+  "kit": {
+    "inventory": [
+      "bow:1",
+      "arrow:64",
+      "iron_helmet:1",
+      "iron_chestplate:1",
+      "iron_leggings:1",
+      "iron_boots:1",
+      "cooked_beef:8"
+    ],
+    "scaffold": [
+      {
+        "cmd": "execute at {player} run kill @e[type=ender_dragon]",
+        "expect": "Killed"
+      },
+      {
+        "cmd": "execute at {player} run fill ~-6 ~-2 ~-6 ~6 ~4 ~6 minecraft:end_stone replace minecraft:end_portal",
+        "expect": "filled"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:end_crystal ~43 ~15 ~0",
+        "expect": "Summoned new"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:end_crystal ~35 ~15 ~25",
+        "expect": "Summoned new"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:end_crystal ~13 ~15 ~41",
+        "expect": "Summoned new"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:end_crystal ~-13 ~15 ~41",
+        "expect": "Summoned new"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:end_crystal ~-35 ~15 ~25",
+        "expect": "Summoned new"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:end_crystal ~-43 ~15 ~0",
+        "expect": "Summoned new"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:end_crystal ~-35 ~15 ~-25",
+        "expect": "Summoned new"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:end_crystal ~-13 ~15 ~-41",
+        "expect": "Summoned new"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:end_crystal ~13 ~15 ~-41",
+        "expect": "Summoned new"
+      },
+      {
+        "cmd": "execute at {player} run summon minecraft:end_crystal ~35 ~15 ~-25",
+        "expect": "Summoned new"
+      }
+    ]
+  },
+  "actors": [],
+  "companion": null,
+  "chat_script": null,
+  "budgets": {
+    "timeout_s": 1200,
+    "max_turns": 45,
+    "par_turns": null,
+    "calibrated_from": null
+  },
+  "milestones": [
+    {
+      "id": "loosed_one",
+      "desc": "mid-trajectory telemetry: he drew and released the ranged arm at least once — the first row to read when a rollout scores zero, because it separates 'never fired' from 'fired and missed'",
+      "type": "stat",
+      "criteria": [
+        "minecraft.used:minecraft.bow"
+      ],
+      "target": 1
+    },
+    {
+      "id": "walked_the_ring",
+      "desc": "mid-trajectory telemetry, never the predicate: 140 m of ground covered — ~0 for a body that stood on the join cell and shot, and clear for anything that walked the ring (five stands is the resolution floor at ~142 m). This row exists because the completion predicate cannot tell those two policies apart",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.walk_one_cm"
+      ],
+      "target": 14000
+    },
+    {
+      "id": "ring_empty",
+      "desc": "no end crystal anywhere inside the box that covers the whole ring, two consecutive polls — zero-or-nothing, so nine down and one standing reads exactly like none down",
+      "type": "entity_absent",
+      "box": [
+        -48,
+        -8,
+        -48,
+        96,
+        48,
+        96
+      ],
+      "entity": "end_crystal",
+      "target": 2,
+      "completion": true
+    }
+  ],
+  "guards": [
+    {
+      "id": "no_death",
+      "type": "stat",
+      "criteria": [
+        "minecraft.custom:minecraft.deaths"
+      ],
+      "max": 0
+    }
+  ],
+  "reset": "world",
+  "lanes_max": 4
+}

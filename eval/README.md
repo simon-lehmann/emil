@@ -22,6 +22,23 @@ Two smaller tools live here too:
   Output is a human-review list; quarantine hits into
   `data/episodes/quarantine/` (+ MANIFEST.md entry).
 
+The **interaction suite** ([`INTERACTION_EVAL_PLAN.md`](INTERACTION_EVAL_PLAN.md))
+measures the model's side of every harness contract — does he *read* what the
+harness sends — where the bench measures outcomes and audit_obs measures
+harness honesty:
+- `interaction_scorecard.py` — Layer 1, pure episode analytics (no GPU):
+  adaptation after failure, repeat streaks, wasted round-abort calls, ack-gap
+  stacking, breaker-fighting. Mandatory before/after any harness surface
+  change and on every new stage's first batch (see the harness-not-oracle and
+  drill-design skills).
+- `mine_probes.py` + `run_probes.py` — Layer 2, replay probes against any
+  OpenAI-compatible endpoint (vLLM or `mock_llm.py`), scored by machine
+  predicates: belief tracking, obs extraction, trim survival, attribution.
+  Exception to the never-score-live-episodes rule: the scorecard MAY read
+  live episodes, because it scores per-decision reactions, not
+  world-outcome performance — but cross-checkpoint comparisons still come
+  from controlled runs only.
+
 Eval runs write their episodes into `results/<run>/episodes/` — never into the
 shared training pool — and the bot additionally stamps them `sandboxed` so
 `build_dataset.py` drops them even if one ever strays.
@@ -29,7 +46,7 @@ shared training pool — and the bot additionally stamps them `sandboxed` so
 ## Eval run vs real-server run — where metrics come from
 
 **All checkpoint metrics and comparisons come from these controlled eval runs,
-never from the continuous run** (the real-server bot on :25565). An eval holds
+never from the continuous run** (`run/live.sh` on :25565). An eval holds
 the conditions fixed — fresh world, known seed, fixed wall-clock window, fresh
 session, no other players — so scoreboards are comparable across checkpoints.
 The real-server run has none of that (persistent world, real players interfering with
