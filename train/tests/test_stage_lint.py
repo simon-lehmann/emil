@@ -3756,29 +3756,5 @@ def test_the_real_registry_is_reachable_stage_by_stage():
             f"--stage {sid} reports a fatal the whole-registry pass does not"
 
 
-def test_taxonomy_tool_surface_matches_the_runtime_tool_table():
-    """taxonomy.tools.surface claims to track data/mc/tools_controls1.json verb
-    for verb. If it drifts, rule 5 gates against a surface that no longer
-    exists — and the taxonomy says so itself."""
-    with open(REPO / "data" / "mc" / "tools_controls1.json", encoding="utf-8") as handle:
-        tools = json.load(handle)
-    if isinstance(tools, dict):
-        live = tools.get("tools") or tools.get("functions") or []
-    else:
-        live = tools
-    names = set()
-    for entry in live:
-        if isinstance(entry, dict):
-            fn = entry.get("function", entry)
-            if isinstance(fn, dict) and isinstance(fn.get("name"), str):
-                names.add(fn["name"])
-    assert names, "could not read verb names out of tools_controls1.json"
-    assert names == set(_TAXONOMY.tool_surface), (
-        "taxonomy.tools.surface has drifted from the runtime tool table: "
-        f"only in taxonomy {sorted(set(_TAXONOMY.tool_surface) - names)}, "
-        f"only in tools_controls1.json {sorted(names - set(_TAXONOMY.tool_surface))}"
-    )
-
-
 if __name__ == "__main__":
     sys.exit(run_standalone(globals()))

@@ -5,7 +5,7 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) =>
   String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
 const num = (n) => (n == null ? "?" : n.toLocaleString());
-// Diary timestamps are epoch MILLIseconds (data/diary/<npc>.jsonl), unlike the
+// Memories timestamps are epoch MILLIseconds (data/memories/<npc>.jsonl), unlike the
 // episode records' seconds — do not "fix" this to match.
 const stamp = (ms) => (ms ? new Date(ms).toLocaleString() : "?");
 
@@ -15,18 +15,18 @@ async function getJSON(url) {
   return r.json();
 }
 
-/* ---------------------------------------------------------- diary */
+/* ---------------------------------------------------------- memories */
 
-function renderDiary(d) {
-  $("diary-info").textContent = `${num(d.total)} entries · ${d.file}`;
-  $("diary").innerHTML =
+function renderMemories(d) {
+  $("memories-info").textContent = `${num(d.total)} entries · ${d.file}`;
+  $("memories").innerHTML =
     d.entries
       .map((e) => {
         // Entries are written "<Title>\n<body>" by the remember tool.
         const [head, ...rest] = (e.text || "").split("\n");
         const body = rest.join("\n").trim();
         const tags = (e.tags || [])
-          .filter((t) => t !== "diary")
+          .filter((t) => t !== "memories")
           .map((t) => `<span class="chip">${esc(t)}</span>`)
           .join("");
         return `<div class="rowcard">
@@ -87,19 +87,19 @@ function renderDocs(d) {
 
 (async function main() {
   let timer = null;
-  $("diary-search").addEventListener("input", (e) => {
+  $("memories-search").addEventListener("input", (e) => {
     clearTimeout(timer);
     const q = e.target.value.trim();
     timer = setTimeout(
-      async () => renderDiary(await getJSON(`/api/memory/diary?q=${encodeURIComponent(q)}&limit=200`)),
+      async () => renderMemories(await getJSON(`/api/memory/memories?q=${encodeURIComponent(q)}&limit=200`)),
       300,
     );
   });
 
   try {
-    renderDiary(await getJSON("/api/memory/diary?limit=200"));
+    renderMemories(await getJSON("/api/memory/memories?limit=200"));
     renderDocs(await getJSON("/api/memory/knowledge"));
   } catch (e) {
-    $("diary").textContent = `could not load: ${e.message}`;
+    $("memories").textContent = `could not load: ${e.message}`;
   }
 })();

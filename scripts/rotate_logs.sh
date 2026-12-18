@@ -14,10 +14,8 @@
 #     appended to, so its mtime keeps advancing — is never touched; only a
 #     completed prior session's episode is a rotation candidate.
 #
-# Every reader of ep-*.jsonl (train/build_dataset.py, eval/audit_episodes.py,
-# train/distill_thinks.py) already reads
-# `.jsonl.gz` transparently, so gzipping in place here doesn't drop data from
-# the training pipeline.
+# Readers of ep-*.jsonl (tools/dash, tools/logpub) read `.jsonl.gz`
+# transparently, so gzipping in place here doesn't drop data.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"

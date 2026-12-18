@@ -4,7 +4,7 @@ node_modules/
 data/episodes/
 data/datasets/
 data/sessions/
-data/diary/
+data/memories/
 data/sandbox/
 server/data/
 .env
@@ -32,10 +32,17 @@ server/stage-b-data/
 train/data/train.jsonl
 train/data/val.jsonl
 server/stage-*-data/
+server/world-pool/
 
 # Data-generator work dir (scripts/extract_mc_data.py --reports): the jar
 # reports plus ~80MB of downloaded generator libraries, all derived.
 /build/
+
+# System-1 chooser: his judgment labels + fine-tuned checkpoints (train/sys1/)
+data/sys1/
+# Shadow teacher outputs (train/teacher/shadow.py)
+data/teacher/
+data/mc/eye/
 
 # never re-track: built splits, episode-derived data, Mojang jar extracts
 train/data/

@@ -158,8 +158,21 @@ Re-run it after any ingress change.
 `nav.js` holds the page list; adding a page is one entry there plus an entry in
 the server's `PAGES` allowlist.
 
-* **`/` overview** — live state, box, camera (with orbit controls), context
-  window, the chat box, transcript.
+* **`/` live** (`/clef` is the same page) — the Clef-driven harness turn by
+  turn, for any NPC's decision-model episode (newest live one followed by
+  default). Top: the LLM's current goal (when set, when last re-affirmed), Emil
+  now (health/food/hotbar/crosshair read off the last row's `hud` — the words
+  for what the picture's HUD shows — or the text state on older rows, deaths), and
+  collapsed box / talk-to-Emil / camera cards. **Turns** tab: a timeline
+  (decisions — ▣ marks a container-screen turn — goal changes, chat wheel +
+  what was said, events; filterable,
+  searchable) beside an inspector for one decision — the exact picture Clef saw,
+  the earlier pictures sent with it, the HUD facts in words, the text state and question, every
+  option's probability, the body's outcome
+  and timings, the chat wheel, the raw row. `j`/`k` or arrows step, `g` jumps
+  to the latest and re-follows, `/` searches; `#ep=…&step=…` deep-links a turn.
+  **Raw log** tab: every row of the episode as written, filter by kind, expand
+  to the full JSON (and frame). Stacks to one column under 960px.
 * **`/training` training data** — the SFT dataset: MANIFEST lineage (dataset_id,
   builder rev, curation verdicts, per-split source mix), every `train/data/*.jsonl`
   with row counts, and a paged/searchable row browser that renders a row as the

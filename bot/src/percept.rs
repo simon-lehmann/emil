@@ -16,10 +16,10 @@
 //! rendered is resolvable and anything resolvable is rendered, by construction.
 //!
 //! The pass is generic over a [`WorldView`] so the whole thing — sight gate,
-//! grouping, surface shadowcast — is testable against a fake
+//! sounds — is testable against a fake
 //! world without a Minecraft server.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use azalea::registry::builtin::BlockKind;
 use azalea::{BlockPos, Vec3};
@@ -102,7 +102,7 @@ impl WorldView for LiveWorld<'_> {
         // NOTABLE_STATES includes water/lava (v1's nearby list wants them);
         // filter them out BEFORE the budget bites, or a pond eats every slot.
         self.0
-            .find_blocks(origin, &crate::activity::NOTABLE_STATES)
+            .find_blocks(origin, &crate::snapshot::NOTABLE_STATES)
             .filter(|&bp| !self.kind_at(bp).is_some_and(is_bulk_fluid))
             .take(budget)
             .collect()
@@ -184,7 +184,7 @@ impl<'w, W: WorldView + ?Sized> VisiblePass<'w, W> {
         if !self.sees(bp) {
             return None;
         }
-        Some(VisibleBlock { pos: bp, kind, dist: d, object: 0 })
+        Some(VisibleBlock { pos: bp, kind, dist: d })
     }
 
 
@@ -221,7 +221,7 @@ impl<'w, W: WorldView + ?Sized> VisiblePass<'w, W> {
                 }
             }
             if let Some((d, bp)) = nearest {
-                let dir = crate::activity::compass(bp.x - origin.x, bp.y - origin.y, bp.z - origin.z);
+                let dir = crate::snapshot::compass(bp.x - origin.x, bp.y - origin.y, bp.z - origin.z);
                 out.push(format!("{noise} {} {}", loudness(d), heard_where(&dir)));
             }
         }
@@ -270,10 +270,8 @@ pub struct VisibleSet {
     pub feet: Vec3,
     #[allow(dead_code)]
     pub eye: Vec3,
-    /// Every notable block the eye reached, nearest-first, each tagged with the
-    /// object it belongs to.
+    /// Every notable block the eye reached, nearest-first.
     pub blocks: Vec<VisibleBlock>,
-    pub objects: Vec<Object>,
     pub sounds: Vec<String>,
 }
 
@@ -283,50 +281,17 @@ impl Default for VisibleSet {
             feet: Vec3::new(0.0, 0.0, 0.0),
             eye: Vec3::new(0.0, 0.0, 0.0),
             blocks: Vec::new(),
-            objects: Vec::new(),
             sounds: Vec::new(),
         }
     }
 }
 
-impl VisibleSet {
-    /// Resolve a `"#3"` reference.
-    ///
-    /// Tolerant of the three forms the model actually produces: `"#3"`, a bare
-    /// `"3"` (it drops the hash sooner or later), and the whole rendered line
-    /// copied back verbatim (e.g. `"#1 CraftingTable"`) — the most natural
-    /// thing for a model to do with a list it was just shown. Only the
-    /// leading id is significant; anything after it is the label we printed
-    /// in the first place.
-    pub fn object_by_ref(&self, s: &str) -> Option<&Object> {
-        let t = s.trim().trim_start_matches('#').trim_start();
-        let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() {
-            return None;
-        }
-        // Guard against `"3rd tree"`-style prose: the id must be followed by the
-        // end of the string or whitespace, never by more word characters.
-        let rest = &t[digits.len()..];
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            return None;
-        }
-        let id: u32 = digits.parse().ok()?;
-        self.objects.iter().find(|o| o.id == id)
-    }
-}
-
-/// Build the whole per-turn perception in ONE pass. `ids` keeps object numbers
-/// stable across turns.
-pub fn build<W: WorldView + ?Sized>(
-    world: &W,
-    feet: Vec3,
-    ids: &mut dyn IdRegistry,
-) -> VisibleSet {
+/// Build the whole per-turn perception in ONE pass.
+pub fn build<W: WorldView + ?Sized>(world: &W, feet: Vec3) -> VisibleSet {
     let mut pass = VisiblePass::new(world, feet);
-    let mut blocks = pass.notable(VIS_RADIUS);
-    let objects = group(&mut blocks, ids);
+    let blocks = pass.notable(VIS_RADIUS);
     let sounds = pass.sounds();
-    VisibleSet { feet, eye: pass.eye, blocks, objects, sounds }
+    VisibleSet { feet, eye: pass.eye, blocks, sounds }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -334,213 +299,9 @@ pub struct VisibleBlock {
     pub pos: BlockPos,
     pub kind: BlockKind,
     pub dist: f64,
-    /// Id of the object this block belongs to (`0` = ungrouped).
-    pub object: u32,
 }
 
 
-
-
-// ---------------------------------------------------------------------------
-// Objects: connected components of the visible set
-// ---------------------------------------------------------------------------
-
-/// A grouped percept the model can refer to by id: `mine_block{target:"#3"}`.
-#[derive(Clone, Debug)]
-pub struct Object {
-    pub id: u32,
-    /// Family label, e.g. `"SpruceTree"`, `"IronOre"`, `"CraftingTable"`.
-    pub label: String,
-    /// The block a tool should act on first — nearest member to the eye.
-    pub nearest: BlockPos,
-    pub kind: BlockKind,
-    pub dist: f64,
-}
-
-/// Group the visible blocks into connected components of the same family.
-///
-/// Connectivity is 26-neighbour (Chebyshev ≤ 1) over the VISIBLE set only, so a
-/// trunk whose far side is hidden groups as the logs Emil can actually see.
-/// `ids` numbers all of one pass's components in a single call, matching them
-/// to the previous pass by member overlap (P2).
-pub fn group(blocks: &mut [VisibleBlock], ids: &mut dyn IdRegistry) -> Vec<Object> {
-    let n = blocks.len();
-    let mut seen = vec![false; n];
-    let index: HashMap<BlockPos, usize> =
-        blocks.iter().enumerate().map(|(i, b)| (b.pos, i)).collect();
-    // (family, member indices) per component, in discovery order.
-    let mut comps: Vec<(String, Vec<usize>)> = Vec::new();
-
-    for start in 0..n {
-        if seen[start] {
-            continue;
-        }
-        let fam = family(blocks[start].kind);
-        let mut members: Vec<usize> = Vec::new();
-        let mut stack = vec![start];
-        seen[start] = true;
-        while let Some(i) = stack.pop() {
-            members.push(i);
-            let p = blocks[i].pos;
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        if dx == 0 && dy == 0 && dz == 0 {
-                            continue;
-                        }
-                        let q = BlockPos::new(p.x + dx, p.y + dy, p.z + dz);
-                        let Some(&j) = index.get(&q) else { continue };
-                        if seen[j] || family(blocks[j].kind) != fam {
-                            continue;
-                        }
-                        seen[j] = true;
-                        stack.push(j);
-                    }
-                }
-            }
-        }
-        comps.push((fam, members));
-    }
-
-    let inputs: Vec<(String, Vec<BlockPos>)> = comps
-        .iter()
-        .map(|(fam, members)| (fam.clone(), members.iter().map(|&i| blocks[i].pos).collect()))
-        .collect();
-    let assigned = ids.assign(&inputs);
-
-    let mut objects: Vec<Object> = Vec::new();
-    for ((fam, members), id) in comps.into_iter().zip(assigned) {
-        let nearest_i = *members
-            .iter()
-            .min_by(|&&a, &&b| blocks[a].dist.total_cmp(&blocks[b].dist))
-            .expect("a component has at least one member");
-        let nearest = blocks[nearest_i].pos;
-        for &i in &members {
-            blocks[i].object = id;
-        }
-        objects.push(Object {
-            id,
-            label: fam,
-            nearest,
-            kind: blocks[nearest_i].kind,
-            dist: blocks[nearest_i].dist,
-        });
-    }
-    // Total order (P7): two objects at the same distance sort by label then
-    // anchor position, never by discovery accident.
-    objects.sort_by(|a, b| {
-        a.dist
-            .total_cmp(&b.dist)
-            .then_with(|| a.label.cmp(&b.label))
-            .then_with(|| pos_key(a.nearest).cmp(&pos_key(b.nearest)))
-    });
-    objects
-}
-
-/// Stable object numbering across turns. A tree must keep being `#3` while it
-/// is still there, or a reference the model wrote down last turn is a lie.
-///
-/// Identity is the OBJECT, not any single coordinate: components are matched
-/// to the previous pass by member-set overlap. Keying on the lowest visible
-/// member renumbered a tree the moment anything hid its trunk base (P2) —
-/// partial occlusion changes which members are visible, not which thing it is.
-pub trait IdRegistry {
-    /// Number one pass's components, each given as (family label, visible
-    /// member positions). Called exactly once per pass with ALL components, so
-    /// matching is against the previous pass and never against a half-updated
-    /// one.
-    fn assign(&mut self, components: &[(String, Vec<BlockPos>)]) -> Vec<u32>;
-}
-
-/// In-memory id registry, pruned by the caller.
-#[derive(Debug, Default)]
-pub struct Ids {
-    /// id → (family, member set) as of the last pass that saw the object.
-    members: HashMap<u32, (String, HashSet<BlockPos>)>,
-    next: u32,
-    /// Ids assigned since the last prune — the live set.
-    touched: HashSet<u32>,
-}
-
-impl IdRegistry for Ids {
-    fn assign(&mut self, components: &[(String, Vec<BlockPos>)]) -> Vec<u32> {
-        // Score every (remembered object, new component) pair of the same
-        // family by member overlap, then match greedily, biggest overlap
-        // first — a component that splits in two keeps its number on the
-        // larger remnant. Fully ordered sort keys make the assignment
-        // deterministic regardless of map iteration order.
-        let mut pairs: Vec<(usize, u32, usize)> = Vec::new();
-        for (ci, (fam, mem)) in components.iter().enumerate() {
-            for (&id, (ofam, oset)) in &self.members {
-                if ofam != fam {
-                    continue;
-                }
-                let overlap = mem.iter().filter(|p| oset.contains(p)).count();
-                if overlap > 0 {
-                    pairs.push((overlap, id, ci));
-                }
-            }
-        }
-        pairs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-
-        let mut out: Vec<Option<u32>> = vec![None; components.len()];
-        let mut claimed: HashSet<u32> = HashSet::new();
-        for (_, id, ci) in pairs {
-            if out[ci].is_some() || claimed.contains(&id) {
-                continue;
-            }
-            out[ci] = Some(id);
-            claimed.insert(id);
-        }
-        let out: Vec<u32> = out
-            .into_iter()
-            .map(|slot| {
-                slot.unwrap_or_else(|| {
-                    self.next += 1;
-                    self.next
-                })
-            })
-            .collect();
-
-        // Fold this pass in: each assigned id now remembers its CURRENT
-        // members (an unseen object keeps its last-seen set until pruned, so
-        // it re-matches when it comes back into view).
-        for ((fam, mem), &id) in components.iter().zip(&out) {
-            self.members.insert(id, (fam.clone(), mem.iter().copied().collect()));
-            self.touched.insert(id);
-        }
-        out
-    }
-}
-
-impl Ids {
-    /// Forget objects not seen since the last prune. Bounds the map without
-    /// renumbering anything still on screen.
-    pub fn prune(&mut self, keep: usize) {
-        if self.members.len() <= keep {
-            self.touched.clear();
-            return;
-        }
-        let touched = std::mem::take(&mut self.touched);
-        self.members.retain(|id, _| touched.contains(id));
-    }
-}
-
-/// Family label used both for grouping and for the rendered object name.
-/// Species is preserved (`SpruceTree`, not `Tree`) — it decides which planks
-/// you get, and the model already reasons in species names.
-pub fn family(kind: BlockKind) -> String {
-    let name = format!("{kind:?}");
-    for suffix in ["Log", "Wood", "Stem", "Hyphae"] {
-        if let Some(species) = name.strip_suffix(suffix) {
-            let species = species.strip_prefix("Stripped").unwrap_or(species);
-            if !species.is_empty() {
-                return format!("{species}Tree");
-            }
-        }
-    }
-    name
-}
 
 /// Test-only since the glyph renderer died with the surface map: the fake
 /// world's notable index keys on these.
@@ -563,6 +324,7 @@ fn is_ore_kind(kind: BlockKind) -> bool {
 #[cfg(test)]
 pub mod fake {
     use super::*;
+    use std::collections::HashSet;
 
     /// A hand-built voxel world. Anything not inserted is AIR; positions listed
     /// in `unloaded` answer `None` (unknown terrain, occludes).
@@ -710,39 +472,6 @@ mod tests {
         assert!(pass.notable(VIS_RADIUS).is_empty(), "a wall hides the trunk");
     }
 
-    /// P1 fixture: a pond of more water blocks than the whole notable budget
-    /// sits between the bot and a tree. Fluids draw on their own budget, so
-    /// the tree still reaches the sight gate — and the pond itself is still
-    /// perceived through the fluid channel.
-    #[test]
-    fn a_pond_cannot_starve_the_forest_out_of_the_notable_budget() {
-        let mut w = FakeWorld::new();
-        w.ground(63, 24, BlockKind::GrassBlock);
-        // 17×17 = 289 water blocks (> NOTABLE_BUDGET = 256), every one of them
-        // nearer than the trunk at x=19.
-        for x in 1..=17 {
-            for z in -8..=8 {
-                w.set(BlockPos::new(x, 63, z), BlockKind::Water);
-            }
-        }
-        for dy in 0..5 {
-            w.set(BlockPos::new(19, 64 + dy, 0), BlockKind::SpruceLog);
-        }
-        let feet = v(0.5, 64.0, 0.5);
-        let mut pass = VisiblePass::new(&w, feet);
-        let mut blocks = pass.notable(VIS_RADIUS);
-        assert!(
-            blocks.iter().any(|b| b.kind == BlockKind::SpruceLog),
-            "the tree across the pond must render"
-        );
-        assert!(
-            blocks.iter().any(|b| b.kind == BlockKind::Water),
-            "the pond is still perceived through the fluid channel"
-        );
-        let mut ids = Ids::default();
-        let objs = group(&mut blocks, &mut ids);
-        assert!(objs.iter().any(|o| o.label == "SpruceTree"), "{objs:?}");
-    }
 
     /// P3 fixture: standing in a cave, ore embedded in the ceiling a few blocks
     /// away. Its only exposed face is the BOTTOM one — before the downward
@@ -791,128 +520,13 @@ mod tests {
     // -- surface -----------------------------------------------------------
 
 
-
     // -- objects -----------------------------------------------------------
 
-    /// The model has copied a whole line back as the target ("#1
-    /// CraftingTable …"). A leading-id string still has to resolve —
-    /// references written down in his memory outlive whatever surface once
-    /// showed them.
-    #[test]
-    fn an_object_reference_tolerates_a_whole_line() {
-        let (w, feet) = forest();
-        let mut ids = Ids::default();
-        let set = build(&w, feet, &mut ids);
-        let first = set.objects.first().expect("the trunk is an object");
-        let id = first.id;
-        let line = format!("#{id} SpruceTree (5,64,0) 5m E");
 
-        for form in [format!("#{id}"), format!("{id}"), format!(" #{id} "), line] {
-            assert_eq!(
-                set.object_by_ref(&form).map(|o| o.id),
-                Some(id),
-                "should resolve {form:?}"
-            );
-        }
-        // An id glued to more word characters is prose, not a reference.
-        assert!(set.object_by_ref(&format!("{id}rd tree")).is_none());
-        assert!(set.object_by_ref("SpruceTree").is_none());
-        // An id that names no object is still a miss.
-        assert!(set.object_by_ref("#999").is_none());
-    }
 
-    #[test]
-    fn a_trunk_groups_into_one_referenceable_object() {
-        let (w, feet) = forest();
-        let mut pass = VisiblePass::new(&w, feet);
-        let mut blocks = pass.notable(VIS_RADIUS);
-        let mut ids = Ids::default();
-        let objs = group(&mut blocks, &mut ids);
-        assert_eq!(objs.len(), 1, "five stacked logs are one tree: {objs:?}");
-        let o = &objs[0];
-        assert_eq!(o.label, "SpruceTree");
-        assert!(blocks.iter().all(|b| b.object == o.id), "members carry the id");
-    }
 
-    #[test]
-    fn object_ids_are_stable_while_the_object_is_still_there() {
-        let (w, feet) = forest();
-        let mut ids = Ids::default();
-        let first = {
-            let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
-            group(&mut blocks, &mut ids)[0].id
-        };
-        // A different vantage point, a later turn: same tree, same number.
-        let feet2 = v(2.5, 64.0, 2.5);
-        let mut blocks = VisiblePass::new(&w, feet2).notable(VIS_RADIUS);
-        let again = group(&mut blocks, &mut ids)[0].id;
-        assert_eq!(first, again, "a reference the model wrote down must survive");
-    }
 
-    /// P2 fixture: partial occlusion. A wall goes up that hides the trunk
-    /// base — the component's lowest member, which the old registry keyed on —
-    /// while the top of the trunk stays visible. The number the model wrote
-    /// down last turn must survive: occlusion changes which members are
-    /// visible, not which tree it is.
-    #[test]
-    fn object_id_survives_hiding_the_trunk_base() {
-        let (w, feet) = forest();
-        let mut ids = Ids::default();
-        let first = {
-            let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
-            group(&mut blocks, &mut ids)[0].id
-        };
-        let (mut w, feet) = forest();
-        w.wall_x(3, 64, 66, -2, 2);
-        let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
-        let objs = group(&mut blocks, &mut ids);
-        assert_eq!(objs.len(), 1, "{objs:?}");
-        assert!(
-            !blocks.iter().any(|b| b.pos == BlockPos::new(5, 64, 0)),
-            "the fixture must actually hide the base: {blocks:?}"
-        );
-        assert_eq!(objs[0].id, first, "partial occlusion renumbered the tree");
-    }
 
-    /// The overlap rule's negative half: a tree with no member in common with
-    /// anything remembered gets a fresh number, never an inherited one.
-    #[test]
-    fn a_disjoint_newcomer_never_inherits_an_id() {
-        let (w, feet) = forest();
-        let mut ids = Ids::default();
-        let first = {
-            let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
-            group(&mut blocks, &mut ids)[0].id
-        };
-        // The spruce is gone next pass; a different spruce stands elsewhere.
-        let mut w2 = FakeWorld::new();
-        w2.ground(63, 20, BlockKind::GrassBlock);
-        for dy in 0..5 {
-            w2.set(BlockPos::new(-7, 64 + dy, 3), BlockKind::SpruceLog);
-        }
-        let mut blocks = VisiblePass::new(&w2, feet).notable(VIS_RADIUS);
-        let objs = group(&mut blocks, &mut ids);
-        assert_eq!(objs.len(), 1, "{objs:?}");
-        assert_ne!(objs[0].id, first, "no shared member, no inheritance");
-    }
-
-    #[test]
-    fn two_separate_trees_are_two_objects() {
-        let mut w = FakeWorld::new();
-        w.ground(63, 20, BlockKind::GrassBlock);
-        for dy in 0..4 {
-            w.set(BlockPos::new(5, 64 + dy, 0), BlockKind::SpruceLog);
-            w.set(BlockPos::new(-6, 64 + dy, 2), BlockKind::BirchLog);
-        }
-        let feet = v(0.5, 64.0, 0.5);
-        let mut blocks = VisiblePass::new(&w, feet).notable(VIS_RADIUS);
-        let mut ids = Ids::default();
-        let objs = group(&mut blocks, &mut ids);
-        assert_eq!(objs.len(), 2);
-        assert_eq!(objs[0].label, "SpruceTree", "nearest first: {objs:?}");
-        assert_eq!(objs[1].label, "BirchTree");
-        assert_ne!(objs[0].id, objs[1].id);
-    }
 
     // -- disproof ----------------------------------------------------------
 
@@ -976,6 +590,53 @@ mod tests {
 
     // -- determinism ---------------------------------------------------------
 
+
+    // -- the pass is cheap enough to run every observation -----------------
+
+    #[test]
+    fn one_pass_memoizes_its_rays() {
+        let (w, feet) = forest();
+        let mut pass = VisiblePass::new(&w, feet);
+        pass.notable(VIS_RADIUS);
+        let after_first = pass.rays;
+        // Every later consumer (surface, underfoot, a second notable sweep) asks
+        // the same memo. A block has one sight verdict per pass, which is what
+        // makes "one source of truth" a property rather than a convention.
+        pass.notable(VIS_RADIUS);
+        assert_eq!(pass.rays, after_first, "the second consumer re-uses the verdicts");
+    }
+
+    /// P1 fixture: a pond of more water blocks than the whole notable budget
+    /// sits between the bot and a tree. Fluids draw on their own budget, so
+    /// the tree still reaches the sight gate — and the pond itself is still
+    /// perceived through the fluid channel.
+    #[test]
+    fn a_pond_cannot_starve_the_forest_out_of_the_notable_budget() {
+        let mut w = FakeWorld::new();
+        w.ground(63, 24, BlockKind::GrassBlock);
+        // 17×17 = 289 water blocks (> NOTABLE_BUDGET = 256), every one of them
+        // nearer than the trunk at x=19.
+        for x in 1..=17 {
+            for z in -8..=8 {
+                w.set(BlockPos::new(x, 63, z), BlockKind::Water);
+            }
+        }
+        for dy in 0..5 {
+            w.set(BlockPos::new(19, 64 + dy, 0), BlockKind::SpruceLog);
+        }
+        let feet = v(0.5, 64.0, 0.5);
+        let mut pass = VisiblePass::new(&w, feet);
+        let blocks = pass.notable(VIS_RADIUS);
+        assert!(
+            blocks.iter().any(|b| b.kind == BlockKind::SpruceLog),
+            "the tree across the pond must render"
+        );
+        assert!(
+            blocks.iter().any(|b| b.kind == BlockKind::Water),
+            "the pond is still perceived through the fluid channel"
+        );
+    }
+
     /// P7: the same world renders the same bytes, every time. Each call builds
     /// the world FRESH, so every backing HashMap gets its own iteration order —
     /// and the fixture is deliberately full of exact distance ties (mirrored
@@ -996,45 +657,19 @@ mod tests {
             w.set(BlockPos::new(2, 62, 3), BlockKind::Water);
             w.set(BlockPos::new(2, 62, -3), BlockKind::Water);
             let feet = v(0.5, 64.0, 0.5);
-            let mut ids = Ids::default();
-            let set = build(&w, feet, &mut ids);
+            let set = build(&w, feet);
             let mut s = String::new();
             for b in &set.blocks {
-                s.push_str(&format!("{:?}@{:?}#{} ", b.kind, b.pos, b.object));
-            }
-            for o in &set.objects {
-                s.push_str(&format!("#{} {} {:?}@{:?} {:.1}", o.id, o.label, o.kind, o.nearest, o.dist));
-                s.push('|');
+                s.push_str(&format!("{:?}@{:?} {:.2} ", b.kind, b.pos, b.dist));
             }
             s.push_str(&set.sounds.join(";"));
             s
         }
         let first = build_render();
-        assert!(first.contains("SpruceTree"), "fixture renders something: {first}");
+        assert!(first.contains("SpruceLog"), "fixture renders something: {first}");
         for _ in 0..12 {
             assert_eq!(build_render(), first, "same world, different bytes");
         }
     }
-
-    // -- the pass is cheap enough to run every observation -----------------
-
-    #[test]
-    fn one_pass_memoizes_its_rays() {
-        let (w, feet) = forest();
-        let mut pass = VisiblePass::new(&w, feet);
-        pass.notable(VIS_RADIUS);
-        let after_first = pass.rays;
-        // Every later consumer (surface, underfoot, a second notable sweep) asks
-        // the same memo. A block has one sight verdict per pass, which is what
-        // makes "one source of truth" a property rather than a convention.
-        pass.notable(VIS_RADIUS);
-        assert_eq!(pass.rays, after_first, "the second consumer re-uses the verdicts");
-    }
-}
-
-#[cfg(test)]
-mod perf {
-    use super::fake::FakeWorld;
-    use super::*;
 
 }

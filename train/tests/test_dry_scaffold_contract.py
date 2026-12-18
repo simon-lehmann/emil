@@ -210,7 +210,7 @@ def test_dry_units_invents_no_types():
 
 
 def test_the_llm_preflight_is_skipped_in_dry_mode():
-    call = SOURCE.index('curl -sf --max-time 10 "$LLM_BASE_URL/models"')
+    call = SOURCE.index('"$LLM_BASE_URL/models" >/dev/null')
     guard = SOURCE.rindex('if [ "$DRY_SCAFFOLD" = "0" ]; then', 0, call)
     between = SOURCE[guard:call]
     assert "\nfi\n" not in between, (

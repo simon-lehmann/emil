@@ -22,7 +22,8 @@ model rests on three things, in order of importance:
      never reaches this box at all.
 
 Endpoints:
-    GET /                        the dashboard page
+    GET /                        the dashboard page: the live harness turn by turn
+                                 (/clef is the same page)
     GET /api/status              Emil right now: pos, health, plan, last turn
     GET /api/health              box + serve: GPU, RAM, disk, vLLM, containers
     GET /api/bench               bench ladder history + latest run
@@ -50,7 +51,13 @@ Endpoints:
                                  POST /api/dojo/comment|uncomment {stage,note|id},
                                  /api/dojo/idea {title,note},
                                  /api/dojo/idea/status|delete {id[,status]}
-    GET /api/memory/knowledge    the RAG corpus;  /api/memory/doc, /api/memory/diary
+    GET /api/memory/knowledge    the RAG corpus;  /api/memory/doc, /api/memory/memories
+    GET /api/clef/episodes       episodes driven by the decision model (EMIL_DRIVER=clef)
+    GET /api/clef?ep=&pos=&before=  that episode's rows, every kind (decisions with
+                                 state, question, all probabilities, outcome; wheel,
+                                 said, goal, events, session); pos = follow,
+                                 before = page older
+    GET /api/clef/frame?ep=&name=  the exact picture Clef was shown for one decision
     GET /api/tail?pos=<byte>     new records from the live episode since <byte>
     GET /api/episode/<id>?pos=   the same, for a specific (possibly cold) episode
 
@@ -77,7 +84,7 @@ from urllib.parse import parse_qs, urlparse
 ROOT = Path(__file__).resolve().parents[2]
 STATIC = Path(__file__).resolve().parent / "static"
 EPISODES = ROOT / "data" / "episodes"
-DIARY = ROOT / "data" / "diary"
+MEMORIES = ROOT / "data" / "memories"
 RESULTS = ROOT / "eval" / "results"
 NPC = os.environ.get("MC_USERNAME", "Emil")
 # Episode files are ep-<ts>-<npc>.jsonl[.gz], or ep-<ts>-<npc>_<tag>.jsonl[.gz]
@@ -330,7 +337,7 @@ def api_bench() -> dict:
 #
 # Two browsers over data the flywheel already produces: the SFT dataset
 # (train/data/*.jsonl) and the two stores the RAG recalls from — the knowledge
-# corpus (markdown, chunked by heading) and Emil's own diary.
+# corpus (markdown, chunked by heading) and Emil's own memories.
 #
 # Client-supplied file names never touch a path. Every lookup resolves the name
 # against a directory listing and returns the matching Path or None, the same
@@ -1104,8 +1111,8 @@ def resolve_knowledge(name: str) -> Path | None:
     return next((p for p in KNOWLEDGE_DIR.glob("*.md") if p.name == name), None)
 
 
-def api_memory_diary(npc: str, q: str, limit: int) -> dict:
-    path = DIARY / f"{npc}.jsonl"
+def api_memory_memories(npc: str, q: str, limit: int) -> dict:
+    path = MEMORIES / f"{npc}.jsonl"
     if not path.is_file():
         return {"entries": [], "total": 0}
     entries = []
@@ -1584,6 +1591,90 @@ def chat_send(text: str) -> dict:
     return {"ok": rc == 0, "error": None if rc == 0 else (out or "systemctl failed")}
 
 
+# ---------------------------------------------------------------- clef (decision model)
+# Any NPC name: the decision-model runs are test bots (EmilC) as often as Emil,
+# so these episodes are found by content (a clef_menu row in the head), not by
+# the NPC anchor the rest of the dashboard uses.
+CLEF_EP_RE = re.compile(r"^ep-\d+-[A-Za-z0-9_]{1,40}$")
+CLEF_FRAME_RE = re.compile(r"^\d{6}(-t\d{2})?$")
+CLEF_CHUNK = 600_000
+
+
+def clef_episodes() -> list[Path]:
+    def compute() -> list[Path]:
+        out = []
+        for p in sorted(EPISODES.glob("ep-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:200]:
+            if not CLEF_EP_RE.match(p.stem):
+                continue
+            try:
+                with p.open("rb") as fh:
+                    head = fh.read(256 * 1024)
+            except OSError:
+                continue
+            if b'"kind":"clef_menu"' in head or b'"kind":"clef"' in head:
+                out.append(p)
+        return out
+    return cached("clef_episodes", 10, compute)
+
+
+def resolve_clef_episode(ep_id: str) -> Path | None:
+    if not CLEF_EP_RE.match(ep_id):
+        return None
+    for p in clef_episodes():
+        if p.stem == ep_id:
+            return p
+    return None
+
+
+def api_clef_episodes() -> dict:
+    now = time.time()
+    out = []
+    for p in clef_episodes():
+        st = p.stat()
+        out.append({"id": p.stem, "npc": p.stem.split("-", 2)[-1], "mtime": int(st.st_mtime),
+                    "bytes": st.st_size, "live": now - st.st_mtime < 60})
+    return {"episodes": out}
+
+
+def _clef_rows(blob: bytes) -> list[dict]:
+    """Every row, whatever its kind: the page is also the full debug log."""
+    out = []
+    for line in blob.decode("utf-8", "replace").splitlines():
+        r = safe_json(line)
+        if isinstance(r, dict):
+            out.append(r)
+    return out
+
+
+def api_clef(path: Path, pos: int | None, before: int | None) -> dict:
+    """Follow (pos), first load (neither: the newest chunk), or page back (before)."""
+    size = path.stat().st_size
+    menu = None
+    with path.open("rb") as fh:
+        head = fh.read(256 * 1024)
+        for line in head.splitlines():
+            if b'"kind":"clef_menu"' in line:
+                menu = safe_json(line.decode("utf-8", "replace"))
+                break
+        if pos is not None:
+            pos = 0 if pos > size else pos
+            fh.seek(pos)
+            blob = fh.read()
+            cut = blob.rfind(b"\n") + 1
+            return {"pos": pos + cut, "records": _clef_rows(blob[:cut]), "menu": menu}
+        end = size if before is None else max(0, min(before, size))
+        start = max(0, end - CLEF_CHUNK)
+        fh.seek(start)
+        blob = fh.read(end - start)
+        if start > 0:  # drop the partial first line
+            nl = blob.find(b"\n") + 1
+            start += nl
+            blob = blob[nl:]
+        cut = blob.rfind(b"\n") + 1
+        return {"pos": start + cut if before is None else None, "start": start,
+                "records": _clef_rows(blob[:cut]), "menu": menu}
+
+
 def api_episodes() -> dict:
     out = []
     for p in episode_files():
@@ -1821,6 +1912,25 @@ class Handler(BaseHTTPRequestHandler):
         time.sleep(0.4)  # let the unit settle so the reply carries a real state
         return self.send_json(cam_status())
 
+    # Parameterless JSON endpoints: path -> the function whose value is the body.
+    JSON_GETS = {
+        "/api/train": train_files,
+        "/api/train/flags": api_flags,
+        "/api/obsaudit": api_obs_audit,
+        "/api/obsaudit/current": api_obs_current,
+        "/api/obsaudit/queue": api_obs_queue,
+        "/api/dojo": api_dojo,
+        "/api/memory/knowledge": api_memory_knowledge,
+        "/api/status": api_status,
+        "/api/health": api_health,
+        "/api/bench": api_bench,
+        "/api/episodes": api_episodes,
+        "/api/context": api_context,
+        "/api/cam": cam_status,
+        "/api/chat": api_chat,
+        "/api/clef/episodes": api_clef_episodes,
+    }
+
     def do_GET(self):
         u = urlparse(self.path)
         q = parse_qs(u.query)
@@ -1830,16 +1940,17 @@ class Handler(BaseHTTPRequestHandler):
             # against these literals and never joined onto STATIC.
             PAGES = {"/": "index.html", "/index.html": "index.html",
                      "/training": "training.html", "/memory": "memory.html",
-                     "/obsaudit": "obsaudit.html", "/dojo": "dojo.html"}
+                     "/obsaudit": "obsaudit.html", "/dojo": "dojo.html",
+                     "/clef": "index.html"}
             ASSETS = {"/app.js", "/style.css", "/training.js", "/memory.js", "/nav.js",
                       "/obsaudit.js", "/dojo.js"}
             if u.path in PAGES:
                 return self.send_file(STATIC / PAGES[u.path])
             if u.path in ASSETS:
                 return self.send_file(STATIC / u.path.lstrip("/"))
+            if u.path in self.JSON_GETS:
+                return self.send_json(self.JSON_GETS[u.path]())
 
-            if u.path == "/api/train":
-                return self.send_json(train_files())
             if u.path == "/api/train/rows":
                 path = resolve_train(q.get("file", [""])[0])
                 if not path:
@@ -1870,14 +1981,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"rows": page, "total": total,
                                        "rows_all": rows_all, "offset": off,
                                        **with_verdicts(page)})
-            if u.path == "/api/train/flags":
-                return self.send_json(api_flags())
-            if u.path == "/api/obsaudit":
-                return self.send_json(api_obs_audit())
-            if u.path == "/api/obsaudit/current":
-                return self.send_json(api_obs_current())
-            if u.path == "/api/obsaudit/queue":
-                return self.send_json(api_obs_queue())
             if u.path == "/api/obsaudit/turns":
                 path = resolve_episode(q.get("ep", [""])[0])
                 if not path or path.suffix == ".gz":
@@ -1901,32 +2004,38 @@ class Handler(BaseHTTPRequestHandler):
                 if not path:
                     return self.send_json({"error": "unknown file"}, 404)
                 return self.send_json(train_stats(path))
-            if u.path == "/api/dojo":
-                return self.send_json(api_dojo())
-            if u.path == "/api/memory/knowledge":
-                return self.send_json(api_memory_knowledge())
             if u.path == "/api/memory/doc":
                 path = resolve_knowledge(q.get("name", [""])[0])
                 if not path:
                     return self.send_json({"error": "unknown doc"}, 404)
                 return self.send_json({"name": path.name, "text": path.read_text(errors="replace")})
-            if u.path == "/api/memory/diary":
-                return self.send_json(api_memory_diary(
+            if u.path == "/api/memory/memories":
+                return self.send_json(api_memory_memories(
                     NPC, q.get("q", [""])[0], min(500, int(q.get("limit", ["100"])[0] or 100))))
-            if u.path == "/api/status":
-                return self.send_json(api_status())
-            if u.path == "/api/health":
-                return self.send_json(api_health())
-            if u.path == "/api/bench":
-                return self.send_json(api_bench())
-            if u.path == "/api/episodes":
-                return self.send_json(api_episodes())
-            if u.path == "/api/context":
-                return self.send_json(api_context())
-            if u.path == "/api/cam":
-                return self.send_json(cam_status())
-            if u.path == "/api/chat":
-                return self.send_json(api_chat())
+            if u.path == "/api/clef":
+                path = resolve_clef_episode(q.get("ep", [""])[0])
+                if not path:
+                    return self.send_json({"error": "unknown episode"}, 404)
+                p_ = q.get("pos", [None])[0]
+                b_ = q.get("before", [None])[0]
+                return self.send_json({"episode": path.stem, **api_clef(
+                    path, int(p_) if p_ not in (None, "") else None,
+                    int(b_) if b_ not in (None, "") else None)})
+            if u.path == "/api/clef/frame":
+                path = resolve_clef_episode(q.get("ep", [""])[0])
+                name = q.get("name", [""])[0]
+                if not path or not CLEF_FRAME_RE.match(name):
+                    return self.send_json({"error": "unknown frame"}, 404)
+                frame = path.with_suffix(".frames") / f"{name}.png"
+                if not frame.is_file():
+                    return self.send_json({"error": "frame not kept"}, 404)
+                body = frame.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "max-age=86400, immutable")
+                self.end_headers()
+                return self.wfile.write(body)
             if u.path == "/cam/frame.jpg":
                 frame = CAM_DIR / "frame.jpg"
                 if not frame.is_file():

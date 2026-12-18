@@ -110,7 +110,7 @@ fi
 say "launching brain-held bot '$PROBE_USER' (no LLM traffic; go-file never touched)"
 GO="$(mktemp -d)/go"
 env MC_HOST=127.0.0.1 MC_PORT="$PORT" MC_AUTH=offline MC_USERNAME="$PROBE_USER" \
-  EPISODE_DIR="$(mktemp -d)" SESSION_DIR="$(mktemp -d)" EMIL_DIARY_DIR="$(mktemp -d)" \
+  EPISODE_DIR="$(mktemp -d)" EMIL_MEMORIES_DIR="$(mktemp -d)" \
   EMIL_HOLD_BRAIN=1 EMIL_STAGE_GO_FILE="$GO" \
   setsid bash "$REPO_DIR/run/npc.sh" >"$(mktemp)" 2>&1 &
 BOT_PID=$!

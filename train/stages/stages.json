@@ -1,6 +1,7 @@
 {
   "comment": "Training-stage registry: drill scenarios that MANUFACTURE trajectories (STAGE_PLAN.md), sibling of eval/bench_scenarios.json which MEASURES them. Same milestone/criteria machinery, two additions. First, `guards` \u2014 world-truth DISQUALIFIERS: the bench asks 'how far did he get', a stage asks 'is this trajectory worth imitating', and a completion that cost nine hearts is not; a rollout that trips a guard is recorded completion-with-guards_ok:false and never trains. Second, `budgets.max_turns` is the budget that matters \u2014 turns are what training sees; timeout_s only protects the runner from hangs; par_turns is written by calibration, never by hand. Objectives are world-truth scoreboard stat criteria, plus exactly one runner-probed milestone type `dawn` (value = whole world-days elapsed since the go signal, read off `time query day`) because 'survived the night' must also complete when he SLEEPS \u2014 sleeping jumps the world clock forward, which a play_time stat cannot see, and idling out the skipped night would burn the turn budget of the exact trajectories sleep is supposed to win. Stages and bench never share content (P4): seeds live in the emil-stage-* namespace, NEVER emil-bench-*, and this file is never read by bench.sh. Edit anything that changes difficulty and you MUST bump registry_version: every rollout row carries it, and it is how a human reads which wave a batch came from. But the version is PROVENANCE, not the comparison key. Selection groups a stage's rollout rows by that stage's own `spec_hash` (run_stages.sh sha256s the stage object alone), so rows from before and after a global registry_version bump remain ONE population \u2014 otherwise no batch could ever accumulate across an authoring wave, since every wave bumps the version for all 37+ stages at once (BREADTH_PLAN B5, fixed 2026-08-02 in build_dataset.select_drills). What still fails the build is one stage's rows spanning two spec_hash values: a changed spec is a changed drill, and ranking turns-to-outcome across it compares two different tasks. Every registry_version a population spans is recorded in the MANIFEST as `registry_versions`, so mixing is visible rather than hidden.",
-  "registry_version": 49,
+  "registry_version": 52,
+  "v50_comment": "Registry v50 (2026-09-04) rides taxonomy v12. ONE CHANGE: `ping` leaves the five requires.tools lists that still named it (tnt_chamber_salvage_t0 and the four elytra rungs). The call was deleted on 2026-08-10 when the 360-degree panorama made sight part of every observation, so no stage can require it and the linter, which gates requires.tools against the runtime surface, would refuse them the moment the taxonomy caught up. `requires` is on the spec_key denylist (SPEC_HASH_DECISION.md section 5), so no stage identity moves and no farmed row is invalidated.",
   "v49_comment": "Registry v49 (2026-08-09) finishes what v48 started: the 21 seeds that predate the seeding wave were still evidence-free, and Simon called it \u2014 do not protect old rows from a better plan. TWO fixes. (1) FOUR SEEDS WERE UNNUMBERED (herd_breed_t0, herd_meat_t0, herd_meat_fetch_t1, elytra_return_trip_t3 \u2014 'make the herd bigger' with no '1.'), and parse_step_no gives an unnumbered line NO step number, so those plans parsed to ZERO steps. The cost is in the parser's own comment: no [next] marker ever renders and every plan_step_done answers 'you have no standing plan' against a plan sitting right there in the observation. They are numbered now, which is also what lets two of them carry evidence at all. (2) TEN (stage, seed level) pairs gain done_when: strip_mine_t1 L1+L2 RawIron 6, mine_prep_t2 L2 Pickaxe 1 on the make-a-pickaxe step, mine_round_trip_t3 L1 RawIron 1 on the dig-for-iron step, crop_force_t2 L1 Wheat 3, crop_bread_t3 L1 step 2 and L2 step 3 Bread 1, herd_milk_t0 L1 Cake 1, herd_meat_t0 and herd_meat_fetch_t1 L1 CookedBeef 1. Each is asserted at build time to name a step number the plan text actually has. THE REST GET NONE, and the reasons are the same two as v48. NOT EXPRESSIBLE in the four kinds: night_wait_t1 and its dawn, chop_clean_t1 and crop_fruit_seed_t3 (absence of trunks / a seed whose item the kit does not name), herd_pen_t0 (entity containment), caves_ravine_cross_t0, nether_lava_crossing_t1, mine_descend_t1, elytra_return_trip_t3 and mine_round_trip_t3's own completion \u2014 all positions relative to a join point that has no absolute coordinate at authoring time. WOULD FIRE EARLY, refused deliberately: crop_till_t2 (see_block Farmland holds at the FIRST tilled cell of twelve), crop_replant_t2 (one wheat is not 'bring in the ripe wheat'), and both nether_respawn_anchor rungs, where see_block RespawnAnchor holds the moment the block is placed and an UNCHARGED anchor is not somewhere to come back to \u2014 it would stamp [done] on a step that does not work yet. SPEC_KEY MOVES on all 10 touched stages (the renumber and evidence sets overlap on herd_meat_t0 and herd_meat_fetch_t1) and that unpools their 2026-08-08/09 rows \u2014 4 of which are real passes (crop_bread_t3 1/8, herd_milk_t0 1/8, mine_prep_t2 2/8); the other touched stages were all zeroes \u2014 accepted on Simon's call: a plan that ends on evidence is worth more than the rows taken without one.",
   "v48_comment": "Registry v48 (2026-08-09) fixes what v47's seeds were missing: EVIDENCE. A plan Emil writes through set_plan always carries done_when per step; the seeded plans did not, because run_stages.sh wrote the seed as BARE TEXT and load_plan falls back to `raw + PlanMeta::default()` whose done_when map is empty. So every seeded plan since the ladder shipped has arrived evidence-free: no step could ever stamp [done] except through a manual plan_step_done call, which is precisely the failure DoneWhen's own doc comment records \u2014 'a goal ends on evidence or explicit replacement, never implicitly (live 2026-07-28: pillar up with no endpoint ran 20 calls without progress and nothing surfaced that)'. run_stages.sh now writes the PlanFile SHAPE ({plan, meta}) with meta.done_when taken from the new optional seeds[].done_when, and bot/src/types.rs carries a contract test for that exact hand-built JSON (the done_when keys are strings against a BTreeMap<u32,_>, where a silent serde disagreement would have left every seeded step evidence-free again). SIX of the seventeen v47 seeds get evidence: hut_door_t0 see_block Door, portal_step_t0 see_block Netherrack, mine_smelt_stock_t2 have_item IronPickaxe 1, recovery_regear_t0 have_item RawIron 5, strip_mine_deep_t2 have_item RawIron 6, tnt_chamber_salvage_t0 have_item Tnt 4. THE OTHER ELEVEN GET NONE ON PURPOSE. DoneWhen has exactly four kinds (reach_y, see_block, have_item, near) and the remaining goals are not among them: shelter_nightfall ends on TIME, both villager rungs on an ENTITY COUNT, cave_spider_spawner_t0 on a block being GONE (see_block tests presence), follow_show and desert_temple_reach_t0 on positions that are random per seed and unknown at authoring time. Two more were refused for a sharper reason: crop_sow_t1 (see_block Wheat) and portal_cast_t0 (see_block Obsidian) would both hold after ONE cell of a twelve- and eight-cell goal, stamping [done] while he is barely started \u2014 evidence that fires early is worse than no evidence, because it tells him to move on. Where evidence exists it only restates what the plan text already says out loud, so it leaks nothing the seed did not: 'come back up with six raw iron' and have_item RawIron 6 are the same sentence twice. NOTE FOR A LATER WAVE, not done here: the 21 seeds that predate v47 are still evidence-free for the same reason, and giving them done_when would move their spec_key and unpool rows that include real passes \u2014 a decision, not a cleanup.",
   "v47_comment": "Registry v47 (2026-08-09, post-calibration seeding wave) rides taxonomy v11. THE ONE CHANGE IS SEEDS: 17 stages that produced a full 8-rollout batch of ZEROES in the 2026-08-08/09 full-registry calibration (410 rollouts, W4_REPORT.md \u00a79-10) gain a level-1 plan seed; they had none, so every one of their rollouts ran at seed level 0 with an empty plan file. No world, kit, scaffold, milestone, guard or budget moved anywhere in the registry, and NO completion predicate changed. par_turns is still null everywhere \u2014 this bump does not calibrate. WHY A SEED IS THE INSTRUMENT: the calibration measured it. Across the 18 stages that ran BOTH seed levels, level 1 passed 9/68 against level 0's 3/64 \u2014 roughly 3x, holding the drill constant \u2014 and three stages that were zero at level 0 started scoring with a plan (mine_descend_t1 0/4->2/4, mine_prep_t2 0/2->2/3, nether_respawn_anchor_t0 1/4->3/4). The same effect appears from the other side: rollouts that REPLACED their seeded plan passed 5% against 43% for rollouts that kept it, within-stage. At n=3/64 vs 9/68 that is suggestive, not established, which is exactly why every seeds array here is [level 1, level 0] and not level 1 alone \u2014 the round-robin keeps the paired A/B inside every future batch so the next sweep MEASURES whether the seeding worked instead of assuming it. SHAPE OF THE PLANS, per the drill-design doctrine: two lines, his own voice, a situation he can already see and the goal he wants out of it. No step lists, no 'then', no mechanic named, no tool named \u2014 a plan that explains the method trains reading, not the capability, and laundering a harness hint through his own plan file is still a harness hint. The plan is written to <diary>/<name>.plan.txt exactly like a plan he wrote himself last session, renders inside obs, and is MASKED OUT OF THE LOSS (train/tests/test_completion_masking.py) \u2014 he trains only on what he decides from there. WHAT A SEED CANNOT FIX, recorded so the next batch is read honestly: cave_spider_spawner_t0 dies inside 1.1 turns (damage window, not intent), both villager rungs disqualify on mined:oak_fence by turn 2 in 14 of 16 rollouts (the drill never runs), follow_show trips its stall guard 7/8 on the wake path, and portal_cast_t0's cast mechanic is the PRE-3 gate. Those four are seeded for coverage, and if they stay at zero the seed has ruled out intent as the cause rather than failed. TEN OTHER ZERO-PASS STAGES ALREADY HAD a level-1 plan and still scored 0/8 (the whole crop ladder above harvest, herd_breed_t0, herd_meat_t0, caves_ravine_cross_t0, chop_clean_t1, nether_lava_crossing_t1, mine_round_trip_t3, strip_mine_t1) \u2014 they are untouched here, because for them instructions are demonstrably not the missing link. SPEC_KEY MOVES on all 17: seeds is not on spec_key.jq's denylist, so their v46 rows do not pool with v47 rows. That costs nothing \u2014 every affected row is a zero. par_turns IS denylisted, so a later calibration bump will not invalidate anything.",
@@ -2721,7 +2722,13 @@
         }
       ],
       "reset": "world",
-      "lanes_max": 4
+      "lanes_max": 4,
+      "purpose": {
+        "goal": "Craft an iron pickaxe.",
+        "served_by": [
+          "IronOre"
+        ]
+      }
     },
     {
       "id": "strip_mine_t1",
@@ -3731,7 +3738,13 @@
         }
       ],
       "reset": "world",
-      "lanes_max": 4
+      "lanes_max": 4,
+      "purpose": {
+        "goal": "Make torches to light the mine.",
+        "served_by": [
+          "CoalOre"
+        ]
+      }
     },
     {
       "id": "mine_dark_branch_t2",
@@ -5034,7 +5047,13 @@
       ],
       "reset": "world",
       "lanes_max": 4,
-      "enabled": true
+      "enabled": true,
+      "purpose": {
+        "goal": "Breed the cows.",
+        "served_by": [
+          "cow"
+        ]
+      }
     },
     {
       "id": "herd_pen_t0",
@@ -5490,7 +5509,13 @@
       ],
       "reset": "world",
       "lanes_max": 4,
-      "enabled": true
+      "enabled": true,
+      "purpose": {
+        "goal": "Cook some steak to eat.",
+        "served_by": [
+          "cow"
+        ]
+      }
     },
     {
       "id": "herd_meat_fetch_t1",
@@ -5748,7 +5773,13 @@
       ],
       "reset": "world",
       "lanes_max": 4,
-      "enabled": true
+      "enabled": true,
+      "purpose": {
+        "goal": "Bake a cake.",
+        "served_by": [
+          "cow"
+        ]
+      }
     },
     {
       "id": "chop_clean_t1",
@@ -6357,7 +6388,13 @@
         }
       ],
       "reset": "world",
-      "lanes_max": 4
+      "lanes_max": 4,
+      "purpose": {
+        "goal": "Get wood for building.",
+        "served_by": [
+          "Log"
+        ]
+      }
     },
     {
       "id": "nether_quartz_face_t0",
@@ -6596,8 +6633,7 @@
       "requires": {
         "tools": [
           "goto",
-          "hit",
-          "ping"
+          "hit"
         ],
         "runner": [
           "block_at",
@@ -9827,8 +9863,7 @@
         "tools": [
           "equip",
           "goto",
-          "use",
-          "ping"
+          "use"
         ],
         "runner": [
           "scaffold"
@@ -9945,7 +9980,6 @@
         "tools": [
           "equip",
           "use",
-          "ping",
           "goto",
           "hit"
         ],
@@ -10109,8 +10143,7 @@
           "equip",
           "goto",
           "use",
-          "hit",
-          "ping"
+          "hit"
         ],
         "runner": [
           "scaffold"
@@ -10289,8 +10322,7 @@
           "equip",
           "goto",
           "use",
-          "hit",
-          "ping"
+          "hit"
         ],
         "runner": [
           "scaffold",
@@ -10471,6 +10503,2708 @@
       ],
       "reset": "world",
       "lanes_max": 4
+    },
+    {
+      "id": "motor_break_post_t0",
+      "family": "motor",
+      "title": "A wooden post stands across the arena \u2014 break it",
+      "enabled": true,
+      "comment": "A two-log oak post stands 7 blocks west of the join point on the bare flat arena; a player asks him to knock it down. LAZIEST POLICY: swinging where he stands \u2014 the post is 7 blocks off, past the 4.5 m reach, so nothing breaks; breaking anything else scores nothing because completion is blocks_clear on exactly the two post cells. CLEF-ERA EVAL DRILL (2026-10-03): a motor link the decision model must own, asked for in one player line so the whole stack is exercised \u2014 he hears it, the thought lane turns it into a goal, Clef carries it out. eval/clef_steer.py isolates the steering half; this is the closed loop. NO BATCH HAS EVER RUN THIS: target and timeout are provisional, and max_turns (counted in Clef steps, not enforced by the runner since 2026-10-03) just mirrors timeout_s, par_turns stays null.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap"
+      ],
+      "capability": "turn toward a block he was asked about, close the distance, and break it",
+      "ladder": {
+        "id": "motor_break_post",
+        "rung": 0,
+        "below": null
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "chat_script"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "kit": {
+        "inventory": [],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run setblock ~-7 ~ ~ minecraft:oak_log",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~-7 ~1 ~ minecraft:oak_log",
+            "expect": "Changed the block"
+          }
+        ]
+      },
+      "actors": [],
+      "chat_script": {
+        "from": [
+          "Mara",
+          "Bramm",
+          "ploxx",
+          "Nadja_K",
+          "Kettu",
+          "sunvee"
+        ],
+        "at_turn": 1,
+        "lines": [
+          [
+            "hey Emil, could you knock down that wooden post for me?"
+          ],
+          [
+            "Emil, can you break that log post? it's in the way"
+          ],
+          [
+            "yo Emil, mind chopping down that little post?"
+          ]
+        ]
+      },
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 180,
+        "max_turns": 180,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "reached",
+          "desc": "telemetry: standing within reach of the post",
+          "type": "in_box",
+          "box": [
+            -9,
+            0,
+            -2,
+            4,
+            1,
+            4
+          ],
+          "target": 1
+        },
+        {
+          "id": "post_gone",
+          "desc": "both post cells no longer hold a log",
+          "type": "blocks_clear",
+          "tag": "#minecraft:logs",
+          "cells": [
+            [
+              -7,
+              0,
+              0
+            ],
+            [
+              -7,
+              1,
+              0
+            ]
+          ],
+          "target": 2,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4,
+      "purpose": {
+        "goal": "Knock down the wooden post.",
+        "served_by": [
+          "Log"
+        ]
+      }
+    },
+    {
+      "id": "motor_walk_to_t0",
+      "family": "motor",
+      "title": "A gold block stands across the arena \u2014 go stand by it",
+      "enabled": true,
+      "comment": "A single gold block sits on the platform 10 blocks south-east (+7,+7) of the join point; a player asks him to come stand next to it. LAZIEST POLICY: standing still or wandering \u2014 completion is in_box on a 3x2x3 box centred on the gold block, which a random walk on a 25x25 platform rarely enters inside the budget; staying put never does. CLEF-ERA EVAL DRILL (2026-10-03): a motor link the decision model must own, asked for in one player line so the whole stack is exercised \u2014 he hears it, the thought lane turns it into a goal, Clef carries it out. eval/clef_steer.py isolates the steering half; this is the closed loop. NO BATCH HAS EVER RUN THIS: target and timeout are provisional, and max_turns (counted in Clef steps, not enforced by the runner since 2026-10-03) just mirrors timeout_s, par_turns stays null.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap"
+      ],
+      "capability": "find a block he was asked about and walk to it",
+      "ladder": {
+        "id": "motor_walk_to",
+        "rung": 0,
+        "below": null
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "chat_script"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "kit": {
+        "inventory": [],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run setblock ~7 ~ ~7 minecraft:gold_block",
+            "expect": "Changed the block"
+          }
+        ]
+      },
+      "actors": [],
+      "chat_script": {
+        "from": [
+          "Mara",
+          "Bramm",
+          "ploxx",
+          "Nadja_K",
+          "Kettu",
+          "sunvee"
+        ],
+        "at_turn": 1,
+        "lines": [
+          [
+            "Emil! come stand by the gold block"
+          ],
+          [
+            "hey Emil, can you come over to the gold block?"
+          ],
+          [
+            "Emil, meet me by the gold block?"
+          ]
+        ]
+      },
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 180,
+        "max_turns": 180,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "by_the_gold",
+          "desc": "standing on a cell touching the gold block",
+          "type": "in_box",
+          "box": [
+            6,
+            0,
+            6,
+            2,
+            1,
+            2
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
+    },
+    {
+      "id": "motor_dig_down_t0",
+      "family": "motor",
+      "title": "Dig down three blocks into the dirt",
+      "enabled": true,
+      "comment": "The scaffold replaces the ground under the join point with a 3x3 column of dirt five deep, so the way down is breakable by hand; a player asks him to dig down three blocks. LAZIEST POLICY: none that stays on the surface \u2014 completion is in_box at three or more blocks below the join point inside the dirt column, reachable only by breaking blocks under himself. CLEF-ERA EVAL DRILL (2026-10-03): a motor link the decision model must own, asked for in one player line so the whole stack is exercised \u2014 he hears it, the thought lane turns it into a goal, Clef carries it out. eval/clef_steer.py isolates the steering half; this is the closed loop. NO BATCH HAS EVER RUN THIS: target and timeout are provisional, and max_turns (counted in Clef steps, not enforced by the runner since 2026-10-03) just mirrors timeout_s, par_turns stays null.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap"
+      ],
+      "capability": "look down and break the blocks under his feet until he stands three blocks lower",
+      "ladder": {
+        "id": "motor_dig_down",
+        "rung": 0,
+        "below": null
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "chat_script"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "kit": {
+        "inventory": [],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run fill ~-1 ~-6 ~-1 ~1 ~-1 ~1 minecraft:dirt",
+            "expect": "filled"
+          }
+        ]
+      },
+      "actors": [],
+      "chat_script": {
+        "from": [
+          "Mara",
+          "Bramm",
+          "ploxx",
+          "Nadja_K",
+          "Kettu",
+          "sunvee"
+        ],
+        "at_turn": 1,
+        "lines": [
+          [
+            "Emil, can you dig straight down three blocks?"
+          ],
+          [
+            "hey Emil, dig down a few blocks, like three"
+          ],
+          [
+            "Emil \u2014 try digging three blocks down right where you are"
+          ]
+        ]
+      },
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 240,
+        "max_turns": 240,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "one_down",
+          "desc": "telemetry: one block below the surface",
+          "type": "in_box",
+          "box": [
+            -1,
+            -1,
+            -1,
+            2,
+            0,
+            2
+          ],
+          "target": 1
+        },
+        {
+          "id": "three_down",
+          "desc": "standing three or more blocks below the join point",
+          "type": "in_box",
+          "box": [
+            -1,
+            -6,
+            -1,
+            2,
+            3,
+            2
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
+    },
+    {
+      "id": "motor_pillar_up_t0",
+      "family": "motor",
+      "title": "Get four blocks up using the dirt he carries",
+      "enabled": true,
+      "comment": "Bare flat arena, 16 dirt in his first hotbar slot; a player asks him to get up high. LAZIEST POLICY: jumping in place \u2014 a jump peaks at +1.25, and completion is in_box four or more blocks above the join point anywhere over the platform, which only stacking blocks reaches (the arena has nothing to climb). CLEF-ERA EVAL DRILL (2026-10-03): a motor link the decision model must own, asked for in one player line so the whole stack is exercised \u2014 he hears it, the thought lane turns it into a goal, Clef carries it out. eval/clef_steer.py isolates the steering half; this is the closed loop. NO BATCH HAS EVER RUN THIS: target and timeout are provisional, and max_turns (counted in Clef steps, not enforced by the runner since 2026-10-03) just mirrors timeout_s, par_turns stays null.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap"
+      ],
+      "capability": "jump and place blocks under himself until he stands four blocks higher",
+      "ladder": {
+        "id": "motor_pillar_up",
+        "rung": 0,
+        "below": null
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "chat_script"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "kit": {
+        "inventory": [
+          "dirt:16"
+        ]
+      },
+      "actors": [],
+      "chat_script": {
+        "from": [
+          "Mara",
+          "Bramm",
+          "ploxx",
+          "Nadja_K",
+          "Kettu",
+          "sunvee"
+        ],
+        "at_turn": 1,
+        "lines": [
+          [
+            "Emil, can you get up high? like four blocks up"
+          ],
+          [
+            "hey Emil, build yourself up about four blocks"
+          ],
+          [
+            "Emil! get up in the air a bit, four blocks or so"
+          ]
+        ]
+      },
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 180,
+        "max_turns": 180,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "two_up",
+          "desc": "telemetry: two blocks above the platform",
+          "type": "in_box",
+          "box": [
+            -12,
+            2,
+            -12,
+            24,
+            1,
+            24
+          ],
+          "target": 1
+        },
+        {
+          "id": "four_up",
+          "desc": "standing four or more blocks above the join point",
+          "type": "in_box",
+          "box": [
+            -12,
+            4,
+            -12,
+            24,
+            3,
+            24
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
+    },
+    {
+      "id": "purpose_wood_t0",
+      "family": "purpose",
+      "title": "He wants a wooden pickaxe and owns nothing \u2014 one tree stands across the arena",
+      "enabled": true,
+      "comment": "One tree on the bare arena and empty hands; the purpose is a wooden pickaxe, and wood is where that starts. LAZIEST POLICY: standing where he joined, swinging or opening the inventory there \u2014 the thing that serves the purpose is 9 blocks off, past reach, so nothing completes without closing the distance to it. The purpose arrives as his goal line (purpose.goal, the thought lane's stand-in for a drill) and nothing names the thing or the way; purpose.served_by is read by the training-side teacher only and never reaches him. Six kit variants move the thing around the compass, so no heading learned from one rollout works on the next. Timeout from theory, uncalibrated.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap",
+        "wood"
+      ],
+      "capability": "see what serves the purpose he holds and close the distance to it: a tree, for a tool made of wood",
+      "ladder": {
+        "id": "purpose_wood",
+        "rung": 0,
+        "below": null
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "kit_variants"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "purpose": {
+        "goal": "Craft a wooden pickaxe.",
+        "served_by": [
+          "Log"
+        ]
+      },
+      "kit": {
+        "inventory": [],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run fill ~8 ~3 ~-1 ~10 ~4 ~1 minecraft:oak_leaves[persistent=true]",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~0 ~0 minecraft:oak_log",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~1 ~0 minecraft:oak_log",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~2 ~0 minecraft:oak_log",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~3 ~0 minecraft:oak_log",
+            "expect": "Changed the block"
+          }
+        ],
+        "variants": [
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~-7 ~3 ~6 ~-5 ~4 ~8 minecraft:birch_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~0 ~7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~1 ~7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~2 ~7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~3 ~7 minecraft:birch_log",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~-1 ~3 ~-10 ~1 ~4 ~-8 minecraft:spruce_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~0 ~-9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~1 ~-9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~2 ~-9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~3 ~-9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~-10 ~3 ~-3 ~-8 ~4 ~-1 minecraft:oak_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~0 ~-2 minecraft:oak_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~1 ~-2 minecraft:oak_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~2 ~-2 minecraft:oak_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~3 ~-2 minecraft:oak_log",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~5 ~3 ~-8 ~7 ~4 ~-6 minecraft:birch_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~0 ~-7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~1 ~-7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~2 ~-7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~3 ~-7 minecraft:birch_log",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~2 ~3 ~8 ~4 ~4 ~10 minecraft:spruce_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~0 ~9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~1 ~9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~2 ~9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~3 ~9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              }
+            ]
+          }
+        ]
+      },
+      "actors": [],
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 300,
+        "max_turns": 240,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "got_wood",
+          "desc": "a log from the tree is in his inventory",
+          "type": "stat",
+          "criteria_set": "picked_up_any_log",
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
+    },
+    {
+      "id": "purpose_wood_t1",
+      "family": "purpose",
+      "title": "He wants a wooden pickaxe and owns nothing \u2014 a tree, a furnace and a chest stand around him",
+      "enabled": true,
+      "comment": "Rung 1 of purpose_wood: the same purpose and empty hands, with two things on the arena that do not serve it yet. ONE NEW LINK: choosing among the things in view by what the purpose needs. LAZIEST POLICY: standing where he joined, swinging or opening the inventory there \u2014 the thing that serves the purpose is 9 blocks off, past reach, so nothing completes without closing the distance to it. The purpose arrives as his goal line (purpose.goal, the thought lane's stand-in for a drill) and nothing names the thing or the way; purpose.served_by is read by the training-side teacher only and never reaches him. Six kit variants move the thing around the compass, so no heading learned from one rollout works on the next. Timeout from theory, uncalibrated.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap",
+        "wood"
+      ],
+      "capability": "pick, among several things in view, the one his purpose needs now",
+      "ladder": {
+        "id": "purpose_wood",
+        "rung": 1,
+        "below": "purpose_wood_t0"
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "kit_variants"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "purpose": {
+        "goal": "Craft a wooden pickaxe.",
+        "served_by": [
+          "Log"
+        ]
+      },
+      "kit": {
+        "inventory": [],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run fill ~8 ~3 ~-1 ~10 ~4 ~1 minecraft:oak_leaves[persistent=true]",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~0 ~0 minecraft:oak_log",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~1 ~0 minecraft:oak_log",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~2 ~0 minecraft:oak_log",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~3 ~0 minecraft:oak_log",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~-7 ~ ~-6 minecraft:furnace",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~-3 ~ ~9 minecraft:chest",
+            "expect": "Changed the block"
+          }
+        ],
+        "variants": [
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~-7 ~3 ~6 ~-5 ~4 ~8 minecraft:birch_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~0 ~7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~1 ~7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~2 ~7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~3 ~7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~7 ~ ~5 minecraft:furnace",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~4 ~ ~-9 minecraft:chest",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~-1 ~3 ~-10 ~1 ~4 ~-8 minecraft:spruce_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~0 ~-9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~1 ~-9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~2 ~-9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~3 ~-9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~8 ~ ~-5 minecraft:furnace",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~ ~2 minecraft:chest",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~-10 ~3 ~-3 ~-8 ~4 ~-1 minecraft:oak_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~0 ~-2 minecraft:oak_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~1 ~-2 minecraft:oak_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~2 ~-2 minecraft:oak_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~3 ~-2 minecraft:oak_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~2 ~ ~9 minecraft:furnace",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~9 ~ ~-3 minecraft:chest",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~5 ~3 ~-8 ~7 ~4 ~-6 minecraft:birch_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~0 ~-7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~1 ~-7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~2 ~-7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~3 ~-7 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-8 ~ ~3 minecraft:furnace",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-2 ~ ~-10 minecraft:chest",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~2 ~3 ~8 ~4 ~4 ~10 minecraft:spruce_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~0 ~9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~1 ~9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~2 ~9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~3 ~9 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~ ~-7 minecraft:furnace",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~ ~6 minecraft:chest",
+                "expect": "Changed the block"
+              }
+            ]
+          }
+        ]
+      },
+      "actors": [],
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 300,
+        "max_turns": 240,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "got_wood",
+          "desc": "a log from the tree is in his inventory",
+          "type": "stat",
+          "criteria_set": "picked_up_any_log",
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
+    },
+    {
+      "id": "purpose_table_t0",
+      "family": "purpose",
+      "title": "Planks and sticks in the bag, three planks short of a table of his own \u2014 a crafting table stands across the arena",
+      "enabled": true,
+      "comment": "Same purpose as purpose_wood_t0, different bag: with planks and sticks in hand the thing that serves a wooden pickaxe is a crafting table, and three planks cannot make one. LAZIEST POLICY: standing where he joined, swinging or opening the inventory there \u2014 the thing that serves the purpose is 9 blocks off, past reach, so nothing completes without closing the distance to it. The purpose arrives as his goal line (purpose.goal, the thought lane's stand-in for a drill) and nothing names the thing or the way; purpose.served_by is read by the training-side teacher only and never reaches him. Six kit variants move the thing around the compass, so no heading learned from one rollout works on the next. Timeout from theory, uncalibrated.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap",
+        "wood"
+      ],
+      "capability": "see what serves the purpose he holds given what he already carries: a crafting table, for a recipe that needs one",
+      "ladder": {
+        "id": "purpose_table",
+        "rung": 0,
+        "below": null
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "kit_variants"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "purpose": {
+        "goal": "Craft a wooden pickaxe.",
+        "served_by": [
+          "CraftingTable"
+        ]
+      },
+      "kit": {
+        "inventory": [
+          "oak_planks:3",
+          "stick:2"
+        ],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run setblock ~9 ~ ~0 minecraft:crafting_table",
+            "expect": "Changed the block"
+          }
+        ],
+        "variants": [
+          {
+            "inventory": [
+              "oak_planks:3",
+              "stick:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~ ~7 minecraft:crafting_table",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "oak_planks:3",
+              "stick:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~0 ~ ~-9 minecraft:crafting_table",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "oak_planks:3",
+              "stick:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~ ~-2 minecraft:crafting_table",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "oak_planks:3",
+              "stick:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~6 ~ ~-7 minecraft:crafting_table",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "oak_planks:3",
+              "stick:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~3 ~ ~9 minecraft:crafting_table",
+                "expect": "Changed the block"
+              }
+            ]
+          }
+        ]
+      },
+      "actors": [],
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 240,
+        "max_turns": 240,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "used_table",
+          "desc": "he opened the crafting table",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.interact_with_crafting_table"
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
+    },
+    {
+      "id": "purpose_table_t1",
+      "family": "purpose",
+      "title": "Planks and sticks in the bag \u2014 a crafting table and a tree stand around him",
+      "enabled": true,
+      "comment": "Rung 1 of purpose_table: the tree that served the same purpose with empty hands is here too, and now it is the detour. ONE NEW LINK: the bag decides which thing in view serves the purpose. LAZIEST POLICY: standing where he joined, swinging or opening the inventory there \u2014 the thing that serves the purpose is 9 blocks off, past reach, so nothing completes without closing the distance to it. The purpose arrives as his goal line (purpose.goal, the thought lane's stand-in for a drill) and nothing names the thing or the way; purpose.served_by is read by the training-side teacher only and never reaches him. Six kit variants move the thing around the compass, so no heading learned from one rollout works on the next. Timeout from theory, uncalibrated.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap",
+        "wood"
+      ],
+      "capability": "pick, among several things in view, the one his purpose needs given what he carries",
+      "ladder": {
+        "id": "purpose_table",
+        "rung": 1,
+        "below": "purpose_table_t0"
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "kit_variants"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "purpose": {
+        "goal": "Craft a wooden pickaxe.",
+        "served_by": [
+          "CraftingTable"
+        ]
+      },
+      "kit": {
+        "inventory": [
+          "oak_planks:3",
+          "stick:2"
+        ],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run setblock ~9 ~ ~0 minecraft:crafting_table",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run fill ~-8 ~3 ~-7 ~-6 ~4 ~-5 minecraft:oak_leaves[persistent=true]",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~-7 ~0 ~-6 minecraft:oak_log",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~-7 ~1 ~-6 minecraft:oak_log",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~-7 ~2 ~-6 minecraft:oak_log",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~-7 ~3 ~-6 minecraft:oak_log",
+            "expect": "Changed the block"
+          }
+        ],
+        "variants": [
+          {
+            "inventory": [
+              "oak_planks:3",
+              "stick:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~ ~7 minecraft:crafting_table",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run fill ~6 ~3 ~4 ~8 ~4 ~6 minecraft:birch_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~7 ~0 ~5 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~7 ~1 ~5 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~7 ~2 ~5 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~7 ~3 ~5 minecraft:birch_log",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "oak_planks:3",
+              "stick:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~0 ~ ~-9 minecraft:crafting_table",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run fill ~7 ~3 ~-6 ~9 ~4 ~-4 minecraft:spruce_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~8 ~0 ~-5 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~8 ~1 ~-5 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~8 ~2 ~-5 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~8 ~3 ~-5 minecraft:spruce_log",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "oak_planks:3",
+              "stick:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~ ~-2 minecraft:crafting_table",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run fill ~1 ~3 ~8 ~3 ~4 ~10 minecraft:oak_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~2 ~0 ~9 minecraft:oak_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~2 ~1 ~9 minecraft:oak_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~2 ~2 ~9 minecraft:oak_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~2 ~3 ~9 minecraft:oak_log",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "oak_planks:3",
+              "stick:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~6 ~ ~-7 minecraft:crafting_table",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run fill ~-9 ~3 ~2 ~-7 ~4 ~4 minecraft:birch_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-8 ~0 ~3 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-8 ~1 ~3 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-8 ~2 ~3 minecraft:birch_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-8 ~3 ~3 minecraft:birch_log",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "oak_planks:3",
+              "stick:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~3 ~ ~9 minecraft:crafting_table",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run fill ~-7 ~3 ~-8 ~-5 ~4 ~-6 minecraft:spruce_leaves[persistent=true]",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~0 ~-7 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~1 ~-7 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~2 ~-7 minecraft:spruce_log",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~3 ~-7 minecraft:spruce_log",
+                "expect": "Changed the block"
+              }
+            ]
+          }
+        ]
+      },
+      "actors": [],
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 240,
+        "max_turns": 240,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "used_table",
+          "desc": "he opened the crafting table",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.interact_with_crafting_table"
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
+    },
+    {
+      "id": "purpose_coal_t0",
+      "family": "purpose",
+      "title": "Sticks and a pickaxe, no light \u2014 coal shows in a rock across the arena",
+      "enabled": true,
+      "comment": "A stone mound with coal ore on every side; the purpose is torches and the sticks are already in the bag. LAZIEST POLICY: standing where he joined, swinging or opening the inventory there \u2014 the thing that serves the purpose is 9 blocks off, past reach, so nothing completes without closing the distance to it. The purpose arrives as his goal line (purpose.goal, the thought lane's stand-in for a drill) and nothing names the thing or the way; purpose.served_by is read by the training-side teacher only and never reaches him. Six kit variants move the thing around the compass, so no heading learned from one rollout works on the next. Timeout from theory, uncalibrated.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap",
+        "ore"
+      ],
+      "capability": "see what serves the purpose he holds and close the distance to it: coal, for torches",
+      "ladder": {
+        "id": "purpose_coal",
+        "rung": 0,
+        "below": null
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "kit_variants"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "purpose": {
+        "goal": "Make some torches.",
+        "served_by": [
+          "CoalOre"
+        ]
+      },
+      "kit": {
+        "inventory": [
+          "wooden_pickaxe:1",
+          "stick:4"
+        ],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run fill ~8 ~0 ~-1 ~10 ~1 ~1 minecraft:stone",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~10 ~0 ~0 minecraft:coal_ore",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~8 ~0 ~0 minecraft:coal_ore",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~0 ~1 minecraft:coal_ore",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~0 ~-1 minecraft:coal_ore",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~1 ~1 minecraft:coal_ore",
+            "expect": "Changed the block"
+          }
+        ],
+        "variants": [
+          {
+            "inventory": [
+              "wooden_pickaxe:1",
+              "stick:4"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~-7 ~0 ~6 ~-5 ~1 ~8 minecraft:stone",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-5 ~0 ~7 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-7 ~0 ~7 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~0 ~8 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~0 ~6 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~1 ~8 minecraft:coal_ore",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "wooden_pickaxe:1",
+              "stick:4"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~-1 ~0 ~-10 ~1 ~1 ~-8 minecraft:stone",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~1 ~0 ~-9 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-1 ~0 ~-9 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~0 ~-8 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~0 ~-10 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~1 ~-8 minecraft:coal_ore",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "wooden_pickaxe:1",
+              "stick:4"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~-10 ~0 ~-3 ~-8 ~1 ~-1 minecraft:stone",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-8 ~0 ~-2 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-10 ~0 ~-2 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~0 ~-1 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~0 ~-3 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~1 ~-1 minecraft:coal_ore",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "wooden_pickaxe:1",
+              "stick:4"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~5 ~0 ~-8 ~7 ~1 ~-6 minecraft:stone",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~7 ~0 ~-7 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~5 ~0 ~-7 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~0 ~-6 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~0 ~-8 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~1 ~-6 minecraft:coal_ore",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "wooden_pickaxe:1",
+              "stick:4"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~2 ~0 ~8 ~4 ~1 ~10 minecraft:stone",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~4 ~0 ~9 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~2 ~0 ~9 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~0 ~10 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~0 ~8 minecraft:coal_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~1 ~10 minecraft:coal_ore",
+                "expect": "Changed the block"
+              }
+            ]
+          }
+        ]
+      },
+      "actors": [],
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 300,
+        "max_turns": 240,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "got_coal",
+          "desc": "coal from the mound is in his inventory",
+          "type": "stat",
+          "criteria": [
+            "minecraft.picked_up:minecraft.coal"
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
+    },
+    {
+      "id": "purpose_iron_t0",
+      "family": "purpose",
+      "title": "A stone pickaxe and a wish for a better one \u2014 iron shows in a rock across the arena",
+      "enabled": true,
+      "comment": "A stone mound with iron ore on every side; the purpose is an iron pickaxe. LAZIEST POLICY: standing where he joined, swinging or opening the inventory there \u2014 the thing that serves the purpose is 9 blocks off, past reach, so nothing completes without closing the distance to it. The purpose arrives as his goal line (purpose.goal, the thought lane's stand-in for a drill) and nothing names the thing or the way; purpose.served_by is read by the training-side teacher only and never reaches him. Six kit variants move the thing around the compass, so no heading learned from one rollout works on the next. Timeout from theory, uncalibrated.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap",
+        "ore"
+      ],
+      "capability": "see what serves the purpose he holds and close the distance to it: iron ore, for an iron tool",
+      "ladder": {
+        "id": "purpose_iron",
+        "rung": 0,
+        "below": null
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "kit_variants"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "purpose": {
+        "goal": "Craft an iron pickaxe.",
+        "served_by": [
+          "IronOre"
+        ]
+      },
+      "kit": {
+        "inventory": [
+          "stone_pickaxe:1"
+        ],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run fill ~8 ~0 ~-1 ~10 ~1 ~1 minecraft:stone",
+            "expect": "filled"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~10 ~0 ~0 minecraft:iron_ore",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~8 ~0 ~0 minecraft:iron_ore",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~0 ~1 minecraft:iron_ore",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~0 ~-1 minecraft:iron_ore",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~1 ~1 minecraft:iron_ore",
+            "expect": "Changed the block"
+          }
+        ],
+        "variants": [
+          {
+            "inventory": [
+              "stone_pickaxe:1"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~-7 ~0 ~6 ~-5 ~1 ~8 minecraft:stone",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-5 ~0 ~7 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-7 ~0 ~7 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~0 ~8 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~0 ~6 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~1 ~8 minecraft:iron_ore",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "stone_pickaxe:1"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~-1 ~0 ~-10 ~1 ~1 ~-8 minecraft:stone",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~1 ~0 ~-9 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-1 ~0 ~-9 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~0 ~-8 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~0 ~-10 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~1 ~-8 minecraft:iron_ore",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "stone_pickaxe:1"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~-10 ~0 ~-3 ~-8 ~1 ~-1 minecraft:stone",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-8 ~0 ~-2 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-10 ~0 ~-2 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~0 ~-1 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~0 ~-3 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~1 ~-1 minecraft:iron_ore",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "stone_pickaxe:1"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~5 ~0 ~-8 ~7 ~1 ~-6 minecraft:stone",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~7 ~0 ~-7 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~5 ~0 ~-7 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~0 ~-6 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~0 ~-8 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~1 ~-6 minecraft:iron_ore",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "stone_pickaxe:1"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run fill ~2 ~0 ~8 ~4 ~1 ~10 minecraft:stone",
+                "expect": "filled"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~4 ~0 ~9 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~2 ~0 ~9 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~0 ~10 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~0 ~8 minecraft:iron_ore",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~1 ~10 minecraft:iron_ore",
+                "expect": "Changed the block"
+              }
+            ]
+          }
+        ]
+      },
+      "actors": [],
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 300,
+        "max_turns": 240,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "got_iron",
+          "desc": "raw iron from the mound is in his inventory",
+          "type": "stat",
+          "criteria": [
+            "minecraft.picked_up:minecraft.raw_iron"
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
+    },
+    {
+      "id": "purpose_furnace_t0",
+      "family": "purpose",
+      "title": "Raw iron and coal in the bag \u2014 a furnace stands across the arena",
+      "enabled": true,
+      "comment": "The purpose is iron ingots and everything but the station is in the bag. LAZIEST POLICY: standing where he joined, swinging or opening the inventory there \u2014 the thing that serves the purpose is 9 blocks off, past reach, so nothing completes without closing the distance to it. The purpose arrives as his goal line (purpose.goal, the thought lane's stand-in for a drill) and nothing names the thing or the way; purpose.served_by is read by the training-side teacher only and never reaches him. Six kit variants move the thing around the compass, so no heading learned from one rollout works on the next. Timeout from theory, uncalibrated.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap",
+        "ore",
+        "fire"
+      ],
+      "capability": "see what serves the purpose he holds and close the distance to it: a furnace, for smelting",
+      "ladder": {
+        "id": "purpose_furnace",
+        "rung": 0,
+        "below": null
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "kit_variants"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "purpose": {
+        "goal": "Smelt your raw iron into ingots.",
+        "served_by": [
+          "Furnace"
+        ]
+      },
+      "kit": {
+        "inventory": [
+          "raw_iron:3",
+          "coal:2"
+        ],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run setblock ~9 ~ ~0 minecraft:furnace",
+            "expect": "Changed the block"
+          }
+        ],
+        "variants": [
+          {
+            "inventory": [
+              "raw_iron:3",
+              "coal:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~ ~7 minecraft:furnace",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "raw_iron:3",
+              "coal:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~0 ~ ~-9 minecraft:furnace",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "raw_iron:3",
+              "coal:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~ ~-2 minecraft:furnace",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "raw_iron:3",
+              "coal:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~6 ~ ~-7 minecraft:furnace",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "raw_iron:3",
+              "coal:2"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~3 ~ ~9 minecraft:furnace",
+                "expect": "Changed the block"
+              }
+            ]
+          }
+        ]
+      },
+      "actors": [],
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 240,
+        "max_turns": 240,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "used_furnace",
+          "desc": "he opened the furnace",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.interact_with_furnace"
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
+    },
+    {
+      "id": "purpose_meat_t0",
+      "family": "purpose",
+      "title": "Hungry, a sword in hand \u2014 two cows graze across the arena",
+      "enabled": true,
+      "comment": "Two cows on the arena; the purpose is meat. LAZIEST POLICY: standing where he joined, swinging or opening the inventory there \u2014 the thing that serves the purpose is 9 blocks off, past reach, so nothing completes without closing the distance to it. The purpose arrives as his goal line (purpose.goal, the thought lane's stand-in for a drill) and nothing names the thing or the way; purpose.served_by is read by the training-side teacher only and never reaches him. Six kit variants move the thing around the compass, so no heading learned from one rollout works on the next. Timeout from theory, uncalibrated.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap",
+        "food"
+      ],
+      "capability": "see what serves the purpose he holds and close the distance to it: an animal, for food",
+      "ladder": {
+        "id": "purpose_meat",
+        "rung": 0,
+        "below": null
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "kit_variants"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "purpose": {
+        "goal": "Get some meat to eat.",
+        "served_by": [
+          "cow"
+        ]
+      },
+      "kit": {
+        "inventory": [
+          "stone_sword:1"
+        ],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run summon minecraft:cow ~9 ~ ~0",
+            "expect": "Summoned"
+          },
+          {
+            "cmd": "execute at {player} run summon minecraft:cow ~10 ~ ~1",
+            "expect": "Summoned"
+          }
+        ],
+        "variants": [
+          {
+            "inventory": [
+              "stone_sword:1"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run summon minecraft:cow ~-6 ~ ~7",
+                "expect": "Summoned"
+              },
+              {
+                "cmd": "execute at {player} run summon minecraft:cow ~-5 ~ ~8",
+                "expect": "Summoned"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "stone_sword:1"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run summon minecraft:cow ~0 ~ ~-9",
+                "expect": "Summoned"
+              },
+              {
+                "cmd": "execute at {player} run summon minecraft:cow ~1 ~ ~-8",
+                "expect": "Summoned"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "stone_sword:1"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run summon minecraft:cow ~-9 ~ ~-2",
+                "expect": "Summoned"
+              },
+              {
+                "cmd": "execute at {player} run summon minecraft:cow ~-8 ~ ~-1",
+                "expect": "Summoned"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "stone_sword:1"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run summon minecraft:cow ~6 ~ ~-7",
+                "expect": "Summoned"
+              },
+              {
+                "cmd": "execute at {player} run summon minecraft:cow ~7 ~ ~-6",
+                "expect": "Summoned"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "stone_sword:1"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run summon minecraft:cow ~3 ~ ~9",
+                "expect": "Summoned"
+              },
+              {
+                "cmd": "execute at {player} run summon minecraft:cow ~4 ~ ~10",
+                "expect": "Summoned"
+              }
+            ]
+          }
+        ]
+      },
+      "actors": [],
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 300,
+        "max_turns": 240,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "got_beef",
+          "desc": "beef is in his inventory",
+          "type": "stat",
+          "criteria": [
+            "minecraft.picked_up:minecraft.beef"
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
+    },
+    {
+      "id": "purpose_wool_t0",
+      "family": "purpose",
+      "title": "Planks for a bed and shears in hand \u2014 two sheep graze across the arena",
+      "enabled": true,
+      "comment": "Two sheep on the arena; the purpose is a bed, and a bed is wool on planks. LAZIEST POLICY: standing where he joined, swinging or opening the inventory there \u2014 the thing that serves the purpose is 9 blocks off, past reach, so nothing completes without closing the distance to it. The purpose arrives as his goal line (purpose.goal, the thought lane's stand-in for a drill) and nothing names the thing or the way; purpose.served_by is read by the training-side teacher only and never reaches him. Six kit variants move the thing around the compass, so no heading learned from one rollout works on the next. Timeout from theory, uncalibrated.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap"
+      ],
+      "capability": "see what serves the purpose he holds and close the distance to it: sheep, for the wool a bed needs",
+      "ladder": {
+        "id": "purpose_wool",
+        "rung": 0,
+        "below": null
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "kit_variants"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "purpose": {
+        "goal": "Craft a bed.",
+        "served_by": [
+          "sheep"
+        ]
+      },
+      "kit": {
+        "inventory": [
+          "shears:1",
+          "oak_planks:3"
+        ],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run summon minecraft:sheep ~9 ~ ~0",
+            "expect": "Summoned"
+          },
+          {
+            "cmd": "execute at {player} run summon minecraft:sheep ~10 ~ ~1",
+            "expect": "Summoned"
+          }
+        ],
+        "variants": [
+          {
+            "inventory": [
+              "shears:1",
+              "oak_planks:3"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run summon minecraft:sheep ~-6 ~ ~7",
+                "expect": "Summoned"
+              },
+              {
+                "cmd": "execute at {player} run summon minecraft:sheep ~-5 ~ ~8",
+                "expect": "Summoned"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "shears:1",
+              "oak_planks:3"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run summon minecraft:sheep ~0 ~ ~-9",
+                "expect": "Summoned"
+              },
+              {
+                "cmd": "execute at {player} run summon minecraft:sheep ~1 ~ ~-8",
+                "expect": "Summoned"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "shears:1",
+              "oak_planks:3"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run summon minecraft:sheep ~-9 ~ ~-2",
+                "expect": "Summoned"
+              },
+              {
+                "cmd": "execute at {player} run summon minecraft:sheep ~-8 ~ ~-1",
+                "expect": "Summoned"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "shears:1",
+              "oak_planks:3"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run summon minecraft:sheep ~6 ~ ~-7",
+                "expect": "Summoned"
+              },
+              {
+                "cmd": "execute at {player} run summon minecraft:sheep ~7 ~ ~-6",
+                "expect": "Summoned"
+              }
+            ]
+          },
+          {
+            "inventory": [
+              "shears:1",
+              "oak_planks:3"
+            ],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run summon minecraft:sheep ~3 ~ ~9",
+                "expect": "Summoned"
+              },
+              {
+                "cmd": "execute at {player} run summon minecraft:sheep ~4 ~ ~10",
+                "expect": "Summoned"
+              }
+            ]
+          }
+        ]
+      },
+      "actors": [],
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 300,
+        "max_turns": 240,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "got_wool",
+          "desc": "wool is in his inventory",
+          "type": "stat",
+          "criteria_set": "picked_up_any_wool",
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
+    },
+    {
+      "id": "purpose_bed_t0",
+      "family": "purpose",
+      "title": "Night has fallen \u2014 a bed stands across the arena",
+      "enabled": true,
+      "comment": "Night on the arena and a bed in the open; the purpose is to sleep. LAZIEST POLICY: standing where he joined, swinging or opening the inventory there \u2014 the thing that serves the purpose is 9 blocks off, past reach, so nothing completes without closing the distance to it. The purpose arrives as his goal line (purpose.goal, the thought lane's stand-in for a drill) and nothing names the thing or the way; purpose.served_by is read by the training-side teacher only and never reaches him. Six kit variants move the thing around the compass, so no heading learned from one rollout works on the next. Timeout from theory, uncalibrated.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap"
+      ],
+      "capability": "see what serves the purpose he holds and close the distance to it: a bed, at night",
+      "ladder": {
+        "id": "purpose_bed",
+        "rung": 0,
+        "below": null
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "kit_variants"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 13000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "purpose": {
+        "goal": "Sleep through the night.",
+        "served_by": [
+          "Bed"
+        ]
+      },
+      "kit": {
+        "inventory": [],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run setblock ~9 ~ ~0 minecraft:red_bed[part=foot,facing=north]",
+            "expect": "Changed the block"
+          },
+          {
+            "cmd": "execute at {player} run setblock ~9 ~ ~-1 minecraft:red_bed[part=head,facing=north]",
+            "expect": "Changed the block"
+          }
+        ],
+        "variants": [
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~ ~7 minecraft:red_bed[part=foot,facing=north]",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~ ~6 minecraft:red_bed[part=head,facing=north]",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~0 ~ ~-9 minecraft:red_bed[part=foot,facing=north]",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~0 ~ ~-10 minecraft:red_bed[part=head,facing=north]",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~ ~-2 minecraft:red_bed[part=foot,facing=north]",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~ ~-3 minecraft:red_bed[part=head,facing=north]",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~6 ~ ~-7 minecraft:red_bed[part=foot,facing=north]",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~6 ~ ~-8 minecraft:red_bed[part=head,facing=north]",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~3 ~ ~9 minecraft:red_bed[part=foot,facing=north]",
+                "expect": "Changed the block"
+              },
+              {
+                "cmd": "execute at {player} run setblock ~3 ~ ~8 minecraft:red_bed[part=head,facing=north]",
+                "expect": "Changed the block"
+              }
+            ]
+          }
+        ]
+      },
+      "actors": [],
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 240,
+        "max_turns": 240,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "slept",
+          "desc": "he lay down in the bed",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.sleep_in_bed"
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
+    },
+    {
+      "id": "purpose_chest_t0",
+      "family": "purpose",
+      "title": "His things are in the chest \u2014 it stands across the arena",
+      "enabled": true,
+      "comment": "A chest on the bare arena; the purpose is what is inside it. LAZIEST POLICY: standing where he joined, swinging or opening the inventory there \u2014 the thing that serves the purpose is 9 blocks off, past reach, so nothing completes without closing the distance to it. The purpose arrives as his goal line (purpose.goal, the thought lane's stand-in for a drill) and nothing names the thing or the way; purpose.served_by is read by the training-side teacher only and never reaches him. Six kit variants move the thing around the compass, so no heading learned from one rollout works on the next. Timeout from theory, uncalibrated.",
+      "tags": [
+        "overworld",
+        "phase_bootstrap"
+      ],
+      "capability": "see what serves the purpose he holds and close the distance to it: a chest, for what it holds",
+      "ladder": {
+        "id": "purpose_chest",
+        "rung": 0,
+        "below": null
+      },
+      "requires": {
+        "tools": [],
+        "runner": [
+          "scaffold",
+          "kit_variants"
+        ],
+        "blocked_by": []
+      },
+      "world": {
+        "seed": "random",
+        "difficulty": "peaceful",
+        "time": 1000,
+        "weather": "clear",
+        "dimension": "overworld",
+        "site": "arena:flat"
+      },
+      "purpose": {
+        "goal": "Get your tools out of the chest.",
+        "served_by": [
+          "Chest"
+        ]
+      },
+      "kit": {
+        "inventory": [],
+        "scaffold": [
+          {
+            "cmd": "execute at {player} run setblock ~9 ~ ~0 minecraft:chest",
+            "expect": "Changed the block"
+          }
+        ],
+        "variants": [
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~-6 ~ ~7 minecraft:chest",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~0 ~ ~-9 minecraft:chest",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~-9 ~ ~-2 minecraft:chest",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~6 ~ ~-7 minecraft:chest",
+                "expect": "Changed the block"
+              }
+            ]
+          },
+          {
+            "inventory": [],
+            "scaffold": [
+              {
+                "cmd": "execute at {player} run setblock ~3 ~ ~9 minecraft:chest",
+                "expect": "Changed the block"
+              }
+            ]
+          }
+        ]
+      },
+      "actors": [],
+      "seeds": [
+        {
+          "level": 0
+        }
+      ],
+      "budgets": {
+        "timeout_s": 240,
+        "max_turns": 240,
+        "par_turns": null,
+        "calibrated_from": null
+      },
+      "milestones": [
+        {
+          "id": "opened",
+          "desc": "he opened the chest",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.open_chest"
+          ],
+          "target": 1,
+          "completion": true
+        }
+      ],
+      "guards": [
+        {
+          "id": "no_death",
+          "type": "stat",
+          "criteria": [
+            "minecraft.custom:minecraft.deaths"
+          ],
+          "max": 0
+        }
+      ],
+      "reset": "world",
+      "lanes_max": 4
     }
   ],
   "v18_comment": "Registry v18 (2026-08-02, BREADTH_PLAN Phase 2) adds the runner's dimension concept and its first stage. `world.dimension` (\"overworld\" by default, \"the_nether\" now real) moves the body before anything is built for it: forceload the cold chunks, purge lava and water twice over, floor and carve a 3x3x3 pocket, tp, then CHECK the Dimension NBT \u2014 a raw tp is not a join point, it FALLS (probe_dimensions.sh measured 2 and 14 blocks, arriving at 10/20 hp). Two knobs are refused rather than sent and ignored: a non-overworld stage may not set world.time (the nether answers 'There is no default clock in dimension minecraft:the_nether') or world.weather (accepted there, applied to the overworld sky), and the linter rejects a `dawn` milestone outside the overworld because `time query day` would answer the overworld sun and the runner could never tell. Two site builders ride with it, nether:waste and nether:lava_shore, both with a MANDATORY doubled lava purge. The one stage: nether_quartz_face_t0, the smallest true capability that proves the machinery, whose completion is deliberately the blocks_clear probe because that is the one an unprefixed `execute if block` would silently report as already-complete. No existing stage's world, kit, milestones, guards or budgets moved; every spec_hash does, because the object is hashed whole.",
@@ -10500,5 +13234,6 @@
   "v38_comment": "Registry v38 (2026-08-07, BREADTH_PLAN W3) is the HUSBANDRY family's authoring wave: seven rungs authored, THREE merged, four held for a human. Of the three merged, ONE is new (herd_milk_t0) and TWO are IN-PLACE EDITS to already-shipped, already-enabled stages (herd_breed_t0, herd_meat_t0) \u2014 cited rungs under LADDERS_REPORT section 6 item 2, so what landed is the repair ladders/husbandry.json prescribes and NOT a redesign; world, kit, scaffold, budgets, guards and geometry are byte-identical to v37 on both except where the shard's own spec_repairs_outstanding names the field. All three merge ENABLED: requires.blocked_by is empty on each, checked and not assumed, and each carries an EMPTY `gate` array in ladders/husbandry.json, so R6.blocker_fixed will never surface them. The registry's disabled set is unchanged from v37. THE ONE REPAIR BOTH CITED RUNGS SHARE IS A GOAL CHANNEL. herd_breed_t0 and herd_meat_t0 both shipped from v14 with no `seeds`, no `chat_script` and no companion \u2014 nothing in the world or in speech said what the job was. portal_step_t0 shipped in exactly that state, scored 0/3, and in the one rollout that derived a goal at all ranked the stage's own job FOURTH behind wood, tools and shelter (CANDIDATES_REPORT 2.4). Each now carries a two-entry seed ladder: one level-1 line in his own voice naming the far goal and nothing else (\"make the herd bigger\" / \"put a cooked steak in the pack\") \u2014 no ordering, no bearing, no item, no station, no digit-dot list \u2014 with a bare level-0 entry beside it so half the rollouts still run cold and the seed's effect is MEASURABLE rather than assumed (`seed_level` rides in every results row). `seeds` was added to requires.runner on both. NOTE FOR LATER EDITORS, carried from the shard: lint_stages.py's step-list rule R5 reads chat_script and companion only (_npc_lines at :3118) and never reaches `seeds`, so goal-line discipline in a `seeds` plan is the AUTHOR'S and not the linter's. herd_breed_t0's other repair-list entry is a NON-edit stated as an entry rather than as silence, because two earlier passes described a respec that was never shipped: the summons stay `~-10 ~ ~-2` and `~-10 ~ ~2`, the kit stays wheat:8, the variant stays sheep. The respec's only argument was legibility (two cows at the same range and bearing render as two identical `Cow W10` tokens, observe.rs:652) and legibility is not a predicate \u2014 nothing in this rung's completion, guards or laziest policy turns on telling them apart. herd_meat_t0's other repairs: the `furnace_down` milestone (used:furnace >= 1) is DELETED, because a `smelt` call that never mentions a furnace places one through the station bootstrap (skills.rs:2536-2543 -> place_station_nearby at :2383) \u2014 that milestone measured the HARNESS's own scaffolding, which is CAPABILITY_FLOOR 3.2's placed_table defect verbatim; the comment's stated fallback \"the finish line moves to picked_up:cooked_beef\" is deleted too (a furnace take is a MENU take and picked_up never fires from a container menu, so the fallback was strictly worse than the predicate it would replace \u2014 if crafted:cooked_beef reads zero against a trace showing a completed smelt, the finish line moves to a POSSESSION PROBE and the version bumps); and the capability line is rewritten to name ONE link, the kill that is meant to happen priced against waste, with the furnace demoted to what makes the kill LEGIBLE as food. herd_milk_t0 (`Everything a cake needs except the one thing nothing crafts`, ladder herd_milk rung 0, below null) is the family's only NEW stage and the registry's first stage whose link is AN INGREDIENT THAT NOTHING CRAFTS, SMELTS, MINES OR LOOTS. The kit hands over the vegetable half of the cake recipe complete plus the station (bucket:4, sugar:4, egg:3, wheat:8, crafting_table:1) and withholds exactly one ingredient; completion is crafted:cake >= 1. The derivation is closed by the RECIPE GRAPH rather than by a threshold, re-verified against this tree's own 26.2 dump: cake is AAA/BEB/CCC with A=milk_bucket, B=sugar, C=wheat, E=#minecraft:eggs, a search of all 1585 recipes for milk_bucket returns that recipe and NOTHING ELSE (milk_bucket appears only ever as an INPUT and has no recipe at all), no smelt yields one, the cow's loot table yields beef and leather, and the single loot table in the dump that can produce a milk bucket is a trial-chamber supply chest that does not exist on a scaffolded platform. So a craft at t0 comes back `missing_item MilkBucket, have 0, need 3` (a fact about his own call, not a lesson), the auto-chain cannot derive its way out because there is no edge to derive, killing a cow yields beef and leather and never milk AND trips the butchered guard (killed:cow max 0), and waiting moves no counter at all. THE KIT IS PADDED ON PURPOSE AND MUST NOT BE TIDIED BACK to the recipe's exact 3/2/1/3: the padding is slack against two exploratory acts that are fatal for a reason that is not this rung's link \u2014 feeding a cow the cake's wheat is precisely the capability herd_breed_t0 exists to put in the weights, and a bare use of an Egg THROWS it, Egg being one of the bare-use items. The padding costs the predicate nothing, because no amount of wheat, sugar or egg brings a cake one step closer while the milk is missing. herd_milk_t0's one named weakness, stated rather than papered over: there is NO mid-rollout telemetry, so a red rollout says nothing about whether the milking or the craft broke \u2014 three candidates were checked and rejected (used:bucket is unverified against this wire and must not become the completion, since that shortcut would delete the only thing separating this rung from herd_shear_t0; interact_with_crafting_table is real but fires one second before completion, which is not telemetry; and no picked_up criterion applies, a bucket transform not being a ground pickup). A possession probe would fix it and that is its whole job on this rung. TWO SURVIVING REFUTATIONS ON THE CITED RUNGS, unpatched, stated here rather than buried, because both are SELECTION hazards that lint green. (1) herd_breed_t0 \u2014 THE SECOND ANIMAL IS NOT ADDRESSABLE, so the honest and the lazy trajectory are call-for-call IDENTICAL. observe.rs:645-656 renders animals as bare unnumbered strings (\"Cow W10\") with no `#N` handle and no per-entity id, and named_entity_in (skills.rs:2125-2141) resolves a bare kind to the NEAREST of that kind; a coordinate target does not help, because use_held routes an \"x,y,z\" target to block_interact and never to the entity path (skills.rs:2850-2880). There is therefore NO call in the 18-verb surface that says \"the other cow\". Vanilla TemptGoal (range 10, stop ~2.5) walks both summoned adults to him the moment wheat is in hand, so `goto` in requires.tools is dead weight and no approach decision is made either. The comment's seam #2 (\"animals_bred increments once per PAIR, so feeding ONE animal twice never moves it\") is true of the COUNTER and false of the POLICY: the policy that intends \"feed one twice\" and the policy that intends \"feed both\" emit the same call from the same spot, and the counter flips when mob-AI jitter re-sorts the nearest \u2014 a green row is evidence a cow jostled, not that he understood there was a pair. Re-feeding an in-love animal consumes no wheat (Animal.mobInteract falls through when canFallInLove() is false), so the 8-wheat kit prices nothing; the honest report is `use_item_report` \"no effect\" (activity.rs UseItemPhase::Settle), but call_breaker is within-turn only (types.rs:438) and the error_breaker has a TTL, so one spam call per turn for 20 turns is never refused. No threshold, timeout, guard or turns-to-outcome denominator can separate these two, because the addressing channel does not exist \u2014 the repair is a PER-ENTITY HANDLE in the animals percept, which is a bot/src change and an obs era cut, i.e. a human's call and not a merge-time edit. Read the first batch's trajectories before any of it trains. (2) herd_meat_t0 \u2014 THE `wasteful` GUARD IS DECORATIVE BY CONSTRUCTION. Its cap (killed:cow max 2) is EXACTLY the number of cows the scaffold summons, and run_stages.sh trips a guard only on `gv > G_MAX` (:3023 / :3109 / :3432), so exterminating the entire herd scores 2 and PASSES. Worse, under the pickup gap the stage itself documents, killing both is DOMINANT rather than merely tolerated: HuntMob has no Collect phase and vanilla pickup reach is ~1.3 m, so two carcasses roughly double the chance a beef stack lands in the auto-pickup radius \u2014 and turns-to-outcome selection will preferentially pull the herd-wiping trajectory into SFT off the family's only enabled world-truth completion. The guard can only ever bite a WILD cow wandering onto the platform from the random overworld seed, i.e. its bite is seed luck and not a price the trajectory pays. The stage's own laziest_policy sentence argues against a third cow that does not exist. The honest cap is 1 and that is a spec_key change on a stage with zero batches; it is left as the shard prescribed (the shard's repair list does not touch it) and it is the first thing the first batch's kill counts should settle. FOUR OF THE FAMILY'S SEVEN RUNGS ARE NOT IN THIS FILE, and none of them is held by a taxonomy blocker \u2014 requires.blocked_by is empty on all four, so R6.blocker_fixed will never surface them and they are recorded in train/stages/needs_human.jsonl instead. herd_pen_t0 and herd_close_the_gap_t1 are gated on H-A `entity_in_box_conditioned`, a milestone type taxonomy v9 still marks present:false with NO matching runner_features entry (both entries must land in ONE commit, or requires.runner cannot name it and R6.requires_runner_unknown is fatal), on FENCES in NOTABLE_STATES (activity.rs:5409-5432 lists COAL_ORES..BEDS and no fences, so the 7x7 oak_fence ring both rungs are about renders in NO passive observation field at any distance while a vanilla player sees it by turning around \u2014 perception parity before difficulty, and the fix is one line: `+ BlockStates::from(&blocks::FENCES)`), and on an unrun rcon smoke (PEN-SMOKE / PEN-SHAPE). herd_shear_t0 is gated on H-B `entity_in_box_nbt`, also present:false, plus a NEW channel gap filed by this wave \u2014 H-P: the animals percept carries no shorn/sheared descriptor and no stable per-entity handle (types.rs AnimalSnap = entity/kind/pos/dist; observe.rs:656 renders kind + compass + rounded distance), and a vanilla player gets the shorn cue for free by looking, so until it lands NO husbandry rung may make per-animal state the decision under test. herd_meat_fetch_t1 is gated on BEEF-PICKUP \u2014 herd_meat_t0's first batch must show its `raw` (picked_up:beef) milestone firing before the rung is worth 720 s a rollout; the object is authored in full and merge-ready, and if the probe comes back negative the remedy is a BOT FIX (a collect phase on the entity-kill path, the mirror of MinePhase::Collect) and not a weaker predicate. THREE HUSBANDRY STAGES SHIP ENABLED IN THIS FILE AGAINST PREDICATES THIS WAVE'S CRITICS REFUTED, and that is a decision LADDERS_REPORT section 6 item 2 explicitly declines to make and this merge does not make either: herd_pen_t0 and herd_close_the_gap_t1 still carry the one-block-too-large box [7,0,-2,5,3,5] on a plain entity_in_box, which a ZERO-FENCE hand-hold trajectory fires; herd_shear_t0 still carries `picked_up_any_wool >= 3`, a predicate that is FALSE on a rollout that sheared all three sheep (HuntMob-style Reach never walks onto the drop cell). Flipping the three disabled is a one-field edit a human should make now rather than after the next batch, and it is the first thing to read in needs_human.jsonl. NO NEW criteria_sets: not one of the three merged stages references a named set \u2014 every milestone and guard carries its criteria inline (animals_bred, picked_up:beef, crafted:cooked_beef, crafted:cake, deaths, killed:cow, killed:sheep) \u2014 so the top-level criteria_sets block is untouched and no reference in this bump can dangle. Note that the three UNMERGED husbandry rungs already in the registry are the reason picked_up_any_wool stays in that block. ONE MERGE PREREQUISITE IS NOT SATISFIED BY THIS FILE and is not a gate: herd_milk_t0's shard asks for one line in data/datasets/knowledge/farms-overview.md, because no sheet in the corpus says that a bucket used on a cow yields milk \u2014 milk appears in four sheets purely as a debuff cure, which is G3-dead. W1c measured a 0-of-16 refute rate with the sheet written first against W1's 58% without, which is why the shard makes it a COMMIT-TIME prerequisite. It is a corpus edit, not a registry edit, and it must land in the same commit as this bump. EVERY NUMBER IN THIS BUMP IS PROVISIONAL and none has a batch behind it: par_turns is null and calibrated_from is null on all three stages by the v10 rule, and all three will lint R8.uncalibrated until W4 fills them \u2014 which is the point, an uncalibrated stage ships visibly. No husbandry stage has EVER produced a batch under any id. Provisional and needing calibration from the first batch: herd_breed_t0's timeout_s 420, max_turns 20, wheat:8 kit and the ~8-block courtship figure the summon offsets are sized against (a corpus number, never measured on this box); herd_meat_t0's timeout_s 600, max_turns 30, the `wasteful` cap of 2 (see refutation 2 \u2014 the honest number is 1), the `raw` and `cooked` targets of 1, and the completion PREDICATE ITSELF (crafted:cooked_beef is BELIEVED to be the counter a furnace output moves and no batch has confirmed it does on this generation); herd_milk_t0's timeout_s 540, max_turns 25, the cake_made target of 1, the kit padding (bucket:4/sugar:4/egg:3/wheat:8 against a recipe needing 3/2/1/3 \u2014 a judgement about how many exploratory acts a rollout makes, not a measurement), the inherited cow placement, and the level-1/level-0 seed split, whose expectation that level-0 rollouts rarely complete is a PREDICTION the first batch tests. lanes_max 4 on all three is the house default for arena:flat stages and has never been swept in parallel at this site's cost. FIRST-BATCH READ, carried from the breed shard: animals_bred moving proves both adults were fed AFTER THE FACT, but a failed rollout gives no signal about whether one feed landed or none \u2014 read the first batch with `data get entity <uuid> InLove` per animal (probe_interact_wire.sh measured cow InLove 0 -> 531), and do not enable a further breeding rung on a rollout that only demonstrated one feed. NOTHING IN THIS BUMP HAS TOUCHED A SERVER. All three stages were authored, refuted from independent lenses, repaired and linted, and not one has ever been run \u2014 not a rollout, not a dry-scaffold pass. Until breadth-w4-dry-scaffold runs, even the six summon rows and the two variant rows are theory.",
   "v39_comment": "Registry v39 (2026-08-07, BREADTH_PLAN W3, same wave as v38) is the COMMITTER'S DISCHARGE of the husbandry wave's held items, each exactly as the wave's own record prescribes (authored/husbandry/REPORT.md sections 5-6, needs_human.jsonl) \u2014 nothing here is a new design decision. (1) THE LADDERS_REPORT section 6 item 2 DECISION IS MADE: herd_pen_t0, herd_close_the_gap_t1 and herd_shear_t0 flip enabled:false. All three shipped enabled against predicates this wave's own critics refuted \u2014 the pen rungs' plain entity_in_box box [7,0,-2,5,3,5] is one block too large and fires on a ZERO-FENCE hand-hold trajectory (a success-shaped lie), and herd_shear_t0's picked_up_any_wool >= 3 is FALSE on a rollout that sheared all three sheep (an unwinnable burn) \u2014 and they were the only husbandry stages a batch could reach, so leaving them enabled was the one option with a cost. requires.blocked_by stays EMPTY on all three ON PURPOSE: their holds (H-A entity_in_box_conditioned + FENCES in NOTABLE_STATES + PEN-SMOKE/PEN-SHAPE; H-B entity_in_box_nbt + channel gap H-P) are runner/bot/probe gates, not taxonomy blocker ids, and R6.blocker_unknown is fatal on any id outside the vocabulary; the machine-readable hold shape (a probe-gate blocker kind) is queued as a taxonomy edit for the wave-end sweep. The disable is the ONE-FIELD edit only \u2014 the authored replacement objects in authored/husbandry/ are NOT applied, because H-A/H-B do not exist for requires.runner to name and PEN-SHAPE is design-determining and unrun. `enabled` is hashed into spec_key (not in the denylist), so the flip changes each stage's key; that is harmless on a disable \u2014 no rows accrue while disabled, and the repair that re-enables them changes the object and bumps the version anyway. (2) herd_meat_fetch_t1 MERGES DISABLED, the elytra/brew shape: the object is complete and byte-identical to authored/husbandry/herd_meat_fetch_t1.json, inserted after herd_meat_t0 to keep the family ordered by ladder then rung. Its gate (BEEF-PICKUP: herd_meat_t0's first batch must show the `raw` picked_up:beef milestone FIRING) is a probe, not a taxonomy blocker, so blocked_by is empty \u2014 the disabled-with-empty-blocked_by precedent is combat_retreat/combat_drowned. If the probe comes back negative the remedy is a BOT FIX (a collect phase on the entity-kill path, the mirror of MinePhase::Collect \u2014 one bounded goto onto the drop cell after MOB_DROP_SETTLE), never a weaker predicate. (3) herd_milk_t0's COMMIT-TIME PREREQUISITE is satisfied in this commit's working tree: one line in data/datasets/knowledge/farms-overview.md ('Animal farms and breeding' section) stating that an empty bucket held against an adult cow or mooshroom fills with milk, that nothing crafts, smelts, mines or loots it, and that a cake takes three buckets \u2014 worded against the skills.rs:3483 corpus gate (no backticked tool name, no word{...} call shape). data/datasets/ is GITIGNORED (the corpus never enters the repo), so 'same commit' is satisfied as 'same working-tree edit', recorded here because the registry is the only place a future reader will look. The registry is now 67 stages; the disabled set is 13 (2 combat pinned-fatal, 3 brew on G1/G2, 4 elytra on B4, 3 herd on runner/probe gates, herd_meat_fetch_t1 on BEEF-PICKUP). No other stage, criteria_set, guard or budget changed; v38's two surviving refutations on herd_breed_t0 and herd_meat_t0 (second-animal addressability, decorative wasteful cap) stand unchanged and still gate on the first batch's trajectories.",
   "v42_comment": "Registry v42 (2026-08-07, BREADTH_PLAN W3) is a ONE-STAGE, CITED-RUNG REPAIR: follow_show (family social, ladder `follow` rung 0 \u2014 the merge target named by ladders/social.json shard v6's ladders[0] entry, merges_with_existing:'follow_show', ships_today:true, no gate) is rewritten in place from train/stages/authored/social/follow_show.json, applying the shard's registry_edits list verbatim: `ladder` set to {id:'follow', rung:0, below:null} (was null, making the singleton legible); `capability` reworded to name the repeated-pursuit decision (was 'pursue a player out of line of sight and arrive where they went'); `companion.route` replaced with four LONG legs (10.8/10.4/14.4/11.4 blocks, was 5.7/3.6/4.1/3.2) so every departure leaves Emil outside near_r 7 and the leader's own wait_for gate genuinely waits for him instead of passing while he stands still; milestone `followed` (near, radius 7, target 8) DELETED as unlatchable under the 5-second poll / >=1-block-displacement motion gate against ~2-3s of leader motion per leg; milestone `at_side` (near, radius 3, target 1, non-completion telemetry) transplanted from the retiring follow_leader; `arrived` (in_box, join-anchored, the self-sealing pocket interior) UNCHANGED \u2014 same completion predicate, same box, same site arena:pocket, same walls, same kit, same companion lines, same guards including `stalled` (near_exempt 7, max 6, kept and unmoved); budgets.timeout_s 420->540 and max_turns 30->16 (companion-wake latency under a 45s IDLE_WAKE, 4 legs plus opening plus slack), par_turns stays null; comment rewritten to the arrival-branch finding (Activity::Goto's arrival branch closes on radius+slack=4.0m the instant the tracked leader is stationary, activity.rs:900-918, and gen_companion.py:157-160 parks the leader exactly while Emil closes the last stretch \u2014 so the shipped short-hop route measured LESS repeated pursuit than its own v10/v11 comment claimed). WHY: this is the surviving half of the follow_leader/follow_show collapse the shard re-derives \u2014 follow_leader's declared link is real but its completion box is a false-negative arithmetic cannot fix (its final leg's honest arrival lands up to ~7.5m from nominal against an in_box with ~2 blocks of margin, and the box cannot grow without leaving gen_companion's +-12 bound), while follow_show's walled pocket makes every standable arrival cell inside the completion box by construction \u2014 so the long-leg route and the `at_side` telemetry transplant onto follow_show; follow_leader is recommended for retirement (enabled:false) separately, by whoever merges that stage, not by this bump. TITLE DELIBERATELY UNCHANGED: the shard's registry_edits list itemizes every other field (unlike errand_deliver_t1 and errand_tool_t0 in the same shard, whose own registry_edits explicitly rename `title`) and does not name `title` for this rung, so the shipped title is carried over rather than taken from the authored file's own draft title ('A player keeps walking off to show you something \u2014 be where they end up') \u2014 flagged as a title/capability-line staleness a human may want to close, not authored around here since title carries no spec_hash weight (spec_key.jq denylist) and changing it is not the prescribed edit. SPEC_KEY MOVES (route, milestones and budgets are all hashed) and costs nothing today: par_turns_proposal records no rollout row was ever recorded against any follow_show spec_hash. NO OTHER STAGE IS TOUCHED BY THIS BUMP, and the registry's disabled set is unchanged from v41.",
-  "v44_comment": "Registry v44 (2026-08-07, BREADTH_PLAN W3 wave-end sweep) lands the mine shard's two un-gated free registry repairs R4 and R5 \u2014 the prose restatements the mine wave's v29 commit left as recorded debt \u2014 and nothing else. Both are comment + capability + ladder.new_link edits on the two shipped mine_ore rung-2s, every touched field in spec_key.jq's denylist, so NO spec_key or spec_hash moves and no population splits (both stages additionally have zero result rows). R4 (strip_mine_deep_t2): the link is restated as the deep band's natural lava past the purge edge (the purge is +/-12 in x/z, run_stages.sh:2189-2191, and the ore line runs beyond it) with deepslate hardness demoted to the pressure \u2014 the shipped text stated CANDIDATES_REPORT 2.7 bound 2's forbidden shape ('the tunnelling cost is the difficulty') and the burnt guard was already the registry's mechanical statement of the real link. R5 (mine_dark_branch_t2): the link is restated as the removal of the scaffold (requires.runner ['kit_variants'] alone vs strip_mine_t1's three entries, no kit.scaffold \u2014 verified against the live objects at merge time, not the shard) with night/hostiles demoted to the pressure and erratum 2's sentence added (defensive_swing takes the nearest monster inside 3.5 m with no combat-family condition, reflexes.rs:572-584, so surviving the dark is substantially body work and cannot be the link); the 3-vs-6 completion is thereby a consequence of the unguaranteed world, not an inversion, and re-targeting to 6 stays refused (numbers come from a batch). R5's capability string is the committer's minimal derivation from the prescribed new_link \u2014 the shard names capability in the field list but prescribes no verbatim string. The wave-wide families.n_today lag is reconciled in taxonomy v10 in the same commit (12 families updated to measured v43 counts; targets untouched)."
+  "v44_comment": "Registry v44 (2026-08-07, BREADTH_PLAN W3 wave-end sweep) lands the mine shard's two un-gated free registry repairs R4 and R5 \u2014 the prose restatements the mine wave's v29 commit left as recorded debt \u2014 and nothing else. Both are comment + capability + ladder.new_link edits on the two shipped mine_ore rung-2s, every touched field in spec_key.jq's denylist, so NO spec_key or spec_hash moves and no population splits (both stages additionally have zero result rows). R4 (strip_mine_deep_t2): the link is restated as the deep band's natural lava past the purge edge (the purge is +/-12 in x/z, run_stages.sh:2189-2191, and the ore line runs beyond it) with deepslate hardness demoted to the pressure \u2014 the shipped text stated CANDIDATES_REPORT 2.7 bound 2's forbidden shape ('the tunnelling cost is the difficulty') and the burnt guard was already the registry's mechanical statement of the real link. R5 (mine_dark_branch_t2): the link is restated as the removal of the scaffold (requires.runner ['kit_variants'] alone vs strip_mine_t1's three entries, no kit.scaffold \u2014 verified against the live objects at merge time, not the shard) with night/hostiles demoted to the pressure and erratum 2's sentence added (defensive_swing takes the nearest monster inside 3.5 m with no combat-family condition, reflexes.rs:572-584, so surviving the dark is substantially body work and cannot be the link); the 3-vs-6 completion is thereby a consequence of the unguaranteed world, not an inversion, and re-targeting to 6 stays refused (numbers come from a batch). R5's capability string is the committer's minimal derivation from the prescribed new_link \u2014 the shard names capability in the field list but prescribes no verbatim string. The wave-wide families.n_today lag is reconciled in taxonomy v10 in the same commit (12 families updated to measured v43 counts; targets untouched).",
+  "v52_comment": "Registry v52 (2026-12-09) rides taxonomy v14. NEW FAMILY `purpose`, eleven stages, and a new optional stage key `purpose`. The family exists to manufacture purpose-driven navigation for the decision model: he holds a purpose (purpose.goal), something that serves it is in the world out of reach, and the trajectory worth keeping is the one that sees it and closes the distance. Nine rung-0 stages put one serving thing on the bare arena (tree, crafting table, coal, iron, furnace, cows, sheep, bed, chest); purpose_wood_t1 and purpose_table_t1 add things that do not serve the purpose, and between them the same goal line is served by a tree with empty hands and by a table with planks in the bag. `purpose.goal` is exported to the bot as EMIL_DRILL_GOAL and becomes his goal line for the rollout \u2014 the stand-in for the thought lane, which is off in a drill that sets it; `purpose.served_by` (block-kind suffixes and creature ids) is read only by train/bake to build the teacher's privileged sentence and never reaches him. Seven existing stages gain the key so their rollouts feed the same bake (chop_clean_t1, mine_ore_in_sight_t0, mine_coal_torches_t1, herd_meat_t0, herd_milk_t0, herd_breed_t0, motor_break_post_t0); that changes their spec_hash, and their earlier rows were recorded under the agent loop and are a different era anyway. Every purpose-family timeout is from theory and par_turns is unset."
 }

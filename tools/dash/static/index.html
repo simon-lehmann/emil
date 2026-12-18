@@ -4,118 +4,195 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="noindex, nofollow" />
-    <title>emil — dash</title>
+    <title>emil — live</title>
     <link rel="stylesheet" href="/style.css" />
+    <style>
+      /* ---- live page: everything below is page-local ---- */
+      header { padding: 18px 0 14px; margin-bottom: 14px; flex-wrap: wrap; }
+      .bar-top {
+        position: sticky; top: 0; z-index: 5; background: var(--bg);
+        display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center;
+        padding: 8px 0; border-bottom: 1px solid var(--line); margin-bottom: 14px;
+        font: 12px var(--mono);
+      }
+      .bar-top select, .bar-top input[type=search] {
+        background: var(--panel); color: var(--fg); border: 1px solid var(--line);
+        padding: 5px 8px; font: 12px var(--mono); border-radius: 6px; max-width: 100%;
+      }
+      .bar-top select { min-width: 0; flex: 0 1 340px; }
+      .tabs { display: flex; gap: 4px; }
+      .tabs button { background: none; border: 1px solid var(--line); color: var(--dim); padding: 5px 12px; border-radius: 6px; font: 12px var(--mono); cursor: pointer; }
+      .tabs button.on { color: var(--fg); border-color: var(--act); }
+      .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dimmer); display: inline-block; margin-right: 6px; }
+      .live-dot.on { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+      .live-dot.stale { background: var(--warn); }
+
+      .now { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); margin-bottom: 14px; align-items: start; }
+      .now .card { padding: 12px 14px; }
+      .goal { font-size: 15px; color: var(--fg); line-height: 1.4; }
+      .goal .dim { font: 11px var(--mono); display: block; margin-top: 4px; }
+      .hotbar { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+      .hotbar span { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; color: var(--dim); }
+      .hotbar span.sel { color: var(--ok); border-color: var(--ok); }
+      details.card > summary { cursor: pointer; list-style: none; }
+      details.card > summary::-webkit-details-marker { display: none; }
+      details.card > summary h2 { margin: 0; }
+      details.card[open] > summary h2 { margin-bottom: 12px; }
+
+      /* turns view: timeline | inspector */
+      .turns { display: grid; grid-template-columns: minmax(300px, 420px) minmax(0, 1fr); gap: 14px; align-items: start; }
+      @media (max-width: 960px) { .turns { grid-template-columns: 1fr; } .inspector { order: -1; } }
+      .timeline { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); display: flex; flex-direction: column; max-height: calc(100vh - 90px); position: sticky; top: 56px; }
+      @media (max-width: 960px) { .timeline { position: static; max-height: 70vh; } }
+      .filters { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 8px 10px; border-bottom: 1px solid var(--line); font: 11.5px var(--mono); color: var(--dim); margin: 0; }
+      .filters label { cursor: pointer; white-space: nowrap; }
+      .tl { overflow-y: auto; flex: 1; font: 12px/1.35 var(--mono); }
+      .tl .e { display: grid; grid-template-columns: 58px 1fr; gap: 6px; padding: 4px 10px; border-bottom: 1px solid rgba(203,213,225,.04); cursor: default; }
+      .tl .e .t { color: var(--dimmer); font-size: 11px; }
+      .tl .e.step { cursor: pointer; }
+      .tl .e.step:hover { background: rgba(125,211,252,.05); }
+      .tl .e.sel { background: rgba(125,211,252,.12); box-shadow: inset 3px 0 0 var(--act); }
+      .tl .e .c { color: var(--fg); }
+      .tl .e .o { color: var(--dim); }
+      .tl .e.goal { color: var(--act); }
+      .tl .e.goal.same { color: var(--dimmer); }
+      .tl .e.said { color: var(--ok); }
+      .tl .e.ev { color: var(--bad); }
+      .tl .e.other { color: var(--dimmer); }
+      .tl .more { padding: 8px 10px; text-align: center; }
+
+      .inspector { min-width: 0; }
+      .insp-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; font: 12px var(--mono); }
+      .insp-head .big { font-size: 16px; color: var(--fg); }
+      .insp-head .choice { color: var(--ok); font-weight: 600; }
+      .insp-nav { margin-left: auto; display: flex; gap: 4px; }
+      .insp-grid { display: grid; gap: 14px; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); }
+      @media (max-width: 1300px) { .insp-grid { grid-template-columns: 1fr; } }
+      .frame img { width: 100%; image-rendering: pixelated; border: 1px solid var(--line); border-radius: 6px; display: block; background: #000; }
+      .frame .none { padding: 40px; text-align: center; border: 1px dashed var(--line); border-radius: 6px; }
+      .past { display: flex; gap: 8px; margin-bottom: 8px; align-items: flex-end; }
+      .past figure { margin: 0; flex: 1 1 0; min-width: 0; }
+      .past figure.cur-note { flex: 0 0 auto; }
+      .past img { width: 100%; image-rendering: pixelated; border: 1px solid var(--line); border-radius: 4px; display: block; opacity: .85; }
+      .past figcaption { font: 11px var(--mono); color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .sect { margin-top: 12px; }
+      .sect h3 { margin: 0 0 6px; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--dim); }
+      .sect pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 12px/1.5 var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; max-height: 420px; overflow: auto; }
+      .outcome { font: 13px var(--mono); }
+      .outcome b { color: var(--ok); }
+      .timing { font: 11.5px var(--mono); color: var(--dim); }
+      .bars { font: 11.5px var(--mono); }
+      .pb { display: grid; grid-template-columns: minmax(90px, 130px) 1fr 46px; gap: 6px; align-items: center; padding: 1px 0; }
+      .pb .track { height: 9px; background: rgba(203,213,225,.06); border-radius: 2px; overflow: hidden; }
+      .pb .fill { height: 9px; background: var(--dimmer); display: block; }
+      .pb.pick { color: var(--ok); }
+      .pb.pick .fill { background: var(--ok); }
+      .pb .n { text-align: right; color: var(--dim); }
+      .q { font: 12px var(--mono); color: var(--act); margin-bottom: 6px; }
+      .rel { font: 12px var(--mono); border-left: 3px solid var(--ok); padding: 4px 10px; margin-top: 6px; background: var(--bg); }
+
+      /* raw log */
+      .raw { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+      .raw .rows { font: 11.5px/1.45 var(--mono); max-height: calc(100vh - 160px); overflow: auto; }
+      .raw details { border-bottom: 1px solid rgba(203,213,225,.05); padding: 2px 10px; }
+      .raw summary { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }
+      .raw summary b { color: var(--fg); font-weight: 500; }
+      .raw details pre { margin: 4px 0 8px; white-space: pre-wrap; word-break: break-word; font: 11.5px/1.45 var(--mono); }
+      .k-clef b { color: var(--fg) !important; } .k-thought b { color: var(--act) !important; }
+      .k-said b, .k-clef_wheel b { color: var(--ok) !important; } .k-event b { color: var(--bad) !important; }
+      .kbd { font: 11px var(--mono); color: var(--dimmer); }
+      @media (max-width: 600px) { .kbd { display: none; } .bar-top select { flex-basis: 100%; } }
+      [hidden] { display: none !important; }
+    </style>
   </head>
   <body>
     <header>
-      <h1>emil<span class="dim"> · dash</span></h1>
-      <div id="pulse" class="pulse">connecting…</div>
+      <h1>emil<span class="dim"> · live</span></h1>
+      <span id="pulse" class="pulse">connecting…</span>
     </header>
 
     <main>
-      <section class="grid">
-        <div class="card" id="card-emil">
-          <h2>Emil</h2>
-          <div id="emil-body" class="body">…</div>
+      <div class="bar-top">
+        <span><i id="dot" class="live-dot"></i><span id="liveinfo">…</span></span>
+        <select id="ep" title="episode"></select>
+        <label title="jump to and select every new turn as it arrives"><input type="checkbox" id="follow" checked /> follow live</label>
+        <div class="tabs" role="tablist">
+          <button data-tab="turns" class="on">turns</button>
+          <button data-tab="raw">raw log</button>
         </div>
-        <div class="card" id="card-box">
-          <h2>Box &amp; serve</h2>
-          <div id="box-body" class="body">…</div>
-        </div>
-        <div class="card" id="card-bench">
-          <h2>Bench ladder</h2>
-          <div id="bench-body" class="body">…</div>
-        </div>
-        <div class="card" id="card-context">
-          <h2>Context window</h2>
-          <div id="context-body" class="body">…</div>
-        </div>
-      </section>
+        <input type="search" id="q" placeholder="search turns / log…" />
+        <span class="kbd">j/k or ←/→ step · g latest · / search</span>
+      </div>
 
-      <section class="card wide" id="card-cam">
-        <h2>
-          Camera
-          <span class="dim" id="cam-state">off</span>
-          <button id="cam-toggle" class="btn">switch on</button>
-        </h2>
-        <div id="cam-body" class="body">
-          <p class="dim" id="cam-hint">
-            Off by default — filming costs a headless browser and a proxy container.
-            Switches itself off after 15 minutes.
-          </p>
-          <img id="cam-frame" alt="" hidden />
-          <!-- Orbit controls. Quick-selects are compass bearings of the camera,
-               not of Emil: "N" puts the cam north of him looking south. They
-               stay put while he turns, which is the point. -->
-          <div id="cam-ctl" class="camctl" hidden>
-            <div class="camctl-row">
-              <span class="camctl-label">view</span>
-              <button class="btn cam-act" data-act="auto" title="hand the framing back to the automatic line-of-sight follow">auto</button>
-              <button class="btn cam-act" data-act="behind" title="snap once to over his shoulder, then hold that bearing">behind</button>
-              <button class="btn cam-act" data-act="n" title="camera north of Emil">N</button>
-              <button class="btn cam-act" data-act="e" title="camera east of Emil">E</button>
-              <button class="btn cam-act" data-act="s" title="camera south of Emil">S</button>
-              <button class="btn cam-act" data-act="w" title="camera west of Emil">W</button>
-              <button class="btn cam-act" data-act="top" title="straight down">top</button>
-            </div>
-            <div class="camctl-row">
-              <span class="camctl-label">orbit</span>
-              <button class="btn cam-act" data-act="orbit_l" title="45° anticlockwise">⟲</button>
-              <button class="btn cam-act" data-act="orbit_r" title="45° clockwise">⟳</button>
-              <span class="camctl-label">tilt</span>
-              <button class="btn cam-act" data-act="up" title="raise the camera">▲</button>
-              <button class="btn cam-act" data-act="down" title="lower the camera">▼</button>
-              <span class="camctl-label">zoom</span>
-              <button class="btn cam-act" data-act="in" title="closer">＋</button>
-              <button class="btn cam-act" data-act="out" title="further out">−</button>
-              <button class="btn cam-act" id="cam-xray" data-act="xray" title="wallhack: see-through terrain, and the camera clips into it rather than being pushed off your angle">xray</button>
-              <span class="dim" id="cam-view">auto</span>
+      <section class="now">
+        <div class="card">
+          <h2>Goal <span class="dim">the LLM's — enters Clef's state</span></h2>
+          <div id="goal" class="goal">…</div>
+        </div>
+        <div class="card">
+          <h2>Emil now <span class="dim" id="now-age"></span></h2>
+          <div id="emil" class="body">…</div>
+        </div>
+        <details class="card" id="box-card">
+          <summary><h2>Box &amp; serve <span class="dim" id="box-sum"></span></h2></summary>
+          <div id="box-body" class="body">…</div>
+        </details>
+        <details class="card" id="chat-card">
+          <summary><h2>Talk to Emil <span class="dim" id="chat-state"></span></h2></summary>
+          <div class="body">
+            <div id="chat-log" class="chatlog"></div>
+            <form id="chat-form" class="chatbox" autocomplete="off">
+              <input id="chat-text" type="text" maxlength="256" placeholder="say something to him…" />
+              <button type="submit" class="btn" id="chat-send">send</button>
+            </form>
+          </div>
+        </details>
+        <details class="card" id="cam-card">
+          <summary><h2>Camera <span class="dim" id="cam-state">off</span></h2></summary>
+          <div class="body">
+            <button id="cam-toggle" class="btn">switch on</button>
+            <p class="dim" id="cam-hint">Off by default — filming costs a headless browser and a proxy container. Switches itself off after 15 minutes.</p>
+            <img id="cam-frame" alt="" hidden />
+            <div id="cam-ctl" class="camctl" hidden>
+              <div class="camctl-row">
+                <span class="camctl-label">view</span>
+                <button class="btn cam-act" data-act="auto">auto</button>
+                <button class="btn cam-act" data-act="behind">behind</button>
+                <button class="btn cam-act" data-act="n">N</button>
+                <button class="btn cam-act" data-act="e">E</button>
+                <button class="btn cam-act" data-act="s">S</button>
+                <button class="btn cam-act" data-act="w">W</button>
+                <button class="btn cam-act" data-act="top">top</button>
+              </div>
+              <div class="camctl-row">
+                <span class="camctl-label">orbit</span>
+                <button class="btn cam-act" data-act="orbit_l">⟲</button>
+                <button class="btn cam-act" data-act="orbit_r">⟳</button>
+                <span class="camctl-label">tilt</span>
+                <button class="btn cam-act" data-act="up">▲</button>
+                <button class="btn cam-act" data-act="down">▼</button>
+                <span class="camctl-label">zoom</span>
+                <button class="btn cam-act" data-act="in">＋</button>
+                <button class="btn cam-act" data-act="out">−</button>
+                <button class="btn cam-act" id="cam-xray" data-act="xray">xray</button>
+                <span class="dim" id="cam-view">auto</span>
+              </div>
             </div>
           </div>
+        </details>
+      </section>
+
+      <section id="tab-turns" class="turns">
+        <div class="timeline">
+          <div class="filters" id="filters"></div>
+          <div class="tl" id="tl"></div>
         </div>
+        <div class="inspector card" id="insp"><div class="dim">waiting for the first turn…</div></div>
       </section>
 
-      <section class="card wide" id="card-chat">
-        <h2>
-          Talk to Emil
-          <span class="dim" id="chat-state"></span>
-        </h2>
-        <div class="body">
-          <div id="chat-log" class="chatlog"></div>
-          <form id="chat-form" class="chatbox" autocomplete="off">
-            <input id="chat-text" type="text" maxlength="256" placeholder="say something to him…" />
-            <button type="submit" class="btn" id="chat-send">send</button>
-          </form>
-          <p class="dim" id="chat-hint">
-            Goes to the server as ordinary chat, so he hears it the same way he
-            hears any player — and so does anyone else logged in.
-          </p>
-        </div>
-      </section>
-
-      <section class="card wide">
-        <h2>See — the ambient panorama, as Emil reads it</h2>
-        <div id="see-body" class="body"></div>
-      </section>
-
-      <section class="card wide">
-        <h2>
-          Plan &amp; world
-          <span class="dim" id="plan-age"></span>
-        </h2>
-        <div id="plan-body" class="body"></div>
-      </section>
-
-      <section class="card wide">
-        <h2>
-          Transcript
-          <span class="dim" id="stream-ep"></span>
-          <label class="follow"><input type="checkbox" id="follow" checked /> follow</label>
-        </h2>
-        <div id="legend" class="legend"></div>
-        <div id="filters" class="filters"></div>
-        <div id="stream" class="stream"></div>
+      <section id="tab-raw" class="raw" hidden>
+        <div class="filters" id="rawfilters"></div>
+        <div class="rows" id="rawrows"></div>
       </section>
     </main>
 

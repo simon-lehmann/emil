@@ -58,6 +58,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -88,6 +89,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -122,6 +124,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -152,6 +155,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -188,6 +192,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -218,6 +223,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -248,6 +254,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -278,6 +285,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -312,6 +320,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -342,6 +351,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -372,6 +382,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -402,6 +413,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -436,6 +448,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -466,6 +479,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -496,6 +510,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival
@@ -526,6 +541,7 @@ services:
       EULA: "TRUE"
       TYPE: PAPER
       VERSION: "26.2"          # matches real server + mineflayer support
+      PAPER_BUILD: "121"        # pinned 2026-09-29: the world pool (build_world_pool.sh) is 121; unpinned, every side start pulled the newest build and the pool check aborted
       ONLINE_MODE: "FALSE"      # drill world only — NEVER expose this port
       MEMORY: 2G
       MODE: survival

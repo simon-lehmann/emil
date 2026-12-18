@@ -1110,12 +1110,20 @@ def split_args(cmd: str) -> list[str]:
     opener simply runs to the end of the string rather than raising, because
     reporting "your quote is unclosed" is the server's job and guessing is not.
     """
+    return [t for t in split_top_level(cmd, str.isspace) if t]
+
+
+def split_top_level(s: str, is_sep) -> list[str]:
+    """Split `s` at the characters `is_sep` accepts that sit outside every
+    quote, bracket, brace and paren. Openers nest by matched pair; an
+    unbalanced one runs to the end of the string. Empty pieces are kept —
+    the callers decide what an empty field means."""
     out: list[str] = []
     token: list[str] = []
     stack: list[str] = []
     quote: str | None = None
     escaped = False
-    for ch in cmd:
+    for ch in s:
         if escaped:
             token.append(ch)
             escaped = False
@@ -1139,14 +1147,12 @@ def split_args(cmd: str) -> list[str]:
             stack.pop()
             token.append(ch)
             continue
-        if ch.isspace() and not stack:
-            if token:
-                out.append("".join(token))
-                token = []
+        if not stack and is_sep(ch):
+            out.append("".join(token))
+            token = []
             continue
         token.append(ch)
-    if token:
-        out.append("".join(token))
+    out.append("".join(token))
     return out
 
 
@@ -4947,35 +4953,8 @@ class StageLinter:
     @staticmethod
     def _split_top_level(payload: str, separator: str = ",") -> list[str]:
         """Split a component/NBT payload on separators that are not nested."""
-        out, depth, quote, escaped, token = [], 0, None, False, []
-        for ch in payload:
-            if escaped:
-                token.append(ch)
-                escaped = False
-                continue
-            if quote is not None:
-                token.append(ch)
-                if ch == "\\":
-                    escaped = True
-                elif ch == quote:
-                    quote = None
-                continue
-            if ch in ("'", '"'):
-                quote = ch
-                token.append(ch)
-                continue
-            if ch in _ARG_PAIRS:
-                depth += 1
-            elif ch in (")", "]", "}"):
-                depth -= 1
-            if ch == separator and depth == 0:
-                out.append("".join(token))
-                token = []
-                continue
-            token.append(ch)
-        if token:
-            out.append("".join(token))
-        return [t.strip() for t in out if t.strip()]
+        pieces = split_top_level(payload, lambda ch: ch == separator)
+        return [t.strip() for t in pieces if t.strip()]
 
     def _check_item_components(self, sid: str, where: str, token: str,
                                checked: set[str]) -> None:

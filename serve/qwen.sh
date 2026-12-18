@@ -98,7 +98,7 @@ docker run -d --name "$NAME" --restart unless-stopped \
   --model "$MODEL" --served-model-name emil-base qwen3.6-35b-a3b candidate \
   --max-model-len ${MAX_LEN:-65536} \
   --kv-cache-memory-bytes ${KV_BYTES:-8589934592} \
-  --gpu-memory-utilization 0.85 \
+  --gpu-memory-utilization "${UTIL:-0.85}" \
   --max-num-seqs ${MAX_NUM_SEQS:-8} --max-num-batched-tokens 8192 \
   --enable-prefix-caching \
   --enable-auto-tool-choice --tool-call-parser qwen3_xml \

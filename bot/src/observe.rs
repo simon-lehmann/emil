@@ -1,7 +1,7 @@
 use azalea::Vec3;
 use serde_json::{Value, json};
 
-use crate::activity::compass;
+use crate::snapshot::compass;
 use crate::types::Shared;
 
 
@@ -16,19 +16,8 @@ use crate::types::Shared;
 /// weight); players stay social-first. Membership is unchanged from Phase 1 —
 /// only the order within each list moves — so the ranking can be validated in
 /// eval before it is allowed to trim what the model sees.
-pub fn observation(shared: &Shared, meanwhile: &[String]) -> Value {
+pub fn observation(shared: &Shared) -> Value {
     let snap = shared.snapshot.lock().clone();
-
-    // Delta-render gates. Reference sections that repeat
-    // unchanged turn after turn (`memories`, `deaths`) render only when they
-    // CHANGED, on plan turns (stock-taking happens there), or when history
-    // was cut — a trim/reset/failed turn sets `obs_reexpand`, and the next
-    // observation is a complete picture again (the window backstop's hard
-    // reset keeps exactly the newest user message, so that message must
-    // stand alone).
-    let full = shared.obs_reexpand.swap(false, std::sync::atomic::Ordering::Relaxed);
-    let plan_turn = shared.plan_turn.load(std::sync::atomic::Ordering::Relaxed);
-    let reference_due = full || plan_turn;
 
     let mut obs = json!({
         "you": {
@@ -57,30 +46,6 @@ pub fn observation(shared: &Shared, meanwhile: &[String]) -> Value {
         }
     // Empty lists render nothing (TOOLS.md §3): an absent key IS "none seen" /
     // "nothing happened".
-    // No passive visual feed: nearby players and hostiles are never rendered
-    // as sightings — a hostile in earshot surfaces in `sounds` (below), and
-    // players surface through `player_locator` and chat.
-    //
-    // `meanwhile` (the events cut, 2026-08-10): the old `events` key is gone —
-    // world chatter (server lines, damage ticks, reflex lines, idle-wake
-    // notes) rendered nothing his senses don't already carry. What remains is
-    // NOT perception: late tool results (a queued walk settling between
-    // turns) and harness notices, the same lines the mid-turn injector tags
-    // `[meanwhile]`.
-    if !meanwhile.is_empty() {
-        obs["meanwhile"] = json!(meanwhile);
-    }
-    // What he was thinking one round ago, verbatim and his own. The chat
-    // template drops thinking from history, so without this the model's own
-    // reasoning never survives the round that produced it and every act turn
-    // starts from zero. Absent when the last round produced none (TOOLS.md §3),
-    // and never older than one round — a stale think is worse than no think.
-    {
-        let last = shared.take_last_reasoning();
-        if !last.is_empty() {
-            obs["you_were_thinking"] = json!(last);
-        }
-    }
     // The locator channel (perception parity): what a vanilla player's HUD
     // locator bar shows — players known to be out there but not in sight,
     // each a name and a direction, nothing else. Fed by the server's own
@@ -92,16 +57,7 @@ pub fn observation(shared: &Shared, meanwhile: &[String]) -> Value {
     if !snap.locator.is_empty() {
         obs["player_locator"] = json!(snap.locator.iter().map(locator_line).collect::<Vec<_>>());
     }
-    // The standing plan (set_plan tool): the through-line that lets cheap
-    // no-think act turns execute the next step instead of re-deriving goals.
-    // Verify first: steps whose done_when evidence now holds get stamped
-    // [done] before the render, so a completed goal never shows as [next].
     {
-        shared.verify_plan();
-        let plan = shared.plan_rendered();
-        if !plan.is_empty() {
-            obs["plan"] = json!(plan);
-        }
         // An unrecovered death is world truth the respawn cannot see, so the
         // observation states it: where, how long ago (P-O3). What is lying
         // there is for his eyes when he arrives — anything the eye does see
@@ -126,79 +82,19 @@ pub fn observation(shared: &Shared, meanwhile: &[String]) -> Value {
         // them; this is about the deaths and does not. Facts only — where,
         // what the server said, what the body was doing — most recent first,
         // and absent entirely until he has died once.
-        // Delta-rendered: a new death renders immediately (changed);
-        // otherwise plan turns and post-cut re-expands carry it.
         let deaths = shared.recent_deaths(3);
         if !deaths.is_empty() {
-            let h = lines_hash(&deaths);
-            let mut last = shared.deaths_rendered.lock();
-            if reference_due || *last != Some(h) {
-                obs["deaths"] = json!(deaths);
-                *last = Some(h);
-            }
+            obs["deaths"] = json!(deaths);
         }
     }
-    // Body state (Phase 6): what the queued-body plan is doing right now. The
-    // model must never have to guess whether it's mid-plan — issuing new body
-    // actions replaces what's shown here; just talking leaves it running.
-    {
-        // A combat engagement is body work: while one runs it IS what the
-        // body is doing (facts only — who, for how long, swings sent). The
-        // engagement and a queued activity never coexist (a new body action
-        // ends the engagement), so the or_else never hides one.
-        let engagement = crate::combat::doing_line(shared);
-        let engaged = engagement.is_some();
-        // A reflex holding the body (fleeing, swimming for air) outranks a
-        // queued run: the run is starved while the hold lasts, and showing it
-        // as "doing" would claim work the body isn't doing.
-        let doing = engagement.or_else(|| shared.reflex_hold_line()).or_else(|| {
-            shared.activity.lock().as_ref().and_then(|run| {
-                run.from_queue.map(|_| {
-                    let label = run.queue_label.as_deref().unwrap_or("busy");
-                    format!("{label} ({}s in)", run.started.elapsed().as_secs())
-                })
-            })
-        });
-        // The defensive reflex holding a mob off is body activity too: a
-        // fight the body is having must be visible where body work is
-        // visible, not only as aftermath events.
-        let doing = doing_with_defense(doing, engaged, shared.defending_line());
-        let queued: Vec<String> =
-            shared.body_queue.lock().iter().map(|b| b.label.clone()).collect();
-        if doing.is_some() || !queued.is_empty() {
-            let mut body = serde_json::Map::new();
-            if let Some(d) = doing {
-                body.insert("doing".into(), json!(d));
-            }
-            if !queued.is_empty() {
-                body.insert("queued".into(), json!(queued));
-            }
-            obs["body"] = Value::Object(body);
-        }
-    }
-    // Only surface `furnace_ready` when a furnace has finished output to collect;
-    // omit the key entirely otherwise (per TOOLS.md §3 — no null noise).
-    if let Some(ready) = &snap.furnace_ready
-        && let Some(map) = obs.as_object_mut() {
-            map.insert("furnace_ready".to_string(), json!(ready));
-        }
 
-    // --- Sight: the ambient panorama (era cut 2026-08-10) -----------------
-    // A low-res first-person render of the full sphere, every turn — see
-    // `pano.rs`. Rays stop at the first surface (the ping property), so this
-    // states only what a player standing there would see. Cell ids are act
-    // targets; the frame rendered HERE is the one they resolve against, so
-    // `6.15` keeps meaning the block this observation showed even if the body
-    // has since moved. Position-gated (P8): a corpse's eye reports nothing.
-    if snap.pos.is_some()
-        && let Some(frame) = snap.pano.as_ref()
-        && let Some(map) = obs.as_object_mut() {
-            map.insert("see".to_string(), json!(frame.render()));
-            *shared.pano_rendered.lock() = Some(frame.clone());
-        }
+    // --- Sight: none in the text (2026-10-03, Simon) -----------------------
+    // The `see` panorama is gone from the LLM's observation: under the Clef
+    // driver the LLM only writes thoughts, and reading the cell matrix it
+    // narrated and invented scenes. Sight is Clef's screen image (eye.rs).
 
     // --- Hearing ----------------------------------------------------------
-    // Passive sight is the panorama above; hearing stays its own channel:
+    // Hearing is its own channel:
     // ambient sounds from the
     // perception pass, plus every hostile in earshot (there is no cone with
     // eyes shut) as a direction and a loudness band, never a position.
@@ -234,7 +130,7 @@ pub fn observation(shared: &Shared, meanwhile: &[String]) -> Value {
 
     // The 2026-08-10 strip: `memories`, `memories_more`, `known_places` and
     // `distant` are gone from the observation. Sight is the panorama; his
-    // past is his diary (recall); where he has been is his to remember. The
+    // past is his memories; where he has been is his to remember. The
     // underlying stores (block sightings, visited columns) still run — the
     // perception gate and spatial persistence read them — they just no longer
     // render.
@@ -247,7 +143,7 @@ pub fn observation(shared: &Shared, meanwhile: &[String]) -> Value {
     // The held shift key (self-state): shown while held, absent otherwise —
     // a player feels their own key, and a sneak that stays on silently is a
     // half-speed walk with no visible cause.
-    if shared.sneak_held.load(std::sync::atomic::Ordering::Relaxed)
+    if shared.clef_pose.lock().sneaking
         && let Some(you) = obs.get_mut("you").and_then(|v| v.as_object_mut()) {
             you.insert("sneaking".to_string(), json!(true));
         }
@@ -270,15 +166,6 @@ pub fn observation(shared: &Shared, meanwhile: &[String]) -> Value {
         }
     }
     obs
-}
-
-/// Order-sensitive content hash for a rendered list — the delta gates compare
-/// this turn's section against what was last actually rendered.
-fn lines_hash(lines: &[String]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    lines.hash(&mut h);
-    h.finish()
 }
 
 /// How many blocks above/below a locator entry must sit before its line
@@ -329,7 +216,7 @@ fn sighting_age(elapsed: std::time::Duration) -> String {
 /// Half-angle of the entity sight cone (P15/D-cone). Generous — a player's
 /// effective FOV plus ordinary head glances — but a cone: what is BEHIND is
 /// not seen. The observation renders nothing seen; this cone survives for the
-/// reflex layer's aggro gate (`reflexes::aggro_wakes`).
+/// threat-onset gate (`vitals::aggro_wakes`).
 const FOV_HALF_ANGLE_DEG: f64 = 60.0;
 /// How far hostile noise carries (footsteps/idle sounds). A hostile inside
 /// this range is heard.
@@ -355,33 +242,12 @@ pub(crate) fn in_fov(bot_pos: Vec3, yaw: Option<f32>, target: Vec3) -> bool {
 /// Map a Minecraft yaw (degrees; 0 = +Z/South, increasing clockwise) to an
 /// 8-way compass heading matching `compass()`'s N/S/E/W convention. The `& 7`
 /// wraps negative and past-360 yaw correctly. `pub(crate)`: also turns a
-/// far-range locator azimuth into its direction (`activity::build_locator`).
+/// far-range locator azimuth into its direction (`snapshot::build_locator`).
 pub(crate) fn facing8(yaw: f32) -> &'static str {
     const DIRS: [&str; 8] = ["S", "SW", "W", "NW", "N", "NE", "E", "SE"];
     DIRS[(((yaw / 45.0).round() as i32) & 7) as usize]
 }
 
-/// Merge the defensive reflex's live defense (`Shared::defending_line`) into
-/// the body `doing` line, pure. While an engagement runs the engine owns the
-/// fight and its own line already reports it — the reflex is suppressed then
-/// (same gate, `combat::engaged`), so a lingering defense fact from the
-/// seconds before the engagement must not double-report. Alongside a queued
-/// activity both facts hold at once — the body really is digging AND holding a
-/// zombie off — so the line carries both.
-fn doing_with_defense(
-    doing: Option<String>,
-    engaged: bool,
-    defending: Option<String>,
-) -> Option<String> {
-    if engaged {
-        return doing;
-    }
-    match (doing, defending) {
-        (Some(d), Some(f)) => Some(format!("{d} — {f}")),
-        (None, f @ Some(_)) => f,
-        (d, None) => d,
-    }
-}
 
 /// Coarse radial motion of `to` (moving with velocity `vel`) relative to
 /// `from`: "closing" if approaching `from`, "leaving" if receding, else
@@ -428,34 +294,6 @@ mod tests {
         Vec3 { x, y, z }
     }
 
-    /// The defensive reflex's live defense shows in
-    /// `body.doing` like any other body work — alone, or alongside the queued
-    /// activity it is protecting — and never double-reports under an
-    /// engagement (the engine's own line is the report then, and the reflex is
-    /// suppressed anyway).
-    #[test]
-    fn the_defense_joins_the_doing_line_except_under_an_engagement() {
-        let def = || Some("defending yourself against the Zombie".to_string());
-        assert_eq!(
-            doing_with_defense(None, false, def()).as_deref(),
-            Some("defending yourself against the Zombie")
-        );
-        assert_eq!(
-            doing_with_defense(Some("collecting OakLog (12s in)".into()), false, def()).as_deref(),
-            Some("collecting OakLog (12s in) — defending yourself against the Zombie")
-        );
-        assert_eq!(
-            doing_with_defense(Some("engaging the Zombie (3s in, 2 swings)".into()), true, def())
-                .as_deref(),
-            Some("engaging the Zombie (3s in, 2 swings)"),
-            "the engine owns the fight: its line is the whole report"
-        );
-        assert_eq!(doing_with_defense(None, false, None), None);
-        assert_eq!(
-            doing_with_defense(Some("walking to (10, 64, 3)".into()), false, None).as_deref(),
-            Some("walking to (10, 64, 3)")
-        );
-    }
 
     /// A spruce stand in front of the bot, a rock outcrop behind it, a pond to
     /// the west and hidden lava below — enough shape that both observations say
@@ -492,22 +330,13 @@ mod tests {
         (w, v(0.5, 64.0, 0.5))
     }
 
-    fn snapshot_for(shared: &Shared, world: &crate::percept::fake::FakeWorld, feet: Vec3) -> crate::types::Snapshot {
-        let mut ids = shared.object_ids.lock();
-        let visible = crate::percept::build(world, feet, &mut *ids);
-        drop(ids);
-        let nearby_blocks = visible
-            .blocks
-            .iter()
-            .take(10)
-            .map(|b| crate::types::BlockSnap { kind: b.kind })
-            .collect();
+    fn snapshot_for(_shared: &Shared, world: &crate::percept::fake::FakeWorld, feet: Vec3) -> crate::types::Snapshot {
+        let visible = crate::percept::build(world, feet);
         crate::types::Snapshot {
             pos: Some(feet),
             health: 20.0,
             hunger: 20,
             inventory: vec![],
-            nearby_blocks,
             visible: std::sync::Arc::new(visible),
             day_time: Some(1000),
             ..Default::default()
@@ -517,14 +346,13 @@ mod tests {
     /// The human checkpoint, as a runnable artefact:
     /// `cargo test -p emil-bot blind_observation -- --nocapture` prints the
     /// observation for a real scene. Read it and judge whether it is
-    /// something you could play Minecraft from with your eyes shut plus the
-    /// `see` panorama (rendered from `Snapshot::pano` when present).
+    /// something you could think about Minecraft from with your eyes shut.
     #[test]
     fn the_blind_observation_for_a_real_scene() {
         let (world, feet) = scene();
         let shared = Shared::default();
         *shared.snapshot.lock() = snapshot_for(&shared, &world, feet);
-        let obs = observation(&shared, &[]);
+        let obs = observation(&shared);
         println!("\n===== the observation =====\n{}", serde_json::to_string_pretty(&obs).unwrap());
 
         // Nothing seen is rendered — no list of blocks, creatures or players.
@@ -549,34 +377,6 @@ mod tests {
         assert!(est < 1200, "observation is {est} est. tokens — too fat");
     }
 
-    /// The §2 invariant on the pass itself: every grouped object resolves
-    /// back to a position, and every visible block belongs to a grouped
-    /// object. Nothing here reaches the observation any more — the pass
-    /// feeds spatial memory and body-side target resolution — but a tool and
-    /// the pass must still never disagree.
-    #[test]
-    fn everything_grouped_is_referenceable() {
-        let (world, feet) = scene();
-        let shared = Shared::default();
-        let snap = snapshot_for(&shared, &world, feet);
-
-        for o in &snap.visible.objects {
-            let by_ref = snap.visible.object_by_ref(&format!("#{}", o.id));
-            assert!(by_ref.is_some(), "rendered #{} does not resolve", o.id);
-            assert_eq!(by_ref.unwrap().nearest, o.nearest);
-            // The bare form the model will inevitably type.
-            assert!(snap.visible.object_by_ref(&o.id.to_string()).is_some());
-        }
-        for b in &snap.visible.blocks {
-            assert!(
-                snap.visible.objects.iter().any(|o| o.id == b.object),
-                "visible {:?} at {:?} belongs to no rendered object",
-                b.kind,
-                b.pos
-            );
-        }
-        assert!(snap.visible.object_by_ref("#9999").is_none(), "a dead reference stays dead");
-    }
 
 
 
@@ -593,9 +393,8 @@ mod tests {
         let mut snap = snapshot_for(&shared, &world, feet); // built while alive
         assert!(!snap.visible.blocks.is_empty(), "fixture: the cache is non-empty");
         snap.pos = None;
-        snap.focus = None;
         *shared.snapshot.lock() = snap;
-        let obs = observation(&shared, &[]);
+        let obs = observation(&shared);
         for stale in ["nearby_blocks", "objects", "sounds", "known_places", "distant", "focus"] {
             assert!(obs.get(stale).is_none(), "stale-cache key {stale} rendered: {obs}");
         }
@@ -616,7 +415,6 @@ mod tests {
             pos: v(0.5, 64.0, z),
             dist: 3.0,
             vel: v(0.0, 0.0, 0.0),
-            swelling: false,
         };
         let obs_with = |yaw: f32, z: f64| {
             let shared = Shared::default();
@@ -624,7 +422,7 @@ mod tests {
             snap.yaw = Some(yaw);
             snap.monsters = vec![creeper(z)];
             *shared.snapshot.lock() = snap;
-            observation(&shared, &[])
+            observation(&shared)
         };
 
         // Facing south (yaw 0), creeper due north = squarely behind: heard.
@@ -679,7 +477,7 @@ mod tests {
             LocatorSnap { name: "walter".into(), dir: "down".into(), dy: Some(-30), pos: None },
         ];
         *shared.snapshot.lock() = snap;
-        let obs = observation(&shared, &[]);
+        let obs = observation(&shared);
         let lines: Vec<&str> = obs["player_locator"]
             .as_array()
             .unwrap()
@@ -704,7 +502,7 @@ mod tests {
         // Empty channel = no key (TOOLS.md §3, no null noise).
         let bare = Shared::default();
         *bare.snapshot.lock() = snapshot_for(&bare, &world, feet);
-        assert!(observation(&bare, &[]).get("player_locator").is_none());
+        assert!(observation(&bare).get("player_locator").is_none());
     }
 
     /// The above/below marker fires only past the ±10 threshold, in either
@@ -744,21 +542,10 @@ mod tests {
                 pos: v(7.0, 64.0, 0.0),
                 dist: 7.0,
                 vel: v(0.0, 0.0, 0.0),
-                swelling: false,
-            }],
-            animals: vec![crate::types::AnimalSnap {
-                entity: Entity::PLACEHOLDER,
-                kind: EntityKind::Cow,
-                pos: v(0.0, 64.0, 8.0),
-                dist: 8.0,
-                handle: Some(1),
-            }],
-            nearby_blocks: vec![crate::types::BlockSnap {
-                kind: azalea::registry::builtin::BlockKind::SpruceLog,
             }],
             ..Default::default()
         };
-        let obs = observation(&shared, &["something happened".into()]);
+        let obs = observation(&shared);
         for gone in [
             "objects", "objects_more", "nearby_blocks", "horizon", "focus",
             "hostile_mobs", "players_nearby", "animals", "items", "villagers", "vehicles",
@@ -771,7 +558,6 @@ mod tests {
         );
         let sounds = obs["sounds"].to_string();
         assert!(sounds.contains("Zombie noises"), "an in-fov hostile is heard, not seen: {obs}");
-        assert_eq!(obs["meanwhile"][0], "something happened");
         assert!(obs["you"]["health"].is_number(), "self-state survives: {obs}");
     }
 
@@ -808,7 +594,7 @@ mod tests {
             s.day_time = Some(18000); // no bed in the (empty) inventory
             s
         };
-        let obs = observation(&shared, &[]);
+        let obs = observation(&shared);
         assert_eq!(obs["you"]["time"], "night (tick 18000/24000)", "{obs}");
         let all = obs.to_string();
         assert!(!all.contains("survive the night"), "{all}");
@@ -824,7 +610,7 @@ mod tests {
         let shared = Shared::default();
         shared.set_death_site(v(200.0, 64.0, -30.0), Some("Emil drowned".into()));
         *shared.snapshot.lock() = snapshot_for(&shared, &world, feet);
-        let obs = observation(&shared, &[]);
+        let obs = observation(&shared);
         let death = obs["death"].as_str().unwrap();
         assert!(death.contains("(200,64,-30)"), "where he died: {death}");
         assert!(death.contains("just now"), "how long ago is a fact of the memory: {death}");
@@ -845,7 +631,7 @@ mod tests {
         let shared = Shared::default();
         *shared.snapshot.lock() = snapshot_for(&shared, &world, feet);
         assert!(
-            observation(&shared, &[]).get("deaths").is_none(),
+            observation(&shared).get("deaths").is_none(),
             "no deaths yet, no field"
         );
 
@@ -854,7 +640,7 @@ mod tests {
             Some("Emil fell from a high place".into()),
             Some("breaking the block at (-24,-60,12)".into()),
         );
-        let obs = observation(&shared, &[]);
+        let obs = observation(&shared);
         let line = obs["deaths"][0].as_str().unwrap().to_string();
         assert!(line.contains("(-24,-59,12)"), "{line}");
         assert!(line.contains("fell from a high place"), "{line}");
@@ -864,17 +650,6 @@ mod tests {
         }
     }
 
-    /// P-O5: the words the model reads describe what a player sees, never
-    /// engine state. Pins the three phrases the review found (horizon's
-    /// "unloaded terrain", ping's "chunks are not loaded", the pre-spawn "no
-    /// world loaded") as gone from activity.rs — the file that rendered them.
-    #[test]
-    fn the_reviewed_engine_speak_is_gone_from_activity_rs() {
-        let activity = include_str!("activity.rs");
-        assert!(!activity.contains("\"unloaded terrain\""));
-        assert!(!activity.contains("chunks are not loaded"));
-        assert!(!activity.contains("no world loaded"));
-    }
 
     #[test]
     fn facing8_cardinals_and_wrap() {
@@ -904,8 +679,8 @@ mod tests {
 
     /// The sight cone's scope, tied to the code: nothing SEEN renders any
     /// more, so `in_fov` has NO call site in the
-    /// renderer — its one consumer is the reflex layer's aggro gate
-    /// (`reflexes::aggro_wakes`). The old omnidirectional-entity leak is
+    /// renderer — its one consumer is the threat-onset gate
+    /// (`vitals::aggro_wakes`). The old omnidirectional-entity leak is
     /// closed by construction. The moment `in_fov` gains a call site here,
     /// revisit the doc claims in visibility.rs and
     /// .claude/skills/harness-not-oracle/SKILL.md together with this count.
@@ -926,7 +701,7 @@ mod tests {
         );
         let vis = include_str!("visibility.rs");
         assert!(
-            vis.contains("reflex layer's aggro gate"),
+            vis.contains("threat-onset gate"),
             "visibility.rs no longer states the cone's one consumer"
         );
         let skill = std::fs::read_to_string(
@@ -941,63 +716,27 @@ mod tests {
         );
     }
 
-    /// The chat inbox: an unanswered message renders as the
-    /// FIRST key of the observation, keeps rendering until answered, and
-    /// disappears the render after `clear_inbox_msg` (the reply path).
+    /// The chat inbox: an unanswered message renders as the FIRST key of the
+    /// observation and keeps rendering.
     #[test]
-    fn an_unanswered_message_renders_first_until_answered() {
+    fn an_unanswered_message_renders_first() {
         let (world, feet) = scene();
         let shared = Shared::default();
         *shared.snapshot.lock() = snapshot_for(&shared, &world, feet);
 
         let id = shared.push_inbox("bob", "Emil, got any spare logs?");
-        let obs = observation(&shared, &[]);
+        let obs = observation(&shared);
         let first_key = obs.as_object().unwrap().keys().next().unwrap().clone();
         assert_eq!(first_key, "chat", "the inbox leads the observation: {obs}");
         let line = obs["chat"][0].as_str().unwrap().to_string();
         assert_eq!(line, format!("[c{id}] <bob> Emil, got any spare logs?"));
 
         // Unanswered = still there next turn (this is what survives a trim).
-        let again = observation(&shared, &[]);
+        let again = observation(&shared);
         assert_eq!(again["chat"][0].as_str().unwrap(), line, "{again}");
-
-        // Answered = gone, and the key with it.
-        assert!(shared.clear_inbox_msg(id));
-        let after = observation(&shared, &[]);
-        assert!(after.get("chat").is_none(), "answered means cleared: {after}");
     }
 
-    /// The delta gates: `deaths` renders when it CHANGES, is
-    /// omitted while unchanged on act turns, and re-renders on a plan turn
-    /// and after a window cut (`obs_reexpand`) — the newest observation after
-    /// a trim must stand alone.
-    #[test]
-    fn deaths_render_on_change_plan_turns_and_reexpand_only() {
-        use std::sync::atomic::Ordering;
-        let (world, feet) = scene();
-        let shared = Shared::default();
-        *shared.snapshot.lock() = snapshot_for(&shared, &world, feet);
-        shared.note_death_record(Some(v(1.0, 64.0, 2.0)), Some("Emil drowned".into()), None);
 
-        let first = observation(&shared, &[]);
-        assert!(first.get("deaths").is_some(), "a new death renders: {first}");
-        let second = observation(&shared, &[]);
-        assert!(second.get("deaths").is_none(), "unchanged act turn omits it: {second}");
-
-        shared.plan_turn.store(true, Ordering::Relaxed);
-        let plan = observation(&shared, &[]);
-        assert!(plan.get("deaths").is_some(), "plan turns re-render: {plan}");
-        shared.plan_turn.store(false, Ordering::Relaxed);
-
-        let quiet = observation(&shared, &[]);
-        assert!(quiet.get("deaths").is_none(), "{quiet}");
-        shared.obs_reexpand.store(true, Ordering::Relaxed);
-        let expanded = observation(&shared, &[]);
-        assert!(expanded.get("deaths").is_some(), "a window cut re-expands: {expanded}");
-        // …and the flag is consumed by that render.
-        let consumed = observation(&shared, &[]);
-        assert!(consumed.get("deaths").is_none(), "{consumed}");
-    }
 
     /// TOOLS.md §3 across the board: quiet-turn empties render
     /// as ABSENT keys, never `[]` — and worn armor is self-state inside
@@ -1009,7 +748,7 @@ mod tests {
         let mut snap = snapshot_for(&shared, &world, feet);
         snap.armor = vec!["-".into(), "-".into(), "-".into(), "-".into()];
         *shared.snapshot.lock() = snap;
-        let obs = observation(&shared, &[]);
+        let obs = observation(&shared);
         for absent in ["players_nearby", "hostile_mobs", "events", "chat"] {
             assert!(obs.get(absent).is_none(), "{absent} should be absent: {obs}");
         }
@@ -1018,8 +757,7 @@ mod tests {
         let mut snap = snapshot_for(&shared, &world, feet);
         snap.armor = vec!["-".into(), "IronChestplate".into(), "-".into(), "-".into()];
         *shared.snapshot.lock() = snap;
-        let obs = observation(&shared, &["goto done: arrived".into()]);
+        let obs = observation(&shared);
         assert_eq!(obs["you"]["armor"][1], "IronChestplate", "{obs}");
-        assert_eq!(obs["meanwhile"][0], "goto done: arrived", "{obs}");
     }
 }

@@ -86,6 +86,16 @@ starting the brain (see below).
   impossible. vLLM batches the two bots
   (`--max-num-seqs 4`); per-stream tok/s drops under batching, so two lanes
   is the ceiling on this box.
+- **World template pool** (2026-09-07): `build_world_pool.sh` pre-generates
+  N worlds (seeds `emil-stage-pool-NN`, the 26x26-chunk square around spawn
+  force-loaded once) into `server/world-pool/`. When the pool exists,
+  `run_stages.sh` draws "random" seeds from it and `prepare_server` COPIES
+  the template instead of generating a world — the never-touched-world
+  guarantee is unchanged (a template is never played in), the per-cycle
+  world-gen burst is gone, and `meta.json` records `seed_mode: pool`. Each
+  template records the Paper jar it was built with; a side running a
+  different jar refuses the template and names the rebuild. Point
+  `STAGE_WORLD_POOL` at an empty dir to generate fresh worlds as before.
 - **Companion + injected chat** (social family): a `companion` block gives a
   stage a scripted second player — a real survival-mode emil-bot body driven
   through eval/mock_llm.py by a per-rollout script from `gen_companion.py`
@@ -388,6 +398,13 @@ All builds anchor at the bot's join position, pre-go (P1 — never witnessed):
 verbatim rcon replies are in `results/dimensions-*/replies.tsv` — none of it is
 inferred, and the six facts are quoted at the top of the dimension block in
 `run_stages.sh`.
+
+(The one-shot probes — `probe_dimensions`, `probe_structures`, `probe_probes`,
+`probe_probes2`, `probe_interact_wire`, `probe_ignite`, `probe_portal`,
+`probe_pre_e1` — were deleted on 2026-09-04 once their findings had landed in
+the reports and the runner; read them at git tag-less commit `059c5a2` or
+earlier. Only `probe_tick.sh` and `probe_mechanics.sh`, which this README and
+`bot/TOOLS.md` tell you to re-run, remain.)
 
 - **The move.** After the world reset and the bot's join, `enter_dimension()`
   runs before anything else is built, because every later fill anchors on

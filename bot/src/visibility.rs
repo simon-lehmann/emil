@@ -8,7 +8,7 @@
 //! reach the model passively only as hearing (`sounds`, earshot-bounded) and
 //! the vanilla locator channel. The yaw-anchored sight cone
 //! (`observe::in_fov`, P15/D-cone) survives with one consumer: the
-//! reflex layer's aggro gate (`reflexes::aggro_wakes`). What walls hide,
+//! threat-onset gate (`vitals::aggro_wakes`). What walls hide,
 //! Emil does not know.
 //!
 //! Occlusion rule: a voxel blocks sight iff its collision shape is a full
@@ -30,38 +30,6 @@ pub fn eye(feet: Vec3) -> Vec3 {
     feet.up(EYE_HEIGHT)
 }
 
-/// Is this block one of the 26 surrounding the player's own body — the shell
-/// of the cell he is standing in?
-///
-/// THE LOS GATE DOES NOT APPLY TO THESE. Sight-testing a block you are already
-/// touching is a category error: there is nothing that could be between you
-/// and a block whose face you share, and a ray from the eye to its centre can
-/// still fail when the eye is itself buried inside a solid cell. Vanilla lets
-/// a buried player mine straight out; the harness must not be stricter than
-/// the game.
-///
-/// The shell is the FULL Moore neighbourhood of the feet cell and the head
-/// cell, not face-adjacency. Face-adjacency covers only the 6 cells he could
-/// walk into and leaves the diagonals to the raycast — and from an eye buried
-/// inside solid rock the raycast clears nothing, so a diagonal block one metre
-/// away is refused `no_target: "not in sight"` with no walk and no reposition.
-/// That is a sealed pocket: every direction he can address is denied, and
-/// `goto` reports "arrived" without moving because he is already there.
-///
-/// This cannot re-open x-ray mining. Chebyshev ≤ 1 from a body cell is arm's
-/// length by construction: you cannot see through a block you are inside, and
-/// nothing can occlude a cell whose corner you share.
-pub fn touching(feet: Vec3, target: BlockPos) -> bool {
-    let f = feet.to_block_pos_floor();
-    for body in [f, BlockPos::new(f.x, f.y + 1, f.z)] {
-        let (dx, dy, dz) =
-            ((target.x - body.x).abs(), (target.y - body.y).abs(), (target.z - body.z).abs());
-        if dx.max(dy).max(dz) <= 1 {
-            return true;
-        }
-    }
-    false
-}
 
 /// Full-cube blocks the eye can nevertheless see through. Matched on the
 /// `BlockKind` debug name so one substring covers whole families (16 stained
@@ -251,15 +219,6 @@ pub fn state_occludes(state: azalea::block::BlockState) -> bool {
     occludes(state)
 }
 
-/// Can the eye see this block, in the live world? Thin wrapper over
-/// [`sees_block_with`].
-pub fn sees_block(world: &World, eye: Vec3, target: BlockPos) -> bool {
-    sees_block_with(
-        |bp| world.get_block_state(bp).is_none_or(occludes),
-        eye,
-        target,
-    )
-}
 
 /// Can the eye see an entity standing at `feet`? Tests torso height then feet,
 /// which covers tall and short mobs without per-kind hitboxes.
@@ -275,51 +234,6 @@ mod tests {
         move |bp: BlockPos| bp.x == wx
     }
 
-    /// The shell around the cell he stands in is always addressable — the LOS
-    /// gate must never lock him inside his own standing cell.
-    #[test]
-    fn the_blocks_touching_him_never_need_line_of_sight() {
-        let feet = Vec3::new(67.5, -58.0, 6.5);
-        let f = BlockPos::new(67, -58, 6);
-        let head = BlockPos::new(67, -57, 6);
-        // The cell he occupies, and its floor/ceiling/walls.
-        for t in [
-            f,
-            head,
-            BlockPos::new(67, -59, 6),
-            BlockPos::new(66, -58, 6),
-            BlockPos::new(68, -58, 6),
-            BlockPos::new(67, -58, 5),
-            BlockPos::new(67, -58, 7),
-            BlockPos::new(66, -57, 6),
-            BlockPos::new(67, -56, 6),
-        ] {
-            assert!(touching(feet, t), "{t:?} touches his body and must be addressable");
-        }
-        // The diagonals of that shell too. He shares a corner with them, so
-        // nothing can be in the way — and denying them is what sealed him in a
-        // sandstone pocket for two hours, swinging at coal one metre away.
-        for t in [
-            BlockPos::new(66, -57, 5),
-            BlockPos::new(68, -59, 7),
-            BlockPos::new(66, -59, 5),
-            BlockPos::new(68, -56, 7),
-            BlockPos::new(66, -58, 7),
-        ] {
-            assert!(touching(feet, t), "{t:?} shares a corner with his body");
-        }
-        // Two blocks out is NOT touching — that still has to earn its sightline,
-        // or the exemption becomes x-ray mining.
-        for t in [
-            BlockPos::new(65, -58, 6),
-            BlockPos::new(67, -60, 6),
-            BlockPos::new(67, -55, 6),
-            BlockPos::new(65, -57, 5),
-            BlockPos::new(69, -58, 8),
-        ] {
-            assert!(!touching(feet, t), "{t:?} is beyond arm's length");
-        }
-    }
 
     #[test]
     fn clear_ray_passes() {

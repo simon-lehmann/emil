@@ -54,17 +54,6 @@ MC_HOST="127.0.0.1"
 LLM_BASE_URL="${LLM_BASE_URL:-http://localhost:8000/v1}"
 LLM_MODEL="${LLM_MODEL:-emil-base}"
 
-# Model-facing budgets from the single owner, like live.sh and bench.sh.
-# Before this line drills ran the config.rs defaults (2048 output / 20480
-# window) while bench and live ran 6144/36000 — exactly the divergence
-# model_env.sh exists to kill, still present on the drill path until now.
-# Every knob in there is ${VAR:-default}, so a deliberate A/B still overrides.
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../run/model_env.sh"
-
-# Drills generate data for the CURRENT era, so the observation shape defaults
-# to what the live bot runs (obs v2), not to the bench's frozen-baseline
-# default. Override only if you know why.
-
 # World-shape knobs for the stage sandboxes. Drills happen in real terrain —
 # normal generation, mobs on — unlike the bench's controlled flat arena.
 STAGE_LEVEL_TYPE="${STAGE_LEVEL_TYPE:-minecraft:normal}"
@@ -76,15 +65,13 @@ STAGE_SPAWN_ANIMALS="${STAGE_SPAWN_ANIMALS:-true}"
 # forensics.
 STAGE_KEEP_WORLDS="${STAGE_KEEP_WORLDS:-0}"
 
-# Compress body-side waits by speeding the server clock (DOJO_PLAN.md §6):
-# 0/1 = off; N>1 raises `tick rate` to 20×N while the newest turn shows
-# `body.doing: waiting …`, restored the poll after it stops. Runner
-# scaffolding only — the bot never sees the command (feedback gamerules are
-# off) and all its wait accounting reads the day clock, which the boost
-# legitimately advances. focus-family stages only: furnaces, item despawn
-# and combat still run on wall-clock constants. Probe the client at the
-# chosen rate first: train/stages/probe_tick.sh.
-STAGE_TICK_BOOST="${STAGE_TICK_BOOST:-0}"
+# Pre-generated world templates (build_world_pool.sh, 2026-09-07). When the
+# pool dir holds templates, a "random"-seed stage draws its seeds from the
+# pool and prepare_server COPIES the template instead of generating a world:
+# same never-touched-world guarantee, no world-gen burst per cycle. Point at
+# a dir with no templates to generate fresh worlds as before.
+STAGE_WORLD_POOL="${STAGE_WORLD_POOL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/server/world-pool}"
+
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -535,11 +522,7 @@ if [ "$REGISTRY_DIRTY" = "true" ] && [ "$DRY_SCAFFOLD" = "0" ] && [ "${STAGE_ALL
   die "registry $REGISTRY is dirty in git — rows written now would carry a spec_hash no committed revision can reproduce (the provenance hole, SPEC_HASH_DECISION.md §1: 54 such rows already exist and are unpoolable forever). Commit stages.json first, or set STAGE_ALLOW_DIRTY_REGISTRY=1 to run anyway with registry_dirty:true stamped on every row."
 fi
 
-# Combat stages need the body's combat engine (STAGE_PLAN.md P8): the brain's
-# hit{} on a hostile only becomes a sustained engagement with the knob on.
-# Family-scoped so non-combat stages keep recording engine-off behavior.
 STAGE_FAMILY="$(jq -r '.family' <<<"$STAGE_JSON")"
-COMBAT_ENGINE=0; [ "$STAGE_FAMILY" = "combat" ] && COMBAT_ENGINE=1
 
 # ---- dry-scaffold: report file, then the feature gate -------------------------
 # The report is opened BEFORE any validation that can die, so that every way
@@ -688,28 +671,6 @@ if [ "$DRY_SCAFFOLD" = "1" ]; then
   fi
 fi
 
-if [ "$STAGE_TICK_BOOST" -gt 1 ]; then
-  [ "$STAGE_FAMILY" = "focus" ] \
-    || die "STAGE_TICK_BOOST is focus-family only — '$STAGE_FAMILY' stages touch wall-clock subsystems that desync at speed (DOJO_PLAN.md §6)"
-  [ "$STAGE_TICK_BOOST" -le 20 ] || die "STAGE_TICK_BOOST $STAGE_TICK_BOOST is past the tested ceiling (20)"
-  # The probe is a precondition, not advice: `tick rate` is sent best-effort,
-  # so a server generation without it runs a whole "boosted" batch at 20 tps
-  # and records it as boosted. probe_tick.sh writes the stamp on ALL PASS;
-  # require it fresh and covering the requested boost.
-  TICK_STAMP="$SCRIPT_DIR/results/tick_probe_ok.json"
-  TICK_STAMP_HINT="run: ./train/stages/probe_tick.sh --rate $(( 20 * STAGE_TICK_BOOST ))"
-  [ -f "$TICK_STAMP" ] \
-    || die "STAGE_TICK_BOOST=$STAGE_TICK_BOOST but no probe stamp at $TICK_STAMP — $TICK_STAMP_HINT"
-  STAMP_EPOCH="$(jq -r '.probed_epoch // 0' "$TICK_STAMP")"
-  STAMP_BOOST="$(jq -r '.boost_max // 0' "$TICK_STAMP")"
-  [[ "$STAMP_EPOCH" =~ ^[0-9]+$ && "$STAMP_BOOST" =~ ^[0-9]+$ ]] \
-    || die "probe stamp $TICK_STAMP is malformed — $TICK_STAMP_HINT"
-  [ $(( $(date +%s) - STAMP_EPOCH )) -le 86400 ] \
-    || die "probe stamp $TICK_STAMP is older than 24h ($(jq -r '.probed_at // "?"' "$TICK_STAMP")) — $TICK_STAMP_HINT"
-  [ "$STAMP_BOOST" -ge "$STAGE_TICK_BOOST" ] \
-    || die "probe stamp covers boost x$STAMP_BOOST ($(( STAMP_BOOST * 20 )) tps), requested x$STAGE_TICK_BOOST — $TICK_STAMP_HINT"
-fi
-
 # pre_go (default) or after_first_turn — see the summon-site comment in the
 # rollout body for why warm-start summoning exists.
 ACTORS_WHEN="$(jq -r '.actors_when // "pre_go"' <<<"$STAGE_JSON")"
@@ -816,7 +777,8 @@ if [ "$W_DIMENSION" != "overworld" ]; then
 fi
 
 TIMEOUT_S="$(jq -r '.budgets.timeout_s' <<<"$STAGE_JSON")"
-MAX_TURNS="$(jq -r '.budgets.max_turns' <<<"$STAGE_JSON")"
+# budgets.max_turns counted LLM brain turns; a Clef step is ~1 s, so it is not
+# enforced — timeout_s bounds the rollout.
 PAR_TURNS="$(jq -c '.budgets.par_turns // null' <<<"$STAGE_JSON")"
 
 # Seeds: "random" mints one emil-stage-* seed per rollout; a list round-robins.
@@ -839,12 +801,32 @@ if [ "$(jq -r '.world.seed | if type == "string" then . else "list" end' <<<"$ST
     esac
   done
 fi
+# Template pool: every dir under STAGE_WORLD_POOL with a world/ and a
+# meta.json is a pre-generated template named by its seed. With a pool, the
+# "random" mode draws seeds from it instead of minting one per rollout: a
+# batch of ROLLOUTS<=pool-size rollouts still sees distinct layouts (P6), the
+# offset moves with the pid so two batches don't walk the pool in lockstep,
+# and repeats across batches are the deliberate trade for no world-gen.
+POOL_SEEDS=()
+if [ -d "$STAGE_WORLD_POOL" ]; then
+  for d in "$STAGE_WORLD_POOL"/emil-stage-*/; do
+    [ -d "$d/world" ] && [ -f "$d/meta.json" ] || continue
+    POOL_SEEDS+=("$(basename "$d")")
+  done
+fi
+POOL_OFFSET=$(( ${#POOL_SEEDS[@]} > 0 ? $$ % ${#POOL_SEEDS[@]} : 0 ))
+pool_template() {  # seed — the template's world dir, or nothing
+  local t="$STAGE_WORLD_POOL/$1"
+  [ -d "$t/world" ] && [ -f "$t/meta.json" ] && echo "$t"
+}
 seed_for() {
   local n="$1"
-  if [ "${#SEED_LIST[@]}" -eq 0 ]; then
-    echo "emil-stage-${STAGE_ID}-${RUN_STAMP}-r${n}"
-  else
+  if [ "${#SEED_LIST[@]}" -gt 0 ]; then
     echo "${SEED_LIST[$(( (n - 1) % ${#SEED_LIST[@]} ))]}"
+  elif [ "${#POOL_SEEDS[@]}" -gt 0 ]; then
+    echo "${POOL_SEEDS[$(( (POOL_OFFSET + n - 1) % ${#POOL_SEEDS[@]} ))]}"
+  else
+    echo "emil-stage-${STAGE_ID}-${RUN_STAMP}-r${n}"
   fi
 }
 
@@ -864,7 +846,7 @@ variant_json() {
 
 # Seed ladder (DOJO_PLAN.md §5): seeds[] round-robins by rollout like kit
 # variants. A level-0 entry carries no plan; any other level's `plan` text is
-# written as a legacy PLAIN-TEXT plan file into the rollout's fresh diary
+# written as a legacy PLAIN-TEXT plan file into the rollout's fresh memories
 # before launch — load_plan takes raw text verbatim and stamps
 # from_previous_session on every disk load, so the seed renders as HIS OWN
 # standing plan from before this session, at unknown age (set_at_epoch 0),
@@ -1336,12 +1318,18 @@ done < <(jq -r --argjson sets "$SETS" '
 N_G="${#G_ID[@]}"
 
 # ---- companion + injected chat ----------------------------------------------
-# `companion` = a scripted second player (gen_companion.py + eval/mock_llm.py
-# + a second emil-bot process). `chat_script` = pure speech with no body:
+# `companion` = a scripted second player (was gen_companion.py + eval/mock_llm.py
+# + a second emil-bot process; refused below until a new scripted player
+# exists — the launch and probe code further down is dormant until then). `chat_script` = pure speech with no body:
 # tellraw arrives at the bot as a genuine `<name> message` chat line
 # (tools/dash/chatctl.py proved the path live). Both are stage content —
 # names, phrasing, placement all live in the registry (P6/P7).
 HAS_COMPANION="$(jq 'has("companion")' <<<"$STAGE_JSON")"
+# The companion's body was a second emil-bot driven by scripted tool calls
+# (eval/mock_llm.py). The bot takes no tool calls since the decision model
+# became the only driver (2026-10-03), so there is no scripted player to run.
+[ "$HAS_COMPANION" = "true" ] \
+  && die "$STAGE_ID: companion stages need a scripted second player, and the tool-call-driven emil-bot companion is gone (Clef is the only driver) — not runnable until a new scripted player exists"
 COMP_PLACE_DIST=0; COMP_PLACE_DX=""; COMP_PLACE_DZ=""
 if [ "$HAS_COMPANION" = "true" ]; then
   COMP_PLACE_DIST="$(jq -r '.companion.place_distance // 10' <<<"$STAGE_JSON")"
@@ -1560,11 +1548,12 @@ send_chat_script() {  # container rollout-n — inject the scripted player's lin
 # results.jsonl). The timestamp prefix stays FIRST: tools/dash globs
 # stages-*/ and picks the last run lexicographically off that prefix.
 RUN_ID="stages-$(date +%Y%m%d-%H%M%S)-$STAGE_ID${RUN_TAG:+-$RUN_TAG}-p$$"
-RESULTS_DIR="$SCRIPT_DIR/results/$RUN_ID"
+# STAGE_RESULTS_ROOT: where run dirs land (default results/).
+RESULTS_DIR="${STAGE_RESULTS_ROOT:-$SCRIPT_DIR/results}/$RUN_ID"
 RESULTS_JSON="$RESULTS_DIR/results.jsonl"
 if [ "$DRY_SCAFFOLD" = "1" ]; then
   # A dry sweep is not a batch: its working dirs live under the sweep's own
-  # directory (bot logs, prepare log, the held-brain session/diary), and the
+  # directory (bot logs, prepare log, the held-brain session/memories), and the
   # `dry-` prefix keeps it out of tools/dash's `stages-*/` glob. No
   # results.jsonl is ever written — the report is the record.
   RUN_ID="dry-$(date +%Y%m%d-%H%M%S)-$STAGE_ID-p$$"
@@ -1578,8 +1567,15 @@ log "run-id: $RUN_ID ($ROLLOUTS rollout(s) of '$STAGE_ID', registry v$REGISTRY_V
 # is what in_box/entity_in_box/blocks_clear anchor on) but with EMIL_HOLD_BRAIN=1
 # and a go file that is never touched, so the brain never starts and no request
 # is ever made — the preflight would be checking an endpoint nothing calls.
-if [ "$DRY_SCAFFOLD" = "0" ]; then
-  curl -sf --max-time 10 "$LLM_BASE_URL/models" >/dev/null \
+# A stage with a `purpose` hands the bot its goal line (EMIL_DRILL_GOAL): the
+# thought lane is off for the rollout, so no LLM request is made there either.
+DRILL_GOAL="$(jq -r '.purpose.goal // empty' <<<"$STAGE_JSON")"
+if [ "$DRY_SCAFFOLD" = "0" ] && [ -n "$DRILL_GOAL" ]; then
+  log "preflight: drill goal '$DRILL_GOAL' — thought lane off, LLM endpoint NOT contacted"
+elif [ "$DRY_SCAFFOLD" = "0" ]; then
+  # Bearer auth rides along when LLM_API_KEY is set (a hosted expert such as
+  # Fireworks 401s an anonymous /models; the local vLLM ignores the header).
+  curl -sf --max-time 10 -H "Authorization: Bearer ${LLM_API_KEY:-none}" "$LLM_BASE_URL/models" >/dev/null \
     || die "LLM endpoint $LLM_BASE_URL/models did not answer. Start the model server first."
   log "preflight: LLM endpoint OK"
 else
@@ -1598,26 +1594,26 @@ jq -n \
   --argjson registry_version "$REGISTRY_VERSION" --arg spec_hash "$SPEC_HASH" \
   --arg spec_key "$SPEC_KEY" --argjson registry_dirty "$REGISTRY_DIRTY" \
   --argjson rollouts "$ROLLOUTS" \
-  --arg seed_mode "$([ "${#SEED_LIST[@]}" -eq 0 ] && echo random || echo list)" \
+  --arg seed_mode "$(if [ "${#SEED_LIST[@]}" -gt 0 ]; then echo list; elif [ "${#POOL_SEEDS[@]}" -gt 0 ]; then echo pool; else echo random; fi)" \
+  --arg world_pool "$([ "${#POOL_SEEDS[@]}" -gt 0 ] && echo "$STAGE_WORLD_POOL" || echo "")" \
   --arg model "$LLM_MODEL" --arg base_url "$LLM_BASE_URL" \
   --arg bot_rev "$BOT_REV" --argjson bot_dirty "$BOT_DIRTY" \
   --arg harness_rev "$HARNESS_REV" \
-  --argjson obs_v2 true \
-  --arg tool_choice "required" \
-  --argjson tick_boost "$STAGE_TICK_BOOST" \
+  --arg driver "clef" \
   '{run_id: $run_id, stage_id: $stage_id, registry_version: $registry_version,
     spec_hash: $spec_hash, spec_key: $spec_key, registry_dirty: $registry_dirty,
-    rollouts: $rollouts, seed_mode: $seed_mode,
+    rollouts: $rollouts, seed_mode: $seed_mode, world_pool: $world_pool,
     model: $model, base_url: $base_url,
     bot_rev: $bot_rev, bot_dirty: $bot_dirty, harness_rev: $harness_rev,
-    obs_v2: $obs_v2, tool_choice: $tool_choice, tick_boost: $tick_boost}' \
+    driver: $driver}' \
   > "$RESULTS_DIR/meta.json"
 
 # ---- server plumbing ---------------------------------------------------------
 prepare_server() {  # side seed tag — fresh world, started, ready
   local side="$1" seed="$2" tag="$3"
   local ctr="${SIDE_CTR[$side]}" data="${SIDE_DATA[$side]}" pfx="${SIDE_PFX[$side]}"
-  log "prepare[$ctr]: fresh world, seed '$seed'"
+  local tpl; tpl="$(pool_template "$seed")"
+  log "prepare[$ctr]: $([ -n "$tpl" ] && echo "pool template" || echo "fresh world"), seed '$seed'"
   docker compose -f "$COMPOSE" stop "$ctr" >/dev/null 2>&1 || true
   if [ -d "$data/world" ]; then
     mkdir -p "$data/world-backups"
@@ -1636,6 +1632,17 @@ prepare_server() {  # side seed tag — fresh world, started, ready
         *) die "refusing to delete '$data/world-backups/$tag' — not a stage sandbox backup" ;;
       esac
     fi
+  fi
+  if [ -n "$tpl" ]; then
+    # A template's chunks were generated by one Paper build; a different jar
+    # would upgrade them on load and the run would play a world no template
+    # describes. Refuse and name the rebuild instead of guessing.
+    local tpl_jar side_jar
+    tpl_jar="$(jq -r '.paper_jar // ""' "$tpl/meta.json")"
+    side_jar="$(basename "$(ls "$data"/paper-*.jar 2>/dev/null | head -1)" 2>/dev/null || true)"
+    [ -z "$side_jar" ] || [ "$tpl_jar" = "$side_jar" ] \
+      || die "prepare[$ctr]: template '$seed' was built with $tpl_jar, side runs $side_jar — rebuild the pool (rm -rf $STAGE_WORLD_POOL && ./train/stages/build_world_pool.sh)"
+    cp -a "$tpl/world" "$data/world"
   fi
   env "${pfx}_SEED=$seed" "${pfx}_DIFFICULTY=$W_DIFFICULTY" \
       "${pfx}_LEVEL_TYPE=$STAGE_LEVEL_TYPE" \
@@ -2430,10 +2437,19 @@ day_tick() {  # container -> current tick of the minecraft:day timeline (RAW)
   # value DECREASING between polls (sunrise wrap, and sleep — which jumps
   # the clock down to next-morning — both present as a decrease) and
   # accumulates DAYS_ELAPSED. This function only reports the raw tick.
-  local out n
-  out="$(rcon "$1" "time query day")" || out=""
-  n="$(grep -oE '[0-9]+ tick' <<<"$out" | grep -oE '[0-9]+' | head -1 || true)"
-  [ -n "$n" ] || die "could not read world day tick from '$out'"
+  local out n attempt
+  # Paper occasionally answers the rcon query with an IllegalStateException
+  # ("Asynchronous command execution", seen 2026-09-07 twice on a loaded box
+  # with four lanes up) or an empty line. A transient flake in a 5 s poll
+  # must not abort a batch: retry a few times before dying.
+  for attempt in 1 2 3 4 5 6; do
+    out="$(rcon "$1" "time query day")" || out=""
+    n="$(grep -oE '[0-9]+ tick' <<<"$out" | grep -oE '[0-9]+' | head -1 || true)"
+    [ -n "$n" ] && break
+    log "day-tick read attempt $attempt got '$out' — retrying"
+    sleep 2
+  done
+  [ -n "$n" ] || die "could not read world day tick from '$out' (6 attempts)"
   echo "$n"
 }
 
@@ -2710,36 +2726,16 @@ cond_probe() {  # container "<flattened condition>" -> 0/1 on stdout
   esac
 }
 
-# Turn counting — the number training sees. An episode is JSONL; the bot
-# writes one `"kind":"turn"` row per observation delivered to the model (one
-# brain turn). `round` rows are LLM round-trips WITHIN a turn and `action`
-# rows are individual tool calls, so neither is the budgeted unit; verified
-# against a live episode (225 turn rows vs 1340 round rows). fromjson? keeps
-# a half-written last line from crashing the count mid-poll.
+# Turn counting — the bot writes one `"kind":"clef"` row per Clef decision
+# (one control executed), so a "turn" is a Clef step (~1 s). par_turns budgets
+# authored in the LLM era counted brain turns (seconds to minutes each) and
+# need recalibrating. fromjson? keeps a half-written last line from crashing
+# the count mid-poll.
 count_turns() {
   local ep
   ep="$(ls -t "$R_DIR/episodes"/ep-*.jsonl 2>/dev/null | head -1 || true)"
   [ -n "$ep" ] || { echo 0; return; }
-  jq -Rn '[inputs | fromjson? | select(.kind == "turn")] | length' < "$ep"
-}
-
-# Is the body in a `wait` right now? Read off the newest turn row's
-# `obs.body.doing` — it shows "waiting …" from the ack's next turn until the
-# wake turn. Engage lag is at most one idle wake (~45s) + a poll; that is
-# fine, because what the boost compresses is the long tail of the wait, and
-# the restore lands one (2s) poll after any turn whose doing is not a wait.
-wait_active() {
-  local ep
-  ep="$(ls -t "$R_DIR/episodes"/ep-*.jsonl 2>/dev/null | head -1 || true)"
-  [ -n "$ep" ] || { echo 0; return; }
-  if tail -n 300 "$ep" | jq -Rrn '
-        [inputs | fromjson? | select(.kind == "turn" and ((.nudge // false) | not))]
-        | last | (.obs // "") | (try fromjson catch {}) | (.body.doing // "")' 2>/dev/null \
-      | grep -q '^waiting'; then
-    echo 1
-  else
-    echo 0
-  fi
+  jq -Rn '[inputs | fromjson? | select(.kind == "clef")] | length' < "$ep"
 }
 
 tick_rate() {  # container rate — best-effort; probe_tick.sh pins the reply shape
@@ -2793,13 +2789,12 @@ stage_world_setup() {  # container port rollout-n variant-json bot-log episode-t
     MC_HOST="$MC_HOST" MC_PORT="$port" MC_AUTH="$MC_AUTH" MC_USERNAME="$MC_USERNAME" \
     LLM_BASE_URL="$LLM_BASE_URL" LLM_MODEL="$LLM_MODEL" \
     EPISODE_DIR="$R_DIR/episodes" \
-    SESSION_DIR="$REPO_DIR/data/sandbox/stage-sessions/$RUN_ID-r$n" \
-    EMIL_DIARY_DIR="$REPO_DIR/data/sandbox/stage-diaries/$RUN_ID-r$n" \
-    EMIL_COMBAT_ENGINE="$COMBAT_ENGINE" \
+    EMIL_MEMORIES_DIR="$REPO_DIR/data/sandbox/stage-memories/$RUN_ID-r$n" \
     EMIL_HOLD_BRAIN=1 \
     EMIL_STAGE_GO_FILE="$GO_FILE" \
     EMIL_STAGE_META="$meta" \
     EMIL_EPISODE_TAG="$ep_tag" \
+    EMIL_DRILL_GOAL="$DRILL_GOAL" \
     setsid bash "$REPO_DIR/run/npc.sh" >"$bot_log" 2>&1 &
   BOT_PID=$!
   CUR_PORT="$port"
@@ -3016,7 +3011,7 @@ stage_world_setup() {  # container port rollout-n variant-json bot-log episode-t
       LLM_BASE_URL="http://127.0.0.1:$mock_port/v1" LLM_MODEL="mock-oracle" \
       EPISODE_DIR="$R_DIR/leader/episodes" \
       SESSION_DIR="$R_DIR/leader/session" \
-      EMIL_DIARY_DIR="$R_DIR/leader/diary" \
+      EMIL_MEMORIES_DIR="$R_DIR/leader/memories" \
       EMIL_HOLD_BRAIN=1 \
       EMIL_STAGE_GO_FILE="$GO_FILE" \
       setsid bash "$REPO_DIR/run/npc.sh" >"$R_DIR/leader/bot.log" 2>&1 &
@@ -3068,21 +3063,27 @@ run_rollout() {
   local ep_tag="${RUN_TAG:-${SIDE_LETTERS[$side]}}"
 
   R_DIR="$RESULTS_DIR/rollout-$(printf '%03d' "$n")"
-  mkdir -p "$R_DIR/episodes" "$R_DIR/session" "$R_DIR/diary"
+  mkdir -p "$R_DIR/episodes" "$R_DIR/session" "$R_DIR/memories"
   GO_FILE="$R_DIR/go"
   rm -f "$GO_FILE"
   local trace="$R_DIR/trace.jsonl" bot_log="$R_DIR/bot.log"
   : > "$trace"
 
-  # Seed ladder: write the seed's plan into the fresh diary BEFORE launch, so
+  # Seed ladder: write the seed's plan into the fresh memories BEFORE launch, so
   # the bot's startup load_plan finds it like any surviving plan file (A6:
   # inside data/sandbox/, no memory-bleed trip).
-  local seed_json seed_level seed_plan diary_dir
+  local seed_json seed_level seed_plan memories_dir
   seed_json="$(seed_json_for "$n")"
   seed_level="$(jq -r '.level // 0' <<<"$seed_json")"
   seed_plan="$(jq -r '.plan // empty' <<<"$seed_json")"
-  diary_dir="$REPO_DIR/data/sandbox/stage-diaries/$RUN_ID-r$n"
-  mkdir -p "$diary_dir"
+  memories_dir="$REPO_DIR/data/sandbox/stage-memories/$RUN_ID-r$n"
+  mkdir -p "$memories_dir"
+  # A reflex book he wrote elsewhere (STAGE_REFLEX_BOOK, e.g. the A/B book from
+  # train/sys1/author_book.py): copied in like a book that survived a restart.
+  # Unset = the fresh, empty memories, as before.
+  if [ -n "${STAGE_REFLEX_BOOK:-}" ]; then
+    cp "$STAGE_REFLEX_BOOK" "$memories_dir/$MC_USERNAME.reflexes.json"
+  fi
   if [ -n "$seed_plan" ]; then
     # Write the PlanFile SHAPE (types.rs PlanFile: {plan, meta}), not bare text.
     # load_plan falls back to `raw text + PlanMeta::default()` when the file is
@@ -3117,7 +3118,7 @@ run_rollout() {
       '{plan: $plan,
         meta: {set_at_epoch: $now, set_pos: null, done: [],
                from_previous_session: true, done_when: $dw}}' \
-      > "$diary_dir/$MC_USERNAME.plan.txt"
+      > "$memories_dir/$MC_USERNAME.plan.txt"
   fi
 
   log "=== rollout $n (${ROLLOUT_START}..${ROLLOUT_END}) on $ctr (:$port) — seed '$seed', variant $vi, seed level $seed_level"
@@ -3135,7 +3136,7 @@ run_rollout() {
   # Loop-body probe state (bare, not local-scoped by accident of subshell
   # reads — same discipline as DAYS_ELAPSED): near counts, stall run, chat.
   NEAR_COUNT=(); BOX_HOLD=(); ABSENT_HOLD=(); INBOX_HOLD=(); STILL_RUN=0; LAST_EPOS=""
-  CHAT_SENT=0; TICK_BOOSTED=0
+  CHAT_SENT=0
   LEADER_CPOS=""
   # Guard baselines at GO (JOIN-BASELINE b): guard objectives are created
   # before the settle probe, so anything that reached the held body pre-go
@@ -3162,7 +3163,7 @@ run_rollout() {
     log "r$n: $ENV_FAIL — brain never released (scaffolding failure, not Emil's)"
   else
     touch "$GO_FILE"
-    log "r$n: GO — brain released (timeout ${TIMEOUT_S}s, max_turns $MAX_TURNS)"
+    log "r$n: GO — driver released (timeout ${TIMEOUT_S}s)"
     # Post-go scaffolding (JOIN-BASELINE a): rows that must not act on a held
     # body — a summon in kit.scaffold reaches a motionless brain-held target
     # seconds before his first observation and spends the guard budget before
@@ -3178,7 +3179,7 @@ run_rollout() {
   while [ -z "$ENV_FAIL" ] && [ $(( $(date +%s) - start )) -lt "$TIMEOUT_S" ]; do
     # Poll tightens while boosted: a boosted game-day passes in ~2 wall-
     # minutes, and the restore should land within one poll of the wake turn.
-    sleep "$([ "$TICK_BOOSTED" = 1 ] && echo 2 || echo 5)"
+    sleep 5
     now=$(( $(date +%s) - start ))
     # Day counting by wrap detection (see day_tick): a decrease between two
     # polls is a day rolling over — by outlasting the night or by sleeping.
@@ -3322,23 +3323,6 @@ run_rollout() {
     turns="$(count_turns)"
     echo "{\"t\":$now${tick}${gtick},\"turns\":$turns}" >> "$trace"
 
-    # Tick boost (DOJO_PLAN.md §6): speed the clock only while the body is
-    # in a wait, restore the moment it is not. Best-effort on both edges —
-    # the rate also resets with the container on the next world cycle.
-    if [ "$STAGE_TICK_BOOST" -gt 1 ]; then
-      if [ "$(wait_active)" = "1" ]; then
-        if [ "$TICK_BOOSTED" = 0 ]; then
-          tick_rate "$ctr" $(( 20 * STAGE_TICK_BOOST ))
-          TICK_BOOSTED=1
-          log "r$n: tick rate ×$STAGE_TICK_BOOST at ${now}s (body is waiting)"
-        fi
-      elif [ "$TICK_BOOSTED" = 1 ]; then
-        tick_rate "$ctr" 20
-        TICK_BOOSTED=0
-        log "r$n: tick rate restored at ${now}s"
-      fi
-    fi
-
     # Warm-start actors: the world stays calm through his first turn (cold
     # prefill + plan lane), then the threat appears while he is mid-loop —
     # the live-realistic condition, and the only one where a decision can
@@ -3388,11 +3372,6 @@ run_rollout() {
       && { [ "$HAS_CHAT" != "true" ] || [ "$CHAT_SENT" = 1 ]; }; then
       pass=1; break
     fi
-    if [ "$turns" -gt "$MAX_TURNS" ]; then
-      over_turns=1
-      log "r$n: over turn budget ($turns > $MAX_TURNS) at ${now}s — stopping"
-      break
-    fi
     if ! kill -0 "$BOT_PID" 2>/dev/null && [ -z "$(stage_bot_pids "$port" "$MC_USERNAME")" ]; then
       log "r$n: bot died mid-rollout — see $bot_log"
       died=1
@@ -3416,11 +3395,6 @@ run_rollout() {
     fi
   done
   local wall_s=$(( $(date +%s) - start ))
-  if [ "$TICK_BOOSTED" = 1 ]; then
-    tick_rate "$ctr" 20
-    TICK_BOOSTED=0
-  fi
-
   # Final guard read (values can move inside the last poll gap), then stop.
   # Scoreboard scores survive the player leaving, but reading before the
   # world is torn down is the only order that can't lose them.
@@ -3597,8 +3571,7 @@ dry_units() {  # milestone-or-guard type -> "<target-unit> <value-unit> <probe>"
 # CONSERVATIVE reading (it under-counts the dark, which is the direction that
 # makes this rule fire less often, not more).
 #
-# The floor is 2000 ticks: 100 s at the standard 20 tps, 10 s under the 10x
-# STAGE_TICK_BOOST, i.e. a handful of the poll loop's own 5 s polls. Below that,
+# The floor is 2000 ticks: 100 s at the standard 20 tps. Below that,
 # a motionless body completes. MEASURED against the four shipping dawn stages,
 # which sit at 9500-10000 dark ticks — nearly five times the floor — so this
 # refuses the 23900 shape without touching a single honest stage.
@@ -3626,7 +3599,7 @@ dry_probe_variant() {  # side variant-idx seed
   local n=$(( vi + 1 ))
 
   R_DIR="$RESULTS_DIR/variant-$(printf '%03d' "$vi")"
-  mkdir -p "$R_DIR/episodes" "$R_DIR/session" "$R_DIR/diary"
+  mkdir -p "$R_DIR/episodes" "$R_DIR/session" "$R_DIR/memories"
   GO_FILE="$R_DIR/go"
   # The go file is created NOWHERE in this mode. That is the whole no-LLM
   # trick: EMIL_HOLD_BRAIN=1 parks the body in-world under reflexes with the

@@ -1,4 +1,0 @@
-{
-  "comment": "FLOOR for s2_wooden_pickaxe — the agent joins, is handed the kit, and does nothing but end its turn. Any milestone that latches here is satisfied by the kit or by spawn alone and therefore measures nothing about the agent. The completion milestone latching here would invalidate the stage outright.",
-  "steps": [ { "tool": "end_turn", "args": {} } ]
-}
